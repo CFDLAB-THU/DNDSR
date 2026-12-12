@@ -137,9 +137,10 @@ namespace DNDS::Cauchy
             return _read->stencil.VisitTyped([&](const auto &stencil)
             {
             const auto request = _read->Request(time, stencil);
-            const index count = region == CFV::ReconstructionRegion::All ? request.ownedCells :
-                (region == CFV::ReconstructionRegion::Core ? request.stencil.coreCells.RowCount() : request.stencil.dependentCells.RowCount());
-            const index threads = output.faceFlux ? 1 : std::min<index>(OMP::DistributedThreads(), std::max<index>(1, count));
+            const index count = request.stencil.RHSRows(region, false, request.ownedCells).RowCount();
+            // Only full face output revisits an interior face from both parents.
+            // Each boundary flux has one writer, so surface capture can use all cell workers.
+            const index threads = output.faceFlux && !output.boundaryFacesOnly ? 1 : std::min<index>(OMP::DistributedThreads(), std::max<index>(1, count));
             std::vector<RHSKernelDiagnostics> diagnostics;
             diagnostics.reserve(size_t(threads));
             for (index worker = 0; worker < threads; ++worker)

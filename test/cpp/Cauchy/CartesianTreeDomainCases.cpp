@@ -161,7 +161,7 @@ namespace
     }
 
     template <int dim>
-    void RestartDomain()
+    void RestartDomain(bool volume = true)
     {
         for (bool acm : {false, true})
         {
@@ -170,6 +170,7 @@ namespace
             auto settings = DomainSettings(fixture.geometry, acm);
             settings.statistics.enabled = true;
             settings.statistics.timeScale = .001;
+            settings.statistics.volume = volume;
             settings.visualizationSharedMesh = false;
             C::TimeSettings time;
             time.method = "bdf2";
@@ -207,16 +208,16 @@ namespace
             // Saved face statistics must still be available for output.
             CHECK_FALSE(resumed.VisualizationFluxOrigin(false));
             resumed.WriteVisualization(path, 0);
-            const auto verify = [&](const std::string &file, const char *field)
+            const auto verify = [&](const std::string &file, const char *field, bool expected)
             {
                 const auto data = H5Fopen(file.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
                 REQUIRE(data >= 0);
-                CHECK(H5Lexists(data, field, H5P_DEFAULT) > 0);
+                CHECK(H5Lexists(data, field, H5P_DEFAULT) == int(expected));
                 H5Fclose(data);
                 RemoveArchive(file);
             };
-            verify(path + ".vtkhdf", acm ? "VTKHDF/CellData/mean_u" : "VTKHDF/CellData/favre_u");
-            verify(path + "_bnd.vtkhdf", "VTKHDF/CellData/mean_shear_x");
+            verify(path + ".vtkhdf", acm ? "VTKHDF/CellData/mean_u" : "VTKHDF/CellData/favre_u", volume);
+            verify(path + "_bnd.vtkhdf", "VTKHDF/CellData/mean_shear_x", true);
             CHECK(resumed.PreviousTimeStep() == .000015);
             CHECK(resumed.Time() == direct.Time());
             const auto expected = C::CheckpointMetadata::GlobalMeshHashes(C::CheckpointMetadata::DescribeMesh(direct), DNDS::MPIInfo(MPI_COMM_WORLD));
@@ -227,7 +228,8 @@ namespace
             const auto restored = *resumed.ReadStatistics(), uninterrupted = *direct.ReadStatistics();
             CHECK(restored.metadata.at("volume") == uninterrupted.metadata.at("volume"));
             CHECK(restored.metadata.at("boundary") == uninterrupted.metadata.at("boundary"));
-            CHECK(restored.metadata.at("volume").at("samples") == 3);
+            CHECK(restored.metadata.at("volume").at("samples") == (volume ? 3 : 0));
+            CHECK(restored.metadata.at("boundary").at("samples") == 3);
             CHECK(restored.metadata.at("lastStep") == 3);
             CHECK(restored.metadata.at("fluxTrial") == resumed.Epoch().trial);
             CompareByCellId(direct, resumed);
@@ -246,6 +248,7 @@ TEST_CASE("Cartesian Domain BDF history and complete solid checkpoint replay pre
 {
     RestartDomain<2>();
     RestartDomain<3>();
+    RestartDomain<2>(false);
 }
 
 TEST_CASE("Cartesian Domain rejects global empty fluid while standalone FV remains valid")

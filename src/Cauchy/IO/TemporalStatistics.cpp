@@ -54,6 +54,7 @@ namespace DNDS::Cauchy
         if (!enabled)
             return;
         DNDS_check_throw_info(!steady, "temporal statistics require transient time stepping");
+        DNDS_check_throw_info(volume || boundary, "enable output.statistics.volume or output.statistics.boundary when recording");
         DNDS_check_throw_info(method == "exponential" || method == "cumulative", "invalid statistics.method");
         DNDS_check_throw_info(weighting == "favre" || weighting == "reynolds", "invalid statistics.weighting");
         DNDS_check_throw_info((method != "exponential" || timeScale) && (!timeScale || (std::isfinite(*timeScale) && *timeScale > 0)),
@@ -107,7 +108,8 @@ namespace DNDS::Cauchy
                 _faces.push_back({row.cell, row.zone, {x[0], x[1], x[2]}});
             }
         }
-        _cells = Table(index(_active.size()), Extra + (!_acm && !_favre ? 9 : 0), "cellMoments");
+        if (_settings.volume)
+            _cells = Table(index(_active.size()), Extra + (!_acm && !_favre ? 9 : 0), "cellMoments");
         _boundary = Table(index(_faces.size()), FaceWidth + _components, "faceMoments");
         for (auto *field : {&_cells, &_boundary})
         {
@@ -131,13 +133,13 @@ namespace DNDS::Cauchy
     {
         end = std::min(end, _settings.endTime.value_or(end));
         const real duration = end - std::max(start, _settings.startTime);
-        if (duration <= 0)
+        if (duration <= 0 || (!_settings.volume && !origin))
             return;
         const auto prepare = [&]() -> OutputQueue::Action
         {
             // Enqueue holds the only slot. The previous worker has released
             // the staging buffers and published its completed clock.
-            DNDS_check_throw_info(step > _lastStep && end > _volumeClock.last, "duplicate or reversed statistics sample");
+            DNDS_check_throw_info(step > _lastStep && end > std::max(_volumeClock.last, _faceClock.last), "duplicate or reversed statistics sample");
             _staging.Rewind();
             R::Array<real> fields;
             std::optional<R::Array<real>> flux;
@@ -172,29 +174,32 @@ namespace DNDS::Cauchy
             clock.last = time;
             return decay;
         };
-        const real decay = advance(_volumeClock);
-        const real weight = _volumeClock.weight;
         auto read = fields.Read();
         const auto input = read.View<R::TableRows>();
-        auto write = _cells.Write();
-        const auto cells = write.View<R::TableRows>();
         const index pressure = _acm ? 3 : _components;
-        const index velocity = _acm ? 0 : _components + 2;
-        for (index i = 0; i < cells.RowCount(); ++i)
+        if (_settings.volume)
         {
-            if (!_active[i])
-                continue;
-            const real mass = _acm ? sample : sample * input(i, 0);
-            cells(i, Mass) = decay * cells(i, Mass) + mass;
-            cells(i, Pressure) += (sample / weight) * (input(i, pressure) - cells(i, Pressure));
-            const real b = _favre ? mass : sample;
-            const real total = _favre ? cells(i, Mass) : weight;
-            if (!_acm)
-                cells(i, Temperature) += (b / total) * (input(i, pressure + 1) - cells(i, Temperature));
-            const real u[3]{input(i, velocity), input(i, velocity + 1), input(i, velocity + 2)};
-            AccumulateVelocity(cells, i, Velocity, u, decay, b, total);
-            if (!_acm && !_favre)
-                AccumulateVelocity(cells, i, Extra, u, decay, mass, cells(i, Mass));
+            const real decay = advance(_volumeClock);
+            const real weight = _volumeClock.weight;
+            auto write = _cells.Write();
+            const auto cells = write.View<R::TableRows>();
+            const index velocity = _acm ? 0 : _components + 2;
+            for (index i = 0; i < cells.RowCount(); ++i)
+            {
+                if (!_active[i])
+                    continue;
+                const real mass = _acm ? sample : sample * input(i, 0);
+                cells(i, Mass) = decay * cells(i, Mass) + mass;
+                cells(i, Pressure) += (sample / weight) * (input(i, pressure) - cells(i, Pressure));
+                const real b = _favre ? mass : sample;
+                const real total = _favre ? cells(i, Mass) : weight;
+                if (!_acm)
+                    cells(i, Temperature) += (b / total) * (input(i, pressure + 1) - cells(i, Temperature));
+                const real u[3]{input(i, velocity), input(i, velocity + 1), input(i, velocity + 2)};
+                AccumulateVelocity(cells, i, Velocity, u, decay, b, total);
+                if (!_acm && !_favre)
+                    AccumulateVelocity(cells, i, Extra, u, decay, mass, cells(i, Mass));
+            }
         }
         if (!flux)
             return;
@@ -207,7 +212,7 @@ namespace DNDS::Cauchy
         for (index i = 0; i < rows.RowCount(); ++i)
         {
             const real x = values(i, _components), y = values(i, _components + 1), z = values(i, _components + 2);
-            const real v[]{input(_faces[i].parent, pressure), x, y, z, std::sqrt(x * x + y * y + z * z), _acm ? 0 : -values(i, 4)};
+            const real v[]{_settings.volume ? input(_faces[i].parent, pressure) : 0, x, y, z, std::sqrt(x * x + y * y + z * z), _acm ? 0 : -values(i, 4)};
             for (index j = 0; j < _components; ++j)
                 rows(i, FaceWidth + j) += (sample / _faceClock.weight) * (values(i, j) - rows(i, FaceWidth + j));
             const real delta = v[5] - rows(i, 5);
@@ -222,7 +227,7 @@ namespace DNDS::Cauchy
         Json policy = _settings;
         policy.erase("resetOnRestart");
         policy.erase("includeInVisualization");
-        policy["weighting"] = _favre ? "favre" : "reynolds";
+        policy["weighting"] = _settings.volume && _favre ? "favre" : "reynolds";
         return policy;
     }
 
@@ -235,13 +240,8 @@ namespace DNDS::Cauchy
         return {{"version", 1}, {"policy", Policy()}, {"volume", clock(_volumeClock)}, {"boundary", clock(_faceClock)}, {"lastStep", _lastStep}, {"lastFluxTime", _lastFlux.evaluationTime}, {"acm", _acm}, {"fluxTrial", _lastFlux.epoch.trial}, {"fluxStage", _lastFlux.epoch.stage}, {"fluxCoupledStage", _lastFlux.epoch.coupledStage}, {"fluxCouplingIteration", _lastFlux.epoch.couplingIteration}, {"fluxIteration", _lastFlux.iteration}};
     }
 
-    StatisticsFrame TemporalStatistics::Snapshot() const
+    void TemporalStatistics::SnapshotVolume(StatisticsFrame &result) const
     {
-        Drain();
-        StatisticsFrame result;
-        result.metadata = Metadata();
-        if (!_volumeClock.samples)
-            return result;
         auto &names = result.cellNames;
         const std::string prefix = _favre ? "favre_" : "mean_";
         names = {"mean_p", prefix + "u", prefix + "v", prefix + "w"};
@@ -288,9 +288,21 @@ namespace DNDS::Cauchy
                         out(i, 12 + k) = _favre ? rho * cov : in(i, Extra + 3 + k) / _volumeClock.weight + rho * (in(i, Extra + a) - in(i, Velocity + a)) * (in(i, Extra + b) - in(i, Velocity + b));
                 }
         }
+    }
+
+    StatisticsFrame TemporalStatistics::Snapshot() const
+    {
+        Drain();
+        StatisticsFrame result;
+        result.metadata = Metadata();
+        if (_volumeClock.samples)
+            SnapshotVolume(result);
         if (!_faceClock.samples)
             return result;
-        result.faceNames = {"mean_parent_p", "mean_shear_x", "mean_shear_y", "mean_shear_z", "mean_shear_magnitude"};
+        if (_settings.volume)
+            result.faceNames.emplace_back("mean_parent_p");
+        for (const auto *name : {"mean_shear_x", "mean_shear_y", "mean_shear_z", "mean_shear_magnitude"})
+            result.faceNames.emplace_back(name);
         if (!_acm)
         {
             result.faceNames.emplace_back("mean_energy_into_wall");
@@ -305,12 +317,30 @@ namespace DNDS::Cauchy
         const auto faces = faceWrite.View<R::TableRows>();
         for (index i = 0; i < faces.RowCount(); ++i)
         {
-            for (int j = 0; j < (_acm ? 5 : 7); ++j)
-                faces(i, j) = j == 6 ? raw(i, j) / _faceClock.weight : raw(i, j);
+            index column = 0;
+            for (int j = _settings.volume ? 0 : 1; j < (_acm ? 5 : 7); ++j)
+                faces(i, column++) = j == 6 ? raw(i, j) / _faceClock.weight : raw(i, j);
             for (index j = 0; j < _components; ++j)
-                faces(i, (_acm ? 5 : 7) + j) = raw(i, FaceWidth + j);
+                faces(i, column++) = raw(i, FaceWidth + j);
         }
         return result;
+    }
+
+    index TemporalStatistics::CellArchiveWidth(index row, index momentWidth) const
+    {
+        // A flux-only archive has no payload for ordinary interior cells.
+        // Tree levels and hole markers still participate in restart checks.
+        return !momentWidth && _level[row] == -1 && _active[row] ? 0 : momentWidth + 2;
+    }
+
+    std::vector<size_t> TemporalStatistics::ArchiveRowLengths(index momentWidth, index faceWidth) const
+    {
+        std::vector<size_t> lengths(_active.size());
+        for (index i = 0; i < index(lengths.size()); ++i)
+            lengths[i] = CellArchiveWidth(i, momentWidth);
+        for (const auto &face : _faces)
+            lengths[face.parent] += FaceKeyWidth + faceWidth;
+        return lengths;
     }
 
     // One variable row per persistent cell, including its face children.
@@ -319,9 +349,7 @@ namespace DNDS::Cauchy
     {
         Drain();
         const index width = _cells.Layout().Width(), faceWidth = _boundary.Layout().Width();
-        std::vector<size_t> lengths(_active.size(), size_t(width + 2));
-        for (const auto &face : _faces)
-            lengths[face.parent] += FaceKeyWidth + faceWidth;
+        auto lengths = ArchiveRowLengths(width, faceWidth);
         R::Array<real> values(R::RowLayout::Ragged(lengths));
         values.SetName("Cauchy/statistics/archive", DNDS_ALLOCATION_SITE());
         auto cells = _cells.Read(), faces = _boundary.Read();
@@ -330,11 +358,13 @@ namespace DNDS::Cauchy
         const auto out = write.View();
         for (index i = 0; i < out.RowCount(); ++i)
         {
+            lengths[i] = CellArchiveWidth(i, width);
+            if (!lengths[i])
+                continue;
             out(i, 0) = _level[i];
             out(i, 1) = _active[i];
             for (index j = 0; j < width; ++j)
                 out(i, j + 2) = cellRows(i, j);
-            lengths[i] = width + 2;
         }
         for (index i = 0; i < index(_faces.size()); ++i)
         {
@@ -353,8 +383,12 @@ namespace DNDS::Cauchy
     {
         const auto comm = route.Context();
         const MPIInfo mpi(comm->Communicator());
+        // Archives written before the volume selector always recorded cells.
+        auto saved = metadata.at("policy");
+        if (!saved.contains("volume"))
+            saved["volume"] = true;
         DNDS_check_throw_info(metadata.at("version") == 1 && metadata.at("acm") == _acm &&
-                                  metadata.at("policy") == Policy(),
+                                  nlohmann::json(saved) == nlohmann::json(Policy()),
                               "incompatible statistics checkpoint policy, use resetOnRestart to discard it");
         const auto layout = route.DestinationLayout(src.Layout());
         R::Array<real> values;
@@ -381,8 +415,10 @@ namespace DNDS::Cauchy
         _volumeClock = load(metadata.at("volume"));
         _faceClock = load(metadata.at("boundary"));
         _lastStep = metadata.at("lastStep").get<uint64_t>();
-        DNDS_check_throw_info(uint64_t(_volumeClock.samples) <= _lastStep &&
-                                  _faceClock.samples <= _volumeClock.samples && _faceClock.last <= _volumeClock.last,
+        DNDS_check_throw_info(uint64_t(_volumeClock.samples) <= _lastStep && uint64_t(_faceClock.samples) <= _lastStep &&
+                                  (_settings.boundary || !_faceClock.samples) &&
+                                  (_settings.volume ? (_faceClock.samples <= _volumeClock.samples && _faceClock.last <= _volumeClock.last)
+                                                    : !_volumeClock.samples),
                               "inconsistent statistics clocks");
         _lastFlux.evaluationTime = metadata.at("lastFluxTime").get<real>();
         _lastFlux.epoch.trial = metadata.at("fluxTrial").get<uint64_t>();
@@ -396,12 +432,11 @@ namespace DNDS::Cauchy
         const auto cellRows = cells.View<R::TableRows>(), faceRows = faces.View<R::TableRows>();
         const index width = _cells.Layout().Width(), faceWidth = _boundary.Layout().Width();
         DNDS_check_throw_info(in.RowCount() == index(_active.size()), "statistics cell count changed");
-        std::vector<size_t> lengths(_active.size(), size_t(width + 2));
-        for (const auto &face : _faces)
-            lengths[face.parent] += FaceKeyWidth + faceWidth;
+        const auto lengths = ArchiveRowLengths(width, faceWidth);
         for (index i = 0; i < in.RowCount(); ++i)
         {
-            DNDS_check_throw_info(values.RowSize(i) == lengths[i] && in(i, 0) == _level[i] && in(i, 1) == _active[i],
+            DNDS_check_throw_info(values.RowSize(i) == lengths[i] &&
+                                      (!CellArchiveWidth(i, width) || (in(i, 0) == _level[i] && in(i, 1) == _active[i])),
                                   "statistics require fixed tree levels, face counts and hole masks");
             for (index j = 0; j < width; ++j)
                 cellRows(i, j) = in(i, j + 2);
@@ -412,7 +447,7 @@ namespace DNDS::Cauchy
             const auto &face = _faces[i];
             const auto row = face.parent;
             index match = -1;
-            for (index k = width + 2; k < index(lengths[row]); k += FaceKeyWidth + faceWidth)
+            for (index k = CellArchiveWidth(row, width); k < index(lengths[row]); k += FaceKeyWidth + faceWidth)
             {
                 bool same = in(row, k) == face.zone;
                 for (int d = 0; d < 3; ++d)
@@ -451,7 +486,8 @@ namespace DNDS::Cauchy
         _statistics->Record(previousTime, _state.time, _state.epoch.acceptedStep, origin,
                             [&](OutputStaging &staging, auto &fields, auto &flux)
                             { fv.CaptureHostFields(_state.accepted, *_execution.workspace, bool(origin), _execution.ChemicalWorkers(),
-                                                   _execution.Engine(), _execution.ComputeStream(), staging, fields, flux); });
+                                                   _execution.Engine(), _execution.ComputeStream(), staging,
+                                                   fv.Settings().statistics.volume ? &fields : nullptr, flux); });
     }
 
     std::optional<StatisticsFrame> Domain::ReadStatistics() const

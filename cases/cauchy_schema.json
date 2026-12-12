@@ -10996,6 +10996,11 @@
               "default": null,
               "description": "Exclusive upper time bound. Null samples through the end of the run."
             },
+            "volume": {
+              "type": "boolean",
+              "default": true,
+              "description": "Record cell moments and boundary parent pressure. Disable for boundary flux statistics alone."
+            },
             "boundary": {
               "type": "boolean",
               "default": true,

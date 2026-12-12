@@ -95,7 +95,8 @@ namespace DNDS::Cauchy
             {
                 const auto &stats = metadata.at("statistics");
                 DNDS_check_throw_info(step >= 0 && stats.at("lastStep").get<uint64_t>() <= uint64_t(step) &&
-                                          stats.at("volume").at("lastTime").get<real>() <= time,
+                                          stats.at("volume").at("lastTime").get<real>() <= time &&
+                                          stats.at("boundary").at("lastTime").get<real>() <= time,
                                       "statistics exceed the accepted checkpoint clock");
                 statistics.emplace(Runtime::ReadArray<real>(serializer, "statistics", mpi, shard));
             }

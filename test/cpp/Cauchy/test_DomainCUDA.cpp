@@ -316,6 +316,8 @@ TEST_CASE("CUDA temporal statistics match CPU cell and wall moments after detach
     settings.initialPrimitive = {1., .1, .2, .03, 1.};
     settings.statistics.enabled = true;
     settings.statistics.timeScale = .002;
+    SUBCASE("volume and boundary") { settings.statistics.volume = true; }
+    SUBCASE("boundary flux only") { settings.statistics.volume = false; }
     settings.implicit.linear.method = "jacobi";
     settings.implicit.linear.stopping = "fixedCount";
     C::TimeSettings time;
@@ -340,7 +342,14 @@ TEST_CASE("CUDA temporal statistics match CPU cell and wall moments after detach
             for (DNDS::index j = 0; j < left.Layout().Width(); ++j)
                 CHECK(x.View()(i, j) == doctest::Approx(y.View()(i, j)).epsilon(1e-9).scale(1.));
     };
-    compare(a.cells, b.cells);
+    if (settings.statistics.volume)
+        compare(a.cells, b.cells);
+    else
+    {
+        CHECK(a.cells.RowCount() == 0);
+        CHECK(b.cells.RowCount() == 0);
+        CHECK(b.metadata.at("volume").at("samples") == 0);
+    }
     compare(a.faces, b.faces);
 }
 

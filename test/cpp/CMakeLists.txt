@@ -369,6 +369,11 @@ foreach(NP ${DNDS_TEST_NP_LIST})
 endforeach()
 dnds_add_mpi_test(cauchy_implicit_domain "Cauchy/test_ImplicitDomain.cpp" "cauchy;cfv;geom;dnds")
 dnds_add_mpi_test(cauchy_checkpoint "Cauchy/test_Checkpoint.cpp" "cauchy;cfv;geom;dnds")
+if(DNDS_USE_OMP AND DNDS_DIST_MT_USE_OMP AND TEST dnds_cauchy_checkpoint_np1)
+    # Exercise boundary-only flux recording with a distributed worker team.
+    set_property(TEST dnds_cauchy_checkpoint_np1 APPEND PROPERTY ENVIRONMENT
+        "DNDS_DIST_OMP_NUM_THREADS=${DNDS_TEST_OMP_THREADS}")
+endif()
 dnds_add_mpi_test(cauchy_control_and_boundary_flux "Cauchy/test_ControlAndBoundaryFlux.cpp" "cauchy;cfv;geom;dnds")
 target_include_directories(dnds_test_cauchy_control_and_boundary_flux SYSTEM PRIVATE "${DNDS_EXTERNAL_INCLUDE_HTTPLIB}")
 if(WIN32)

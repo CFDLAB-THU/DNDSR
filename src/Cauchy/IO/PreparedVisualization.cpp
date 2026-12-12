@@ -114,12 +114,12 @@ namespace DNDS::Cauchy
     void PreparedVisualization::AttachStatistics(StatisticsFrame frame)
     {
         auto &data = *_data;
-        if (frame.cellNames.empty())
+        if (frame.cellNames.empty() && frame.faceNames.empty())
             return;
-        DNDS_check_throw_info(frame.cells.RowCount() == data.fields.RowCount() &&
+        DNDS_check_throw_info((frame.cellNames.empty() || frame.cells.RowCount() == data.fields.RowCount()) &&
                                   (frame.faceNames.empty() || frame.faces.RowCount() == data.boundary->rows.RowCount()),
                               "statistics output layout mismatch");
-        if (!data.mesh)
+        if (!data.mesh && !frame.cellNames.empty())
         {
             auto read = frame.cells.Read();
             const auto rows = read.View<R::TableRows>();

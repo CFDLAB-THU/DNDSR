@@ -192,6 +192,7 @@ window beginning at physical time 3 with a decay time of 0.5 solver time units.
       "timeScale": 0.5,
       "startTime": 3.0,
       "weighting": "favre",
+      "volume": true,
       "boundary": true
     }
   }
@@ -203,6 +204,23 @@ Use `"method": "cumulative"` for an ordinary time integral over a statistically
 steady interval. That method needs no decay time. Both support an optional
 `endTime`. The default window starts at zero and has no end. Steady solves
 have no physical sampling clock and reject enabled statistics.
+
+Choose the recorded quantities with `volume` and `boundary`. Both default to
+`true`. An enabled recorder requires at least one of them.
+
+| `volume` | `boundary` | Recorded quantities |
+|---|---|---|
+| true | true | Cell moments, boundary flux moments and boundary parent pressure |
+| true | false | Cell moments only |
+| false | true | Boundary fluxes, shear and, for compressible flow, wall-energy moments only |
+
+For a surface heating study, set `volume` to `false`. The recorder then skips
+volume field evaluation, device-to-host cell transfers and cell moment storage.
+Its volume clock stays at zero and the returned cell field list is empty.
+Face statistics use ordinary time weighting regardless of the `weighting`
+setting. The recorder requests the required fluxes even when
+`output.boundaryFacialFluxes` is off. Instantaneous visualization fields
+remain available.
 
 The recorder takes one right-endpoint sample per accepted step. It excludes
 rejected attempts, nonlinear corrections and intermediate stages. Only the
@@ -221,8 +239,9 @@ by actual accumulated weight, including during startup.
   and $\overline{\rho u_i'u_j'}$ about the ordinary velocity means.
   ACM always reports ordinary velocity, pressure and velocity covariance.
 * Each owned boundary face has independent ordinary means. They include
-  `mean_parent_p` from the accepted parent cell, `mean_flux_<component>_facial`,
-  signed `mean_shear_x/y/z` and `mean_shear_magnitude`. Compressible output
+  `mean_flux_<component>_facial`, signed `mean_shear_x/y/z` and
+  `mean_shear_magnitude`. Recording both cells and faces also provides
+  `mean_parent_p` from the accepted parent cell. Compressible output
   adds `mean_energy_into_wall` and `var_energy_into_wall`. Energy into the wall
   is negative outward numerical energy flux per area. Interpret this as heat
   transfer only at a stationary impermeable wall with no other energy exchange.
@@ -245,7 +264,9 @@ when disabled. An unsampled window has empty field lists. Call
 `Domain::ResetStatistics()` collectively between steps to clear the history.
 
 Accepted and exact internal checkpoints carry the completed moments. Resume
-requires a matching policy. Set `resetOnRestart` to true to start fresh.
+requires a matching policy. Changes to `volume` or `boundary` require
+`resetOnRestart: true` to start a fresh window when archived moments exist.
+Checkpoints written before the `volume` selector assume `volume: true`.
 Means-only loads, latest-iterate initial conditions and older checkpoints
 without moments also start fresh. Restart and redistribution map rows by
 persistent cell ID and faces by parent, zone and center. Both unstructured

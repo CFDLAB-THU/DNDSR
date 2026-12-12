@@ -28,6 +28,9 @@ namespace DNDS::Cauchy
         std::vector<uint8_t> _active;
         std::vector<Face> _faces;
         std::vector<std::string> _fluxNames;
+        void SnapshotVolume(StatisticsFrame &) const;
+        index CellArchiveWidth(index row, index momentWidth) const;
+        std::vector<size_t> ArchiveRowLengths(index momentWidth, index faceWidth) const;
         void Unpack(const Json &, const Runtime::Array<real> &);
         Runtime::Array<real> _cells, _boundary;
         struct Clock

@@ -2067,6 +2067,65 @@ TEST_CASE("Temporal statistics match independent clipped time and density weight
     }
 }
 
+TEST_CASE("Boundary-only statistics preserve the same face fluxes without volume moments")
+{
+    C::DomainSettings settings;
+    settings.mesh.dimension = 3;
+    settings.boundaries["7"].kind = "noSlipWall";
+    settings.equation.transport = "NewtonianFourier";
+    settings.equation.viscosity = .02;
+    settings.numerics.reconstruction = "constant";
+    settings.statistics.enabled = true;
+    settings.statistics.timeScale = .002;
+    settings.visualizationSharedMesh = false;
+    C::TimeSettings time;
+    time.method = "ssprk3";
+    auto mesh = CFVTest::CartesianHexes(mpi, 3);
+    C::Domain reference("sample", mesh, settings, time);
+    settings.statistics.volume = false;
+    settings.statistics.boundary = false;
+    CHECK_THROWS(settings.statistics.Validate(false));
+    settings.statistics.boundary = true;
+    C::Domain only("sample", mesh, settings, time);
+    Initialize(reference);
+    Initialize(only);
+    REQUIRE(reference.Advance(.0001).accepted);
+    REQUIRE(only.Advance(.0001).accepted);
+    const auto path = Path("temporal-faces-");
+    only.WriteCheckpoint(path, C::Json::object());
+    C::Domain resumed("sample", mesh, settings, time);
+    resumed.ReadCheckpoint(path, C::Json::object());
+    CHECK_FALSE(resumed.VisualizationFluxOrigin(false));
+    resumed.WriteVisualization(path, 0);
+    for (const auto &name : {path + ".vtkhdf", path + "_bnd.vtkhdf"})
+    {
+        const auto file = H5Fopen(name.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+        REQUIRE(file >= 0);
+        CHECK(H5Lexists(file, "VTKHDF/CellData/rho", H5P_DEFAULT) > 0);
+        CHECK(H5Lexists(file, "VTKHDF/CellData/mean_rho", H5P_DEFAULT) == 0);
+        CHECK(H5Lexists(file, "VTKHDF/CellData/mean_parent_p", H5P_DEFAULT) == 0);
+        CHECK(H5Lexists(file, "VTKHDF/CellData/mean_energy_into_wall", H5P_DEFAULT) == int(name == path + "_bnd.vtkhdf"));
+        H5Fclose(file);
+    }
+    REQUIRE(reference.Advance(.0002).accepted);
+    REQUIRE(resumed.Advance(.0002).accepted);
+    const auto full = *reference.ReadStatistics(), faces = *resumed.ReadStatistics();
+    CHECK(faces.cellNames.empty());
+    CHECK(faces.cells.RowCount() == 0);
+    CHECK(faces.metadata.at("volume").at("samples") == 0);
+    CHECK(faces.metadata.at("boundary").at("samples") == 2);
+    CHECK(faces.metadata.at("boundary") == full.metadata.at("boundary"));
+    REQUIRE_FALSE(full.faceNames.empty());
+    REQUIRE(full.faceNames.front() == "mean_parent_p");
+    REQUIRE(faces.faceNames == std::vector<std::string>(full.faceNames.begin() + 1, full.faceNames.end()));
+    REQUIRE(faces.faces.RowCount() == full.faces.RowCount());
+    const auto a = faces.faces.Read(), b = full.faces.Read();
+    for (DNDS::index i = 0; i < faces.faces.RowCount(); ++i)
+        for (DNDS::index j = 0; j < DNDS::index(faces.faceNames.size()); ++j)
+            CHECK(a.View()(i, j) == doctest::Approx(b.View()(i, j + 1)).scale(1));
+    Remove({path, path + ".vtkhdf", path + "_bnd.vtkhdf"});
+}
+
 TEST_CASE("Temporal statistics preserve signed shear reversal and missing face coverage")
 {
     C::DomainSettings settings;

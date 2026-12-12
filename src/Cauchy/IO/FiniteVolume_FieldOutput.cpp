@@ -180,7 +180,7 @@ namespace DNDS::Cauchy
     void FiniteVolume::CaptureHostFields(const EquationDofs &state, const Workspace &workspace, bool capture,
                                          const std::optional<Physics::Chemistry::ChemicalWorkerPool> &workers,
                                          R::EagerEngine &engine, const R::ExecutionStream &stream, OutputStaging &staging,
-                                         R::Array<real> &hostFields, std::optional<R::Array<real>> &boundaryFluxes) const
+                                         R::Array<real> *hostFields, std::optional<R::Array<real>> &boundaryFluxes) const
     {
         const auto &equation = _data->equation;
         const auto &boundary = _data->boundaryOutputGeometry;
@@ -194,7 +194,9 @@ namespace DNDS::Cauchy
             else
                 rows = boundary->rows.To(Device(), stream.Context());
         }
-        auto outputFields = OutputFields::Submit(engine, stream, Metrics(), state, equation, workers);
+        std::optional<OutputFields> outputFields;
+        if (hostFields)
+            outputFields.emplace(OutputFields::Submit(engine, stream, Metrics(), state, equation, workers));
         if (rows)
         {
             R::Array<real> packed(R::RowLayout::Dense(rows->RowCount(), state.ComponentNumber() + 3), Device());
@@ -221,7 +223,8 @@ namespace DNDS::Cauchy
         // Retire the producer prefix before immediate D2H reads. Both
         // volume and face staging use this same compute stream.
         stream.Record().WaitHost();
-        hostFields = outputFields.CopyToHost(stream.Context(), staging);
+        if (outputFields)
+            *hostFields = outputFields->CopyToHost(stream.Context(), staging);
         if (boundaryFluxes)
             *boundaryFluxes = staging.HostValues(*boundaryFluxes, stream.Context(), "boundaryFlux");
     }
@@ -265,7 +268,7 @@ namespace DNDS::Cauchy
             std::sort(sorted.begin(), sorted.end());
             DNDS_check_throw_info(std::adjacent_find(sorted.begin(), sorted.end()) == sorted.end(), "ambiguous equation output field names");
 
-            CaptureHostFields(state, workspace, capture, workers, engine, stream, staging, hostFields, boundaryFluxes); });
+            CaptureHostFields(state, workspace, capture, workers, engine, stream, staging, &hostFields, boundaryFluxes); });
         // Programmatic writes can request compression independently of the output configuration.
         auto chunkRows = _data->settings.visualizationChunkSize;
         const bool bitshuffleLZ4 = _data->settings.visualizationBitshuffleLZ4;

@@ -806,7 +806,7 @@ namespace DNDS::Cauchy
     };
     struct StatisticsSettings
     {
-        bool enabled = false, boundary = true, resetOnRestart = false;
+        bool enabled = false, volume = true, boundary = true, resetOnRestart = false;
         bool includeInVisualization = true;
         std::string method = "exponential", weighting = "favre";
         real startTime = 0;
@@ -821,6 +821,7 @@ namespace DNDS::Cauchy
             DNDS_FIELD(weighting, "Compressible velocity, temperature and covariance weighting. ACM always uses Reynolds.", DNDS::Config::enum_values({"favre", "reynolds"}));
             DNDS_FIELD(startTime, "Physical time at which sampling starts.");
             config.field_optional(&T::endTime, "endTime", "Exclusive upper time bound. Null samples through the end of the run.");
+            DNDS_FIELD(volume, "Record cell moments and boundary parent pressure. Disable for boundary flux statistics alone.");
             DNDS_FIELD(boundary, "Record separate physical boundary-face flux and traction moments.");
             DNDS_FIELD(includeInVisualization, "Include recorded cell and boundary statistics in VTKHDF. Checkpoint storage is independent.");
             DNDS_FIELD(resetOnRestart, "Discard archived statistics on restart and begin a new window.");

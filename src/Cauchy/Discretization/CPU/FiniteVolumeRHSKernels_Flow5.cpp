@@ -434,11 +434,9 @@ namespace DNDS::Cauchy::CPU
         }
         const auto rows = request.stencil.RHSRows(region, false, request.ownedCells);
         const index count = rows.RowCount();
-        // Optional face diagnostics currently revisit a shared face from both
-        // parents. Keep their established serial publication until the common
-        // face-owned flux/gather path replaces it; never race those writes.
-        const index threads = writeFace && !output.boundaryFacesOnly ? 1 : std::min<index>(OMP::DistributedThreads(), std::max<index>(1, count));
-        if (workers.diagnostics.size() < threads || workers.status.size() < threads)
+        // The operator sizes the team and its disjoint scratch together.
+        const index threads = workers.diagnostics.size();
+        if (threads < 1 || workers.status.size() < threads || (writeFace && !output.boundaryFacesOnly && threads != 1))
             return NumericalStatus{NumericalError::InvalidState, 40, -1};
         return rows.Visit([&](auto cellAt) -> NumericalStatus
                           {
