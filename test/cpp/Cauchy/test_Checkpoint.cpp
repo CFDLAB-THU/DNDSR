@@ -2024,6 +2024,34 @@ TEST_CASE("Temporal statistics match independent clipped time and density weight
         resumed.WriteVisualization(prefix, 0);
         CHECK(ReadVTKField<double>(prefix + ".vtkhdf", "CellData/mean_rho", H5T_NATIVE_DOUBLE).size() == 27);
         CHECK(ReadVTKField<double>(prefix + "_bnd.vtkhdf", "CellData/mean_shear_x", H5T_NATIVE_DOUBLE).size() == 54);
+        if (favre)
+        {
+            auto compact = settings;
+            compact.statistics.includeInVisualization = false;
+            C::Domain archived("sample", mesh, compact, time);
+            archived.ReadCheckpoint(path, C::Json::object());
+            CHECK(archived.ReadStatistics()->metadata == first.metadata);
+            REQUIRE(archived.Advance(.002).accepted);
+            const auto before = archived.ReadStatistics()->metadata;
+            const auto stem = Path("temporal-checkpoint-only-");
+            archived.WriteVisualization(stem, 0);
+            for (const auto &name : {stem + ".vtkhdf", stem + "_bnd.vtkhdf"})
+            {
+                const auto file = H5Fopen(name.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+                REQUIRE(file >= 0);
+                CHECK(H5Lexists(file, "VTKHDF/CellData/rho", H5P_DEFAULT) > 0);
+                CHECK(H5Lexists(file, "VTKHDF/CellData/mean_rho", H5P_DEFAULT) == 0);
+                CHECK(H5Lexists(file, "VTKHDF/CellData/mean_shear_x", H5P_DEFAULT) == 0);
+                if (name == stem + "_bnd.vtkhdf")
+                    CHECK(H5Lexists(file, "VTKHDF/FieldData/statistics_json", H5P_DEFAULT) == 0);
+                H5Fclose(file);
+            }
+            archived.WriteCheckpoint(stem + ".h5", C::Json::object());
+            C::Domain recovered("sample", mesh, settings, time);
+            recovered.ReadCheckpoint(stem + ".h5", C::Json::object());
+            CHECK(recovered.ReadStatistics()->metadata == before);
+            Remove({stem + ".vtkhdf", stem + "_bnd.vtkhdf", stem + ".h5"});
+        }
         REQUIRE(resumed.Advance(.001).accepted);
         CHECK(resumed.ReadStatistics()->metadata == result.metadata);
         resumed.ResetStatistics();

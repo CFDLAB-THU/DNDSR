@@ -221,6 +221,7 @@ namespace DNDS::Cauchy
     {
         Json policy = _settings;
         policy.erase("resetOnRestart");
+        policy.erase("includeInVisualization");
         policy["weighting"] = _favre ? "favre" : "reynolds";
         return policy;
     }

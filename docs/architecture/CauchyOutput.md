@@ -232,8 +232,12 @@ by actual accumulated weight, including during startup.
   covered time. Exponential decay continues across gaps. Set `boundary` to
   false for cell statistics alone.
 
-Accepted-step VTKHDF adds named fields alongside instantaneous values after
-the first sample. The boundary file's `statistics_json` field records the
+By default, accepted-step VTKHDF adds named fields alongside instantaneous
+values after the first sample. Set `output.statistics.includeInVisualization`
+to `false` to omit these fields and their metadata from both volume and
+boundary VTKHDF. This leaves the recorder and checkpoint moments intact.
+You can change this setting across restarts without resetting the window.
+When included, the boundary file's `statistics_json` field records the
 policy, accepted step, volume and boundary coverage, weights and last flux
 producer. The trial ID is local to a solver lifetime. In C++,
 `Domain::ReadStatistics()` returns a detached frame, or an empty optional

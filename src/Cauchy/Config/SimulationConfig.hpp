@@ -807,6 +807,7 @@ namespace DNDS::Cauchy
     struct StatisticsSettings
     {
         bool enabled = false, boundary = true, resetOnRestart = false;
+        bool includeInVisualization = true;
         std::string method = "exponential", weighting = "favre";
         real startTime = 0;
         std::optional<real> timeScale, endTime;
@@ -821,6 +822,7 @@ namespace DNDS::Cauchy
             DNDS_FIELD(startTime, "Physical time at which sampling starts.");
             config.field_optional(&T::endTime, "endTime", "Exclusive upper time bound. Null samples through the end of the run.");
             DNDS_FIELD(boundary, "Record separate physical boundary-face flux and traction moments.");
+            DNDS_FIELD(includeInVisualization, "Include recorded cell and boundary statistics in VTKHDF. Checkpoint storage is independent.");
             DNDS_FIELD(resetOnRestart, "Discard archived statistics on restart and begin a new window.");
         }
     };

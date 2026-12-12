@@ -11001,6 +11001,11 @@
               "default": true,
               "description": "Record separate physical boundary-face flux and traction moments."
             },
+            "includeInVisualization": {
+              "type": "boolean",
+              "default": true,
+              "description": "Include recorded cell and boundary statistics in VTKHDF. Checkpoint storage is independent."
+            },
             "resetOnRestart": {
               "type": "boolean",
               "default": false,

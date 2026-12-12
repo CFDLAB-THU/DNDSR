@@ -776,7 +776,7 @@ namespace DNDS::Cauchy
         auto prepared = _problem.finiteVolume.PackVisualization(_state.accepted, *_state.reconstruction, *_execution.workspace, _state.time,
                                                                 hdfDeflateLevel, _execution.ChemicalWorkers(), _execution.Engine(),
                                                                 _execution.ComputeStream(), staging, VisualizationFluxOrigin(false));
-        if (_statistics)
+        if (_statistics && _problem.finiteVolume.Settings().statistics.includeInVisualization)
             MPI::LocalStage(MPIInfo(Communicator()), [&]
                             { prepared.AttachStatistics(*ReadStatistics()); });
         return prepared;
