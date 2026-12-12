@@ -148,6 +148,188 @@ static std::vector<int> GlobalBGActivity(const O::Assembly<2> &assembly, unsigne
     return result;
 }
 
+TEST_CASE("Competition requires a strict physical win over every reachable rival")
+{
+    using Risk = O::CompetitionRisk;
+    std::vector<O::BodyDistanceStack<3>> stack(3);
+    const auto fill = [&](uint32_t body, double distance)
+    {
+        stack[body].available = true;
+        stack[body].body = body;
+        for (auto &sample : stack[body].samples)
+            sample = {O::DistanceTag::Finite, {distance, distance}, 0, distance};
+    };
+    G::ElementsGeometry::QueryBox box;
+    box.upper[0] = .125;
+    fill(0, .25);
+    CHECK(O::AssessCompetition(stack, box, 0, {0}, {}) == Risk::None);
+    fill(1, .625);
+    CHECK(O::AssessCompetition(stack, box, 0, {0, 0}, {}) == Risk::Unknown);
+    CHECK(O::AssessCompetition(stack, box, 0, {0, 0}, .125) == Risk::Near);
+    CHECK(O::AssessCompetition(stack, box, 0, {.0625, .0625}, 0) == Risk::Near);
+    CHECK(O::AssessCompetition(stack, box, 0, {.03125, .03125}, 0) == Risk::None);
+    for (auto &sample : stack[1].samples)
+        sample.value.lower -= .125;
+    CHECK(O::AssessCompetition(stack, box, 0, {0, 0}, 0) == Risk::Near);
+    fill(1, 2);
+    fill(2, 1);
+    for (auto &sample : stack[2].samples)
+        sample.tag = O::DistanceTag::Exterior;
+    CHECK(O::AssessCompetition(stack, box, 0, {0, 0, 0}, 0) == Risk::Unknown);
+    stack[2].available = false;
+    CHECK(O::AssessCompetition(stack, box, 0, {0, 0, 0}, 0) == Risk::None);
+    stack[0].samples.back().value = {3, 3};
+    CHECK(O::AssessCompetition(stack, box, 0, {0, 0, 0}, 0) == Risk::Unknown);
+}
+
+TEST_CASE("Competition suppression prevents foreign-only takeover across FG migration and BG refinement")
+{
+    using Mode = O::CompetitionMode;
+    const auto ctx = R::CommunicationContext::Duplicate(mpi.comm);
+    const auto oldTree = D::DistributedDyadicTree<2>::Uniform(ctx, 8, 4, D::SfcOrdering::Morton);
+    const auto nextTree = D::DistributedDyadicTree<2>::Uniform(ctx, 8, 5, D::SfcOrdering::Hilbert);
+    // Force a complete priority reversal on coincident material patches.
+    // No bound on the next comparison is promised for this stress case.
+    auto material = SquareCollar(0, 1, 7, 1, 7, 0, 0, 0, 0, 8);
+    const auto other = SquareCollar(1, 1, 7, 1, 7, 0, 0, 0, 0, 8);
+    material.insert(material.end(), other.begin(), other.end());
+    const auto overlay = [&](const auto &tree, uint32_t winner, bool scattered)
+    {
+        auto local = Owned(material, scattered);
+        for (auto &cell : local)
+            cell.distance.fill(cell.body == winner ? 1. : 2.);
+        return O::SpatialOverlay<2>::Build(tree, {}, std::move(local), {0, 0}, 1 + winner);
+    };
+    const auto old = overlay(oldTree, 0, false), next = overlay(nextTree, 1, true);
+    O::AssemblyMargins margins{{0, 0}};
+    margins.buildErodedPermission = false;
+    CHECK(margins.handoff.mode == Mode::Disabled);
+    const auto baseline = O::Assembly<2>::Prepare(old, margins);
+    const auto unrestricted = O::Assembly<2>::Prepare(next, margins, {}, &baseline);
+    CHECK(Sum(unrestricted.Counters().handoff.gainSites) == 0);
+    const auto desired = GlobalFixtureActivity(unrestricted, material, true);
+    CHECK(std::accumulate(desired.begin(), desired.end(), 0) == 72);
+    CHECK(std::accumulate(desired.begin(), desired.begin() + 72, 0) == 0);
+    const auto original = GlobalBGActivity(baseline, 4);
+    CHECK(std::accumulate(original.begin(), original.end(), 0) == 112);
+    for (auto mode : {Mode::Observe, Mode::Suppress})
+    {
+        margins.handoff.mode = mode;
+        const bool protect = mode == Mode::Suppress;
+        const auto first = O::Assembly<2>::Prepare(old, margins);
+        const auto &initial = first.Counters();
+        CHECK(Sum(initial.handoff.atRiskBackground) == 144);
+        CHECK(Sum(initial.handoff.missingBounds) == 144);
+        CHECK(Sum(initial.handoff.suppressedBackground) == (protect ? 144 : 0));
+        CHECK(Sum(initial.activeBackground) == (protect ? 256 : 112));
+        CHECK(GlobalFixtureActivity(first, material, false) == GlobalFixtureActivity(baseline, material, false));
+        if (!protect)
+            CHECK(GlobalBGActivity(first, 4) == original);
+        const auto takeover = O::Assembly<2>::Prepare(next, margins, {}, &first);
+        const auto &counts = takeover.Counters().handoff;
+        CHECK(Sum(counts.proposedForeground) == 72);
+        CHECK(Sum(counts.gainSites) == 288);
+        CHECK(Sum(counts.unsupportedSites) == (protect ? 0 : 288));
+        CHECK(Sum(counts.deferredForeground) == (protect ? 0 : 72));
+        CHECK(takeover.DeferredForegroundRows().size() == counts.deferredForeground);
+        for (size_t row : takeover.DeferredForegroundRows())
+            CHECK(takeover.Overlay().Owned().at(row).body == 1);
+        if (mpi.size > 1)
+            CHECK(Sum(counts.remoteLeaves) > 0);
+        CHECK(Sum(takeover.Counters().activeForeground) == (protect ? 72 : 0));
+        CHECK(Sum(takeover.Counters().activeBackground) == 1024);
+        // With observation only, the rejected gains cannot certify new
+        // holes. A retry can use the now-open BG, never a same-step gain.
+        const auto retry = O::Assembly<2>::Prepare(next, margins, {}, &takeover);
+        CHECK(Sum(retry.Counters().handoff.proposedForeground) == (protect ? 0 : 72));
+        CHECK(Sum(retry.Counters().handoff.deferredForeground) == 0);
+        CHECK(retry.DeferredForegroundRows().empty());
+        CHECK(GlobalFixtureActivity(retry, material, true) == desired);
+        CHECK(Sum(first.Counters().activeBackground) == (protect ? 256 : 112));
+    }
+    margins.handoff.nextGapError = -1;
+    CHECK_THROWS(O::Assembly<2>::Prepare(old, margins));
+    margins.handoff.nextGapError = 0;
+    if (mpi.size > 1)
+    {
+        margins.handoff.mode = mpi.rank ? Mode::Observe : Mode::Suppress;
+        CHECK_THROWS(O::Assembly<2>::Prepare(old, margins));
+    }
+}
+
+TEST_CASE("Competition defers the whole FG gain for one unsupported site away from its center")
+{
+    const auto ctx = R::CommunicationContext::Duplicate(mpi.comm);
+    const auto tree = D::DistributedDyadicTree<2>::Uniform(ctx, 8, 4, D::SfcOrdering::Hilbert);
+    const auto tri = Triangle(0, 10, O::MaterialRole::Foreground, {.125, .125, 0}, {.875, .125, 0}, {.125, .875, 0});
+    const auto overlay = O::SpatialOverlay<2>::Build(tree, {}, Owned({tri}, false), {0}, 1);
+    const auto rows = overlay.Owned().size();
+    const auto uniform = [](size_t n, uint8_t value)
+    {
+        return R::BuildArrayRows<uint8_t>(n, [](size_t)
+                                          { return size_t(1); }, [&](size_t, auto out)
+                                          { out[0] = value; }, 1);
+    };
+    const auto from = uniform(rows, 0);
+    O::HandoffSettings settings;
+    settings.mode = O::CompetitionMode::Observe;
+    auto check = [&](const G::tPoint &point, bool single, uint64_t expected)
+    {
+        auto bg = uniform(size_t(tree.OwnedCount()), 1);
+        {
+            auto write = bg.Write();
+            for (DNDS::index row = 0; row < tree.OwnedCount(); ++row)
+            {
+                const auto key = tree.OwnedNode(row);
+                const double x = key.anchor[0] / 256., y = key.anchor[1] / 256.;
+                if (x <= point[0] && point[0] <= x + 1. / 16 && y <= point[1] && point[1] <= y + 1. / 16)
+                    if (!single || (x == point[0] && y == point[1]))
+                        write.View()(row, 0) = 0;
+            }
+        }
+        auto proposed = uniform(rows, 1);
+        O::HandoffCounters counts;
+        O::FilterForegroundGains(overlay, from, bg, overlay, proposed, settings, counts);
+        CHECK(Sum(counts.gainSites) == (settings.additionalSites ? 5 : 4));
+        CHECK(Sum(counts.unsupportedSites) == expected);
+        CHECK(Sum(counts.deferredForeground) == expected);
+        if (rows)
+            CHECK(proposed.Read().View()(0, 0) == 1 - expected);
+    };
+    // Center (.375,.375) stays supported. At a vertex any of the four
+    // closed incident leaves suffices, even across a partition boundary.
+    check({.625, .25, 0}, true, 0);
+    check({.625, .25, 0}, false, 1);
+    const auto extra = [](G::tPoint point)
+    {
+        return [point](const O::MaterialCell &)
+        { return std::vector<G::ElementsGeometry::GeometryPoint>{G::ElementsGeometry::GeometryPoint::FromCoordinates(point)}; };
+    };
+    settings.additionalSites = extra({.75, .1875, 0});
+    check({.75, .1875, 0}, false, 1);
+    settings.additionalSites = extra({.875, .875, 0});
+    CHECK_THROWS(check({.625, .25, 0}, false, 1));
+}
+
+TEST_CASE("Competition and minimum lifetime never suppress solid-only holes")
+{
+    const auto ctx = R::CommunicationContext::Duplicate(mpi.comm);
+    const auto tree = D::DistributedDyadicTree<2>::Uniform(ctx, 8, 4, D::SfcOrdering::Hilbert);
+    auto material = SquareCollar(0, 1, 7, 1, 7, 3, 5, 3, 5, 8);
+    const auto other = SquareCollar(1, 1, 7, 1, 7, 0, 0, 0, 0, 8);
+    material.insert(material.end(), other.begin(), other.end());
+    const auto overlay = O::SpatialOverlay<2>::Build(tree, {}, Owned(material, true), {0, 0}, 1);
+    O::AssemblyMargins margins{{0, 0}};
+    margins.backgroundMinActiveIntervals = 4;
+    margins.handoff.mode = O::CompetitionMode::Suppress;
+    const auto assembly = O::Assembly<2>::Prepare(overlay, margins);
+    CHECK(Sum(assembly.Counters().handoff.suppressedBackground) > 0);
+    const auto bg = GlobalBGActivity(assembly, 4);
+    for (unsigned y = 0; y < 16; ++y)
+        for (unsigned x = 0; x < 16; ++x)
+            CHECK(bg[y * 16 + x] == !(x >= 6 && x < 10 && y >= 6 && y < 10));
+}
+
 TEST_CASE("Corner plurality separates nominal priority from error and handles tags and reservations")
 {
     std::map<uint32_t, O::BodyDistanceStack<2>> stack;
@@ -597,6 +779,35 @@ TEST_CASE("Three-dimensional volume support and empty domains use the same compl
     {
         cell.body = 1;
         pair.push_back(cell);
+    }
+    // Same tetrahedra on both bodies. A finite, well-separated pair
+    // permits the eight interior holes. Without a next-selection bound
+    // all eight are held open, including for a later winner reversal.
+    {
+        auto policy = boundaryMargins;
+        policy.displacement.push_back(1. / 256);
+        policy.handoff.mode = O::CompetitionMode::Suppress;
+        auto make = [&](uint32_t winner)
+        {
+            auto material = pair;
+            for (auto &cell : material)
+                cell.distance.fill(cell.body == winner ? .25 : 1.);
+            return O::SpatialOverlay<3>::Build(tree, {}, std::move(material),
+                                               {policy.SupportRadius(0), policy.SupportRadius(1)}, 10 + winner);
+        };
+        const auto initial = make(0);
+        policy.handoff.nextGapError = 0;
+        const auto stable = O::Assembly<3>::Prepare(initial, policy);
+        CHECK(Sum(stable.Counters().activeBackground) == 504);
+        CHECK(Sum(stable.Counters().handoff.atRiskBackground) == 0);
+        policy.handoff.nextGapError.reset();
+        const auto protectedMask = O::Assembly<3>::Prepare(initial, policy);
+        CHECK(Sum(protectedMask.Counters().handoff.suppressedBackground) == 8);
+        CHECK(Sum(protectedMask.Counters().activeBackground) == 512);
+        const auto changed = O::Assembly<3>::Prepare(make(1), policy, {}, &protectedMask);
+        CHECK(Sum(changed.Counters().handoff.gainSites) == 30);
+        CHECK(Sum(changed.Counters().handoff.deferredForeground) == 0);
+        CHECK(Sum(changed.Counters().activeForeground) == 6);
     }
     const auto pairOverlay = O::SpatialOverlay<3>::Build(tree, {}, pair,
                                                          {nodeMargins.SupportRadius(0), nodeMargins.SupportRadius(0)}, 6);

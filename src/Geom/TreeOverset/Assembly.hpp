@@ -4,6 +4,7 @@
 #include "DistanceStack.hpp"
 #include "BackgroundLifetime.hpp"
 #include "SharedNodePolicy.hpp"
+#include "Handoff.hpp"
 #include <map>
 #include <chrono>
 
@@ -20,6 +21,7 @@ namespace DNDS::Geom::TreeOverset
         /// Shared-Q1 selection consumes the base labels. Build A erosion only when requested.
         bool buildErodedPermission = true;
         bool eagerTraceExchange = false;
+        HandoffSettings handoff{};
 
         real GuardRadius(size_t body) const
         {
@@ -37,6 +39,9 @@ namespace DNDS::Geom::TreeOverset
         }
         void Validate() const
         {
+            handoff.Validate();
+            DNDS_check_throw_info(!handoff.Enabled() || foregroundPolicy == ForegroundPolicy::SharedQ1Boundary,
+                                  "competition requires repaired foreground policy B");
             DNDS_check_throw_info(std::isfinite(overlap) && overlap >= 0 && std::isfinite(clearance) && clearance >= 0,
                                   "overset margins must be finite and nonnegative");
             DNDS_check_throw_info(coverPieceLimit > 0, "union-cover resource limit must be positive");
@@ -71,6 +76,7 @@ namespace DNDS::Geom::TreeOverset
         uint64_t activeSentBytes = 0, activeReceivedBytes = 0;
         DyadicTree::TreeQueryCounters gapQueries;
         NodePolicyCounters nodes;
+        HandoffCounters handoff;
     };
 
     /// Immutable reference-time assembly. Its guarantees during motion are
@@ -96,6 +102,7 @@ namespace DNDS::Geom::TreeOverset
             std::optional<Runtime::Array<uint32_t>> backgroundAge;
             std::optional<Runtime::Array<int64_t>> geometricWitness;
             std::vector<LeafDecision> decisions;
+            std::vector<size_t> deferredForeground;
             std::vector<std::vector<BodyDistanceStack<dim>>> stack;
             std::shared_ptr<const GapNeighborhood> gap;
             std::shared_ptr<const typename SharedDistanceField<dim>::Layout> traceLayout;
@@ -567,13 +574,14 @@ namespace DNDS::Geom::TreeOverset
             int64_t geometric = BackgroundOnly;
             int64_t published = BackgroundOnly;
             uint32_t nextAge = 0;
+            CompetitionRisk risk = CompetitionRisk::None;
         };
 
-        /// Loss of coverage activates immediately. Only a fresh solid-only
-        /// certificate can override an unexpired minimum active lifetime.
-        template <class Certificate>
-        static HoleDecision ApplyLifetime(std::map<uint32_t, CoverPatch> &cover, const SpatialOverlay<dim> &overlay,
-                                          uint32_t age, uint32_t lifetime, Certificate covered)
+        /// Loss of coverage activates immediately. A solid-only certificate
+        /// takes precedence over both competition and minimum lifetime.
+        template <class Certificate, class Assess>
+        static HoleDecision DecideHole(std::map<uint32_t, CoverPatch> &cover, const SpatialOverlay<dim> &overlay,
+                                       uint32_t age, uint32_t lifetime, Certificate covered, CompetitionMode mode, Assess assess)
         {
             HoleDecision decision;
             const bool young = age && age < lifetime;
@@ -583,10 +591,12 @@ namespace DNDS::Geom::TreeOverset
                     continue;
                 if (decision.geometric == BackgroundOnly)
                     decision.geometric = int64_t(body);
-                if (young)
+                const auto risk = mode == CompetitionMode::Disabled ? CompetitionRisk::None : assess(body);
+                decision.risk = CompetitionRisk::None;
+                if (young || risk != CompetitionRisk::None)
                 {
-                    // Delay optional overlap holes only. A box certified by
-                    // solid support alone still becomes a hole immediately.
+                    // A mixed certificate may also have a solid-only proof.
+                    // Neither competition nor age may veto such a hole.
                     const auto end = std::remove_if(patch.rows.begin(), patch.rows.end(), [&](size_t row)
                                                     { return overlay.SupportGeometry()[row].role != MaterialRole::Solid; });
                     if (end != patch.rows.end())
@@ -594,7 +604,9 @@ namespace DNDS::Geom::TreeOverset
                         patch.rows.erase(end, patch.rows.end());
                         if (patch.rows.empty() || !covered(patch))
                         {
-                            continue;
+                            decision.risk = risk;
+                            if (young || mode == CompetitionMode::Suppress)
+                                continue;
                         }
                     }
                 }
@@ -631,6 +643,9 @@ namespace DNDS::Geom::TreeOverset
             {
                 result.backgroundAge.emplace(Runtime::RowLayout::Dense(size_t(tree.OwnedCount()), 1));
                 nextAges.emplace(result.backgroundAge->Write());
+            }
+            if (lifetime || margins.handoff.mode == CompetitionMode::Suppress)
+            {
                 result.geometricWitness = Filled<int64_t>(size_t(tree.OwnedCount()), BackgroundOnly);
                 geometric.emplace(result.geometricWitness->Write());
             }
@@ -672,7 +687,9 @@ namespace DNDS::Geom::TreeOverset
                     }
                 }
                 const uint32_t age = ages ? ages->View()(leaf, 0) : 0;
-                const auto decision = ApplyLifetime(cover, overlay, age, lifetime, covered);
+                const auto decision = DecideHole(cover, overlay, age, lifetime, covered, margins.handoff.mode,
+                                                 [&](uint32_t body)
+                                                 { return AssessCompetition(result.stack[size_t(leaf)], box, body, margins.displacement, margins.handoff.nextGapError); });
                 const bool enabled = decision.published == BackgroundOnly;
                 bg.View()(leaf, 0) = enabled;
                 witness.View()(leaf, 0) = decision.published;
@@ -680,7 +697,12 @@ namespace DNDS::Geom::TreeOverset
                     geometric->View()(leaf, 0) = decision.geometric;
                 if (nextAges)
                     nextAges->View()(leaf, 0) = decision.nextAge;
-                result.counters.heldActiveBackground += enabled && decision.geometric != BackgroundOnly;
+                const bool atRisk = decision.risk != CompetitionRisk::None;
+                const bool suppressed = enabled && atRisk && margins.handoff.mode == CompetitionMode::Suppress;
+                result.counters.handoff.atRiskBackground += atRisk;
+                result.counters.handoff.missingBounds += decision.risk == CompetitionRisk::Unknown;
+                result.counters.handoff.suppressedBackground += suppressed;
+                result.counters.heldActiveBackground += enabled && !suppressed && decision.geometric != BackgroundOnly;
                 result.counters.activeBackground += enabled;
             }
             result.counters.localCoverSeconds = std::chrono::duration<real>(std::chrono::steady_clock::now() - localStart).count();
@@ -702,7 +724,9 @@ namespace DNDS::Geom::TreeOverset
             const bool reuseGap = buildGap && sameTree && previous->_state->gap &&
                                   overlay.Root().origin == previous->Overlay().Root().origin && overlay.Root().axes == previous->Overlay().Root().axes &&
                                   overlay.Root().side == previous->Overlay().Root().side && margins.clearance == previous->Margins().clearance;
-            Setup::AgreeControl(context, std::array<uint64_t, 3>{reuseGap, buildGap, margins.eagerTraceExchange});
+            Setup::AgreeControl(context, std::array<uint64_t, 7>{reuseGap, buildGap, margins.eagerTraceExchange,
+                                                                 uint64_t(margins.handoff.mode), margins.handoff.nextGapError.has_value(),
+                                                                 RealBits(margins.handoff.nextGapError.value_or(0)), bool(margins.handoff.additionalSites)});
             Setup::AgreeControl(context, std::array<uint64_t, 8>{overlay.Revision(), margins.displacement.size(), margins.coverPieceLimit, dim, bool(checkpoint), uint64_t(margins.foregroundPolicy), margins.backgroundMinActiveIntervals, bool(previous)});
             auto check = [&](const char *phase)
             {
@@ -776,6 +800,10 @@ namespace DNDS::Geom::TreeOverset
             else
                 SelectStaircase(*result, votes);
 
+            if (margins.handoff.Enabled() && previous)
+                result->deferredForeground = FilterForegroundGains(previous->Overlay(), previous->_state->foregroundActive,
+                                                                   previous->_state->backgroundActive, result->overlay,
+                                                                   result->foregroundActive, margins.handoff, result->counters.handoff);
             const auto geometryActive = ScatterActivity(*result);
             check("fg-selection");
             context->LocalStage([&]
@@ -808,7 +836,7 @@ namespace DNDS::Geom::TreeOverset
             DNDS_check_throw_info(HasPermission(), "eroded permission diagnostics were disabled");
             return _state->permission.Read();
         }
-        /// First certified body before the optional active-lifetime hold.
+        /// First certified body before competition suppression and the lifetime hold.
         auto ReadGeometricWitness() const
         {
             return _state->geometricWitness ? _state->geometricWitness->Read() : ReadHoleWitness();
@@ -820,6 +848,9 @@ namespace DNDS::Geom::TreeOverset
             return _state->backgroundAge->Read();
         }
         auto ReadForegroundActive() const { return _state->foregroundActive.Read(); }
+        /// Sparse local rows in Overlay().Owned(). Use (body, persistentId)
+        /// from that publication to track repeated deferrals across migration.
+        const auto &DeferredForegroundRows() const { return _state->deferredForeground; }
         auto ReadBackgroundActive() const { return _state->backgroundActive.Read(); }
         auto ReadSupportActive() const { return _state->supportActive.Read(); }
         auto ReadHoleWitness() const { return _state->holeWitness.Read(); }

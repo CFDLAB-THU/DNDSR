@@ -855,7 +855,7 @@ TEST_CASE("Overset manager commits one complete epoch and rejects stale or faile
     CHECK(manager.Current()->Publication() == final.Publication());
 }
 
-TEST_CASE("Separating foregrounds recover material rows through the old background")
+static void CheckSeparatingForegrounds(O::CompetitionMode mode)
 {
     const auto context = R::CommunicationContext::Duplicate(world.comm);
     const auto tree = D::DistributedDyadicTree<2>::Uniform(context, 7, 5, D::SfcOrdering::Morton);
@@ -866,6 +866,9 @@ TEST_CASE("Separating foregrounds recover material rows through the old backgrou
     O::TreeOversetManager<2> manager(context);
     O::OversetSettings settings;
     settings.margins = {{.125, .125}, 1. / 128, 1. / 128, 4096};
+    settings.margins.handoff.mode = mode;
+    if (mode != O::CompetitionMode::Disabled)
+        settings.margins.handoff.nextGapError = .125;
     settings.partition.loadEnabled = settings.partition.localityEnabled = false;
     std::vector<O::BodyMotion> motion(2);
     std::vector<G::ElementsGeometry::RigidPose> poses;
@@ -908,11 +911,38 @@ TEST_CASE("Separating foregrounds recover material rows through the old backgrou
         CHECK_FALSE(end.HostView().rotation.isIdentity());
     }
     CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(gains, world.comm) > 0);
+    const auto &counters = pending.Candidate().Masks().Counters().handoff;
+    CHECK(counters.proposedForeground == (mode == O::CompetitionMode::Disabled ? 0 : gains));
+    CHECK(counters.gainSites == 4 * counters.proposedForeground);
+    CHECK(counters.deferredForeground == 0);
+    if (mode != O::CompetitionMode::Disabled)
+    {
+        // Cross-check the lightweight old-mask lookup against the full
+        // distributed volume donor plan at the shared endpoint.
+        std::vector<O::VolumeQuery> queries;
+        const auto &epoch = destination.AssemblyEpoch();
+        const auto posesAtStart = epoch.Motion().Poses(0);
+        for (uint32_t body = 0; body < 2; ++body)
+            for (auto row : transition.Foreground()[body].gained)
+                for (const auto &point : O::GainSites(epoch.Snapshots()[body]->cells.at(row), settings.margins.handoff))
+                    queries.push_back({DNDS::index(queries.size()), body, posesAtStart[body].Apply(point)});
+        const auto support = transition.PrepareSupport(std::move(queries), 17);
+        CHECK(support.Counters().fluidQueries == counters.gainSites);
+        for (const auto &location : support.Locations())
+            CHECK(location.donorDomain == 2);
+    }
     const auto &locations = transition.CenterSupport().Locations();
     REQUIRE(locations.size() >= gains);
     for (size_t row = 0; row < gains; ++row)
         CHECK(locations[row].donorDomain == 2);
     pending.Commit(false);
+}
+
+TEST_CASE("Separating foregrounds recover material rows through the old background")
+{
+    CheckSeparatingForegrounds(O::CompetitionMode::Disabled);
+    CheckSeparatingForegrounds(O::CompetitionMode::Observe);
+    CheckSeparatingForegrounds(O::CompetitionMode::Suppress);
 }
 
 TEST_CASE("Shared 3D overset checks edge balance and promotes face-only adaptation before assembly")
