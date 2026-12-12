@@ -21,6 +21,8 @@ namespace DNDS::Cauchy
         /// Active boundary patches are output-only P1 buffers,
         /// ordered by the owned active parent, never a synthetic solver mesh.
         std::shared_ptr<const Geom::NativeMeshOutput> patches;
+        /// Reuse the immutable gather map on each accepted CUDA sample.
+        std::optional<Runtime::Array<BoundaryOutputRow>> deviceRows;
 
         static BoundaryOutputGeometry FromActiveFaces(const PreparedDomainGeometry &,
                                                       const std::vector<BoundaryOutputRow> &,

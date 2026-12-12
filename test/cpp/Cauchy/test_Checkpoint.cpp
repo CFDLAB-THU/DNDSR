@@ -5,6 +5,8 @@
 #include "Cauchy/IO/StateArchive.hpp"
 #include "Cauchy/IO/CheckpointMetadata.hpp"
 #include "Cauchy/IO/AsyncOutput.hpp"
+#include "Cauchy/IO/TemporalStatistics.hpp"
+#include "Cauchy/IO/BoundaryOutputPlan.hpp"
 #include "Cauchy/IO/OutputCoordinator.hpp"
 #include "Cauchy/State/EquationDofAlgebra.hpp"
 #include "Physics/Thermodynamics/ConservativeConversion.hpp"
@@ -380,7 +382,8 @@ TEST_CASE("Shared VTK mesh reuses topology after coordinate motion and points ac
 TEST_CASE("Asynchronous HDF output snapshots survive foreground field mutation and MPI")
 {
     const auto prefix = Path("cauchy-async-");
-    const C::Json input{{"defaults", {{"mesh", {{"dimension", 3}}}, {"boundaries", {{"7", {{"kind", "extrapolate"}}}}}}}, {"output", {{"prefix", prefix}, {"asynchronous", true}, {"boundaryFacialFluxes", true}}}};
+    const C::Json input{{"defaults", {{"mesh", {{"dimension", 3}}}, {"boundaries", {{"7", {{"kind", "extrapolate"}}}}}}},
+                        {"output", {{"prefix", prefix}, {"asynchronous", true}, {"boundaryFacialFluxes", true}, {"statistics", {{"enabled", true}, {"timeScale", .01}}}}}};
     const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
     const auto factory = [](DNDS::index, const auto &, const auto &domainMPI)
     { return CFVTest::CartesianHexes(domainMPI, 2); };
@@ -402,9 +405,10 @@ TEST_CASE("Asynchronous HDF output snapshots survive foreground field mutation a
                 flow(iCell, j) = value[j];
     }
     const C::OutputPlan plan(config.Output(), 1);
-    const std::string token = "-S0";
+    REQUIRE(source.Advance(.001).accepted);
+    const std::string token = "-S1";
     C::AsyncOutput output(source);
-    const C::Json marker{{"schema", "test.completed-output"}, {"step", 0}};
+    const C::Json marker{{"schema", "test.completed-output"}, {"step", 1}};
     REQUIRE(domain.PrepareStep(.001).accepted);
     REQUIRE(domain.VisualizationFluxOrigin(true));
     domain.DiscardStep();
@@ -421,6 +425,7 @@ TEST_CASE("Asynchronous HDF output snapshots survive foreground field mutation a
     output.Drain();
     C::Simulation restored(config, mpi.comm, factory);
     restored.ReadCheckpoint(plan.CheckpointPath(token));
+    CHECK(restored.GetDomain(0).ReadStatistics()->metadata.at("boundary").at("samples") == 1);
     {
         const auto read = restored.GetDomain(0).Dofs().ReadOwned();
         const auto flow = read.Block("flow");
@@ -441,6 +446,7 @@ TEST_CASE("Asynchronous HDF output snapshots survive foreground field mutation a
     const auto file = H5Fopen(boundary.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
     REQUIRE(file >= 0);
     CHECK(H5Lexists(file, "VTKHDF/CellData/force_tangential", H5P_DEFAULT) == 0);
+    CHECK(H5Lexists(file, "VTKHDF/CellData/mean_shear_x", H5P_DEFAULT) > 0);
     H5Fclose(file);
     CHECK_FALSE(std::filesystem::exists(volume + "_surface_rank" + std::to_string(mpi.rank) + ".csv"));
     if (mpi.rank == 0)
@@ -1782,6 +1788,8 @@ TEST_CASE("Exact internal checkpoints resume BDF DIRK and DITR nonlinear iterati
         CAPTURE(method);
         const auto path = Path("cauchy-internal-" + method + "-");
         C::DomainSettings settings;
+        settings.statistics.enabled = true;
+        settings.statistics.method = "cumulative";
         settings.numerics.reconstruction = "variational";
         settings.numerics.cfv.maxOrder = 2;
         settings.numerics.reconstructionIterations = 3;
@@ -1830,6 +1838,13 @@ TEST_CASE("Exact internal checkpoints resume BDF DIRK and DITR nonlinear iterati
         REQUIRE(resumed.Advance(.002).accepted);
         const auto compare = [&](const C::Domain &a, const C::Domain &b)
         {
+            const auto direct = *a.ReadStatistics(), restored = *b.ReadStatistics();
+            CHECK(direct.metadata.at("volume") == restored.metadata.at("volume"));
+            CHECK(restored.metadata.at("volume").at("samples") == b.Epoch().acceptedStep);
+            const auto x = direct.cells.Read(), y = restored.cells.Read();
+            for (DNDS::index i = 0; i < direct.cells.RowCount(); ++i)
+                for (DNDS::index j = 0; j < direct.cells.Layout().Width(); ++j)
+                    CHECK(x.View()(i, j) == y.View()(i, j));
             const auto left = a.Dofs().ReadOwned(), right = b.Dofs().ReadOwned();
             for (DNDS::index iBlock = 0; iBlock < a.Dofs().BlockNumber(); ++iBlock)
                 for (DNDS::index iCell = 0; iCell < left.Block(iBlock).owned.RowCount(); ++iCell)
@@ -1912,6 +1927,168 @@ TEST_CASE("A stop queued on one rank checkpoints the accepted step or steady cor
         if (mpi.rank == 0)
             std::filesystem::remove_all(directory);
         MPI_Barrier(mpi.comm);
+    }
+}
+
+TEST_CASE("Temporal statistics match independent clipped time and density weights across restart")
+{
+    using I = DNDS::index;
+    C::StatisticsSettings policy;
+    CHECK_FALSE(policy.enabled);
+    policy.enabled = true;
+    CHECK_THROWS(policy.Validate(false));
+    policy.timeScale = .002;
+    CHECK_THROWS(policy.Validate(true));
+    policy.startTime = .0005;
+    policy.endTime = .0025;
+    for (const bool favre : {true, false})
+    {
+        C::DomainSettings settings;
+        settings.statistics = policy;
+        if (!favre)
+        {
+            settings.statistics.method = "cumulative";
+            settings.statistics.weighting = "reynolds";
+            settings.execution.hostThreads = 1;
+        }
+        settings.mesh.dimension = 3;
+        settings.boundaries["7"].kind = "slipWall";
+        settings.numerics.reconstruction = "constant";
+        settings.visualizationSharedMesh = false;
+        C::TimeSettings time;
+        time.method = "ssprk3";
+        auto mesh = CFVTest::CartesianHexes(mpi, 3);
+        C::Domain direct("sample", mesh, settings, time);
+        Initialize(direct);
+        REQUIRE(direct.PrepareStep(.001).accepted);
+        direct.DiscardStep();
+        CHECK(direct.ReadStatistics()->cellNames.empty());
+        REQUIRE(direct.Advance(.001).accepted);
+        const auto first = *direct.ReadStatistics();
+        CHECK(first.metadata.at("volume").at("samples") == 1);
+        CHECK(first.metadata.at("boundary").at("samples") == 1);
+        CHECK(first.metadata.at("lastFluxTime").get<double>() == doctest::Approx(.0005));
+        const auto path = Path("temporal-restart-");
+        direct.WriteCheckpoint(path, C::Json::object());
+        C::Domain resumed("sample", mesh, settings, time);
+        resumed.ReadCheckpoint(path, C::Json::object());
+        CHECK(resumed.ReadStatistics()->metadata == first.metadata);
+        for (auto *domain : {&direct, &resumed})
+        {
+            {
+                auto values = domain->Dofs().CoupledField().Owned().Write();
+                for (I i = 0; i < first.cells.RowCount(); ++i)
+                {
+                    const auto u = domain->Equation().Gas().Conservative({2., -.1, .2, .05, 1.5});
+                    for (int j = 0; j < 5; ++j)
+                        values.View()(i, j) = u[j];
+                }
+            }
+            REQUIRE(domain->Advance(.002).accepted);
+        }
+        const auto result = *resumed.ReadStatistics(), control = *direct.ReadStatistics();
+        // Trial identifiers are local to each solver lifetime.
+        CHECK(result.metadata.at("fluxTrial") == resumed.Epoch().trial);
+        CHECK(control.metadata.at("fluxTrial") == direct.Epoch().trial);
+        auto original = control.metadata;
+        original["fluxTrial"] = result.metadata.at("fluxTrial");
+        CHECK(result.metadata == original);
+        CHECK(result.metadata.at("volume").at("samples") == 2);
+        CHECK(result.metadata.at("volume").at("duration").get<double>() == doctest::Approx(.002));
+        CHECK(result.cellNames.at(1) == (favre ? "favre_u" : "mean_u"));
+        const double a = favre ? -std::expm1(-.25) * std::exp(-.75) : .0005;
+        const double b = favre ? -std::expm1(-.75) : .0015;
+        auto x = first.cells.Read(), y = result.cells.Read(), z = control.cells.Read();
+        {
+            auto end = resumed.Dofs().CoupledField().Owned().Read();
+            for (I i = 0; i < result.cells.RowCount(); ++i)
+            {
+                const double r0 = x.View()(i, 4), r1 = end.View()(i, 0), u0 = x.View()(i, 1), v0 = x.View()(i, 2);
+                const double u1 = end.View()(i, 1) / r1, v1 = end.View()(i, 2) / r1;
+                const double wa = favre ? a * r0 : a, wb = favre ? b * r1 : b;
+                const double u = (wa * u0 + wb * u1) / (wa + wb), v = (wa * v0 + wb * v1) / (wa + wb);
+                CHECK(x.View()(i, 7) == 0);
+                CHECK(y.View()(i, 1) == doctest::Approx(u));
+                CHECK(y.View()(i, 4) == doctest::Approx((a * r0 + b * r1) / (a + b)));
+                CHECK(y.View()(i, 7) == doctest::Approx((wa * (u0 - u) * (v0 - v) + wb * (u1 - u) * (v1 - v)) / (wa + wb)));
+                CHECK(y.View()(i, 13) == doctest::Approx((a * r0 * (u0 - u) * (v0 - v) + b * r1 * (u1 - u) * (v1 - v)) / (a + b)));
+                for (I j = 0; j < I(result.cellNames.size()); ++j)
+                    CHECK(y.View()(i, j) == z.View()(i, j));
+            }
+        }
+        auto f = result.faces.Read(), g = control.faces.Read();
+        for (I i = 0; i < result.faces.RowCount(); ++i)
+            for (I j = 0; j < I(result.faceNames.size()); ++j)
+                CHECK(f.View()(i, j) == g.View()(i, j));
+        auto prefix = Path("temporal-vtk-");
+        resumed.WriteVisualization(prefix, 0);
+        CHECK(ReadVTKField<double>(prefix + ".vtkhdf", "CellData/mean_rho", H5T_NATIVE_DOUBLE).size() == 27);
+        CHECK(ReadVTKField<double>(prefix + "_bnd.vtkhdf", "CellData/mean_shear_x", H5T_NATIVE_DOUBLE).size() == 54);
+        REQUIRE(resumed.Advance(.001).accepted);
+        CHECK(resumed.ReadStatistics()->metadata == result.metadata);
+        resumed.ResetStatistics();
+        CHECK(resumed.ReadStatistics()->cellNames.empty());
+        settings.statistics.timeScale = .5;
+        C::Domain incompatible("sample", mesh, settings, time);
+        CHECK_THROWS(incompatible.ReadCheckpoint(path, C::Json::object()));
+        settings.statistics.resetOnRestart = true;
+        C::Domain reset("sample", mesh, settings, time);
+        reset.ReadCheckpoint(path, C::Json::object());
+        CHECK(reset.ReadStatistics()->cellNames.empty());
+        Remove({path, prefix + ".vtkhdf", prefix + "_bnd.vtkhdf"});
+    }
+}
+
+TEST_CASE("Temporal statistics preserve signed shear reversal and missing face coverage")
+{
+    C::DomainSettings settings;
+    settings.mesh.dimension = 3;
+    settings.boundaries["7"].kind = "slipWall";
+    settings.statistics.enabled = true;
+    settings.statistics.method = "cumulative";
+    C::Domain domain("sample", CFVTest::CartesianHexes(mpi, 3), settings);
+    const auto &fv = domain.Discretization();
+    auto boundary = std::make_shared<C::BoundaryOutputGeometry>();
+    const auto points = fv.BoundaryFaces();
+    boundary->rows = R::Array<C::BoundaryOutputRow>(R::RowLayout::Dense(points.empty() ? 0 : 1, 1));
+    if (!points.empty())
+    {
+        C::BoundaryOutputRow row{};
+        row.face = points.front().face;
+        row.zone = 7;
+        boundary->rows.Write().View()(0, 0) = row;
+    }
+    C::TemporalStatistics recorder(fv, 5, boundary);
+    for (int n = 1; n <= 3; ++n)
+    {
+        std::optional<C::BoundaryFluxOrigin> origin;
+        if (n != 2)
+            origin = C::BoundaryFluxOrigin{{}, -1, n - .25};
+        recorder.Record(n - 1, n, n, origin, [&](auto &, auto &state, auto &flux)
+                        {
+            state = R::Array<double>(R::RowLayout::Dense(fv.Metrics().NumCell(),10));
+            auto write = state.Write();
+            for (DNDS::index i=0; i<state.RowCount(); ++i)
+                for (int j=0; j<10; ++j)
+                    write.View()(i,j) = 1;
+            if (!origin)
+                return;
+            flux.emplace(R::RowLayout::Dense(boundary->rows.RowCount(),8));
+            auto face = flux->Write();
+            for (DNDS::index i=0; i<flux->RowCount(); ++i)
+                for (int j=0; j<8; ++j)
+                    face.View()(i,j) = j==5 ? 2-n : (j==4 ? -n : 0); });
+    }
+    const auto sample = recorder.Snapshot();
+    CHECK(sample.metadata.at("volume").at("samples") == 3);
+    CHECK(sample.metadata.at("boundary").at("duration") == 2);
+    const auto read = sample.faces.Read();
+    for (DNDS::index i = 0; i < sample.faces.RowCount(); ++i)
+    {
+        CHECK(read.View()(i, 1) == 0);
+        CHECK(read.View()(i, 4) == 1);
+        CHECK(read.View()(i, 5) == 2);
+        CHECK(read.View()(i, 6) == 1);
     }
 }
 

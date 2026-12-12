@@ -1,3 +1,4 @@
+#include "Cauchy/IO/TemporalStatistics.hpp"
 #include "Cauchy/Core/Domain.hpp"
 #include "Cauchy/Core/FieldMigration.hpp"
 
@@ -127,5 +128,13 @@ namespace DNDS::Cauchy
         _state.initial.Fields().SetName(_problem.name + "/initial", DNDS_ALLOCATION_SITE());
         _state.residual.Fields().SetName(_problem.name + "/residual", DNDS_ALLOCATION_SITE());
         _execution.Synchronize();
+        if (source._statistics)
+        {
+            InitializeStatistics();
+            std::pair<Json, Runtime::Array<real>> packed;
+            transfer.Cells().Context()->LocalStage([&]
+                                                   { packed = source._statistics->Archive(); });
+            _statistics->Restore(packed.first, packed.second, transfer.Cells());
+        }
     }
 }

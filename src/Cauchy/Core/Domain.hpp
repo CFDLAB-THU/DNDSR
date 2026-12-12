@@ -22,6 +22,10 @@ namespace DNDS::Cauchy
     class Domain
     {
         friend class DomainStateSnapshot;
+        friend class Simulation;
+        std::shared_ptr<TemporalStatistics> _statistics;
+        void RecordStatistics(real previousTime);
+        void InitializeStatistics();
         friend class AsyncOutput;
         friend class ConnectedPressureGauge;
         PreparedCheckpoint CaptureCheckpoint(std::shared_ptr<Runtime::CommunicationContext>, CheckpointPreparation,
@@ -322,6 +326,9 @@ namespace DNDS::Cauchy
         /// backend/access/allocation exceptions must reach a fail-fast MPI
         /// boundary; catching and continuing to MPI/finalization is unsafe.
         [[nodiscard]] StepResult PrepareStep(real dt);
+        /// Detached snapshot of the most recent completed accepted step.
+        std::optional<StatisticsFrame> ReadStatistics() const;
+        void ResetStatistics();
         void CommitStep();
         void DiscardStep() noexcept
         {

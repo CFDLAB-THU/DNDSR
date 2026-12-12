@@ -804,6 +804,27 @@ namespace DNDS::Cauchy
             config.field_array_of<ExprtkInitializer>(&T::exprtkInitializers, "exprtkInitializers", "Applied after planes; inRegion selects the updated point state");
         }
     };
+    struct StatisticsSettings
+    {
+        bool enabled = false, boundary = true, resetOnRestart = false;
+        std::string method = "exponential", weighting = "favre";
+        real startTime = 0;
+        std::optional<real> timeScale, endTime;
+
+        void Validate(bool steady) const;
+        DNDS_DECLARE_CONFIG(StatisticsSettings)
+        {
+            DNDS_FIELD(enabled, "Record accepted transient steps on a fixed mesh and hole mask.");
+            DNDS_FIELD(method, "Exponential forgetting or cumulative physical-time averaging.", DNDS::Config::enum_values({"exponential", "cumulative"}));
+            config.field_optional(&T::timeScale, "timeScale", "Required positive physical decay time for exponential averaging.");
+            DNDS_FIELD(weighting, "Compressible velocity, temperature and covariance weighting. ACM always uses Reynolds.", DNDS::Config::enum_values({"favre", "reynolds"}));
+            DNDS_FIELD(startTime, "Physical time at which sampling starts.");
+            config.field_optional(&T::endTime, "endTime", "Exclusive upper time bound. Null samples through the end of the run.");
+            DNDS_FIELD(boundary, "Record separate physical boundary-face flux and traction moments.");
+            DNDS_FIELD(resetOnRestart, "Discard archived statistics on restart and begin a new window.");
+        }
+    };
+
     struct DomainSettings
     {
         EquationSettings equation;
@@ -825,6 +846,7 @@ namespace DNDS::Cauchy
         bool boundaryFacialFluxes = false;
         /// Resolved by SimulationConfig. The simulation owns the combined solver.
         bool rankLocalLinear = false;
+        StatisticsSettings statistics;
         /// Simulation alone resolves the pressure datum of connected ACM domains.
         bool connectedPressure = false;
         bool checkpointFullMesh = false, restartCheckCoordinates = true, visualizationSharedMesh = true;
@@ -1052,6 +1074,7 @@ namespace DNDS::Cauchy
         std::vector<int> forceZones;
         ImplicitOutputSettings implicit;
         DiagnosticOutputSettings diagnostics;
+        StatisticsSettings statistics;
         ControlSettings control;
         DNDS_DECLARE_CONFIG(OutputSettings)
         {
@@ -1092,6 +1115,7 @@ namespace DNDS::Cauchy
             DNDS_FIELD(asynchronous, "Bounded background accepted-step and internal output with MPI_THREAD_MULTIPLE. Final output and shutdown drain the queue");
             DNDS_FIELD(forceZones, "Boundary zones on which pressure and viscous body force are integrated");
             config.field_section(&T::implicit, "implicit", "Nonlinear iteration history, console and internal artifact cadence");
+            config.field_section(&T::statistics, "statistics", "Optional accepted-step temporal statistics.");
             config.field_section(&T::diagnostics, "diagnostics", "Operational logging sinks independent of scientific history");
             config.field_section(&T::control, "control", "Embedded rank-0 HTTP query and live steering endpoint");
         }

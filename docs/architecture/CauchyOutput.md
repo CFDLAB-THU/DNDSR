@@ -178,6 +178,85 @@ new collective maximum or GPU event measurement. Existing CSV `wall` remains
 the cumulative elapsed observation time; its schema and append cursor remain
 unchanged. The new CLI timer introduces no device fence or timing reduction.
 
+## Temporal statistics
+
+Statistics are off by default. This example records an exponentially weighted
+window beginning at physical time 3 with a decay time of 0.5 solver time units.
+
+```json
+{
+  "output": {
+    "statistics": {
+      "enabled": true,
+      "method": "exponential",
+      "timeScale": 0.5,
+      "startTime": 3.0,
+      "weighting": "favre",
+      "boundary": true
+    }
+  }
+}
+```
+
+Choose a positive finite `timeScale` when using the default exponential method.
+Use `"method": "cumulative"` for an ordinary time integral over a statistically
+steady interval. That method needs no decay time. Both support an optional
+`endTime`. The default window starts at zero and has no end. Steady solves
+have no physical sampling clock and reject enabled statistics.
+
+The recorder takes one right-endpoint sample per accepted step. It excludes
+rejected attempts, nonlinear corrections and intermediate stages. Only the
+portion of the physical step inside the window contributes. For covered
+duration $h$, exponential weights decay by $a=\exp(-h/\tau)$ and the new
+sample contributes $b=1-a$. Cumulative mode uses $a=1$ and $b=h$. For each
+weighting family the new mass is $W'=aW+bw$ with $w=1$ for ordinary means
+and $w=\rho$ for Favre means. Centered moments update in FP64 and normalize
+by actual accumulated weight, including during startup.
+
+* Compressible output includes `mean_rho`, `mean_p`, `favre_u/v/w` (three
+  scalar fields), `favre_T`, and the six components `xx, xy, xz, yy, yz, zz`
+  of `favre_cov_*` and `rho_favre_cov_*`. The latter are
+  $\overline{\rho u_i''u_j''}$ with positive covariance sign. Selecting
+  `"weighting": "reynolds"` gives `mean_u/v/w`, `mean_T`, `reynolds_cov_*`
+  and $\overline{\rho u_i'u_j'}$ about the ordinary velocity means.
+  ACM always reports ordinary velocity, pressure and velocity covariance.
+* Each owned boundary face has independent ordinary means. They include
+  `mean_parent_p` from the accepted parent cell, `mean_flux_<component>_facial`,
+  signed `mean_shear_x/y/z` and `mean_shear_magnitude`. Compressible output
+  adds `mean_energy_into_wall` and `var_energy_into_wall`. Energy into the wall
+  is negative outward numerical energy flux per area. Interpret this as heat
+  transfer only at a stationary impermeable wall with no other energy exchange.
+* The face sample uses the last finest RHS of the successful attempt. This is
+  an approximation for multistage integrators. For example, the last SSPRK3
+  evaluation is at the midpoint. Missing flux samples contribute no weight or
+  covered time. Exponential decay continues across gaps. Set `boundary` to
+  false for cell statistics alone.
+
+Accepted-step VTKHDF adds named fields alongside instantaneous values after
+the first sample. The boundary file's `statistics_json` field records the
+policy, accepted step, volume and boundary coverage, weights and last flux
+producer. The trial ID is local to a solver lifetime. In C++,
+`Domain::ReadStatistics()` returns a detached frame, or an empty optional
+when disabled. An unsampled window has empty field lists. Call
+`Domain::ResetStatistics()` collectively between steps to clear the history.
+
+Accepted and exact internal checkpoints carry the completed moments. Resume
+requires a matching policy. Set `resetOnRestart` to true to start fresh.
+Means-only loads, latest-iterate initial conditions and older checkpoints
+without moments also start fresh. Restart and redistribution map rows by
+persistent cell ID and faces by parent, zone and center. Both unstructured
+and Cartesian tree meshes must remain fixed. Reordering and repartitioning
+are supported. Tree adaptation and hole-mask changes invalidate the recording.
+Ghost cells never contribute and inactive cell outputs are NaN.
+
+Single-threaded CPU execution updates the recorder on the caller. CPU runs
+with host workers or multiple distributed OpenMP threads and all
+CUDA engines send a detached sample to one ordered host worker per domain.
+Device copies finish before the worker reads them. One pending or running
+sample is allowed, so the next capture waits when needed. MPI stays on the
+controller. Reads, output and migration drain the recorder before copying.
+This worker is independent of the asynchronous file writer.
+
 ## Exact-time stepping
 
 Positive time cadences and `time.tEnd` are mandatory endpoints. Event times are

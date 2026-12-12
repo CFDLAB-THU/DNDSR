@@ -6,6 +6,7 @@
 #include "Cauchy/IO/CheckpointMetadata.hpp"
 #include "Cauchy/IO/DomainGeometryArchive.hpp"
 #include "DNDS/Serializer/SerializerH5.hpp"
+#include <hdf5.h>
 #include <filesystem>
 #include <map>
 #include <unistd.h>
@@ -123,6 +124,8 @@ namespace
                 X::Fixture<dim> fixture(holes, holes ? X::Solid::Low : X::Solid::None,
                                         dim - 1, false, false, 0);
                 auto settings = DomainSettings(fixture.geometry, acm);
+                settings.statistics.enabled = true;
+                settings.statistics.timeScale = .01;
                 C::TimeSettings time;
                 time.method = acm ? "bdf2" : "ssprk3";
                 C::Domain domain("cartesian", C::PreparedDomainGeometry(fixture.space, fixture.mask), settings, time);
@@ -138,6 +141,15 @@ namespace
                 REQUIRE(domain.Advance(.00015).accepted);
                 CHECK(domain.Time() == doctest::Approx(.00025));
                 CHECK(domain.Epoch().acceptedStep == 2);
+                const auto stats = *domain.ReadStatistics();
+                CHECK(stats.metadata.at("volume").at("samples") == 2);
+                CHECK(stats.cellNames.at(1) == (acm ? "mean_u" : "favre_u"));
+                const auto cells = stats.cells.Read();
+                for (I cell = 0; cell < means.rows(); ++cell)
+                    if (fixture.geometry.active[size_t(cell)])
+                        CHECK(cells.View()(cell, 1) == doctest::Approx(acm ? means(cell, 0) : means(cell, 1) / means(cell, 0)).scale(1));
+                    else
+                        CHECK(std::isnan(cells.View()(cell, 1)));
                 X::CheckHoleCopy(fixture.geometry, domain.Dofs().CoupledField().Owned(), means);
                 const auto after = X::Read(domain.Dofs().CoupledField().Owned());
                 for (I cell = 0; cell < after.rows(); ++cell)
@@ -156,6 +168,9 @@ namespace
             const auto path = ArchivePath("cartesian-domain-restart-");
             X::Fixture<dim> fixture(true, X::Solid::Low, dim - 1);
             auto settings = DomainSettings(fixture.geometry, acm);
+            settings.statistics.enabled = true;
+            settings.statistics.timeScale = .001;
+            settings.visualizationSharedMesh = false;
             C::TimeSettings time;
             time.method = "bdf2";
             C::Domain direct("restart", C::PreparedDomainGeometry(fixture.space, fixture.mask), settings, time);
@@ -188,6 +203,20 @@ namespace
             // owner; its complete cell and physical patch records are enough.
             C::Domain resumed("restart", std::move(recovered), settings, time);
             resumed.ReadCheckpoint(path, C::Json::object());
+            // The instantaneous flux is stale immediately after restore.
+            // Saved face statistics must still be available for output.
+            CHECK_FALSE(resumed.VisualizationFluxOrigin(false));
+            resumed.WriteVisualization(path, 0);
+            const auto verify = [&](const std::string &file, const char *field)
+            {
+                const auto data = H5Fopen(file.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+                REQUIRE(data >= 0);
+                CHECK(H5Lexists(data, field, H5P_DEFAULT) > 0);
+                H5Fclose(data);
+                RemoveArchive(file);
+            };
+            verify(path + ".vtkhdf", acm ? "VTKHDF/CellData/mean_u" : "VTKHDF/CellData/favre_u");
+            verify(path + "_bnd.vtkhdf", "VTKHDF/CellData/mean_shear_x");
             CHECK(resumed.PreviousTimeStep() == .000015);
             CHECK(resumed.Time() == direct.Time());
             const auto expected = C::CheckpointMetadata::GlobalMeshHashes(C::CheckpointMetadata::DescribeMesh(direct), DNDS::MPIInfo(MPI_COMM_WORLD));
@@ -195,6 +224,12 @@ namespace
             CHECK(actual == expected);
             REQUIRE(direct.Advance(.000012).accepted);
             REQUIRE(resumed.Advance(.000012).accepted);
+            const auto restored = *resumed.ReadStatistics(), uninterrupted = *direct.ReadStatistics();
+            CHECK(restored.metadata.at("volume") == uninterrupted.metadata.at("volume"));
+            CHECK(restored.metadata.at("boundary") == uninterrupted.metadata.at("boundary"));
+            CHECK(restored.metadata.at("volume").at("samples") == 3);
+            CHECK(restored.metadata.at("lastStep") == 3);
+            CHECK(restored.metadata.at("fluxTrial") == resumed.Epoch().trial);
             CompareByCellId(direct, resumed);
             RemoveArchive(path);
         }
@@ -233,6 +268,8 @@ TEST_CASE("Cartesian checkpoint identity ignores SFC ownership order but binds l
     X::Fixture<2> morton(false, X::Solid::Low, 1, false, false, 2, D::SfcOrdering::Morton);
     X::Fixture<2> hilbert(false, X::Solid::Low, 1, false, false, 2, D::SfcOrdering::Hilbert);
     auto settings = DomainSettings(morton.geometry, false);
+    settings.statistics.enabled = true;
+    settings.statistics.method = "cumulative";
     C::Domain a("identity", C::PreparedDomainGeometry(morton.space, morton.mask), settings);
     C::Domain b("identity", C::PreparedDomainGeometry(hilbert.space, hilbert.mask), settings);
     const DNDS::MPIInfo mpi(MPI_COMM_WORLD);
@@ -262,5 +299,9 @@ TEST_CASE("Cartesian checkpoint identity ignores SFC ownership order but binds l
                                                                            38, X::WallZone, DNDS::Geom::AnalyticRegion::Box(2, .5 * (bounds.second - bounds.first), frame))});
     C::Domain changed("identity", C::PreparedDomainGeometry(morton.space, changedMask), settings);
     CHECK_THROWS(changed.ReadCheckpoint(path, C::Json::object(), C::CheckpointLoadMode::MeansOnly));
+    CHECK_THROWS(changed.ReadCheckpoint(path, C::Json::object()));
+    X::Fixture<2> refined(true, X::Solid::Low, 1, false, false, 2);
+    C::Domain adapted("identity", C::PreparedDomainGeometry(refined.space, refined.mask), settings);
+    CHECK_THROWS(adapted.ReadCheckpoint(path, C::Json::object()));
     RemoveArchive(path);
 }

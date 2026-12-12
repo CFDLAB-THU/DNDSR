@@ -197,7 +197,9 @@ namespace DNDS::Cauchy
         }
         {
             auto workspaceStage = progress.Stage("state/workspace");
-            const bool captureBoundary = problem.finiteVolume.Settings().boundaryFacialFluxes ||
+            const auto &statistics = problem.finiteVolume.Settings().statistics;
+            const bool captureBoundary = (statistics.enabled && statistics.boundary) ||
+                                         problem.finiteVolume.Settings().boundaryFacialFluxes ||
                                          HasIntegratedBoundaries(problem.finiteVolume.Settings());
             workspace = problem.finiteVolume.BuildWorkspace(state.trial, context.ChemicalWorkers(),
                                                             FiniteVolume::WorkspaceOptions{FiniteVolume::RHSKernelPolicy::Auto, captureBoundary, true});

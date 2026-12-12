@@ -109,6 +109,7 @@ namespace DNDS::Cauchy
         DNDS_check_throw_info(Admissible(_state.accepted), "Cauchy initial means violate density or minimum-temperature internal-energy bounds");
         ConfigureTimeStep(time, settings.implicit.positivity.compressionPower);
         InitializeImplicit(settings, time);
+        InitializeStatistics();
     }
     bool Domain::Admissible(const EquationDofs &state) const
     {
@@ -195,7 +196,10 @@ namespace DNDS::Cauchy
     void Domain::BeginTrial(real dt)
     {
         int valid = std::isfinite(dt) && dt > 0 && (_steady || (std::isfinite(_state.time + dt) && _state.time + dt > _state.time));
+        if (_statistics && !_problem.finiteVolume.PreparedGeometry().IsCurrent())
+            valid = -1;
         valid = _problem.finiteVolume.Reductions().Value<Runtime::Reduction::Min>(valid);
+        DNDS_check_throw_info(valid >= 0, "statistics require a fixed mesh and hole mask");
         DNDS_check_throw_info(valid, "invalid Cauchy physical timestep");
         real min = dt, max = dt;
         min = _problem.finiteVolume.Reductions().Value<Runtime::Reduction::Min>(min);
@@ -572,6 +576,7 @@ namespace DNDS::Cauchy
         ++epoch.acceptedStep;
         epoch.stage = 0;
         epoch.coupledStage = 0;
+        const real previousTime = _state.time;
         PublishTrial(_state.trialTime, epoch);
         if (_state.timeStepper)
         {
@@ -582,6 +587,9 @@ namespace DNDS::Cauchy
         _state.lastAcceptedDt = _state.trialDt;
         PublishFluxOrigin(true);
         _stepClaim.reset();
+        if (_statistics)
+            _problem.finiteVolume.Reductions().LocalStage([&]
+                                                          { RecordStatistics(previousTime); });
     }
     void Domain::CommitReserved(EquationDofs::WriteScope &destination, EquationDofs::ReadScope &source)
     {
@@ -765,9 +773,13 @@ namespace DNDS::Cauchy
     }
     PreparedVisualization Domain::CaptureVisualization(int hdfDeflateLevel, OutputStaging &staging)
     {
-        return _problem.finiteVolume.PackVisualization(_state.accepted, *_state.reconstruction, *_execution.workspace, _state.time,
-                                                       hdfDeflateLevel, _execution.ChemicalWorkers(), _execution.Engine(),
-                                                       _execution.ComputeStream(), staging, VisualizationFluxOrigin(false));
+        auto prepared = _problem.finiteVolume.PackVisualization(_state.accepted, *_state.reconstruction, *_execution.workspace, _state.time,
+                                                                hdfDeflateLevel, _execution.ChemicalWorkers(), _execution.Engine(),
+                                                                _execution.ComputeStream(), staging, VisualizationFluxOrigin(false));
+        if (_statistics)
+            MPI::LocalStage(MPIInfo(Communicator()), [&]
+                            { prepared.AttachStatistics(*ReadStatistics()); });
+        return prepared;
     }
     void Domain::WriteInternalVisualization(const std::string &prefix, int hdfDeflateLevel)
     {

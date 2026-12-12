@@ -13,6 +13,7 @@ namespace DNDS::Cauchy::IO
     {
         // Released last on abandonment, after all reservations have unwound.
         Runtime::SessionAccess::Lease trialClaim;
+        std::shared_ptr<TemporalStatistics> statistics;
         real time = 0, lastDt = 0;
         std::optional<real> pressureGauge;
         std::optional<Runtime::Array<index>> pressureComponents;

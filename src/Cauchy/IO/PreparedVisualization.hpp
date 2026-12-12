@@ -8,6 +8,13 @@ namespace DNDS::Cauchy
 {
     struct BoundaryOutputGeometry;
     class PreparedDomainGeometry;
+    class TemporalStatistics;
+    struct StatisticsFrame
+    {
+        Runtime::Array<real> cells, faces;
+        std::vector<std::string> cellNames, faceNames;
+        nlohmann::ordered_json metadata;
+    };
     /// Last finest RHS associated with a saved state. In particular, SSPRK3
     /// evaluates its last rate at the midpoint of the accepted step.
     struct BoundaryFluxOrigin
@@ -24,6 +31,8 @@ namespace DNDS::Cauchy
     class PreparedVisualization
     {
         friend class FiniteVolume;
+        friend class Domain;
+        void AttachStatistics(StatisticsFrame);
 
         struct Data;
         std::shared_ptr<Data> _data;

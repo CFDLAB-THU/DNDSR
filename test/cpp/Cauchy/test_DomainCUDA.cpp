@@ -305,6 +305,45 @@ TEST_CASE("ACM CUDA exports zero tangential slip-wall flux and nonzero no-slip s
     }
 }
 
+TEST_CASE("CUDA temporal statistics match CPU cell and wall moments after detached capture")
+{
+    C::DomainSettings settings;
+    settings.mesh.dimension = 3;
+    settings.boundaries["7"].kind = "noSlipWall";
+    settings.equation.transport = "NewtonianFourier";
+    settings.equation.viscosity = .02;
+    settings.numerics.reconstruction = "constant";
+    settings.initialPrimitive = {1., .1, .2, .03, 1.};
+    settings.statistics.enabled = true;
+    settings.statistics.timeScale = .002;
+    settings.implicit.linear.method = "jacobi";
+    settings.implicit.linear.stopping = "fixedCount";
+    C::TimeSettings time;
+    time.method = "ssprk3";
+    C::Domain cpu("host", CFVTest::CartesianHexes(mpi, 3), settings, time);
+    settings.execution.device = "cuda";
+    C::Domain gpu("gpu", CFVTest::CartesianHexes(mpi, 3), settings, time);
+    for (double dt : {.0001, .0002})
+    {
+        REQUIRE(cpu.Advance(dt).accepted);
+        REQUIRE(gpu.Advance(dt).accepted);
+    }
+    const auto a = *cpu.ReadStatistics(), b = *gpu.ReadStatistics();
+    CHECK(a.metadata == b.metadata);
+    REQUIRE(a.metadata.at("boundary").at("samples") == 2);
+    const auto compare = [](const auto &left, const auto &right)
+    {
+        REQUIRE(left.RowCount() == right.RowCount());
+        REQUIRE(left.Layout().Width() == right.Layout().Width());
+        const auto x = left.Read(), y = right.Read();
+        for (DNDS::index i = 0; i < left.RowCount(); ++i)
+            for (DNDS::index j = 0; j < left.Layout().Width(); ++j)
+                CHECK(x.View()(i, j) == doctest::Approx(y.View()(i, j)).epsilon(1e-9).scale(1.));
+    };
+    compare(a.cells, b.cells);
+    compare(a.faces, b.faces);
+}
+
 TEST_CASE("Per-boundary flux and tangential force integration matches between CPU and CUDA")
 {
     auto makeSettings = [](const std::string &device)

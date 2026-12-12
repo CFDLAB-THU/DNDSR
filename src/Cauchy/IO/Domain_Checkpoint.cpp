@@ -1,3 +1,4 @@
+#include "Cauchy/IO/TemporalStatistics.hpp"
 #include "Cauchy/Core/Domain.hpp"
 #include "DNDS/MPI/Failure.hpp"
 #include "Cauchy/IO/StateArchive.hpp"
@@ -72,6 +73,7 @@ namespace DNDS::Cauchy
         checkpoint.source.reset();
         checkpoint.destination.reset();
         checkpoint.reconstruction.reset();
+        _statistics.swap(checkpoint.statistics);
         _acceptedFlux.reset();
         _problem.finiteVolume.InvalidateSpatialObservation(*_execution.workspace);
         _state.time = checkpoint.time;

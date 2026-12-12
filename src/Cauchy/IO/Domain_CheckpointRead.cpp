@@ -1,3 +1,4 @@
+#include "Cauchy/IO/TemporalStatistics.hpp"
 #include "Cauchy/Core/Domain.hpp"
 #include "DNDS/MPI/Failure.hpp"
 #include "Cauchy/IO/StateArchive.hpp"
@@ -85,6 +86,20 @@ namespace DNDS::Cauchy
         }
         std::optional<Runtime::Array<real>> reconstruction;
         const auto entries = serializer->ListCurrentPath();
+        std::optional<Runtime::Array<real>> statistics;
+        if (_statistics && !meansOnly && !_problem.finiteVolume.Settings().statistics.resetOnRestart)
+        {
+            DNDS_check_throw_info(metadata.contains("statistics") == bool(entries.count("statistics")),
+                                  "incomplete statistics checkpoint");
+            if (metadata.contains("statistics"))
+            {
+                const auto &stats = metadata.at("statistics");
+                DNDS_check_throw_info(step >= 0 && stats.at("lastStep").get<uint64_t>() <= uint64_t(step) &&
+                                          stats.at("volume").at("lastTime").get<real>() <= time,
+                                      "statistics exceed the accepted checkpoint clock");
+                statistics.emplace(Runtime::ReadArray<real>(serializer, "statistics", mpi, shard));
+            }
+        }
         std::optional<Runtime::Array<index>> pressure, activity;
         if (entries.count("pressure_components"))
             pressure.emplace(Runtime::ReadArray<index, Runtime::FixedRows<4>>(serializer, "pressure_components", mpi, shard));
@@ -215,6 +230,17 @@ namespace DNDS::Cauchy
                 MPI::LocalStage(mpi, [&]
                                 { destination.CopyFrom(*host, _execution.ComputeStream().Context()).Wait(); });
         };
+        if (_statistics)
+        {
+            const auto &fv = _problem.finiteVolume;
+            const auto boundary = fv.Settings().statistics.boundary ? fv.StatisticsBoundary() : nullptr;
+            MPI::LocalStage(mpi, [&]
+                            {
+                _statistics->Drain();
+                checkpoint->statistics = std::make_shared<TemporalStatistics>(fv, _state.accepted.ComponentNumber(), boundary); });
+            if (statistics)
+                checkpoint->statistics->Restore(metadata.at("statistics"), *statistics, route);
+        }
         const auto currentActivity = OversetActivity(_problem.finiteVolume);
         DNDS_check_throw_info(bool(currentActivity) == bool(activity), "restart changes overset participation");
         if (activity)

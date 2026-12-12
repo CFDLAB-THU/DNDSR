@@ -64,6 +64,12 @@ namespace DNDS::Cauchy
         if (!detached)
             _data->pin.emplace(std::move(snapshot));
     }
+    void PreparedCheckpoint::AttachStatistics(Json metadata, Runtime::Array<real> values)
+    {
+        _data->metadata["statistics"] = std::move(metadata);
+        _data->fields.emplace_back("statistics", std::move(values));
+    }
+
     bool PreparedCheckpoint::Detached() const { return !_data->pin; }
     void PreparedCheckpoint::Write(const std::string &path, const Json &resolved, const Json &outputController) const
     {

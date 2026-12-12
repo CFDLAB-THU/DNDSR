@@ -10,12 +10,12 @@ using I = DNDS::index;
 static DNDS::MPIInfo mpi;
 namespace
 {
-    std::vector<double> Values(const C::Domain &domain)
+    std::vector<double> Values(const C::Domain &domain, bool statistics = false)
     {
-        const I width = domain.Dofs().CoupledField().Width();
+        const auto host = statistics ? domain.ReadStatistics()->cells : domain.Dofs().CoupledField().Owned().To(R::Device::Host());
+        const I width = host.Layout().Width();
         std::vector<double> result(size_t(16 * width), 0);
         const auto &fv = domain.Discretization();
-        const auto host = domain.Dofs().CoupledField().Owned().To(R::Device::Host());
         const auto read = host.Read();
         const auto centers = fv.Metrics().CellCenters().To(R::Device::Host());
         const auto centerRead = centers.Read();
@@ -73,6 +73,8 @@ TEST_CASE("Live finest redistribution retains steady BDF DIRK and DITR numerical
             C::Json input{
                 {"time", {{"method", method == "steady" ? "bdf1" : method}, {"steady", method == "steady"}}},
                 {"defaults", {{"initialPrimitive", {1, .1, .2, .03, 1}}, {"initialProfile", {{"kind", "isentropicVortex"}, {"strength", .2}, {"period", 10}}}, {"execution", {{"redistributionSetup", policy}}}, {"numerics", {{"reconstruction", "variational"}, {"limiter", "none"}, {"reconstructionIterations", 3}, {"cfv", {{"maxOrder", 2}}}}}, {"implicit", {{"iterations", 4}, {"minIterations", 4}, {"absoluteTolerance", 1e-14}, {"relativeTolerance", 1e-14}, {"pseudoCFL", 1}, {"maxPseudoCFL", 3}, {"pseudoGrowth", 1.2}, {"rejectUnconvergedStages", false}, {"diagonal", "block"}, {"jacobianAction", "assembled"}, {"linear", {{"method", "jacobi"}, {"stopping", "fixedCount"}, {"iterations", 3}, {"jacobiLocalSweeps", 1}}}}}}}};
+            if (method == "bdf2")
+                input["output"]["statistics"] = {{"enabled", true}, {"timeScale", .01}, {"boundary", false}};
             if (method == "esdirk3")
                 input["defaults"]["implicit"]["multigrid"] = {
                     {"levels", 1}, {"cycles", 4}, {"coarseSmooth", 2}};
@@ -88,6 +90,14 @@ TEST_CASE("Live finest redistribution retains steady BDF DIRK and DITR numerical
                 REQUIRE(reference.Advance(.001).accepted);
                 REQUIRE(migrated.Advance(.001).accepted);
                 CHECK(migrated.Step() == reference.Step());
+                if (method == "bdf2")
+                {
+                    CHECK(migrated.GetDomain(0).ReadStatistics()->metadata.at("volume").at("samples") == step + 1);
+                    const auto before = Values(reference.GetDomain(0), true), after = Values(migrated.GetDomain(0), true);
+                    REQUIRE(before.size() == after.size());
+                    for (size_t i = 0; i < before.size(); ++i)
+                        CHECK(after[i] == doctest::Approx(before[i]).epsilon(2e-10).scale(1));
+                }
                 CHECK(migrated.Time() == reference.Time());
                 const auto a = Values(reference.GetDomain(0)), b = Values(migrated.GetDomain(0));
                 for (size_t i = 0; i < a.size(); ++i)

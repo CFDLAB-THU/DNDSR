@@ -27,6 +27,7 @@ namespace DNDS::Cauchy
         std::optional<R::Array<real>> flux;
         std::optional<BoundaryFluxOrigin> origin;
         std::vector<std::string> fluxNames;
+        std::optional<StatisticsFrame> statistics;
 
         real time;
         Geom::UnstructuredMesh::HDF5OutSetting settings;
@@ -110,6 +111,31 @@ namespace DNDS::Cauchy
         _data->origin = origin;
     }
 
+    void PreparedVisualization::AttachStatistics(StatisticsFrame frame)
+    {
+        auto &data = *_data;
+        if (frame.cellNames.empty())
+            return;
+        DNDS_check_throw_info(frame.cells.RowCount() == data.fields.RowCount() &&
+                                  (frame.faceNames.empty() || frame.faces.RowCount() == data.boundary->rows.RowCount()),
+                              "statistics output layout mismatch");
+        if (!data.mesh)
+        {
+            auto read = frame.cells.Read();
+            const auto rows = read.View<R::TableRows>();
+            for (index j = 0; j < rows.Width(); ++j)
+            {
+                R::Array<real> column(R::RowLayout::Dense(rows.RowCount(), 1));
+                auto write = column.Write();
+                const auto dest = write.View();
+                for (index i = 0; i < rows.RowCount(); ++i)
+                    dest(i, 0) = rows(i, j);
+                data.cellArrays.emplace_back(frame.cellNames[j], std::move(column));
+            }
+        }
+        data.statistics.emplace(std::move(frame));
+    }
+
     void PreparedVisualization::Write(const std::string &prefix, std::shared_ptr<R::CommunicationContext> communication) const
     {
         DNDS_check_throw_info(communication, "visualization writer needs a retained I/O communicator");
@@ -134,6 +160,9 @@ namespace DNDS::Cauchy
         const bool exportDistance = meshView && meshView->HasNodeWallDist();
         const index nFields = index(data.names.size()) + index(exportDistance);
         const index nFlux = index(data.fluxNames.size());
+        const index nMean = data.statistics ? index(data.statistics->cellNames.size()) : 0;
+        const index nFaceMean = data.statistics ? index(data.statistics->faceNames.size()) : 0;
+        const index nScalars = nFields + nFlux + nFaceMean;
         MPI::LocalStage(MPIInfo(comm), [&]
                         {
             auto fieldsRead = volume.Read();
@@ -145,7 +174,10 @@ namespace DNDS::Cauchy
                 fluxRead.emplace(data.flux->Read());
             }
             const auto flux = fluxRead ? fluxRead->View<R::TableRows>() : decltype(fields){};
-            surface = R::Array<real>(R::RowLayout::Dense(boundary.rows.RowCount(), nFields + (fluxRead ? nFlux + 3 : 0)));
+            std::optional<R::Array<real>::ReadLease> stats;
+            if (nFaceMean)
+                stats.emplace(data.statistics->faces.Read());
+            surface = R::Array<real>(R::RowLayout::Dense(boundary.rows.RowCount(), nScalars + (fluxRead ? 3 : 0)));
             surface.SetName("Cauchy/output/boundaryParentRows", DNDS_ALLOCATION_SITE());
             auto rowsRead = boundary.rows.Read();
             const auto rows = rowsRead.View<R::FixedRows<1>>();
@@ -167,16 +199,25 @@ namespace DNDS::Cauchy
                     output(iRow, fields.Width()) = distance;
                 }
                 if (fluxRead)
-                    for (index j = 0; j < nFlux + 3; ++j)
+                {
+                    for (index j = 0; j < nFlux; ++j)
                         output(iRow, nFields + j) = flux(iRow, j);
+                    for (index j = 0; j < 3; ++j)
+                        output(iRow, nScalars + j) = flux(iRow, nFlux + j);
+                }
+                for (index j = 0; j < nFaceMean; ++j)
+                    output(iRow, nFields + nFlux + j) = stats->View()(iRow, j);
             } });
         surface = boundary.InFileOrder(std::move(surface), communication);
         const auto read = volume.Read();
         const auto values = read.View<R::TableRows>();
+        std::optional<R::Array<real>::ReadLease> means;
+        if (nMean && data.mesh)
+            means.emplace(data.statistics->cells.Read());
         const auto name = [&](int i)
-        { return data.names.at(i); };
+        { return size_t(i) < data.names.size() ? data.names.at(i) : data.statistics->cellNames.at(i - data.names.size()); };
         const auto value = [&](int i, index iCell)
-        { return values(iCell, i); };
+        { return size_t(i) < data.names.size() ? values(iCell, i) : means->View()(iCell, i - index(data.names.size())); };
         const OutputMeasurement files("visualization_files");
         if (data.mesh)
         {
@@ -196,7 +237,7 @@ namespace DNDS::Cauchy
                     volumeExtra.cellBytes.emplace_back("vtkGhostType", SpanView<const uint8_t>(hidden.data(), index(hidden.size())));
                 }
             }
-            data.mesh->PrintParallelVTKHDFDataArray(prefix, "", int(data.names.size()), 0, 0, 0,
+            data.mesh->PrintParallelVTKHDFDataArray(prefix, "", int(data.names.size() + nMean), 0, 0, 0,
                                                     name, value, {}, {}, {}, {}, {}, {}, data.time, comm, &settings, volumeExtra);
         }
         else
@@ -219,6 +260,8 @@ namespace DNDS::Cauchy
             extra.fieldIntegers.front().second.push_back(id);
             extra.fieldStrings.front().second.push_back(label);
         }
+        if (data.statistics)
+            extra.fieldStrings.push_back({"statistics_json", {data.statistics->metadata.dump()}});
         if (data.flux && data.origin)
         {
             const auto &source = *data.origin;
@@ -229,7 +272,8 @@ namespace DNDS::Cauchy
             extra.fieldStrings.push_back({"flux_iteration", {std::to_string(source.iteration)}});
         }
         const auto scalarName = [&](int i)
-        { if (i >= nFields) return data.fluxNames.at(i - nFields);
+        { if (i >= nFields + nFlux) return data.statistics->faceNames.at(i - nFields - nFlux);
+          if (i >= nFields) return data.fluxNames.at(i - nFields);
           if (i == int(data.names.size())) return std::string("wall_distance_cell_center");
           return data.names.at(i); };
         const auto scalarValue = [&](int i, index iFace)
@@ -237,16 +281,16 @@ namespace DNDS::Cauchy
         const auto vectorName = [](int i) -> std::string
         { return i == 0 ? "norm" : "force_tangential"; };
         const auto vectorValue = [&](int i, index iFace, int d)
-        { return i == 0 ? normals(iFace, d) : faces(iFace, nFields + nFlux + d); };
+        { return i == 0 ? normals(iFace, d) : faces(iFace, nScalars + d); };
         if (boundary.mesh)
-            boundary.mesh->PrintParallelVTKHDFDataArray(prefix + "_bnd", "", int(nFields + nFlux), data.flux ? 2 : 1, 0, 0,
+            boundary.mesh->PrintParallelVTKHDFDataArray(prefix + "_bnd", "", int(nScalars), data.flux ? 2 : 1, 0, 0,
                                                         scalarName, scalarValue, vectorName, vectorValue,
                                                         {}, {}, {}, {}, data.time, comm, &settings, extra);
         else
         {
             DNDS_check_throw_info(boundary.patches, "visualization has no retained boundary geometry");
             Geom::WriteVTKHDF(*boundary.patches, MPIInfo(comm), 0, prefix + "_bnd", "", data.time, settings, extra,
-                              int(nFields + nFlux), data.flux ? 2 : 1, 0, 0, scalarName, scalarValue, vectorName, vectorValue);
+                              int(nScalars), data.flux ? 2 : 1, 0, 0, scalarName, scalarValue, vectorName, vectorValue);
         }
     }
 }

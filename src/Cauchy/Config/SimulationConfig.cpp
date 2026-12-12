@@ -372,6 +372,7 @@ namespace DNDS::Cauchy
         defaultCompressionChunk(data->root["output"], "/output", "checkpointHdf");
         data->time = data->root["time"].get<TimeSettings>();
         data->output = data->root["output"].get<OutputSettings>();
+        data->output.statistics.Validate(data->time.steady);
         for (auto &domain : data->domains)
         {
             domain.settings.checkpointFullMesh = data->output.checkpointFullMesh;
@@ -383,6 +384,7 @@ namespace DNDS::Cauchy
             domain.settings.visualizationCompression = data->output.hdfCompression;
             domain.settings.visualizationCompressionLevel = data->output.hdfCompressionLevel;
             domain.settings.boundaryFacialFluxes = data->output.boundaryFacialFluxes;
+            domain.settings.statistics = data->output.statistics;
         }
         if (data->time.finalTime >= 0)
         {

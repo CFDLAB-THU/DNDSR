@@ -962,6 +962,11 @@ namespace DNDS::Cauchy
 
     private:
         friend class Domain;
+        std::shared_ptr<const BoundaryOutputGeometry> StatisticsBoundary() const;
+        void CaptureHostFields(const EquationDofs &, const Workspace &, bool capture,
+                               const std::optional<Physics::Chemistry::ChemicalWorkerPool> &,
+                               Runtime::EagerEngine &, const Runtime::ExecutionStream &, OutputStaging &,
+                               Runtime::Array<real> &, std::optional<Runtime::Array<real>> &) const;
         OptionalRef<const EquationDofs> LastSpatialResidual(const Workspace &) const;
         std::optional<real> LastBoundaryFluxTime(const Workspace &) const;
         void InvalidateSpatialObservation(Workspace &) const;

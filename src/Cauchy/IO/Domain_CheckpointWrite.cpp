@@ -1,3 +1,4 @@
+#include "Cauchy/IO/TemporalStatistics.hpp"
 #include "Cauchy/IO/OutputStaging.hpp"
 #include "Cauchy/Core/Domain.hpp"
 #include "DNDS/MPI/Failure.hpp"
@@ -82,7 +83,12 @@ namespace DNDS::Cauchy
             envelope.pressureComponents=_state.pressureComponents;
             envelope.archive = std::move(archive);
             result.emplace(PreparedCheckpoint(std::move(snapshot), std::move(metadata), std::move(ids),
-                           std::move(envelope), std::move(communication), detached, {}, _execution.ComputeStream().Context(), staging)); });
+                           std::move(envelope), std::move(communication), detached, {}, _execution.ComputeStream().Context(), staging));
+            if (_statistics && !latestIterate)
+            {
+                auto stats = _statistics->Archive();
+                result->AttachStatistics(std::move(stats.first), std::move(stats.second));
+            } });
         return std::move(*result);
     }
     void Domain::WriteInternalCheckpoint(const std::string &path, const Json &resolved,
@@ -231,7 +237,12 @@ namespace DNDS::Cauchy
             envelope.pressureComponents=_state.pressureComponents;
             envelope.archive = std::move(archive);
             result.emplace(PreparedCheckpoint(std::move(acceptedSnapshot), std::move(metadata), std::move(ids),
-                           std::move(envelope), std::move(communication), detach, std::move(internal), context, staging)); });
+                           std::move(envelope), std::move(communication), detach, std::move(internal), context, staging));
+            if (_statistics)
+            {
+                auto stats = _statistics->Archive();
+                result->AttachStatistics(std::move(stats.first), std::move(stats.second));
+            } });
         return std::move(*result);
     }
 }

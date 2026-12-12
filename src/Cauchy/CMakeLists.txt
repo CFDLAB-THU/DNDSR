@@ -187,6 +187,7 @@ set(CPPS
     IO/FiniteVolume_FieldOutput.cpp
     IO/OutputFields.cpp
     IO/PreparedCheckpoint.cpp
+    IO/TemporalStatistics.cpp
     IO/DomainGeometryArchive.cpp
     IO/RestartGeometry.cpp
     IO/OutputMeasurement.cpp

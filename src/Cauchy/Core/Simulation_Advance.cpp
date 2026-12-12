@@ -422,6 +422,7 @@ namespace DNDS::Cauchy
                 }
                 return result;
             }
+            const real previousTime = _time;
             if (!_config.Time().steady)
             {
                 _time = acceptedTime.value_or(_time + dt);
@@ -430,6 +431,15 @@ namespace DNDS::Cauchy
                         domain->SnapAcceptedTime(_time);
             }
             ++_step;
+            if (_config.Output().statistics.enabled)
+            {
+                candidates.clear();
+                _controlReductions.LocalStage([&]
+                                              {
+                    for (auto &domain : _domains)
+                        if (domain)
+                            domain->RecordStatistics(previousTime); });
+            }
             return {};
         }
     }

@@ -10939,6 +10939,75 @@
             }
           }
         },
+        "statistics": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Optional accepted-step temporal statistics.",
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "default": false,
+              "description": "Record accepted transient steps on a fixed mesh and hole mask."
+            },
+            "method": {
+              "type": "string",
+              "default": "exponential",
+              "description": "Exponential forgetting or cumulative physical-time averaging.",
+              "enum": [
+                "exponential",
+                "cumulative"
+              ]
+            },
+            "timeScale": {
+              "oneOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Required positive physical decay time for exponential averaging."
+            },
+            "weighting": {
+              "type": "string",
+              "default": "favre",
+              "description": "Compressible velocity, temperature and covariance weighting. ACM always uses Reynolds.",
+              "enum": [
+                "favre",
+                "reynolds"
+              ]
+            },
+            "startTime": {
+              "type": "number",
+              "default": 0.0,
+              "description": "Physical time at which sampling starts."
+            },
+            "endTime": {
+              "oneOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Exclusive upper time bound. Null samples through the end of the run."
+            },
+            "boundary": {
+              "type": "boolean",
+              "default": true,
+              "description": "Record separate physical boundary-face flux and traction moments."
+            },
+            "resetOnRestart": {
+              "type": "boolean",
+              "default": false,
+              "description": "Discard archived statistics on restart and begin a new window."
+            }
+          }
+        },
         "diagnostics": {
           "type": "object",
           "additionalProperties": false,

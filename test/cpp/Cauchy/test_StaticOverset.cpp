@@ -335,6 +335,7 @@ TEST_CASE("Static overset rejects unresolved walls and invalid joint placement c
 TEST_CASE("Closed FG and BG pressure uses the active background volume and survives checkpoint remapping")
 {
     auto input = T::Input(mpi.size, false, true);
+    input["output"]["statistics"] = {{"enabled", true}, {"method", "cumulative"}};
     auto &defaults = input["defaults"];
     defaults.erase("initialPrimitive");
     defaults["equation"] = {{"system", "incompressibleACM"}, {"eos", "none"}, {"acmPressureMean", 3.}, {"referenceScales", {{"rho0", 1}, {"U0", 1}, {"L0", 1}, {"T0", 300}}}};
@@ -375,6 +376,22 @@ TEST_CASE("Closed FG and BG pressure uses the active background volume and survi
     auto exact = make();
     exact.ReadCheckpoint(path);
     check(exact, 3.);
+    for (int d = 0; d < 3; ++d)
+    {
+        const auto &domain = exact.GetDomain(d);
+        const auto sample = *domain.ReadStatistics();
+        CHECK(sample.metadata.at("volume").at("samples") == 1);
+        const auto geometry = domain.Discretization().Metrics().AcquireRead();
+        const auto state = Snapshot(domain.Dofs());
+        const auto means = sample.cells.Read();
+        geometry.VisitCells([&](const auto &cells)
+                            {
+            for (DNDS::index i=0; i<sample.cells.RowCount(); ++i)
+                if (cells.IsActive(i))
+                    CHECK(means.View()(i,0) == doctest::Approx(state[i*4+3]).scale(1.));
+                else
+                    CHECK(std::isnan(means.View()(i,0))); });
+    }
     // Fail publication on one FG member after the group's pressure projection.
     // The next advance must still reproduce the uninterrupted reference.
     const auto before = Snapshot(exact.GetDomain(1).Dofs());
@@ -384,6 +401,7 @@ TEST_CASE("Closed FG and BG pressure uses the active background volume and survi
     CHECK_THROWS((void)exact.Advance(.001));
     held.reset();
     CHECK(exact.Step() == 1);
+    CHECK(exact.GetDomain(1).ReadStatistics()->metadata.at("volume").at("samples") == 1);
     CHECK(Snapshot(exact.GetDomain(1).Dofs()) == before);
     check(exact, 3.);
     REQUIRE(original.Advance(.001).accepted);
@@ -408,6 +426,7 @@ TEST_CASE("Closed FG and BG pressure uses the active background volume and survi
     CHECK_THROWS(changed.ReadCheckpoint(path));
     check(changed, 7.);
     changed.ReadCheckpoint(path, C::CheckpointLoadMode::MeansOnly);
+    CHECK(changed.GetDomain(0).ReadStatistics()->cellNames.empty());
     check(changed, 7.);
     REQUIRE(changed.Advance(.001).accepted);
     check(changed, 7.);
