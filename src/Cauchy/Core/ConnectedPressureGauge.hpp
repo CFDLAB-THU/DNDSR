@@ -13,6 +13,7 @@ namespace DNDS::Cauchy
         enum class Phase
         {
             Initial,
+            Transferred,
             Stage,
             Means,
             Resume
@@ -23,7 +24,8 @@ namespace DNDS::Cauchy
 
     public:
         ConnectedPressureGauge(const SimulationConfig &, const DomainPlacement &,
-                               const std::vector<std::unique_ptr<Domain>> &, const std::vector<InterfaceDonorRow> &);
+                               const std::vector<std::unique_ptr<Domain>> &, const std::vector<InterfaceDonorRow> &,
+                               const ConnectedPressureGauge *previous = nullptr);
         void ProjectStage(int stage) { Project(Phase::Stage, stage); }
         bool Enabled() const { return bool(_data); }
         /// Verify the stage graph without changing the accepted gauge.

@@ -12,7 +12,8 @@ namespace DNDS::Cauchy
         Validate();
     }
 
-    PreparedDomainGeometry PreparedDomainGeometry::WithActivity(Geom::TreeOverset::ActiveCellFaces active, int interfaceZone) const
+    PreparedDomainGeometry PreparedDomainGeometry::WithActivity(Geom::TreeOverset::ActiveCellFaces active, int interfaceZone,
+                                                                std::optional<Runtime::Array<uint32_t>> age) const
     {
         Validate();
         active.Validate();
@@ -25,6 +26,10 @@ namespace DNDS::Cauchy
         DNDS_check_throw_info(compatible && interfaceZone > 0 && active.GetDevice() == Runtime::Device::Host(),
                               "overset activity requires matching host cell order and an interface label");
         auto result = *this;
+        DNDS_check_throw_info(!age || (IsCartesian() && age->RowCount() == active.Cells().NumOwned() &&
+                                       age->Layout().Width() == 1),
+                              "invalid overset lifetime table");
+        result._backgroundAge = std::move(age);
         result._active = std::make_shared<const Geom::TreeOverset::ActiveCellFaces>(std::move(active));
         result._interfaceZone = interfaceZone;
         return result;

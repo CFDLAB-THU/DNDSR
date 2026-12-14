@@ -171,6 +171,8 @@ namespace DNDS::Geom::TreeOverset
             const Cartesian::CartesianCellSpace<dim> &BackgroundCells() const { return _state->backgroundCells; }
             const auto &Foreground() const { return _state->foreground; }
             const auto &Snapshots() const { return _state->snapshots; }
+            const auto &LastMigration() const { return _state->lastMigration; }
+            const PartitionPolicy &Policy() const { return _state->settings.partition; }
             const PlacementMetrics &BeforePlacement() const { return _state->before; }
             const PlacementMetrics &Placement() const { return _state->accepted; }
             const PartitionDecision &Decision() const { return _state->decision; }
@@ -317,13 +319,22 @@ namespace DNDS::Geom::TreeOverset
                 return {};
             return AssemblyEpoch(_slot->current->geometry, _slot->current->consumer);
         }
+        /// Resume one published interval on a fresh manager. Mesh ownership
+        /// may change. Rebuilding it is not a physical migration event.
+        struct AcceptedInterval
+        {
+            uint64_t epoch = 0;
+            std::optional<uint64_t> lastMigration;
+            typename Assembly<dim>::RestoreMask masks;
+        };
         PreparedOversetUpdate PrepareInitial(Tree tree, Root root, std::vector<NativeForeground> foreground,
                                              std::vector<MaterialCell> solid, OversetSettings settings, std::vector<BodyMotion> motion,
                                              uint64_t beginTime, uint64_t endTime, std::vector<ElementsGeometry::RigidPose> poses = {},
-                                             const std::optional<BackgroundSizeUpdate> &size = {}, const std::function<void(const char *)> &checkpoint = {})
+                                             const std::optional<BackgroundSizeUpdate> &size = {}, const std::function<void(const char *)> &checkpoint = {},
+                                             const std::optional<AcceptedInterval> &resume = {})
         {
             return Prepare(Begin(Action::PrepareInitial), std::move(tree), root, std::move(foreground), std::move(solid), std::move(settings),
-                           std::move(motion), beginTime, endTime, std::move(poses), size, checkpoint);
+                           std::move(motion), beginTime, endTime, std::move(poses), size, checkpoint, resume);
         }
         PreparedOversetUpdate PrepareNext(std::vector<BodyMotion> motion, uint64_t endTime,
                                           const std::optional<BackgroundSizeUpdate> &size = {}, const std::optional<PartitionPolicy> &policy = {},
@@ -378,11 +389,17 @@ namespace DNDS::Geom::TreeOverset
                                       std::vector<NativeForeground> foreground, std::vector<MaterialCell> solid, OversetSettings settings,
                                       std::vector<BodyMotion> motion, uint64_t beginTime, uint64_t endTime,
                                       std::vector<ElementsGeometry::RigidPose> poses, const std::optional<BackgroundSizeUpdate> &size,
-                                      const std::function<void(const char *)> &checkpoint)
+                                      const std::function<void(const char *)> &checkpoint, const std::optional<AcceptedInterval> &resume = {})
         {
             const auto context = _slot->context;
             const auto &source = prepared._source;
-            const uint64_t id = source ? source->id + 1 : 0;
+            const uint64_t id = source ? source->id + 1 : (resume ? resume->epoch : 0);
+            const auto last = source ? source->lastMigration : (resume ? resume->lastMigration : std::optional<uint64_t>{});
+            Setup::AgreeControl(context, std::array<uint64_t, 2>{bool(resume), last.value_or(UINT64_MAX)});
+            context->LocalStage([&]
+                                { DNDS_check_throw_info(!resume || (!source && !size && resume->masks && id < UINT64_MAX - 1 &&
+                                                                    (!last || *last <= id)),
+                                                        "invalid restored overset interval"); });
             std::array<int32_t, 2 * dim> zones{};
             Cartesian::PeriodicAxes<dim> periodic;
             std::copy_n(settings.backgroundPeriodic.begin(), dim, periodic.enabled.begin());
@@ -475,7 +492,8 @@ namespace DNDS::Geom::TreeOverset
                 ++counters.assemblies;
                 auto overlay = SpatialOverlay<dim>::Build(tree, root, std::move(material), padding, id + 1, poses, settings.geometry);
                 check("overlay");
-                auto result = Assembly<dim>::Prepare(std::move(overlay), settings.margins, checkpoint, source ? &source->assembly : nullptr);
+                auto result = Assembly<dim>::Prepare(std::move(overlay), settings.margins, checkpoint, source ? &source->assembly : nullptr, true,
+                                                     resume ? resume->masks : typename Assembly<dim>::RestoreMask{});
                 counters.overlays.push_back(result.Overlay().Counters());
                 counters.assemblyPasses.push_back(result.Counters());
                 return result;
@@ -483,7 +501,6 @@ namespace DNDS::Geom::TreeOverset
             auto assembly = assemble();
             auto interval = MotionInterval<dim>::Admit(assembly, motion, beginTime, endTime);
             check("motion-admitted");
-            const auto last = source ? source->lastMigration : std::optional<uint64_t>{};
             settings.partition.Agree(context);
             const bool force = !source && settings.forceInitialPartition;
             Setup::AgreeControl(context, std::array<uint64_t, 3>{uint64_t(settings.cutRule), settings.eagerPartition, force});
@@ -546,7 +563,7 @@ namespace DNDS::Geom::TreeOverset
                 auto &next = *prepared._candidate;
                 next.before = proposal.Current(); next.accepted = std::move(metrics); next.decision = decision;
                 next.migration = decision.action == PartitionAction::Repartition ? proposal.Migration() : MigrationEstimate{};
-                next.lastMigration = decision.action == PartitionAction::Repartition ? std::optional<uint64_t>(id) : last;
+                next.lastMigration = !resume && decision.action == PartitionAction::Repartition ? std::optional<uint64_t>(id) : last;
                 next.backgroundMigration = std::move(backgroundRoute); next.counters = counters;
                 if (next.backgroundMigration) next.repartitionSource = beforeRepartition;
                 for (const auto &guard : prepared._sourceGuards) guard(); });

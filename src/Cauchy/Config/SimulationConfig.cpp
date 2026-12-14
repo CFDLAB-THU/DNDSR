@@ -491,6 +491,7 @@ namespace DNDS::Cauchy
             auto &background = data->domains.at(bg);
             const bool joint = group.placement == "weightedSFC";
             DNDS_check_throw_info(group.transferOrder >= 1 && group.transferOrder <= 5, "invalid TreeOverset transfer order");
+            DNDS_check_throw_info(group.backgroundMinActiveIntervals >= 0, "negative treeOverset background lifetime");
             DNDS_check_throw_info(!group.foreground.empty() && background.settings.mesh.kind == "cartesian" &&
                                       (joint || (group.placement == "retain" && !group.forceCuts)) &&
                                       (group.foregroundPolicy == "A" || group.foregroundPolicy == "B") &&

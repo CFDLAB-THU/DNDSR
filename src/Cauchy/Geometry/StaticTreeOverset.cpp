@@ -1,4 +1,5 @@
 #include "TreeOversetRuntime.hpp"
+#include "OversetResume.hpp"
 #include "Cauchy/Config/SimulationConfig.hpp"
 #include "Cauchy/Core/DomainPlacement.hpp"
 #include "Geom/TreeOverset/OversetFaceGeometryPlan.hpp"
@@ -133,6 +134,7 @@ namespace DNDS::Cauchy
                 Background bg;
                 real begin = 0, end = 0;
                 std::optional<O::FaceSamplingLayout<dim>> layout;
+                uint64_t sizeVersion = 0;
             };
 
             ssp<R::CommunicationContext> context;
@@ -149,6 +151,26 @@ namespace DNDS::Cauchy
             real EndTime() const override
             {
                 return current->end > current->begin ? current->end : std::numeric_limits<real>::infinity();
+            }
+
+            Json Checkpoint(const SimulationConfig &config, real time) const override
+            {
+                const auto &epoch = current->active.AssemblyEpoch();
+                Json bodies = Json::array();
+                for (size_t i = 0; i + 1 < ids.size(); ++i)
+                {
+                    const auto &settings = config.Domains()[ids[i]].settings;
+                    RigidMotion provider(settings.motion, dim);
+                    const auto &motion = epoch.Motion().Bodies()[i];
+                    Json samples = Json::array();
+                    for (real t : {current->begin, time, current->end})
+                    {
+                        const auto sample = provider.Sample(t);
+                        samples.push_back({{"center", sample.center}, {"orientation", sample.orientation}, {"velocity", sample.velocity}, {"omega", sample.angularVelocity}});
+                    }
+                    bodies.push_back({{"external", bool(settings.motion.trajectory)}, {"revision", motion.revision}, {"travel", motion.travelUpper}, {"samples", std::move(samples)}});
+                }
+                return {{"format", 1}, {"epoch", epoch.Id()}, {"time", time}, {"begin", current->begin}, {"end", current->end}, {"nextPending", time + 32 * std::numeric_limits<real>::epsilon() * std::max(real(1), std::abs(time)) >= EndTime()}, {"sizeVersion", current->sizeVersion}, {"partition", OversetPartitionRecord(epoch.Policy())}, {"lastMigration", epoch.LastMigration().value_or(UINT64_MAX)}, {"bodies", std::move(bodies)}};
             }
 
             static real StageTime(real begin, real end, real fraction)
@@ -287,7 +309,7 @@ namespace DNDS::Cauchy
 
             std::vector<VolumeConnection> Project(const SimulationConfig &config, const DomainPlacement &placement,
                                                   Sources &sources, OversetDiagnostics &diagnostics,
-                                                  Frame &frame, bool adapted) const
+                                                  Frame &frame, bool adapted, real acceptedTime) const
             {
                 const auto &group = *config.TreeOverset();
                 const auto bodies = group.foreground.size();
@@ -372,7 +394,7 @@ namespace DNDS::Cauchy
                 frame.layout.emplace(std::move(layout));
                 std::unordered_map<index, int> bgZones;
                 ssp<Plan> plan;
-                auto lanes = Locate(config, frame, frame.begin, plan, bgZones, diagnostics);
+                auto lanes = Locate(config, frame, acceptedTime, plan, bgZones, diagnostics);
                 context->LocalStage([&]
                                     {
                     for (size_t b = 0; b < bodies; ++b)
@@ -411,9 +433,9 @@ namespace DNDS::Cauchy
                     const auto read = mesh.AcquireRead();
                     auto projection = O::ActiveCellFaces::Prepare(domainContext, bg->space.Cells(), read.HostView().Incidence(),
                         std::move(mask), {}, mesh.Publication(), active.Publication(), [active] { active.Validate(); }, policy);
-                    sources[background] = PreparedDomainGeometry(bg->space, bg->solid).WithActivity(std::move(projection), group.interfaceZone); }, "background active topology failed on a domain member");
+                    sources[background] = PreparedDomainGeometry(bg->space, bg->solid).WithActivity(std::move(projection), group.interfaceZone,epoch.Masks().BackgroundAge()); }, "background active topology failed on a domain member");
 
-                auto result = Connect(placement, frame, frame.begin, plan, lanes);
+                auto result = Connect(placement, frame, acceptedTime, plan, lanes);
                 for (auto id : ids)
                     if (sources[id])
                     {
@@ -434,7 +456,7 @@ namespace DNDS::Cauchy
             }
 
             void Update(const SimulationConfig &config, const DomainPlacement &placement, const OversetUpdateRequest &request,
-                        OversetDiagnostics &diagnostics, const PrepareConsumer &consume) override
+                        OversetDiagnostics &diagnostics, real acceptedTime, const PrepareConsumer &consume) override
             {
                 const auto start = MPI_Wtime();
                 const auto &group = *config.TreeOverset();
@@ -446,12 +468,19 @@ namespace DNDS::Cauchy
                     DNDS_check_throw_info(!request.size || !request.size->settings.redistributeRefinement ||
                                           placement.Group(ids.back()).ranks.size() == ranks.size(),
                                           "refinement redistribution requires all coupling ranks in the background"); });
-                const auto begin = current->end, end = begin + group.motionInterval;
+                const auto begin = current->end, end = real(epoch.Id() + 2) * group.motionInterval;
+                if (group.motionInterval > 0)
+                {
+                    DNDS_check_throw_info(std::isfinite(end) && end > begin, "overset interval clock exhausted");
+                    CheckSamples(config, begin);
+                    CheckSamples(config, end);
+                }
                 const auto motion = group.motionInterval > 0 ? Motion(config, begin, end) : epoch.Motion().Bodies();
                 auto prepared = manager.PrepareNext(motion, epoch.Motion().EndTimeId() + 1, request.size, request.partition);
                 auto next = std::make_shared<Frame>(Frame{Active::Build(prepared.Candidate(), farZones), current->bg, begin, end, {}});
                 Sources sources(config.Domains().size());
-                auto volume = Project(config, placement, sources, diagnostics, *next, bool(request.size));
+                next->sizeVersion = request.size ? request.size->version : current->sizeVersion;
+                auto volume = Project(config, placement, sources, diagnostics, *next, bool(request.size), acceptedTime);
                 const O::OversetTransition<dim> transition(prepared, current->active, next->active, false);
                 std::optional<Geom::EntitySpace> bgCells;
                 if (current->bg)
@@ -476,7 +505,7 @@ namespace DNDS::Cauchy
 
         template <int dim>
         std::vector<VolumeConnection> Assemble(const SimulationConfig &config, const DomainPlacement &placement,
-                                               Sources &sources, OversetDiagnostics &diagnostics, std::unique_ptr<TreeOversetRuntime> &runtime)
+                                               Sources &sources, OversetDiagnostics &diagnostics, std::unique_ptr<TreeOversetRuntime> &runtime, const OversetResume *resume)
         {
             const auto &group = *config.TreeOverset();
             const size_t bodies = group.foreground.size();
@@ -563,6 +592,7 @@ namespace DNDS::Cauchy
             settings.partition.localityTolerance = group.localityTolerance;
             settings.forceInitialPartition = group.forceCuts;
             settings.margins.displacement.assign(bodies, 0);
+            settings.margins.backgroundMinActiveIntervals = uint32_t(group.backgroundMinActiveIntervals);
             settings.margins.overlap = group.overlap;
             settings.margins.clearance = group.clearance;
             settings.margins.buildErodedPermission = group.foregroundPolicy == "A";
@@ -580,10 +610,36 @@ namespace DNDS::Cauchy
             owner->ranks = std::move(ranks);
             owner->farZones = std::move(farZones);
             std::vector<Geom::ElementsGeometry::RigidPose> initial;
+            uint64_t id = 0;
+            real time = 0, begin = 0, end = group.motionInterval;
+            std::optional<typename O::TreeOversetManager<dim>::AcceptedInterval> restore;
+            if (resume)
+                context->LocalStage([&]
+                                    {
+                    const auto &header=resume->header;
+                    id=header.at("epoch").get<uint64_t>();
+                    time=header.at("time").get<real>();
+                    begin=header.at("begin").get<real>();
+                    end=header.at("end").get<real>();
+                    DNDS_check_throw_info(id<UINT64_MAX-1 && begin==real(id)*group.motionInterval &&
+                                          end==real(id+1)*group.motionInterval &&
+                                          (!group.motionInterval || end>begin),
+                                          "incompatible overset restart interval");
+                    settings.partition=ReadOversetPartition(header.at("partition"));
+                    DNDS_check_throw_info(group.placement=="weightedSFC" ||
+                                          (!settings.partition.loadEnabled && !settings.partition.localityEnabled),
+                                          "restored partition policy requires joint placement");
+                    auto &history=restore.emplace();
+                    history.epoch=id;
+                    const auto last=header.at("lastMigration").get<uint64_t>();
+                    if (last!=UINT64_MAX) history.lastMigration=last;
+                    history.masks=[&](const auto &overlay)
+                    {return resume->Join(owner->ids,overlay,group.backgroundMinActiveIntervals>0);}; });
             if (group.motionInterval > 0)
             {
-                owner->CheckSamples(config, 0);
-                stationary = owner->Motion(config, 0, group.motionInterval);
+                owner->CheckSamples(config, begin);
+                owner->CheckSamples(config, end);
+                stationary = owner->Motion(config, begin, end);
                 for (size_t b = 0; b < bodies; ++b)
                 {
                     initial.push_back(stationary[b].absolutePose(0));
@@ -591,18 +647,24 @@ namespace DNDS::Cauchy
                 }
             }
             auto prepared = owner->manager.PrepareInitial(std::move(tree), description.root, std::move(foreground),
-                                                          std::move(solid), settings, std::move(stationary), 0, 1, std::move(initial));
+                                                          std::move(solid), settings, std::move(stationary), id, id + 1, std::move(initial), {}, {}, restore);
             using Frame = typename RuntimeOwner<dim>::Frame;
-            auto next = std::make_shared<Frame>(Frame{O::ActiveAssembly<dim>::Build(prepared.Candidate(), owner->farZones), std::move(bg), 0, group.motionInterval, {}});
-            auto result = owner->Project(config, placement, sources, diagnostics, *next, false);
+            auto next = std::make_shared<Frame>(Frame{O::ActiveAssembly<dim>::Build(prepared.Candidate(), owner->farZones), std::move(bg), begin, end, {}});
+            if (resume)
+                next->sizeVersion = resume->header.at("sizeVersion").get<uint64_t>();
+            auto result = owner->Project(config, placement, sources, diagnostics, *next, false, time);
             owner->Publish(prepared, std::move(next));
+            if (resume)
+                context->LocalStage([&]
+                                    { DNDS_check_throw_info(owner->Checkpoint(config, time) == resume->header,
+                                                            "overset restart trajectory, phase or controller history differs"); });
             runtime = std::move(owner);
             return result;
         }
     }
 
     std::vector<VolumeConnection> PrepareStaticTreeOverset(const SimulationConfig &config, const DomainPlacement &placement,
-                                                           Sources &sources, OversetDiagnostics &diagnostics, std::unique_ptr<TreeOversetRuntime> &runtime)
+                                                           Sources &sources, OversetDiagnostics &diagnostics, std::unique_ptr<TreeOversetRuntime> &runtime, const OversetResume *resume)
     {
         if (!config.TreeOverset())
             return {};
@@ -611,8 +673,8 @@ namespace DNDS::Cauchy
         const auto &domains = config.Domains();
         const auto bg = std::find_if(domains.begin(), domains.end(), [&](const auto &d)
                                      { return d.placement.name == name; });
-        auto result = bg->settings.mesh.dimension == 2 ? Assemble<2>(config, placement, sources, diagnostics, runtime)
-                                                       : Assemble<3>(config, placement, sources, diagnostics, runtime);
+        auto result = bg->settings.mesh.dimension == 2 ? Assemble<2>(config, placement, sources, diagnostics, runtime, resume)
+                                                       : Assemble<3>(config, placement, sources, diagnostics, runtime, resume);
         diagnostics.seconds = MPI_Wtime() - start;
         return result;
     }

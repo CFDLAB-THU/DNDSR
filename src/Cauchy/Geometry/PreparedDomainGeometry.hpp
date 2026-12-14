@@ -26,6 +26,7 @@ namespace DNDS::Cauchy
         std::optional<Runtime::VersionStamp> _unstructuredStamp;
         std::shared_ptr<const void> _publication;
         std::shared_ptr<const Geom::TreeOverset::ActiveCellFaces> _active;
+        std::optional<Runtime::Array<uint32_t>> _backgroundAge;
         int _interfaceZone = 0;
         MPI_Comm _communicator = MPI_COMM_NULL;
 
@@ -43,7 +44,9 @@ namespace DNDS::Cauchy
         /// transfers, searches or synchronization. Source validation callbacks
         /// obey the corresponding Geom pure-local readiness contract.
         bool IsCurrent() const;
-        PreparedDomainGeometry WithActivity(Geom::TreeOverset::ActiveCellFaces active, int interfaceZone) const;
+        PreparedDomainGeometry WithActivity(Geom::TreeOverset::ActiveCellFaces active, int interfaceZone,
+                                            std::optional<Runtime::Array<uint32_t>> age = {}) const;
+        const auto &BackgroundAge() const { return _backgroundAge; }
         const auto &Activity() const { return _active; }
         int InterfaceZone() const { return _interfaceZone; }
         /// Exact physical-domain identity, independent of numerical degree,

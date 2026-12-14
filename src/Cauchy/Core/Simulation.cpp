@@ -28,6 +28,10 @@ namespace DNDS::Cauchy
           _placement(comm, _config.RankGroups()),
           _domains(size_t(_placement.DomainNumber())), _setupTimings(_domains.size())
     {
+        const auto *checkpoint = factory.target<CheckpointGeometry>();
+        _awaitingOversetRestart = checkpoint && bool(checkpoint->resume);
+        if (_awaitingOversetRestart)
+            _time = checkpoint->time;
         // Start tracking before mesh/field setup. Do not disable diagnostics belonging
         // to another live simulation in this process.
         if (_config.Output().diagnostics.allocations)
@@ -75,7 +79,7 @@ namespace DNDS::Cauchy
             const MPIInfo mpi(_placement.Context(iDomain)->Communicator());
             // An injected/archived mesh already owns its geometry. Reject a
             // second preprocessing request rather than scaling it twice.
-            DNDS_check_throw_info(!factory || (domain.settings.mesh.scale == 1 && domain.settings.mesh.rotationZDegrees == 0),
+            DNDS_check_throw_info(!factory || checkpoint || (domain.settings.mesh.scale == 1 && domain.settings.mesh.rotationZDegrees == 0),
                                   "factory-injected meshes require identity mesh preprocessing");
             const std::string domainPrefix = _domains.size() > 1
                                                  ? "D[" + domain.placement.name + "]/"
@@ -129,7 +133,7 @@ namespace DNDS::Cauchy
             sources[iDomain].emplace(std::move(geometry));
             progressByDomain[iDomain].emplace(std::move(progress));
         }
-        auto volume = PrepareStaticTreeOverset(_config, _placement, sources, _overset, _tree);
+        auto volume = PrepareStaticTreeOverset(_config, _placement, sources, _overset, _tree, checkpoint ? checkpoint->resume.get() : nullptr);
         for (auto iDomain : _placement.LocalDomains())
         {
             const auto &domain = _config.Domains()[iDomain];
@@ -139,6 +143,8 @@ namespace DNDS::Cauchy
             _domains[iDomain] = std::make_unique<Domain>(
                 domain.placement.name, std::move(geometry), domain.settings,
                 _config.Time(), progress);
+            if (_awaitingOversetRestart)
+                _domains[iDomain]->_state.time = _domains[iDomain]->_state.trialTime = _time;
             _setupTimings[iDomain].domainSetup = MPI_Wtime() - domainStarted;
         }
         if (_domains.size() == 1 && _placement.Group(0).ranks.size() == size_t(_placement.Size()))
@@ -190,7 +196,7 @@ namespace DNDS::Cauchy
                                 *input);
             };
             initialize(false);
-            gauge = std::make_unique<ConnectedPressureGauge>(_config, _placement, domains, interfaces->DonorRows());
+            gauge = std::make_unique<ConnectedPressureGauge>(_config, _placement, domains, interfaces->DonorRows(), _pressureGauge.get());
             // The pressure graph uses actual matched samples. Refresh the donor
             // means in the admitted gauge before reconstructing the first trace.
             if (gauge->Enabled())
@@ -202,7 +208,7 @@ namespace DNDS::Cauchy
         }
         if (_config.RankLocalLinear())
             linear = std::make_unique<RankLinearSystem>(_config, _placement,
-                                                        interfaces ? interfaces->DonorRows() : std::vector<InterfaceDonorRow>{});
+                                                        interfaces ? interfaces->DonorRows() : std::vector<InterfaceDonorRow>{}, _time);
     }
 
     Simulation::~Simulation() = default;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "StaticTreeOverset.hpp"
+#include "Cauchy/Config/SimulationConfig.hpp"
 #include "CFV/Transition/CellAverageTransfer.hpp"
 
 namespace DNDS::Cauchy
@@ -34,8 +35,9 @@ namespace DNDS::Cauchy
                                                    OversetSources &&, std::vector<VolumeConnection> &&)>;
         virtual ~TreeOversetRuntime() = default;
         virtual real EndTime() const = 0;
+        virtual Json Checkpoint(const SimulationConfig &, real time) const = 0;
         virtual std::vector<VolumeConnection> Routes(const SimulationConfig &, const DomainPlacement &, real time) const = 0;
         virtual void Update(const SimulationConfig &, const DomainPlacement &, const OversetUpdateRequest &,
-                            OversetDiagnostics &, const PrepareConsumer &) = 0;
+                            OversetDiagnostics &, real acceptedTime, const PrepareConsumer &) = 0;
     };
 }

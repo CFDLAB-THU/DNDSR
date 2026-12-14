@@ -9,6 +9,7 @@ namespace DNDS::Cauchy
     class DomainPlacement;
     class TreeOversetRuntime;
     struct OversetUpdateRequest;
+    struct OversetResume;
 
     struct VolumeReceiver
     {
@@ -43,5 +44,5 @@ namespace DNDS::Cauchy
     std::vector<VolumeConnection> PrepareStaticTreeOverset(
         const SimulationConfig &config, const DomainPlacement &placement,
         std::vector<std::optional<PreparedDomainGeometry>> &sources, OversetDiagnostics &diagnostics,
-        std::unique_ptr<TreeOversetRuntime> &runtime);
+        std::unique_ptr<TreeOversetRuntime> &runtime, const OversetResume *resume = nullptr);
 }

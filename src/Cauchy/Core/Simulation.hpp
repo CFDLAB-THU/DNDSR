@@ -35,6 +35,18 @@ namespace DNDS::Cauchy
         using GeometryFactory = std::function<PreparedDomainGeometry(index, const DomainConfig &, const MPIInfo &)>;
 
     private:
+        /// Tagged ingress to distinguish archive-prepared geometry from
+        /// an arbitrary user factory, which must still use identity transforms.
+        struct CheckpointGeometry
+        {
+            GeometryFactory read;
+            std::shared_ptr<OversetResume> resume;
+            real time = 0;
+            PreparedDomainGeometry operator()(index id, const DomainConfig &domain, const MPIInfo &mpi) const
+            {
+                return read(id, domain, mpi);
+            }
+        };
         struct GeometryFactoryTag
         {
         };
@@ -44,6 +56,7 @@ namespace DNDS::Cauchy
         DomainPlacement _placement;
         OversetDiagnostics _overset;
         std::unique_ptr<TreeOversetRuntime> _tree;
+        bool _awaitingOversetRestart = false;
         NumericalReductions _controlReductions{_placement.Control()};
         std::vector<std::unique_ptr<Domain>> _domains;
         std::vector<DomainSetupTimings> _setupTimings;
@@ -102,7 +115,11 @@ namespace DNDS::Cauchy
         /// otherwise ordinary configured ingress remains in force. Empty path
         /// or unstructured-only input returns the ordinary empty factory.
         static GeometryFactory RestartGeometryFactory(const SimulationConfig &config,
-                                                      const std::string &path, MPI_Comm comm);
+                                                      const std::string &path, MPI_Comm comm,
+                                                      GeometryFactory material = {});
+        /// Capture small immutable assembly metadata on the solver thread.
+        /// The distributed masks and ages live in the domain checkpoints.
+        Json OversetCheckpoint() const;
         ~Simulation();
         const SimulationConfig &Config() const { return _config; }
         const OversetDiagnostics &GetOversetDiagnostics() const { return _overset; }

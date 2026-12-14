@@ -1,14 +1,51 @@
 #include "Cauchy/Core/Simulation.hpp"
 #include "Cauchy/Core/DomainMesh.hpp"
 #include "DomainGeometryArchive.hpp"
+#include "CheckpointMetadata.hpp"
+#include "Cauchy/Geometry/OversetResume.hpp"
+#include "DNDS/Runtime/Array/ArrayIO.hpp"
 #include "DNDS/Serializer/SerializerH5.hpp"
 #include "Geom/Setup/RecordBatch.hpp"
 #include <filesystem>
 
 namespace DNDS::Cauchy
 {
+    namespace
+    {
+        OversetResume::Shard ReadOversetShard(const std::string &path, const MPIInfo &mpi, bool age)
+        {
+            auto input = std::make_shared<Serializer::SerializerH5>(mpi);
+            input->OpenFile(path, true);
+            const auto entries = input->ListCurrentPath();
+            DNDS_check_throw_info(entries.count("cell_ids") && entries.count("overset_activity"),
+                                  "checkpoint lacks committed overset state");
+            const auto total = CheckpointMetadata::StoredRows(input, "cell_ids");
+            const auto range = EvenSplitRange(mpi.rank, mpi.size, total);
+            const Serializer::ArrayGlobalOffset shard{range.second - range.first, range.first};
+            auto ids = Runtime::ReadArray<index, Runtime::FixedRows<1>>(input, "cell_ids", mpi, shard);
+            auto active = Runtime::ReadArray<index>(input, "overset_activity", mpi, shard);
+            input->CloseFile();
+            Runtime::Array<index> flags(Runtime::RowLayout::Dense(ids.RowCount(), 2));
+            MPI::LocalStage(mpi, [&]
+                            {
+                DNDS_check_throw_info(ids.RowCount()==active.RowCount(),"overset checkpoint row count mismatch");
+                const auto read=active.Read();
+                auto write=flags.Write();
+                for (index i=0;i<ids.RowCount();++i)
+                {
+                    const auto width=active.RowSize(i);
+                    DNDS_check_throw_info(width>=1+int(age) && (width%2)==int(!age),"invalid activity record");
+                    const auto value=age ? read.View()(i,width-1) : 0;
+                    DNDS_check_throw_info(value>=0 && value<=UINT32_MAX,"invalid background lifetime");
+                    write.View()(i,0)=read.View()(i,0);
+                    write.View()(i,1)=value;
+                } });
+            return {std::move(ids), std::move(flags)};
+        }
+    }
+
     Simulation::GeometryFactory Simulation::RestartGeometryFactory(
-        const SimulationConfig &config, const std::string &path, MPI_Comm comm)
+        const SimulationConfig &config, const std::string &path, MPI_Comm comm, GeometryFactory material)
     {
         if (path.empty() || std::none_of(config.Domains().begin(), config.Domains().end(),
                                          [](const auto &domain)
@@ -48,10 +85,41 @@ namespace DNDS::Cauchy
                                      domains.at(domain).at("file").get<std::string>()).string();
                 } });
         }
+        CheckpointGeometry source;
+        if (entries.count("tree_overset_json"))
+        {
+            std::string encoded;
+            serializer->ReadString("tree_overset_json", encoded);
+            serializer->ReadReal("accepted_time", source.time);
+            control->LocalStage([&]
+                                {
+                DNDS_check_throw_info(config.TreeOverset() && std::isfinite(source.time) && source.time>=0,
+                                      "unexpected overset checkpoint or bad clock");
+                source.resume=std::make_shared<OversetResume>();
+                source.resume->header=Json::parse(encoded);
+                source.resume->domains.resize(paths.size());
+                DNDS_check_throw_info(source.resume->header.at("format")==1 && source.resume->header.at("time")==source.time,
+                                      "unsupported overset history or inconsistent accepted time"); });
+        }
+        DNDS_check_throw_info(!config.TreeOverset() || !config.TreeOverset()->motionInterval || source.resume,
+                              "moving restart requires the admitted overset interval");
         serializer->CloseFile();
-        return [paths = std::move(paths)](index id, const DomainConfig &domain, const MPIInfo &mpi)
+        source.read = [paths = std::move(paths), resume = source.resume, group = config.TreeOverset(), material = std::move(material)](index id, const DomainConfig &domain, const MPIInfo &mpi)
         {
             const auto context = std::make_shared<Runtime::CommunicationContext>(mpi.comm);
+            if (resume)
+            {
+                const auto &name = domain.placement.name;
+                const bool bg = name == group->background;
+                if (bg || std::any_of(group->foreground.begin(), group->foreground.end(), [&](const auto &fg)
+                                      { return fg.domain == name; }))
+                {
+                    context->LocalStage([&]
+                                        { DNDS_check_throw_info(std::filesystem::is_regular_file(paths.at(id)),
+                                                                "missing overset checkpoint shard"); });
+                    resume->domains[id].emplace(ReadOversetShard(paths[id], mpi, bg && group->backgroundMinActiveIntervals));
+                }
+            }
             if (domain.settings.mesh.kind == "cartesian")
             {
                 context->LocalStage([&]
@@ -64,6 +132,9 @@ namespace DNDS::Cauchy
                 context->LocalStage([&]
                                     { DNDS_check_throw_info(bool(sections.count("cartesian_tree")) == bool(sections.count("cartesian_solid")),
                                                             "incomplete Cartesian checkpoint geometry"); });
+                context->LocalStage([&]
+                                    { DNDS_check_throw_info(!resume || domain.placement.name != group->background || sections.count("cartesian_tree"),
+                                                            "an overset restart requires the committed Cartesian tree"); });
                 if (sections.count("cartesian_tree"))
                 {
                     auto geometry = DomainGeometryArchive::ReadCartesian(domain.settings.mesh.dimension,
@@ -73,8 +144,15 @@ namespace DNDS::Cauchy
                 }
                 input->CloseFile();
             }
+            else if (material)
+            {
+                DNDS_check_throw_info(domain.settings.mesh.scale == 1 && domain.settings.mesh.rotationZDegrees == 0,
+                                      "a custom material restart factory needs identity preprocessing");
+                return material(id, domain, mpi);
+            }
             DomainSetupTimings timings;
             return ReadDomainGeometry(domain, mpi, context, timings, {});
         };
+        return source;
     }
 }

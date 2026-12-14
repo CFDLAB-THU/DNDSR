@@ -1,5 +1,6 @@
 #include "ConnectedPressureGauge.hpp"
 #include "PressureComponents.hpp"
+#include <set>
 #include "DNDS/MPI/CollectiveStage.hpp"
 #include "DNDS/Runtime/Communication/SparseBatchExchange.hpp"
 
@@ -9,6 +10,48 @@ namespace DNDS::Cauchy
     namespace
     {
         using Key = std::pair<index, index>;
+        /// Check a bijection between old and new components. Send only
+        /// distinct local label pairs to a hash owner, including an entry
+        /// for every old component so disappearance cannot be overlooked.
+        void CheckCorrespondence(const DomainPlacement &placement, const std::set<std::array<index, 5>> &local)
+        {
+            const auto &context = placement.ControlContext();
+            R::Array<index> keys(R::RowLayout::Dense(local.size(), 5));
+            std::vector<std::vector<index>> targets(placement.Size());
+            {
+                auto write = keys.Write();
+                index i = 0;
+                for (const auto &row : local)
+                {
+                    const auto hash = uint64_t(row[1]) * 0x9e3779b97f4a7c15ULL + uint64_t(row[2]);
+                    targets[hash % targets.size()].push_back(i);
+                    for (int k = 0; k < 5; ++k)
+                        write.View()(i, k) = row[k];
+                    ++i;
+                }
+            }
+            const auto batch = R::SparseBatchExchange::Build(context, keys.RowCount(), std::move(targets));
+            const auto received = batch.Exchange(keys);
+            context->LocalStage([&]
+                                {
+                std::map<std::array<index,3>,Key> links;
+                const auto read=received.Read();
+                for (index row=0;row<received.RowCount();++row)
+                {
+                    const auto v=read.View();
+                    const std::array<index,3> id{v(row,0),v(row,1),v(row,2)};
+                    const Key other{v(row,3),v(row,4)};
+                    auto [it,added]=links.emplace(id,other);
+                    if (!added && other.first>=0)
+                    {
+                        DNDS_check_throw_info(it->second.first<0 || it->second==other,"pressure component split or merge");
+                        it->second=other;
+                    }
+                }
+                for (const auto &entry:links)
+                    DNDS_check_throw_info(entry.second.first>=0,"pressure component disappeared during reassembly"); });
+        }
+
         struct Sum
         {
             real integral = 0, volume = 0;
@@ -213,7 +256,7 @@ namespace DNDS::Cauchy
     };
 
     ConnectedPressureGauge::ConnectedPressureGauge(const SimulationConfig &config, const DomainPlacement &placement,
-                                                   const std::vector<std::unique_ptr<Domain>> &domains, const std::vector<InterfaceDonorRow> &samples)
+                                                   const std::vector<std::unique_ptr<Domain>> &domains, const std::vector<InterfaceDonorRow> &samples, const ConnectedPressureGauge *previous)
     {
         std::vector<std::optional<real>> requested;
         bool enabled = false;
@@ -225,11 +268,26 @@ namespace DNDS::Cauchy
         if (!enabled)
             return;
         const auto membership = Pressure::Resolve(config, placement, domains, samples);
+        const bool transferred = previous && previous->Enabled();
+        std::set<std::array<index, 5>> pairs;
+        placement.ControlContext()->LocalStage([&]
+                                               {
         for (auto d : placement.LocalDomains())
         {
             if (!config.Domains()[d].settings.connectedPressure)
                 continue;
             const auto &rows = membership[d];
+            auto incoming=std::move(domains[d]->_state.pressureComponents);
+            std::optional<R::Array<index>::ReadLease> prior;
+            if (transferred)
+            {
+                DNDS_check_throw_info(incoming && incoming->RowCount()==index(rows.size()),"missing old pressure labels");
+                prior.emplace(incoming->Read());
+                const auto originals=previous->_data->local[d].domain->_state.pressureComponents->Read();
+                for (index i=0;i<originals.View().RowCount();++i)
+                    if (originals.View()(i,0)>=0)
+                        pairs.insert({0,originals.View()(i,0),originals.View()(i,1),-1,-1});
+            }
             auto &table = domains[d]->_state.pressureComponents.emplace(R::RowLayout::Dense(rows.size(), 4));
             auto write = table.Write();
             for (size_t i = 0; i < rows.size(); ++i)
@@ -238,10 +296,21 @@ namespace DNDS::Cauchy
                 write.View()(i, 1) = rows[i].cell;
                 write.View()(i, 2) = rows[i].referenced;
                 write.View()(i, 3) = 0;
+                if (prior && rows[i].domain>=0)
+                {
+                    const auto old=prior->View();
+                    DNDS_check_throw_info(old(i,0)>=0 && old(i,2)==index(rows[i].referenced),
+                                          "lost pressure component or changed physical reference");
+                    pairs.insert({0,old(i,0),old(i,1),rows[i].domain,rows[i].cell});
+                    pairs.insert({1,rows[i].domain,rows[i].cell,old(i,0),old(i,1)});
+                    write.View()(i,3)=old(i,3);
+                }
             }
-        }
+        } });
+        if (transferred)
+            CheckCorrespondence(placement, pairs);
         _data = std::make_shared<Data>(placement, domains, std::move(requested));
-        Project(Phase::Initial, 0);
+        Project(transferred ? Phase::Transferred : Phase::Initial, 0);
     }
 
     void ConnectedPressureGauge::ValidateStage(const SimulationConfig &config,
@@ -297,7 +366,7 @@ namespace DNDS::Cauchy
         {
             if (phase == Phase::Stage)
                 return domain._state.timeStepper->GroupState(*domain._state.stageGroup, domain._state.trial, stage);
-            return phase == Phase::Initial ? domain._state.accepted : domain._state.trial;
+            return phase == Phase::Initial || phase == Phase::Transferred ? domain._state.accepted : domain._state.trial;
         };
         const auto records = [&](index d) -> R::Array<index> &
         {
@@ -305,6 +374,7 @@ namespace DNDS::Cauchy
                 return (*candidates)[d]->PressureComponents();
             return *data.local[d].domain->_state.pressureComponents;
         };
+        const bool restoreTarget = phase == Phase::Resume || phase == Phase::Transferred;
         std::vector<Sum> sums(data.keys.size());
         for (auto d : data.placement.LocalDomains())
         {
@@ -319,7 +389,7 @@ namespace DNDS::Cauchy
             const auto means = values.View<R::UniformTableRows>();
             const auto geometry = domain.Discretization().Metrics().AcquireRead();
             std::optional<R::Array<index>::ReadLease> archive;
-            if (phase == Phase::Resume)
+            if (restoreTarget)
                 archive.emplace(records(d).Read());
             geometry.VisitCells([&](auto cells)
                                 {
@@ -334,7 +404,7 @@ namespace DNDS::Cauchy
                     sums[slot].volume+=volume;
                 } });
         }
-        data.reduce->Apply(sums, phase == Phase::Resume);
+        data.reduce->Apply(sums, restoreTarget);
         std::vector<real> delta(sums.size());
         data.placement.ControlContext()->LocalStage([&]
                                                     {
@@ -344,7 +414,7 @@ namespace DNDS::Cauchy
                 DNDS_check_throw_info(s.volume>0 && std::isfinite(s.integral),"empty or invalid component pressure integral");
                 const real mean=s.integral/s.volume;
                 const auto requested=data.configured[data.keys[i].first];
-                if (phase==Phase::Resume)
+                if (restoreTarget)
                 {
                     DNDS_check_throw_info(s.lower==s.upper && std::isfinite(s.lower) && (!requested || *requested==s.lower),
                                           "inconsistent checkpoint pressure component target");
@@ -375,7 +445,7 @@ namespace DNDS::Cauchy
             // Empty shards must still participate in the packet copy and
             // publication on their domain communicator.
             Offset(state(domain), map.cells, delta);
-            if (phase == Phase::Initial)
+            if (phase == Phase::Initial || phase == Phase::Transferred)
                 Offset(domain._state.trial, map.cells, delta);
             if (phase != Phase::Stage || !domain.Discretization().HasInterfaces())
                 continue;

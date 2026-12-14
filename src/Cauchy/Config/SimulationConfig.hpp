@@ -1173,6 +1173,7 @@ namespace DNDS::Cauchy
         std::vector<TreeForegroundSettings> foreground;
         int interfaceZone = 10001, exposedWallZone = 0;
         int transferOrder = 2;
+        int backgroundMinActiveIntervals = 0;
         real motionInterval = 0;
         real overlap = 0, clearance = 0, loadTolerance = .1, localityTolerance = .2;
         bool forceCuts = false;
@@ -1187,6 +1188,7 @@ namespace DNDS::Cauchy
             DNDS_FIELD(exposedWallZone, "Physical wall BC for completely solid BG patches, zero rejects exposure");
             DNDS_FIELD(overlap, "Stationary BG collar width");
             DNDS_FIELD(transferOrder, "Positive quadrature order for activation and prolongation");
+            DNDS_FIELD(backgroundMinActiveIntervals, "Minimum active BG lifetime before optional deactivation. Zero disables the hold.");
             DNDS_FIELD(motionInterval, "Physical duration of a fixed overset assembly, zero for stationary meshes");
             DNDS_FIELD(clearance, "Minimum separation between active foregrounds");
             DNDS_FIELD(loadTolerance, "Soft relative load trigger for joint cuts");

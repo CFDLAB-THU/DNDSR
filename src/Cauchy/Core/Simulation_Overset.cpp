@@ -74,6 +74,7 @@ namespace DNDS::Cauchy
 
     real Simulation::PreparePhysicalInterval()
     {
+        DNDS_check_throw_info(!_awaitingOversetRestart, "restore accepted overset fields before scheduling");
         if (!_tree || !_config.TreeOverset()->motionInterval)
             return std::numeric_limits<real>::infinity();
         const real eps = 32 * std::numeric_limits<real>::epsilon() * std::max(real(1), std::abs(_time));
@@ -89,7 +90,7 @@ namespace DNDS::Cauchy
         const auto control = _placement.Control();
         MPI::LocalStage(MPIInfo(control), [&]
                         {
-            DNDS_check_throw_info(_tree && !_activeSessions && !_pendingRedistribution && _interfaces,
+            DNDS_check_throw_info(_tree && !_awaitingOversetRestart && !_activeSessions && !_pendingRedistribution && _interfaces,
                                   "overset reassembly requires an idle TreeOverset simulation");
             DNDS_check_throw_info(!_config.TreeOverset()->motionInterval ||
                                   std::abs(_tree->EndTime() - _time) <= 32 * std::numeric_limits<real>::epsilon() * std::max(real(1), std::abs(_time)),
@@ -115,7 +116,7 @@ namespace DNDS::Cauchy
         std::unique_ptr<RankLinearSystem> linear;
         std::unique_ptr<ConnectedPressureGauge> gauge;
         OversetDiagnostics diagnostics;
-        _tree->Update(_config, _placement, request, diagnostics,
+        _tree->Update(_config, _placement, request, diagnostics, _time,
                       [&](const std::vector<index> &ids, const OversetTransfer &transfer,
                           OversetSources &&sources, std::vector<VolumeConnection> &&volume)
                       {
@@ -222,6 +223,15 @@ namespace DNDS::Cauchy
                     DNDS_check_throw_info(request.reconstruct && request.allowConstantFallback && apply(plan, false),
                                           "inadmissible transferred means");
                     diagnostics.constantFallback = true;
+                }
+                if (_pressureGauge && _pressureGauge->Enabled())
+                {
+                    std::vector<std::optional<Runtime::Array<index>>> source(ids.size());
+                    for (size_t d=0;d<ids.size();++d)
+                        if (const auto &old=_domains[ids[d]]) source[d]=old->_state.pressureComponents;
+                    auto labels=plan.TransferLabels(source,4);
+                    for (size_t d=0;d<ids.size();++d)
+                        if (auto &next=replacement[ids[d]]) next->_state.pressureComponents=std::move(labels[d]);
                 }
                 if (request.preserveWarmStart && plan.SameSupports())
                     for (size_t d = 0; d < ids.size(); ++d)

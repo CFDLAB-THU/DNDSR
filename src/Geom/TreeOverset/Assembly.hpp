@@ -709,16 +709,29 @@ namespace DNDS::Geom::TreeOverset
         }
 
     public:
+        /// Accepted history in this overlay's ownership. The reader must
+        /// perform a distributed identity join, including any new SFC cuts.
+        /// Solid entries in foreground are ignored. Replay can only suppress
+        /// selected FG rows and must reproduce all BG certificates and ages.
+        struct AcceptedMask
+        {
+            std::vector<uint8_t> foreground, background;
+            std::vector<uint32_t> age;
+        };
+        using RestoreMask = std::function<AcceptedMask(const SpatialOverlay<dim> &)>;
+
         /// Optional read-only local phase observer. Every rank supplies the
         /// same presence/absence and drains it at each matching phase boundary.
         /// It may record timings or inject a coherent preparation rejection;
         /// it must not enter collectives or mutate source publications.
         static Assembly Prepare(SpatialOverlay<dim> overlay, AssemblyMargins margins,
                                 const std::function<void(const char *)> &checkpoint = {}, const Assembly *previous = nullptr,
-                                bool reuseSearchCache = true)
+                                bool reuseSearchCache = true, const RestoreMask &restore = {})
         {
             const auto &tree = overlay.Tree();
             const auto context = tree.Context();
+            Setup::AgreeControl(context, std::array<uint64_t, 1>{bool(restore)});
+            DNDS_check_throw_info(!restore || !previous, "cannot replay an assembly and advance it simultaneously");
             const bool sameTree = reuseSearchCache && previous && tree.PublicationIdentity() == previous->Overlay().Tree().PublicationIdentity();
             const bool buildGap = margins.foregroundPolicy == ForegroundPolicy::Staircase || margins.buildErodedPermission;
             const bool reuseGap = buildGap && sameTree && previous->_state->gap &&
@@ -804,10 +817,64 @@ namespace DNDS::Geom::TreeOverset
                 result->deferredForeground = FilterForegroundGains(previous->Overlay(), previous->_state->foregroundActive,
                                                                    previous->_state->backgroundActive, result->overlay,
                                                                    result->foregroundActive, margins.handoff, result->counters.handoff);
+            std::optional<AcceptedMask> saved;
+            if (restore)
+            {
+                saved.emplace(restore(overlay));
+                context->LocalStage([&]
+                                    {
+                    DNDS_check_throw_info(saved->foreground.size()==overlay.Owned().size() &&
+                                          saved->background.size()==size_t(tree.OwnedCount()) &&
+                                          saved->age.size()==(lifetime?saved->background.size():0),
+                                          "invalid overset replay shape");
+                    auto flags=result->foregroundActive.Write();
+                    for (size_t row=0;row<saved->foreground.size();++row)
+                    {
+                        if (overlay.Owned()[row].role==MaterialRole::Solid) continue;
+                        const auto active=saved->foreground[row];
+                        auto &selected=flags.View()(row,0);
+                        DNDS_check_throw_info(active==selected || (margins.handoff.Enabled() && selected && !active),
+                                              "restored foreground violates its selection");
+                        if (selected && !active)
+                        {
+                            result->deferredForeground.push_back(row);
+                            ++result->counters.handoff.deferredForeground;
+                        }
+                        selected=active;
+                    }
+                    if (lifetime)
+                    {
+                        // Reconstruct one admissible predecessor of the saturated age.
+                        // Age one requires a fresh certificate loss. Age K may have
+                        // been held at K-1. Check the recomputed decision below.
+                        priorAges.emplace(Runtime::RowLayout::Dense(saved->age.size(),1));
+                        auto prior=priorAges->Write();
+                        for (size_t i=0;i<saved->age.size();++i)
+                        {
+                            const auto age=saved->age[i];
+                            DNDS_check_throw_info(age<=lifetime && bool(age)==bool(saved->background[i]),
+                                                  "invalid committed background age");
+                            prior.View()(i,0)=age ? age-1 : 0;
+                        }
+                    } });
+            }
             const auto geometryActive = ScatterActivity(*result);
             check("fg-selection");
             context->LocalStage([&]
                                 { CertifyBackground(*result, scratch, geometryActive, priorAges); });
+            if (saved)
+                context->LocalStage([&]
+                                    {
+                    const auto flags=result->backgroundActive.Read();
+                    for (size_t i=0;i<saved->background.size();++i)
+                        DNDS_check_throw_info(saved->background[i]==flags.View()(i,0),
+                                              "restored background disagrees with coverage");
+                    if (lifetime)
+                    {
+                        const auto ages=result->backgroundAge->Read();
+                        for (size_t i=0;i<saved->age.size();++i)
+                            DNDS_check_throw_info(saved->age[i]==ages.View()(i,0), "background age changed during replay");
+                    } });
             check("bg-holes");
             return Assembly(std::move(result));
         }
@@ -842,6 +909,7 @@ namespace DNDS::Geom::TreeOverset
             return _state->geometricWitness ? _state->geometricWitness->Read() : ReadHoleWitness();
         }
         /// Saturated committed age. With the delay disabled the mesh carries no age history.
+        const auto &BackgroundAge() const { return _state->backgroundAge; }
         auto ReadBackgroundAge() const
         {
             DNDS_check_throw_info(_state->backgroundAge, "BG lifetime history is disabled");

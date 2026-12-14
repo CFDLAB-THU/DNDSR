@@ -21,7 +21,12 @@ namespace DNDS::Cauchy
     static std::shared_ptr<const DomainGeometryArchive> CaptureArchive(const Domain &domain, const MPIInfo &mpi)
     {
         const auto &fv = domain.Discretization();
-        const int count = MPI::AllreduceValue<MPI::Reduction::Sum>(int(fv.Settings().checkpointFullMesh), mpi.comm);
+        // A regridded background cannot be recovered from the initial
+        // size specification. Its compact tree is accepted state. Material
+        // meshes retain the ordinary optional full-mesh policy.
+        const auto &geometry = fv.PreparedGeometry();
+        const bool needed = geometry.IsCartesian() && bool(geometry.Activity());
+        const int count = MPI::AllreduceValue<MPI::Reduction::Sum>(int(needed || fv.Settings().checkpointFullMesh), mpi.comm);
         DNDS_check_throw_info(count == 0 || count == mpi.size, "checkpoint mesh storage option differs between ranks");
         if (!count)
             return {};

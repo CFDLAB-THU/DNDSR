@@ -65,6 +65,7 @@ namespace DNDS::Cauchy
                                    std::optional<real> acceptedTime)
     {
         const TimelineScope timeline("Cauchy/Step", std::int64_t(_step));
+        DNDS_check_throw_info(!_awaitingOversetRestart, "read accepted overset fields before stepping");
         real limits[2]{dt, -dt};
         int valid = std::isfinite(dt) && dt > 0;
         valid = _controlReductions.Value<Runtime::Reduction::Min>(valid);

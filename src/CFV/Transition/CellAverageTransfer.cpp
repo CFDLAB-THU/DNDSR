@@ -58,13 +58,34 @@ namespace DNDS::CFV
                 : route(map), source(map.SourceRows()), active(rows), unchanged(rows) {}
         };
 
-        R::Array<real> Send(const R::RowTransferPlan &route, const R::Array<real> &input)
+        template <class T>
+        R::Array<T> Send(const R::RowTransferPlan &route, const R::Array<T> &input)
         {
-            const R::PayloadPlan plan(route, input.Layout(), R::ElementSchema::Arithmetic<real>());
-            R::Array<real> values(plan.DestinationLayout());
+            const R::PayloadPlan plan(route, input.Layout(), R::ElementSchema::Arithmetic<T>());
+            R::Array<T> values(plan.DestinationLayout());
             auto binding = plan.Bind(input, values);
             binding.Begin().Wait();
             return values;
+        }
+
+        template <class T>
+        R::Array<T> SendSamples(const TransferDomain &domain, const R::Array<T> &masked, index width)
+        {
+            const auto &map = *domain.samples;
+            R::Array<T> donors;
+            domain.route.Context()->LocalStage([&]
+                                               {
+                donors=R::Array<T>(R::RowLayout::Dense(map.DonorQueryCells().RowCount(),width));
+                const auto cells=map.DonorQueryCells().Read();
+                const auto old=masked.Read();
+                auto write=donors.Write();
+                for (index i=0;i<donors.RowCount();++i)
+                {
+                    const auto row=cells.View()(i,0);
+                    DNDS_check_throw_info(domain.source.at(row),"inactive transfer donor");
+                    for (index k=0;k<width;++k) write.View()(i,k)=old.View()(row,k);
+                } });
+            return Send(map.ReturnRoute(), donors);
         }
     }
 
@@ -375,28 +396,79 @@ namespace DNDS::CFV
             if (evaluate)
                 values = evaluate(d, map);
             else
-            {
-                Array donors;
-                context->LocalStage([&]
-                                    {
-                    donors = Array(R::RowLayout::Dense(map.DonorQueryCells().RowCount(), width));
-                    const auto cells = map.DonorQueryCells().Read();
-                    const auto old = masked.Read();
-                    auto write = donors.Write();
-                    for (index i = 0; i < donors.RowCount(); ++i)
-                    {
-                        const auto row = cells.View()(i, 0);
-                        DNDS_check_throw_info(domain.source.at(row), "inactive transfer donor");
-                        for (index k = 0; k < width; ++k)
-                            write.View()(i, k) = old.View()(row, k);
-                    } });
-                values = Send(map.ReturnRoute(), donors);
-            }
+                values = SendSamples(domain, masked, width);
             context->LocalStage([&]
                                 {
                 DNDS_check_throw_info(values.RowCount() == map.Size(), "incomplete transfer sampling");
                 reduce(d, values, domain.sampled); });
         }
+        return result;
+    }
+
+    template <int dim>
+    std::vector<Runtime::Array<index>> CellAverageTransferPlan<dim>::TransferLabels(
+        const std::vector<std::optional<R::Array<index>>> &source, index width) const
+    {
+        const auto &domains = _data->domains;
+        const auto context = domains.back().route.Context();
+        Geom::Setup::AgreeControl(context, std::array<uint64_t, 1>{uint64_t(width)});
+        std::vector<R::Array<index>> result;
+        std::vector<std::vector<uint8_t>> written;
+        context->LocalStage([&]
+                            {
+            DNDS_check_throw_info(width>0 && source.size()==domains.size(),"invalid transfer labels");
+            for (size_t d=0;d<domains.size();++d)
+            {
+                const auto &domain=domains[d];
+                domain.samples->Validate();
+                DNDS_check_throw_info((source[d]?source[d]->RowCount():0)==domain.route.SourceRows() &&
+                                      (!source[d] || (source[d]->Layout().Width()==width && source[d]->GetDevice()==R::Device::Host())),
+                                      "invalid transfer label source");
+                auto &dst=result.emplace_back(R::RowLayout::Dense(domain.active.size(),width));
+                written.emplace_back(domain.active.size());
+                auto write=dst.Write();
+                for (index row=0;row<dst.RowCount();++row)
+                    for (index k=0;k<width;++k) write.View()(row,k)=-1;
+            } });
+        const auto assign = [&](const auto &values, const auto &items)
+        {
+            context->LocalStage([&]
+                                {
+                const auto read=values.Read();
+                std::vector<R::Array<index>::WriteLease> outputs;
+                for (auto &out:result) outputs.push_back(out.Write());
+                for (const auto &item:items)
+                {
+                    auto dest=outputs[item.domain].View();
+                    auto &present=written[item.domain][item.row];
+                    for (index k=0;k<width;++k)
+                    {
+                        const auto value=read.View()(item.slot,k);
+                        DNDS_check_throw_info(!present || value==dest(item.row,k),"inconsistent labels on overlapping supports");
+                        dest(item.row,k)=value;
+                    }
+                    present=1;
+                } });
+        };
+        for (size_t d = 0; d < domains.size(); ++d)
+        {
+            const auto &domain = domains[d];
+            R::Array<index> masked(R::RowLayout::Dense(domain.route.SourceRows(), width));
+            context->LocalStage([&]
+                                {
+                if (!source[d]) return;
+                const auto old=source[d]->Read();
+                auto write=masked.Write();
+                for (index row=0;row<masked.RowCount();++row)
+                    for (index k=0;k<width;++k)
+                        write.View()(row,k)=domain.source[row] ? old.View()(row,k) : -1; });
+            assign(Send(domain.route, masked), domain.direct);
+            assign(SendSamples(domain, masked, width), domain.sampled);
+        }
+        context->LocalStage([&]
+                            {
+            for (size_t d=0;d<domains.size();++d)
+                DNDS_check_throw_info(written[d]==domains[d].active,"incomplete transfer label coverage"); });
         return result;
     }
 

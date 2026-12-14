@@ -377,10 +377,13 @@ namespace DNDS::Cauchy::CheckpointMetadata
             return {};
         const auto read = active->AcquireRead();
         const auto view = read.HostView();
+        std::optional<Runtime::Array<uint32_t>::ReadLease> ages;
+        if (const auto &age = fv.PreparedGeometry().BackgroundAge())
+            ages.emplace(age->Read());
         // Encode effective face roles and zones in material slot order. The
         // numerical rank and local offsets are deliberately absent.
         return Runtime::BuildArrayRows<index>(view.ownedCells, [&](size_t i)
-                                              { return size_t(1 + 2 * view.CellFaces(i).size()); }, [&](size_t i, auto row)
+                                              { return size_t(1 + 2 * view.CellFaces(i).size() + bool(ages)); }, [&](size_t i, auto row)
                                               {
                 row[0]=view.IsActive(i);
                 size_t column=1;
@@ -388,7 +391,8 @@ namespace DNDS::Cauchy::CheckpointMetadata
                 {
                     row[column++]=index(face.kind);
                     row[column++]=face.zone;
-                } });
+                }
+                if (ages) row[column]=ages->View()(i,0); });
     }
     Runtime::Array<index> CellIds(const Domain &domain)
     {

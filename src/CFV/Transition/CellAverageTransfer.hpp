@@ -60,6 +60,11 @@ namespace DNDS::CFV
         using Transform = std::function<void(size_t donor, size_t receiver, real *components)>;
         std::vector<Array> Apply(const std::vector<std::optional<Array>> &source, index width,
                                  const Evaluator &evaluate = {}, const Transform &transform = {}) const;
+        /// Transfer integer labels exactly. All active contributors to a
+        /// destination must agree, including mixed parents and activation
+        /// donors. Used for pressure component identity, never averaged.
+        std::vector<Runtime::Array<index>> TransferLabels(
+            const std::vector<std::optional<Runtime::Array<index>>> &source, index width) const;
         const MeanTransferCounters &Counters() const;
         const std::vector<uint8_t> &Active(size_t domain) const;
         const std::vector<uint8_t> &Unchanged(size_t domain) const;

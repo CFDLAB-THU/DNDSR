@@ -1,4 +1,5 @@
 #include "Cauchy/Core/Simulation.hpp"
+#include "Cauchy/Geometry/TreeOversetRuntime.hpp"
 #include "Cauchy/Core/ConnectedPressureGauge.hpp"
 #include "Cauchy/IO/CheckpointMetadata.hpp"
 #include "Cauchy/IO/OutputMeasurement.hpp"
@@ -59,12 +60,26 @@ namespace DNDS::Cauchy
             return placement.DomainNumber() == 1 && placement.Group(0).ranks.size() == size_t(placement.Size());
         }
     }
+    Json Simulation::OversetCheckpoint() const
+    {
+        DNDS_check_throw_info(!_awaitingOversetRestart, "cannot checkpoint empty restart geometry");
+        if (!_tree)
+            return {};
+        Json state;
+        const MPIInfo control(_placement.Control());
+        MPI::LocalStage(control, [&]
+                        { state = _tree->Checkpoint(_config, _time); });
+        AgreeJson(control, state);
+        return state;
+    }
+
     void Simulation::WriteCheckpoint(const std::string &path, bool includeReconstruction,
                                      Json outputController) const
     {
         const MPIInfo control(_placement.Control());
         AgreePath(control, path);
         AgreeJson(control, outputController);
+        const auto history = OversetCheckpoint();
         int flags[]{int(includeReconstruction), -int(includeReconstruction)};
         MPI::AllreduceInPlace<MPI::Reduction::Min>(
             MPI::ContiguousView<int>{flags, 2}, control.comm);
@@ -106,6 +121,8 @@ namespace DNDS::Cauchy
         serializer.OpenFile(temporary.string(), false);
         serializer.WriteInt("cauchy_simulation_format", 1);
         serializer.WriteString("domains_json", domains.dump());
+        if (!history.is_null())
+            serializer.WriteString("tree_overset_json", history.dump());
         serializer.WriteReal("accepted_time", _time);
         serializer.WriteIndex("accepted_step", index(_step));
         if (!outputController.is_null())
@@ -216,7 +233,21 @@ namespace DNDS::Cauchy
                     paths.push_back((manifest.parent_path() / child).string());
                 } });
         }
+        std::string history;
+        if (keys.count("tree_overset_json"))
+            serializer.ReadString("tree_overset_json", history);
         serializer.CloseFile();
+        MPI::LocalStage(control, [&]
+                        {
+            DNDS_check_throw_info(!_awaitingOversetRestart || !history.empty(),"missing overset restart history");
+            if (!history.empty())
+            {
+                DNDS_check_throw_info(_tree && (!_config.TreeOverset()->motionInterval || _time==time) &&
+                                      ((!resume && !_config.TreeOverset()->motionInterval) || _tree->Checkpoint(_config,time)==Json::parse(history)),
+                                      "prepare the matching overset checkpoint geometry before reading fields");
+            }
+            else DNDS_check_throw_info(!_tree || !_config.TreeOverset()->motionInterval,
+                                        "moving restart lacks the admitted assembly"); });
         std::vector<std::optional<Domain::CheckpointCandidate>> checkpoints;
         std::optional<Domain::InternalCheckpointCandidate> internalCheckpoint;
         MPI::LocalStage(control, [&]
@@ -294,6 +325,7 @@ namespace DNDS::Cauchy
         }
         _time = time;
         _step = uint64_t(step);
+        _awaitingOversetRestart = false;
         _restoredOutputController = std::move(outputController);
     }
     void Simulation::WriteVisualization(const std::string &prefix, int hdfDeflateLevel)

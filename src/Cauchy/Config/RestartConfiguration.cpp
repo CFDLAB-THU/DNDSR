@@ -160,6 +160,10 @@ namespace DNDS::Cauchy
                 input[section] = selected.at(section);
         for (const auto &domain : selected.at("domains"))
             input["domains"].push_back({{"name", domain.at("name")}, {"ranks", domain.at("ranks")}, {"overrides", domain.at("settings")}});
-        return Resolve(input, simulationSize);
+        auto selectedConfig = Resolve(input, simulationSize);
+        for (const auto &domain : Domains())
+            if (const auto &trajectory = domain.settings.motion.trajectory)
+                selectedConfig = selectedConfig.WithTrajectory(domain.placement.name, trajectory);
+        return selectedConfig;
     }
 }
