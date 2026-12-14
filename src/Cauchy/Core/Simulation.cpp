@@ -162,7 +162,7 @@ namespace DNDS::Cauchy
                     workers[iDomain] = domains[iDomain]->ChemicalWorkers();
                 }
             interfaces = std::make_unique<InterfaceCoupling>(
-                _config, _placement.ControlContext(), local, workers, std::move(volume));
+                _config, _placement.ControlContext(), local, workers, std::move(volume), _time);
 
             // Establish accepted-time traces before CFL/diagnostics or the
             // first trial. Domain trial fields initially equal accepted means.

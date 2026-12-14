@@ -276,6 +276,9 @@ namespace DNDS::Geom::ElementsGeometry
     public:
         RigidPose();
         static RigidPose At(const RigidCayleyPath &path, real lambda);
+        /// Absolute x -> R x + offset. Quaternion components are (w,x,y,z).
+        /// Normalize in rational arithmetic, including half turns.
+        static RigidPose FromQuaternion(const std::array<real, 4> &orientation, const tPoint &offset);
         /// Result applies this pose, then the supplied world-frame motion.
         RigidPose Then(const RigidPose &after) const;
         bool IsIdentity() const;

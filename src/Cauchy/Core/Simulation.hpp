@@ -109,6 +109,9 @@ namespace DNDS::Cauchy
         /// Collective at an accepted boundary. Success replaces all domain
         /// objects. Reacquire GetDomain references after a mesh update.
         void UpdateTreeOverset(const OversetUpdateRequest &request);
+        /// Starts the next assembly if due. Return the maximum physical
+        /// step to the next reassembly, or infinity on fixed grids.
+        real PreparePhysicalInterval();
         const DomainPlacement &Placement() const { return _placement; }
         bool Local(index domain) const;
         Domain &GetDomain(index domain);

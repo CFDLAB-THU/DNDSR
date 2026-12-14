@@ -1155,9 +1155,12 @@ namespace DNDS::Cauchy
         std::vector<int> wallZones, farZones;
         Vector3 solidPoint{};
         real nodalDistanceError = 0;
+        real motionRadius = 0, displacement = 0;
         DNDS_DECLARE_CONFIG(TreeForegroundSettings)
         {
-            DNDS_FIELD(domain, "Stationary unstructured body");
+            DNDS_FIELD(domain, "Unstructured body");
+            DNDS_FIELD(motionRadius, "Radius about the reference center enclosing all FG and solid sites");
+            DNDS_FIELD(displacement, "Fixed upper bound on rigid travel in one assembly interval");
             DNDS_FIELD(wallZones, "Closed wall enclosing the solid kernel point");
             DNDS_FIELD(farZones, "Exterior faces receiving background values");
             DNDS_FIELD(solidPoint, "Interior point visible from every wall facet");
@@ -1170,6 +1173,7 @@ namespace DNDS::Cauchy
         std::vector<TreeForegroundSettings> foreground;
         int interfaceZone = 10001, exposedWallZone = 0;
         int transferOrder = 2;
+        real motionInterval = 0;
         real overlap = 0, clearance = 0, loadTolerance = .1, localityTolerance = .2;
         bool forceCuts = false;
         DNDS_DECLARE_CONFIG(TreeOversetSettings)
@@ -1183,6 +1187,7 @@ namespace DNDS::Cauchy
             DNDS_FIELD(exposedWallZone, "Physical wall BC for completely solid BG patches, zero rejects exposure");
             DNDS_FIELD(overlap, "Stationary BG collar width");
             DNDS_FIELD(transferOrder, "Positive quadrature order for activation and prolongation");
+            DNDS_FIELD(motionInterval, "Physical duration of a fixed overset assembly, zero for stationary meshes");
             DNDS_FIELD(clearance, "Minimum separation between active foregrounds");
             DNDS_FIELD(loadTolerance, "Soft relative load trigger for joint cuts");
             DNDS_FIELD(localityTolerance, "Soft remote support trigger for joint cuts");
@@ -1232,6 +1237,9 @@ namespace DNDS::Cauchy
         /// Select checkpoint/new controls before constructing numerical state.
         /// The saved object is a resolved Root(), not layered user input.
         SimulationConfig WithCheckpointConfiguration(const Json &saved, int simulationSize) const;
+        /// Attach a host-only trajectory to a configured moving overset FG.
+        SimulationConfig WithTrajectory(const std::string &foreground,
+                                        std::shared_ptr<const PrescribedTrajectory> trajectory) const;
         const Json &Root() const { return _data->root; }
         const std::map<std::string, std::string> &Provenance() const { return _data->provenance; }
         const std::vector<DomainConfig> &Domains() const { return _data->domains; }

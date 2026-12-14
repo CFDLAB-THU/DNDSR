@@ -8,6 +8,12 @@ namespace DNDS::Geom::TreeOverset
     {
         ElementsGeometry::RigidCayleyPath path;
         real referenceRadius = 0;
+        /// Optional deterministic absolute trajectory. The caller certifies
+        /// travel of the entire reference ball throughout the interval.
+        /// The path center is the ball center at the start in world axes.
+        std::function<ElementsGeometry::RigidPose(real)> absolutePose;
+        real travelUpper = 0;
+        uint64_t revision = 0;
     };
 
     /// Admitted continuous motion over one immutable reference assembly. This
@@ -43,7 +49,15 @@ namespace DNDS::Geom::TreeOverset
                     const auto &motion = bodies[body];
                     motion.path.Validate();
                     DNDS_check_throw_info(motion.path.dimension == dim, "motion/mesh dimension mismatch");
-                    DNDS_check_throw_info(motion.path.DisplacementUpper(motion.referenceRadius) <= assembly.Margins().displacement[body],
+                    if (motion.absolutePose)
+                    {
+                        DNDS_check_throw_info(motion.absolutePose(0).CanonicalEncoding() == assembly.Overlay().Poses()[body].CanonicalEncoding(),
+                                              "absolute trajectory does not begin at the current pose");
+                        DNDS_check_throw_info(motion.revision && motion.referenceRadius > 0 && std::isfinite(motion.referenceRadius),
+                                              "invalid prescribed motion revision or radius");
+                    }
+                    const real bound = motion.absolutePose ? motion.travelUpper : motion.path.DisplacementUpper(motion.referenceRadius);
+                    DNDS_check_throw_info(std::isfinite(bound) && bound >= 0 && bound <= assembly.Margins().displacement[body],
                                           "continuous rigid motion exceeds the predefined displacement budget");
                 }
                 const auto &overlay = assembly.Overlay();
@@ -62,7 +76,10 @@ namespace DNDS::Geom::TreeOverset
                 } });
             for (const auto &body : bodies)
             {
-                std::array<uint64_t, 13> fields;
+                std::array<uint64_t, 16> fields;
+                fields[13] = bool(body.absolutePose);
+                fields[14] = body.revision;
+                fields[15] = RealBits(body.travelUpper);
                 fields[0] = RealBits(body.referenceRadius);
                 for (int axis = 0; axis < 3; ++axis)
                 {
@@ -96,8 +113,11 @@ namespace DNDS::Geom::TreeOverset
             result.reserve(_state->bodies.size());
             DNDS_check_throw_info(std::isfinite(lambda) && lambda >= 0 && lambda <= 1, "motion time is outside the admitted interval");
             for (size_t body = 0; body < _state->bodies.size(); ++body)
-                result.push_back(_state->assembly.Overlay().Poses()[body].Then(
-                    ElementsGeometry::RigidPose::At(_state->bodies[body].path, lambda)));
+            {
+                const auto &motion = _state->bodies[body];
+                result.push_back(motion.absolutePose ? motion.absolutePose(lambda) : _state->assembly.Overlay().Poses()[body].Then(ElementsGeometry::RigidPose::At(motion.path, lambda)));
+                DNDS_check_throw_info(dim == 3 || result.back().PreservesXY(), "trajectory leaves the mesh plane");
+            }
             return result;
         }
         ElementsGeometry::QueryBox CellBounds(size_t ownedRow, real lambda) const

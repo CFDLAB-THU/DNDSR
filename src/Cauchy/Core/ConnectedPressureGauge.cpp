@@ -1,5 +1,6 @@
 #include "ConnectedPressureGauge.hpp"
 #include "PressureComponents.hpp"
+#include "DNDS/MPI/CollectiveStage.hpp"
 #include "DNDS/Runtime/Communication/SparseBatchExchange.hpp"
 
 namespace DNDS::Cauchy
@@ -241,6 +242,31 @@ namespace DNDS::Cauchy
         }
         _data = std::make_shared<Data>(placement, domains, std::move(requested));
         Project(Phase::Initial, 0);
+    }
+
+    void ConnectedPressureGauge::ValidateStage(const SimulationConfig &config,
+                                               const std::vector<std::unique_ptr<Domain>> &domains,
+                                               const std::vector<InterfaceDonorRow> &rows) const
+    {
+        if (!_data)
+            return;
+        const auto &placement = _data->placement;
+        const auto membership = Pressure::Resolve(config, placement, domains, rows);
+        MPI::LocalStage(MPIInfo(placement.Control()), [&]
+                        {
+            for (auto d : placement.LocalDomains())
+            {
+                if (!domains[d]->_state.pressureComponents)
+                    continue;
+                const auto prior = domains[d]->_state.pressureComponents->Read();
+                const auto &current = membership.at(d);
+                DNDS_check_throw_info(prior.View().RowCount() == index(current.size()), "stage changed pressure row count");
+                for (index row = 0; row < index(current.size()); ++row)
+                    DNDS_check_throw_info(prior.View()(row, 0) == current[row].domain &&
+                                          prior.View()(row, 1) == current[row].cell &&
+                                          prior.View()(row, 2) == current[row].referenced,
+                                          "stage donor switch changed the admitted pressure component");
+            } });
     }
 
     std::unique_ptr<ConnectedPressureGauge> ConnectedPressureGauge::Rebound(const std::vector<std::unique_ptr<Domain>> &domains) const

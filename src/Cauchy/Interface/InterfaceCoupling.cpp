@@ -237,7 +237,9 @@ namespace DNDS::Cauchy
         bool useAccepted = false;
         bool refreshEveryNonlinearIteration = false;
         std::array<bool, 2> rebuildValueRoute{};
+        std::array<std::optional<real>, 2> routeTime;
         std::vector<Connection> connections;
+        std::map<std::tuple<index, bool, index>, std::pair<index, index>> previousVolumeDonors;
         index changedDonors = 0;
         uint64_t mapBuilds = 0;
         real maximumGap = 0;
@@ -273,12 +275,27 @@ namespace DNDS::Cauchy
         {
         }
     };
+    namespace
+    {
+        const auto vectorStarts = [](const FiniteVolume &fv)
+        {
+            std::vector<index> vectors;
+            index first = 0;
+            for (const auto &block : fv.Equation().Schema().blocks)
+            {
+                for (const auto start : block.vectorStarts)
+                    vectors.push_back(first + start);
+                first += index(block.components.size());
+            }
+            return Runtime::MetadataBuffer<index>(vectors);
+        };
+    }
     InterfaceCoupling::InterfaceCoupling(
         const SimulationConfig &config,
         std::shared_ptr<Runtime::CommunicationContext> context,
         const std::vector<std::optional<FiniteVolume>> &localDomains,
         const std::vector<std::optional<Physics::Chemistry::ChemicalWorkerPool>> &workers,
-        std::vector<VolumeConnection> volume)
+        std::vector<VolumeConnection> volume, real volumeTime)
         : _data(std::make_shared<Data>(CouplingContext(config, std::move(context))))
     {
         auto &data = *_data;
@@ -325,18 +342,6 @@ namespace DNDS::Cauchy
                         data.staging[iDomain]=localDomains[iDomain]->BuildBoundaryInputs(data.workers[iDomain], data.Lane(iDomain).compute);
                     }
                 } });
-        const auto vectorStarts = [](const FiniteVolume &fv)
-        {
-            std::vector<index> vectors;
-            index first = 0;
-            for (const auto &block : fv.Equation().Schema().blocks)
-            {
-                for (const auto start : block.vectorStarts)
-                    vectors.push_back(first + start);
-                first += index(block.components.size());
-            }
-            return R::MetadataBuffer<index>(vectors);
-        };
         for (const auto &settings : config.Interfaces())
         {
             Data::Connection connection;
@@ -400,8 +405,19 @@ namespace DNDS::Cauchy
             DNDS_check_throw_info(counts[0] > 0 && counts[1] > 0, "interface donor patch or receiver boundary quadrature is globally empty; check zone IDs");
             data.connections.push_back(std::move(connection));
         }
-        if (volume.empty())
-            return;
+        if (!volume.empty())
+            SetVolumeRoutes(config, std::move(volume), volumeTime, 0, false);
+    }
+
+    void InterfaceCoupling::SetVolumeRoutes(const SimulationConfig &config, std::vector<VolumeConnection> volume,
+                                            real time, int slot, bool replace)
+    {
+        auto &data = *_data;
+        auto operation = data.Enter();
+        std::vector<Data::Connection> prepared;
+        const auto first = config.Interfaces().size();
+        DNDS_check_throw_info(!volume.empty() && (!replace || first + volume.size() == data.connections.size()),
+                              "invalid number of moving volume connections");
         data.refreshEveryNonlinearIteration = true;
         data.control->LocalStage([&]
                                  {
@@ -413,7 +429,7 @@ namespace DNDS::Cauchy
             for (auto &input : volume)
             {
                 Data::Connection connection;
-                connection.protocol = index(data.connections.size());
+                connection.protocol = index(first + prepared.size());
                 connection.context = data.control;
                 connection.donor = input.donor;
                 connection.receiver = input.receiver;
@@ -452,8 +468,9 @@ namespace DNDS::Cauchy
                                               "volume receiver disagrees with active FV side or quadrature");
                         const auto &slot = found->second;
                         const auto match = connection.volume->Get(i);
+                        const auto world = data.motion[connection.receiver].At(time).WorldPoint(slot.point.point);
                         for (int axis = 0; axis < 3; ++axis)
-                            DNDS_check_throw_info(std::abs(slot.point.point[axis] - match.receiverPoint[axis]) <=
+                            DNDS_check_throw_info(std::abs(world[axis] - match.receiverPoint[axis]) <=
                                 1e-11 * (1 + std::abs(match.receiverPoint[axis])), "volume and FV sampling frames disagree");
                         output.View()(i,0) = slot.row;
                         slots.erase(found);
@@ -461,10 +478,33 @@ namespace DNDS::Cauchy
                     connection.vectorStarts = vectorStarts(*fv);
                 }
                 else DNDS_check_throw_info(input.samples.empty(), "volume samples on an absent receiver");
-                data.connections.push_back(std::move(connection));
+                if (replace)
+                {
+                    const auto &old = data.connections.at(connection.protocol);
+                    DNDS_check_throw_info(old.donor == connection.donor && old.receiver == connection.receiver,
+                                          "moving volume domain order changed");
+                }
+                prepared.push_back(std::move(connection));
             }
             for (const auto &domain : available)
                 DNDS_check_throw_info(domain.second.empty(), "missing active interface sample"); });
+        for (auto &connection : prepared)
+            if (!replace)
+                data.connections.push_back(std::move(connection));
+            else
+            {
+                auto &old = data.connections.at(connection.protocol);
+                // The other DITR slot owns its receiver map through its
+                // prepared packet and keeps all persistent bindings.
+                old.volume = std::move(connection.volume);
+                old.receiverRows = std::move(connection.receiverRows);
+                old.stageRoutes[slot].poses.reset();
+            }
+        data.routeTime.at(slot) = time;
+    }
+    bool InterfaceCoupling::HasVolumeTime(int slot, real time) const
+    {
+        return _data->routeTime.at(slot) == time;
     }
     std::vector<InterfaceDonorRow> InterfaceCoupling::DonorRows(int slot) const
     {
@@ -837,7 +877,17 @@ namespace DNDS::Cauchy
                             donorRows(iPoint,0)=match.donorOriginalId;
                             data.maximumGap=std::max(data.maximumGap,match.distance);
                         }
-                        if(previous.RowCount()&&previous(iPoint,0)!=donorRows(iPoint,0)) ++data.changedDonors;
+                        if (connection.volume)
+                        {
+                            const auto address = std::make_tuple(connection.receiver, bool(sample.faceCenter), index(sample.row));
+                            const auto key = std::make_pair(connection.donor, owner.donorCellId);
+                            const auto it = data.previousVolumeDonors.find(address);
+                            if (it != data.previousVolumeDonors.end() && it->second != key)
+                                ++data.changedDonors;
+                            data.previousVolumeDonors.insert_or_assign(address, key);
+                        }
+                        else if (previous.RowCount() && previous(iPoint,0) != donorRows(iPoint,0))
+                            ++data.changedDonors;
                     }
                     connection.lastDonors=std::move(donors);
                     ++data.mapBuilds;

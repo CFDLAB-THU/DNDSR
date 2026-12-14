@@ -72,6 +72,18 @@ namespace DNDS::Cauchy
         }
     }
 
+    real Simulation::PreparePhysicalInterval()
+    {
+        if (!_tree || !_config.TreeOverset()->motionInterval)
+            return std::numeric_limits<real>::infinity();
+        const real eps = 32 * std::numeric_limits<real>::epsilon() * std::max(real(1), std::abs(_time));
+        if (std::abs(_time - _tree->EndTime()) <= eps)
+            UpdateTreeOverset({});
+        const real remaining = _tree->EndTime() - _time;
+        DNDS_check_throw_info(remaining > eps, "overset interval does not advance the accepted clock");
+        return remaining;
+    }
+
     void Simulation::UpdateTreeOverset(const OversetUpdateRequest &request)
     {
         const auto control = _placement.Control();
@@ -79,6 +91,9 @@ namespace DNDS::Cauchy
                         {
             DNDS_check_throw_info(_tree && !_activeSessions && !_pendingRedistribution && _interfaces,
                                   "overset reassembly requires an idle TreeOverset simulation");
+            DNDS_check_throw_info(!_config.TreeOverset()->motionInterval ||
+                                  std::abs(_tree->EndTime() - _time) <= 32 * std::numeric_limits<real>::epsilon() * std::max(real(1), std::abs(_time)),
+                                  "moving overset updates require an accepted interval endpoint");
             DNDS_check_throw_info(_config.Time().method != "bdf2" && _config.Interfaces().empty() &&
                                   _config.TreeOverset()->foreground.size() + 1 == _domains.size(),
                                   "overset reassembly requires one complete group without multistep history or extra surface connections");
@@ -154,7 +169,26 @@ namespace DNDS::Cauchy
                                   if (reconstruct)
                                       evaluate = [&](size_t d, const auto &route)
                                       { return Sample(route, _domains[ids[d]].get(), donors[ids[d]], f, widths[f]); };
-                                  const auto result = plan.Apply(values, widths[f], evaluate);
+                                  typename std::decay_t<decltype(plan)>::Transform transform;
+                                  if (_config.TreeOverset()->motionInterval)
+                                  {
+                                      const bool acm = _config.Domains().front().settings.equation.system == "incompressibleACM";
+                                      DNDS_check_throw_info(widths.size() == 1 && widths[f] == (acm ? 4 : 5),
+                                                            "moving overset requires one physical flow field");
+                                      std::vector<RigidFrame> frames;
+                                      for (auto id : ids)
+                                      {
+                                          const auto &s = _config.Domains()[id].settings;
+                                          frames.push_back(RigidMotion(s.motion, s.mesh.dimension).At(_time));
+                                      }
+                                      transform = [frames = std::move(frames), offset = acm ? 0 : 1](size_t donor, size_t receiver, real *values)
+                                      {
+                                          auto v = values + offset;
+                                          const auto local = frames[receiver].LocalVector(frames[donor].WorldVector({v[0], v[1], v[2]}));
+                                          std::copy(local.begin(), local.end(), v);
+                                      };
+                                  }
+                                  const auto result = plan.Apply(values, widths[f], evaluate, transform);
                                   MPI::LocalStage(MPIInfo(control), [&]
                                                   {
                         for (size_t d = 0; d < ids.size(); ++d)

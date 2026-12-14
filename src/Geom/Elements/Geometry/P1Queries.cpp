@@ -921,19 +921,20 @@ namespace DNDS::Geom::ElementsGeometry
 
     namespace
     {
-        ExactMatrix Cayley(const ExactPoint &q)
+        ExactMatrix QuaternionMatrix(const Rational &w, const ExactPoint &q)
         {
-            const Rational norm2 = Dot(q, q), denominator = 1 + norm2;
+            const Rational norm2 = Dot(q, q), denominator = w * w + norm2;
+            DNDS_check_throw_info(denominator > 0, "zero rigid orientation");
             ExactMatrix result{};
             for (int row = 0; row < 3; ++row)
                 for (int col = 0; col < 3; ++col)
-                    result[row][col] = ((row == col ? Rational(1) - norm2 : Rational(0)) + 2 * q[row] * q[col]) / denominator;
-            result[0][1] -= 2 * q[2] / denominator;
-            result[1][0] += 2 * q[2] / denominator;
-            result[0][2] += 2 * q[1] / denominator;
-            result[2][0] -= 2 * q[1] / denominator;
-            result[1][2] -= 2 * q[0] / denominator;
-            result[2][1] += 2 * q[0] / denominator;
+                    result[row][col] = ((row == col ? Rational(w * w - norm2) : Rational(0)) + 2 * q[row] * q[col]) / denominator;
+            result[0][1] -= 2 * w * q[2] / denominator;
+            result[1][0] += 2 * w * q[2] / denominator;
+            result[0][2] += 2 * w * q[1] / denominator;
+            result[2][0] -= 2 * w * q[1] / denominator;
+            result[1][2] -= 2 * w * q[0] / denominator;
+            result[2][1] += 2 * w * q[0] / denominator;
             return result;
         }
         ExactMatrix RelativeRotation(const RigidCayleyPath &path, real lambda)
@@ -944,7 +945,7 @@ namespace DNDS::Geom::ElementsGeometry
             ExactPoint q;
             for (int axis = 0; axis < 3; ++axis)
                 q[axis] = start[axis] + Rational(lambda) * (finish[axis] - start[axis]);
-            const auto a = Cayley(q), b = Cayley(start);
+            const auto a = QuaternionMatrix(1, q), b = QuaternionMatrix(1, start);
             ExactMatrix result{};
             for (int row = 0; row < 3; ++row)
                 for (int col = 0; col < 3; ++col)
@@ -1473,6 +1474,17 @@ namespace DNDS::Geom::ElementsGeometry
         const auto center = Exact(path.center), shift = Exact(path.translation);
         for (int axis = 0; axis < 3; ++axis)
             data->offset[axis] = center[axis] + Rational(lambda) * shift[axis] - Dot(data->matrix[axis], center);
+        data->identity = data->IsIdentity();
+        return RigidPose(std::move(data));
+    }
+    RigidPose RigidPose::FromQuaternion(const std::array<real, 4> &orientation, const tPoint &offset)
+    {
+        for (real v : orientation)
+            DNDS_check_throw_info(std::isfinite(v), "nonfinite rigid orientation");
+        DNDS_check_throw_info(offset.allFinite(), "nonfinite rigid offset");
+        auto data = std::make_shared<Data>();
+        data->matrix = QuaternionMatrix(Rational(orientation[0]), Exact(tPoint(orientation[1], orientation[2], orientation[3])));
+        data->offset = Exact(offset);
         data->identity = data->IsIdentity();
         return RigidPose(std::move(data));
     }

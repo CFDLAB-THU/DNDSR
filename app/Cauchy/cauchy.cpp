@@ -227,7 +227,7 @@ static int Run(int argc, char **argv, double started, const UserStopSignal &sign
                         : step >= time.steps)
                     break;
 
-                DNDS::real dt = time.dt;
+                DNDS::real dt = std::min(time.dt, simulation.PreparePhysicalInterval());
                 if (time.cfl > 0)
                     visitDomains([&](DNDS::index, auto &domain)
                                  { dt = std::min(dt, domain.StableStep(time.cfl)); });

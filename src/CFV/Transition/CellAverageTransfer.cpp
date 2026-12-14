@@ -301,7 +301,7 @@ namespace DNDS::CFV
 
     template <int dim>
     std::vector<Runtime::Array<real>> CellAverageTransferPlan<dim>::Apply(
-        const std::vector<std::optional<Array>> &source, index width, const Evaluator &evaluate) const
+        const std::vector<std::optional<Array>> &source, index width, const Evaluator &evaluate, const Transform &transform) const
     {
         const auto &domains = _data->domains;
         const auto context = domains.back().route.Context();
@@ -323,7 +323,7 @@ namespace DNDS::CFV
                     for (index k = 0; k < width; ++k)
                         write.View()(row, k) = 0;
             } });
-        const auto reduce = [&](const Array &values, const std::vector<Contribution> &list)
+        const auto reduce = [&](size_t donor, const Array &values, const std::vector<Contribution> &list)
         {
             DNDS_check_throw_info(values.Layout().Width() == width && values.GetDevice() == R::Device::Host(),
                                   "invalid transfer result layout");
@@ -331,13 +331,21 @@ namespace DNDS::CFV
             std::vector<Array::WriteLease> outputs;
             for (auto &out : result)
                 outputs.push_back(out.Write());
+            std::vector<real> components(width);
             for (const auto &item : list)
             {
                 DNDS_check_throw_info(item.slot >= 0 && item.slot < values.RowCount(), "invalid transfer sample index");
                 auto dest = outputs[item.domain].View();
+                const bool convert = transform && donor != item.domain;
+                if (convert)
+                {
+                    for (index k = 0; k < width; ++k)
+                        components[k] = read.View()(item.slot, k);
+                    transform(donor, item.domain, components.data());
+                }
                 for (index k = 0; k < width; ++k)
                 {
-                    const auto value = read.View()(item.slot, k);
+                    const auto value = convert ? components[k] : read.View()(item.slot, k);
                     DNDS_check_throw_info(std::isfinite(value), "nonfinite transfer contribution");
                     if (item.weight == 1)
                         dest(item.row, k) = value;
@@ -363,7 +371,7 @@ namespace DNDS::CFV
                         write.View()(row, k) = domain.source[row] ? old.View()(row, k) : 0; });
             const auto direct = Send(domain.route, masked);
             context->LocalStage([&]
-                                { reduce(direct, domain.direct); });
+                                { reduce(d, direct, domain.direct); });
             if (evaluate)
                 values = evaluate(d, map);
             else
@@ -387,7 +395,7 @@ namespace DNDS::CFV
             context->LocalStage([&]
                                 {
                 DNDS_check_throw_info(values.RowCount() == map.Size(), "incomplete transfer sampling");
-                reduce(values, domain.sampled); });
+                reduce(d, values, domain.sampled); });
         }
         return result;
     }

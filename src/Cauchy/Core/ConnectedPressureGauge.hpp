@@ -26,6 +26,9 @@ namespace DNDS::Cauchy
                                const std::vector<std::unique_ptr<Domain>> &, const std::vector<InterfaceDonorRow> &);
         void ProjectStage(int stage) { Project(Phase::Stage, stage); }
         bool Enabled() const { return bool(_data); }
+        /// Verify the stage graph without changing the accepted gauge.
+        void ValidateStage(const SimulationConfig &, const std::vector<std::unique_ptr<Domain>> &,
+                           const std::vector<InterfaceDonorRow> &) const;
         std::unique_ptr<ConnectedPressureGauge> PrepareRestart(Candidates &, bool resume) const;
         std::unique_ptr<ConnectedPressureGauge> Rebound(const std::vector<std::unique_ptr<Domain>> &) const;
     };

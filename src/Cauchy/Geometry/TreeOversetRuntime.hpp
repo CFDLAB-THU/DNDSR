@@ -33,6 +33,8 @@ namespace DNDS::Cauchy
         using PrepareConsumer = std::function<void(const std::vector<index> &, const OversetTransfer &,
                                                    OversetSources &&, std::vector<VolumeConnection> &&)>;
         virtual ~TreeOversetRuntime() = default;
+        virtual real EndTime() const = 0;
+        virtual std::vector<VolumeConnection> Routes(const SimulationConfig &, const DomainPlacement &, real time) const = 0;
         virtual void Update(const SimulationConfig &, const DomainPlacement &, const OversetUpdateRequest &,
                             OversetDiagnostics &, const PrepareConsumer &) = 0;
     };

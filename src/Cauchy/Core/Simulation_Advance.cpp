@@ -1,5 +1,7 @@
 #include "Cauchy/Core/Simulation.hpp"
 #include "Cauchy/Core/ConnectedPressureGauge.hpp"
+#include "Cauchy/Geometry/TreeOversetRuntime.hpp"
+#include "Cauchy/Implicit/RankLinearSystem.hpp"
 #include "DNDS/Diagnostics/Timeline.hpp"
 #include "Cauchy/Interface/InterfaceCoupling.hpp"
 #include "DNDS/MPI/CollectiveStage.hpp"
@@ -70,6 +72,13 @@ namespace DNDS::Cauchy
         _controlReductions.Reduce<Runtime::Reduction::Min>(
             SpanView<real>{limits, 2});
         DNDS_check_throw_info(limits[0] == -limits[1], "simulation ranks requested different timesteps");
+        const bool movingOverset = _tree && _config.TreeOverset()->motionInterval > 0;
+        if (movingOverset)
+        {
+            const real remaining = PreparePhysicalInterval();
+            DNDS_check_throw_info(dt <= remaining + 32 * std::numeric_limits<real>::epsilon() * std::max(real(1), std::abs(_time)),
+                                  "physical step exceeds the admitted overset interval");
+        }
         int targetFlags[2]{int(acceptedTime.has_value()), -int(acceptedTime.has_value())};
         _controlReductions.Reduce<Runtime::Reduction::Min>(
             SpanView<int>{targetFlags, 2});
@@ -140,7 +149,12 @@ namespace DNDS::Cauchy
                 epoch.couplingIteration = nonlinearIteration
                                               ? uint64_t(*nonlinearIteration)
                                               : uint64_t(prepared);
+                const bool rematched = movingOverset && !_interfaces->HasVolumeTime(coupledStage, time);
+                if (rematched)
+                    _interfaces->SetVolumeRoutes(_config, _tree->Routes(_config, _placement, time), time, coupledStage);
                 _interfaces->Refresh(ports(prepared, coupledStage), time, epoch);
+                if (rematched && _pressureGauge && _pressureGauge->Enabled())
+                    _pressureGauge->ValidateStage(_config, _domains, _interfaces->DonorRows(coupledStage));
                 localPhase([&](index iDomain, Domain &domain)
                            {
                     if (const auto input = _interfaces->Inputs(iDomain))
@@ -199,6 +213,8 @@ namespace DNDS::Cauchy
                                         const DomainStageGroup &description)
             {
                 const TimelineScope stageTimeline("Cauchy/Stage", description.stage);
+                if (movingOverset && _rankLinear)
+                    _rankLinear = std::make_unique<RankLinearSystem>(_config, _placement, _interfaces->DonorRows(), description.times[0]);
                 NonlinearSolveGroup group;
                 group.rankLinear = _rankLinear.get();
                 group.communication = _placement.ControlContext();
@@ -364,7 +380,9 @@ namespace DNDS::Cauchy
                 {
                     localPhase([](index, Domain &domain)
                                { domain.PrepareInterface(0, false, 0); }, "accepted-time predictor halos");
-                    refresh(_config.Time().steady ? _time : _time + dt, 0, false, true);
+                    // The accepted packet must use the exact controller
+                    // clock. A rounded (_time + dt) can differ by an ulp.
+                    refresh(_config.Time().steady ? _time : acceptedTime.value_or(_time + dt), 0, false, true);
                 }
                 // Only local lease acquisition belongs in this control-stage
                 // catch. Domain solves above contain MPI and must not be caught

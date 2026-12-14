@@ -22,6 +22,9 @@ namespace DNDS::Cauchy
             index row, column, slot, auxiliary;
             Vector3 normal;
             real measure;
+            Vector3 grid;
+            real gridNormal;
+            Geom::tGPoint donorToReceiver;
         };
 
         struct DomainMap
@@ -104,7 +107,7 @@ namespace DNDS::Cauchy
                 const auto &numerics = input.fv.Settings().numerics;
                 const auto kind = Riemann::RiemannFlux::Resolve(numerics.flux).Kind();
                 const auto signals = EvaluatePerfectGasRiemann(gas, kind, l, r, l, r, sample.normal,
-                                                               Vector3{}, sample.normal, numerics.riemann.KernelSettings(kind));
+                                                               sample.grid, sample.normal, numerics.riemann.KernelSettings(kind));
                 Eigen::Matrix<real, 5, 1> speeds;
                 speeds << signals.contact, signals.contact, signals.contact, signals.acousticPlus, signals.acousticMinus;
                 dissipation = Eigen::Map<const Matrix>(basis.value.inverse.data()) * speeds.asDiagonal() *
@@ -115,6 +118,7 @@ namespace DNDS::Cauchy
             const real scale = .5 * input.residualScale * sample.measure;
             diagonal += scale * dissipation;
             other += scale * (Eigen::Map<const Matrix>(derivative.data()) - dissipation);
+            other.diagonal().array() -= scale * sample.gridNormal;
         }
 
         template <class Block>
@@ -126,7 +130,7 @@ namespace DNDS::Cauchy
             physics.roe = input.fv.Settings().numerics.flux == "Roe";
             const auto flux = [&](const auto &l, const auto &r, auto &value)
             {
-                ACM::NumericalFlux(physics, l, r, sample.normal, value, 4, 0);
+                ACM::NumericalFlux(physics, l, r, sample.normal, value, 4, sample.gridNormal);
                 for (int j = 0; j < 3; ++j)
                     value[j] -= .5 * diffusion * (r[j] - l[j]);
                 return NumericalStatus{};
@@ -146,6 +150,7 @@ namespace DNDS::Cauchy
         std::vector<index> local;
         std::vector<DomainMap> maps;
         std::vector<InterfaceDonorRow> donors;
+        std::vector<RigidFrame> frames;
         ImplicitSettings controls;
         index width, owned = 0;
         std::shared_ptr<LinearProblemContext> problem;
@@ -154,10 +159,14 @@ namespace DNDS::Cauchy
         uint64_t meanBytes = 0;
         std::optional<LinearSolver> solver;
 
-        Data(const SimulationConfig &config, const DomainPlacement &domains, std::vector<InterfaceDonorRow> input)
+        Data(const SimulationConfig &config, const DomainPlacement &domains, std::vector<InterfaceDonorRow> input, real time)
             : placement(domains), local(domains.LocalDomains()), maps(domains.DomainNumber()),
               donors(std::move(input)), controls(config.Domains().front().settings.implicit),
-              width(config.Domains().front().settings.equation.system == "incompressibleACM" ? 4 : 5) {}
+              width(config.Domains().front().settings.equation.system == "incompressibleACM" ? 4 : 5)
+        {
+            for (const auto &domain : config.Domains())
+                frames.push_back(RigidMotion(domain.settings.motion, domain.settings.mesh.dimension).At(time));
+        }
 
         void Prepare(const std::vector<DomainLinearRows> &domains)
         {
@@ -245,7 +254,11 @@ namespace DNDS::Cauchy
                             const real weight = center ? metric.GetFaceArea(p.face) :
                                 metric.GetFaceWeight(metric.FaceQuadratureBegin(p.face) + p.quadrature);
                             columns[row].push_back(target);
-                            map.samples.push_back({row, target, -1, index(it - auxiliary.begin()), p.normal, weight});
+                            const auto &receiver = frames[domain];
+                            const auto grid = receiver.GridVelocity(p.point);
+                            const real normal = std::inner_product(grid.begin(), grid.end(), p.normal.begin(), real(0));
+                            map.samples.push_back({row, target, -1, index(it - auxiliary.begin()), p.normal, weight,
+                                                   grid, normal, receiver.pose.rotation.transpose() * frames[edge.donor].pose.rotation});
                         }
                     });
                     for (size_t i = 0; i < points.size(); ++i)
@@ -379,7 +392,11 @@ namespace DNDS::Cauchy
                 const auto radius = read.View<R::UniformTableRows>();
                 for (const auto &s : map.samples)
                 {
-                    const auto l = state(s.row), r = state(s.column);
+                    const auto l = state(s.row);
+                    auto r = state(s.column);
+                    constexpr int first = N == 4 ? 0 : 1;
+                    Eigen::Map<Geom::tPoint> vector(r.data() + first);
+                    vector = (s.donorToReceiver * vector).eval();
                     Matrix own = Matrix::Zero(), other = Matrix::Zero();
                     if constexpr (N == 4)
                         AddACMSample(input, s, l, r, radius(s.auxiliary, 1), own, other);
@@ -388,6 +405,10 @@ namespace DNDS::Cauchy
                     DNDS_check_throw_info(own.allFinite() && other.allFinite(), "nonfinite rank interface block");
                     for (int j = 0; j < N * N; ++j)
                         diagonal(s.row, j) += own.data()[j];
+                    // Chain the donor-axis increment through the same
+                    // rotation as the sampled absolute velocity or momentum.
+                    other.template middleCols<3>(first) =
+                        (other.template middleCols<3>(first) * s.donorToReceiver).eval();
                     off(s.row, s.slot) += other;
                 }
             }
@@ -415,8 +436,8 @@ namespace DNDS::Cauchy
     };
 
     RankLinearSystem::RankLinearSystem(const SimulationConfig &config, const DomainPlacement &placement,
-                                       std::vector<InterfaceDonorRow> rows)
-        : _data(std::make_unique<Data>(config, placement, std::move(rows))) {}
+                                       std::vector<InterfaceDonorRow> rows, real stageTime)
+        : _data(std::make_unique<Data>(config, placement, std::move(rows), stageTime)) {}
     RankLinearSystem::~RankLinearSystem() = default;
 
     LinearWork RankLinearSystem::Work() const

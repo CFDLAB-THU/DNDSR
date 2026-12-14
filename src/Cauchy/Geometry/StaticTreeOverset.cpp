@@ -131,6 +131,8 @@ namespace DNDS::Cauchy
             {
                 Active active;
                 Background bg;
+                real begin = 0, end = 0;
+                std::optional<O::FaceSamplingLayout<dim>> layout;
             };
 
             ssp<R::CommunicationContext> context;
@@ -142,6 +144,146 @@ namespace DNDS::Cauchy
 
             explicit RuntimeOwner(ssp<R::CommunicationContext> coupling)
                 : context(std::move(coupling)), manager(context) {}
+
+            using Plan = O::OversetFaceGeometryPlan<dim>;
+            real EndTime() const override
+            {
+                return current->end > current->begin ? current->end : std::numeric_limits<real>::infinity();
+            }
+
+            static real StageTime(real begin, real end, real fraction)
+            {
+                return fraction == 1 ? end : begin + (end - begin) * fraction;
+            }
+
+            std::vector<O::BodyMotion> Motion(const SimulationConfig &config, real begin, real end) const
+            {
+                std::vector<O::BodyMotion> result;
+                for (size_t i = 0; i + 1 < ids.size(); ++i)
+                {
+                    const auto &body = config.TreeOverset()->foreground[i];
+                    const RigidMotion provider(config.Domains()[ids[i]].settings.motion, dim);
+                    auto &motion = result.emplace_back();
+                    motion.referenceRadius = body.motionRadius;
+                    motion.path.dimension = dim;
+                    context->LocalStage([&]
+                                        {
+                        const auto start = provider.Sample(begin);
+                        std::copy_n(start.center.begin(), dim, motion.path.center.data());
+                        motion.travelUpper = provider.TravelUpper(begin, end, body.motionRadius);
+                        motion.revision = provider.Settings().trajectory ? provider.Settings().trajectory->revision : 1;
+                        motion.absolutePose = [provider, begin, end](real fraction)
+                        {
+                            const real time = StageTime(begin, end, fraction);
+                            return Geom::ElementsGeometry::RigidPose::FromQuaternion(
+                                provider.Sample(time).orientation, provider.At(time).pose.translation);
+                        }; });
+                }
+                return result;
+            }
+
+            void CheckSamples(const SimulationConfig &config, real time) const
+            {
+                for (size_t i = 0; i + 1 < ids.size(); ++i)
+                {
+                    std::array<uint64_t, 13> bits{};
+                    context->LocalStage([&]
+                                        {
+                        const RigidMotion provider(config.Domains()[ids[i]].settings.motion, dim);
+                        const auto p = provider.Sample(time);
+                        size_t k = 0;
+                        for (const auto &v : {p.center, p.velocity, p.angularVelocity})
+                            for (auto x : v)
+                                bits[k++] = O::RealBits(x);
+                        for (auto x : p.orientation)
+                            bits[k++] = O::RealBits(x); });
+                    Geom::Setup::AgreeControl(context, bits);
+                }
+            }
+
+            std::vector<Lane> Locate(const SimulationConfig &config, const Frame &frame, real time,
+                                     ssp<Plan> &plan, std::unordered_map<index, int> &bgZones,
+                                     OversetDiagnostics &diagnostics) const
+            {
+                const auto &group = *config.TreeOverset();
+                const size_t bodies = group.foreground.size();
+                real lambda = 0;
+                if (frame.end > frame.begin)
+                {
+                    const real eps = 32 * std::numeric_limits<real>::epsilon() * std::max(real(1), std::abs(frame.end));
+                    DNDS_check_throw_info(time >= frame.begin - eps && time <= frame.end + eps,
+                                          "requested stage outside the admitted overset interval");
+                    lambda = std::clamp((time - frame.begin) / (frame.end - frame.begin), real(0), real(1));
+                    CheckSamples(config, StageTime(frame.begin, frame.end, lambda));
+                }
+                plan = std::make_shared<Plan>(Plan::Prepare(*frame.layout, lambda, O::RealBits(time), 65536, false));
+                std::vector<Lane> lanes(2 * bodies);
+                context->LocalStage([&]
+                                    {
+                    const auto &samples = plan->Layout().Samples();
+                    const auto &locations = plan->Donors().Locations();
+                    for (size_t i = 0; i < samples.size(); ++i)
+                    {
+                        const auto &sample = samples[i];
+                        const auto &location = locations.at(i);
+                        const auto face = sample.receiver.incidence.face;
+                        if (sample.domain == bodies)
+                        {
+                            const int zone = location.solid ? group.exposedWallZone : 0;
+                            DNDS_check_throw_info(!location.solid || zone > 0, "exposed background wall needs exposedWallZone");
+                            DNDS_check_throw_info(bgZones.emplace(face, zone).first->second == zone,
+                                                  "mixed fluid and solid samples at BG face "+std::to_string(face)+" sample "+std::to_string(sample.sample));
+                        }
+                        if (location.solid)
+                        {
+                            DNDS_check_throw_info(sample.domain == bodies, "foreground receiver lies inside a solid");
+                            ++diagnostics.solidSamples;
+                            continue;
+                        }
+                        auto &lane = lanes.at(sample.domain == bodies ? 2 * location.donorDomain : 2 * sample.domain + 1);
+                        lane.rows.push_back({sample.receiver.cell, face, sample.sample - 1});
+                        auto match = location.match;
+                        match.donorRank = ranks.at(match.donorRank);
+                        lane.matches.push_back(match);
+                    } });
+                return lanes;
+            }
+
+            std::vector<VolumeConnection> Connect(const DomainPlacement &placement, const Frame &frame, real time,
+                                                  const ssp<Plan> &plan, std::vector<Lane> &lanes) const
+            {
+                const auto &epoch = frame.active.AssemblyEpoch();
+                const size_t bodies = ids.size() - 1;
+                std::vector<VolumeConnection> result;
+                for (size_t i = 0; i < lanes.size(); ++i)
+                {
+                    const size_t donor = i % 2 ? bodies : i / 2;
+                    const size_t receiver = i % 2 ? i / 2 : bodies;
+                    std::optional<Geom::EntitySpace> cells;
+                    if (donor == bodies)
+                    {
+                        if (frame.bg)
+                            cells = frame.bg->space.Cells();
+                    }
+                    else if (frame.active.Foreground()[donor])
+                        cells = frame.active.Foreground()[donor]->Cells();
+                    auto route = Geom::DistributedDonorPointRoute::Prepare(placement.ControlContext(), std::move(cells), std::move(lanes[i].matches), plan, [plan]
+                                                                           { plan->Donors().Validate(); }, [epoch, donor, bodies](index cell)
+                                                                           { return donor == bodies ? epoch.BackgroundCells().OwnedRouteCellId(cell)
+                                                                                                    : epoch.Snapshots()[donor]->cells.at(cell).persistentId; }, {uint64_t(ids[donor]), epoch.Id(), O::RealBits(time), i + 1}, true);
+                    result.push_back({ids[donor], ids[receiver], std::move(lanes[i].rows), std::move(route)});
+                }
+                return result;
+            }
+
+            std::vector<VolumeConnection> Routes(const SimulationConfig &config, const DomainPlacement &placement, real time) const override
+            {
+                ssp<Plan> plan;
+                std::unordered_map<index, int> zones;
+                OversetDiagnostics diagnostics;
+                auto lanes = Locate(config, *current, time, plan, zones, diagnostics);
+                return Connect(placement, *current, time, plan, lanes);
+            }
 
             std::vector<VolumeConnection> Project(const SimulationConfig &config, const DomainPlacement &placement,
                                                   Sources &sources, OversetDiagnostics &diagnostics,
@@ -193,7 +335,7 @@ namespace DNDS::Cauchy
                             const auto center=meshView.CellCenter(i);
                             Geom::tPoint point=Geom::tPoint::Zero();
                             std::copy_n(center.begin(),dim,point.data());
-                            DNDS_check_throw_info(cell.Geometry().PointCell(point).status==Geom::ElementsGeometry::QueryStatus::Outside,
+                            DNDS_check_throw_info(cell.Geometry().PointCell(epoch.Masks().Overlay().Poses()[cell.body].Inverse(Geom::ElementsGeometry::GeometryPoint::FromCoordinates(point))).status==Geom::ElementsGeometry::QueryStatus::Outside,
                                 "active BG center in unresolved solid of foreground "+std::to_string(cell.body)+
                                 " at local leaf "+std::to_string(i)+". Refine the background or reduce the overlap");
                         }
@@ -209,38 +351,30 @@ namespace DNDS::Cauchy
                             points.push_back({false, std::get<0>(rule.GetQuadraturePointInfo(q)), 1});
                     }
                     return points; }, true);
-                using Plan = O::OversetFaceGeometryPlan<dim>;
-                auto plan = std::make_shared<Plan>(Plan::Prepare(std::move(layout), 0, 1, 65536, false));
-                std::vector<Lane> lanes(2 * bodies);
+                if (group.motionInterval > 0)
+                    context->LocalStage([&]
+                                        {
+                        for (size_t b = 0; b < bodies; ++b)
+                        {
+                            if (!epoch.Foreground()[b].mesh)
+                                continue;
+                            const auto &zones = group.foreground[b].wallZones;
+                            const auto read = epoch.Foreground()[b].mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux());
+                            const auto mesh = read.HostView();
+                            const auto mask = active.Foreground()[b]->AcquireRead();
+                            const auto cells = mask.HostView();
+                            for (index row = 0; row < cells.ownedCells; ++row)
+                                if (!cells.IsActive(row))
+                                    for (auto face : mesh.CellFaces(row))
+                                        DNDS_check_throw_info(std::find(zones.begin(), zones.end(), mesh.GetFaceZone(face)) == zones.end(),
+                                                              "moving overset exposed a fitted wall without an immersed boundary model");
+                        } });
+                frame.layout.emplace(std::move(layout));
                 std::unordered_map<index, int> bgZones;
+                ssp<Plan> plan;
+                auto lanes = Locate(config, frame, frame.begin, plan, bgZones, diagnostics);
                 context->LocalStage([&]
                                     {
-                    const auto &samples = plan->Layout().Samples();
-                    const auto &locations = plan->Donors().Locations();
-                    for (size_t i = 0; i < samples.size(); ++i)
-                    {
-                        const auto &sample = samples[i];
-                        const auto &location = locations.at(i);
-                        const auto face = sample.receiver.incidence.face;
-                        if (sample.domain == bodies)
-                        {
-                            const int zone = location.solid ? group.exposedWallZone : 0;
-                            DNDS_check_throw_info(!location.solid || zone > 0, "exposed background wall needs exposedWallZone");
-                            DNDS_check_throw_info(bgZones.emplace(face, zone).first->second == zone,
-                                                  "mixed fluid and solid samples at BG face "+std::to_string(face)+" sample "+std::to_string(sample.sample));
-                        }
-                        if (location.solid)
-                        {
-                            DNDS_check_throw_info(sample.domain == bodies, "foreground receiver lies inside a solid");
-                            ++diagnostics.solidSamples;
-                            continue;
-                        }
-                        auto &lane = lanes.at(sample.domain == bodies ? 2 * location.donorDomain : 2 * sample.domain + 1);
-                        lane.rows.push_back({sample.receiver.cell, face, sample.sample - 1});
-                        auto match = location.match;
-                        match.donorRank = ranks.at(match.donorRank);
-                        lane.matches.push_back(match);
-                    }
                     for (size_t b = 0; b < bodies; ++b)
                         if (epoch.Foreground()[b].mesh)
                             sources[ids[b]] = PreparedDomainGeometry(epoch.Foreground()[b].mesh)
@@ -279,20 +413,7 @@ namespace DNDS::Cauchy
                         std::move(mask), {}, mesh.Publication(), active.Publication(), [active] { active.Validate(); }, policy);
                     sources[background] = PreparedDomainGeometry(bg->space, bg->solid).WithActivity(std::move(projection), group.interfaceZone); }, "background active topology failed on a domain member");
 
-                std::vector<VolumeConnection> result;
-                for (size_t i = 0; i < lanes.size(); ++i)
-                {
-                    const size_t donor = i % 2 ? bodies : i / 2;
-                    const size_t receiver = i % 2 ? i / 2 : bodies;
-                    std::optional<Geom::EntitySpace> cells;
-                    if (sources[ids[donor]])
-                        cells = sources[ids[donor]]->Activity()->Cells();
-                    auto route = Geom::DistributedDonorPointRoute::Prepare(placement.ControlContext(), std::move(cells), std::move(lanes[i].matches), plan, [plan]
-                                                                           { plan->Donors().Validate(); }, [epoch, donor, bodies](index cell)
-                                                                           { return donor == bodies ? epoch.BackgroundCells().OwnedRouteCellId(cell)
-                                                                                                    : epoch.Snapshots()[donor]->cells.at(cell).persistentId; }, {uint64_t(ids[donor]), epoch.Id(), 1, i + 1}, true);
-                    result.push_back({ids[donor], ids[receiver], std::move(lanes[i].rows), std::move(route)});
-                }
+                auto result = Connect(placement, frame, frame.begin, plan, lanes);
                 for (auto id : ids)
                     if (sources[id])
                     {
@@ -325,8 +446,10 @@ namespace DNDS::Cauchy
                     DNDS_check_throw_info(!request.size || !request.size->settings.redistributeRefinement ||
                                           placement.Group(ids.back()).ranks.size() == ranks.size(),
                                           "refinement redistribution requires all coupling ranks in the background"); });
-                auto prepared = manager.PrepareNext(epoch.Motion().Bodies(), epoch.Motion().EndTimeId() + 1, request.size, request.partition);
-                auto next = std::make_shared<Frame>(Frame{Active::Build(prepared.Candidate(), farZones), current->bg});
+                const auto begin = current->end, end = begin + group.motionInterval;
+                const auto motion = group.motionInterval > 0 ? Motion(config, begin, end) : epoch.Motion().Bodies();
+                auto prepared = manager.PrepareNext(motion, epoch.Motion().EndTimeId() + 1, request.size, request.partition);
+                auto next = std::make_shared<Frame>(Frame{Active::Build(prepared.Candidate(), farZones), current->bg, begin, end, {}});
                 Sources sources(config.Domains().size());
                 auto volume = Project(config, placement, sources, diagnostics, *next, bool(request.size));
                 const O::OversetTransition<dim> transition(prepared, current->active, next->active, false);
@@ -456,10 +579,21 @@ namespace DNDS::Cauchy
             owner->ids = std::move(ids);
             owner->ranks = std::move(ranks);
             owner->farZones = std::move(farZones);
+            std::vector<Geom::ElementsGeometry::RigidPose> initial;
+            if (group.motionInterval > 0)
+            {
+                owner->CheckSamples(config, 0);
+                stationary = owner->Motion(config, 0, group.motionInterval);
+                for (size_t b = 0; b < bodies; ++b)
+                {
+                    initial.push_back(stationary[b].absolutePose(0));
+                    settings.margins.displacement[b] = group.foreground[b].displacement;
+                }
+            }
             auto prepared = owner->manager.PrepareInitial(std::move(tree), description.root, std::move(foreground),
-                                                          std::move(solid), settings, std::move(stationary), 0, 1);
+                                                          std::move(solid), settings, std::move(stationary), 0, 1, std::move(initial));
             using Frame = typename RuntimeOwner<dim>::Frame;
-            auto next = std::make_shared<Frame>(Frame{O::ActiveAssembly<dim>::Build(prepared.Candidate(), owner->farZones), std::move(bg)});
+            auto next = std::make_shared<Frame>(Frame{O::ActiveAssembly<dim>::Build(prepared.Candidate(), owner->farZones), std::move(bg), 0, group.motionInterval, {}});
             auto result = owner->Project(config, placement, sources, diagnostics, *next, false);
             owner->Publish(prepared, std::move(next));
             runtime = std::move(owner);

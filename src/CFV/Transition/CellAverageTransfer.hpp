@@ -57,8 +57,9 @@ namespace DNDS::CFV
         /// Pass host arrays in source owned order. Absent domains have no
         /// array. Without an evaluator use a bounded constant per source.
         /// Holes are never read and are zero in the returned dense storage.
+        using Transform = std::function<void(size_t donor, size_t receiver, real *components)>;
         std::vector<Array> Apply(const std::vector<std::optional<Array>> &source, index width,
-                                 const Evaluator &evaluate = {}) const;
+                                 const Evaluator &evaluate = {}, const Transform &transform = {}) const;
         const MeanTransferCounters &Counters() const;
         const std::vector<uint8_t> &Active(size_t domain) const;
         const std::vector<uint8_t> &Unchanged(size_t domain) const;

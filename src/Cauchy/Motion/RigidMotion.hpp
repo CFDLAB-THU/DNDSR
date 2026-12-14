@@ -7,11 +7,30 @@
 
 namespace DNDS::Cauchy
 {
+    /// World coordinates and derivatives at one absolute physical time.
+    /// Orientation maps material axes to world axes, in (w,x,y,z) order.
+    struct RigidKinematics
+    {
+        Vector3 center{}, velocity{}, angularVelocity{};
+        std::array<real, 4> orientation{1, 0, 0, 0};
+        std::optional<Vector3> acceleration, angularAcceleration;
+    };
+
+    /// Immutable, repeatable callbacks. No stepper state or collectives in
+    /// the provider. The envelope covers every point in the supplied ball.
+    struct PrescribedTrajectory
+    {
+        uint64_t revision = 0;
+        std::function<RigidKinematics(real)> sample;
+        std::function<real(real begin, real end, real radius)> travelUpper;
+    };
+
     /// Prescribed constant angular/translation velocity. Reference coordinates
     /// stay unchanged; absolute fluid vectors use the moving mesh's axes.
     struct RigidMotionSettings
     {
         Vector3 angularVelocity{}, translationVelocity{}, center{};
+        std::shared_ptr<const PrescribedTrajectory> trajectory;
         void Validate(int dimension) const;
         DNDS_DECLARE_CONFIG(RigidMotionSettings)
         {
@@ -50,10 +69,13 @@ namespace DNDS::Cauchy
     class RigidMotion
     {
         RigidMotionSettings _settings;
+        int _dimension;
 
     public:
         explicit RigidMotion(RigidMotionSettings settings, int dimension);
         const RigidMotionSettings &Settings() const { return _settings; }
+        RigidKinematics Sample(real time) const;
+        real TravelUpper(real begin, real end, real radius) const;
         RigidFrame At(real time) const;
     };
 }

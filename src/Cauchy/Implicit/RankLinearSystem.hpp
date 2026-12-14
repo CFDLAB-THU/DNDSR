@@ -26,7 +26,7 @@ namespace DNDS::Cauchy
         std::unique_ptr<Data> _data;
 
     public:
-        RankLinearSystem(const SimulationConfig &, const DomainPlacement &, std::vector<InterfaceDonorRow>);
+        RankLinearSystem(const SimulationConfig &, const DomainPlacement &, std::vector<InterfaceDonorRow>, real stageTime = 0);
         ~RankLinearSystem();
         void UpdateTolerances(const ImplicitLinearSettings &);
         LinearWork Work() const;

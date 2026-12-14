@@ -425,10 +425,11 @@ namespace DNDS::Cauchy
                                           (method != "jacobi" || impl.linear.jacobiLocalSweeps == 1) &&
                                           (impl.updatePolicy == "auto" || impl.updatePolicy == "singleStageImplicit"),
                                       "rankLocal requires assembled block ILU, SGS or Jacobi with remote values frozen per sweep");
-                DNDS_check_throw_info(s.motion.angularVelocity == Vector3{} && s.motion.translationVelocity == Vector3{} &&
+                DNDS_check_throw_info(((s.motion.angularVelocity == Vector3{} && s.motion.translationVelocity == Vector3{}) ||
+                                       (data->root.contains("treeOverset") && data->root.at("treeOverset").value("motionInterval", 0.) > 0)) &&
                                           s.equation.rans.model == "none" &&
                                           (s.equation.system == "incompressibleACM" || s.equation.eos == "perfectGas"),
-                                      "rankLocal requires stationary ACM or perfect-gas flow");
+                                      "rankLocal requires ACM or perfect gas with supported motion");
                 for (auto key : {"linear", "sgs", "ilu", "iterations"})
                     DNDS_check_throw_info(resolved["implicit"][key] == first["implicit"][key],
                                           "rankLocal linear controls or iteration limits differ on " + data->domains[i].placement.name);
@@ -501,7 +502,13 @@ namespace DNDS::Cauchy
                                   "weightedSFC requires the supplied common communicator on every mesh");
             DNDS_check_throw_info(!interfaceCadence || *interfaceCadence == "nonlinearIteration",
                                   "overset and surface connections require a common nonlinearIteration cadence");
-            DNDS_check_throw_info(data->time.method != "ditr", "static overset requires a single stage slot");
+            const bool moving = group.motionInterval > 0;
+            DNDS_check_throw_info(std::isfinite(group.motionInterval) && group.motionInterval >= 0,
+                                  "invalid overset motion interval");
+            DNDS_check_throw_info(!moving || (!data->time.steady && data->time.method != "bdf2" && data->time.method != "ssprk3" &&
+                                              group.foregroundPolicy == "B" && !group.exposedWallZone && data->interfaces.empty() &&
+                                              data->domains.size() == group.foreground.size() + 1 && !data->output.statistics.enabled),
+                                  "moving overset requires a single fitted B group, a one-step implicit method and no fixed-mesh statistics");
             auto reference = Json(background.settings.equation);
             reference.erase("acmPressureMean");
             const auto admit = [&](index d, const std::vector<int> &zones)
@@ -512,11 +519,11 @@ namespace DNDS::Cauchy
                 settings.connectedPressure = settings.equation.system == "incompressibleACM";
                 equation.erase("acmPressureMean");
                 DNDS_check_throw_info(equation == reference && settings.mesh.dimension == background.settings.mesh.dimension &&
-                                          settings.motion.angularVelocity == Vector3{} && settings.motion.translationVelocity == Vector3{} &&
+                                          ((d != bg && moving) || (settings.motion.angularVelocity == Vector3{} && settings.motion.translationVelocity == Vector3{})) &&
                                           !settings.implicit.multigrid.levels && !settings.bodyForcing.enabled &&
                                           settings.equation.rans.model == "none" &&
                                           (settings.equation.system == "incompressibleACM" || settings.equation.eos == "perfectGas"),
-                                      "treeOverset requires stationary laminar ACM or perfect gas domains with common units and dimension");
+                                      "treeOverset requires fixed BG, admissible FG motion and laminar ACM or perfect gas with common units and dimension");
                 DNDS_check_throw_info(!joint || domain.placement.ranks == background.placement.ranks,
                                       "weightedSFC requires identical ordered rank groups");
                 for (int zone : zones)
@@ -548,6 +555,9 @@ namespace DNDS::Cauchy
             for (const auto &body : group.foreground)
             {
                 const auto d = domainIndices.at(body.domain);
+                DNDS_check_throw_info(!moving || (std::isfinite(body.displacement) && body.displacement >= 0 &&
+                                                  std::isfinite(body.motionRadius) && body.motionRadius > 0),
+                                      "moving overset needs a nonnegative travel budget and a positive motionRadius for each FG");
                 DNDS_check_throw_info(members.insert(d).second && data->domains[d].settings.mesh.kind == "unstructured" &&
                                           (!body.wallZones.empty() || group.foreground.size() == 1) && !body.farZones.empty() &&
                                           std::isfinite(body.nodalDistanceError) && body.nodalDistanceError >= 0,
@@ -663,6 +673,20 @@ namespace DNDS::Cauchy
         DNDS_check_throw_info((!internalCheckpointEnabled && !internalVisualizationEnabled) ||
                                   data->time.steady || data->time.method != "ssprk3",
                               "internal-iteration output requires an implicit method");
+        return SimulationConfig(std::move(data));
+    }
+    SimulationConfig SimulationConfig::WithTrajectory(const std::string &foreground,
+                                                      std::shared_ptr<const PrescribedTrajectory> trajectory) const
+    {
+        DNDS_check_throw_info(trajectory && TreeOverset() && TreeOverset()->motionInterval > 0 &&
+                                  foreground != TreeOverset()->background,
+                              "a prescribed trajectory needs a moving FG");
+        auto data = std::make_shared<Data>(*_data);
+        auto found = std::find_if(data->domains.begin(), data->domains.end(), [&](const auto &domain)
+                                  { return domain.placement.name == foreground; });
+        DNDS_check_throw_info(found != data->domains.end(), "unknown prescribed foreground");
+        found->settings.motion.trajectory = std::move(trajectory);
+        found->settings.motion.Validate(found->settings.mesh.dimension);
         return SimulationConfig(std::move(data));
     }
     std::vector<DomainRankGroup> SimulationConfig::RankGroups() const
