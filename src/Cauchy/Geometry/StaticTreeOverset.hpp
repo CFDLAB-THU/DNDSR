@@ -31,6 +31,12 @@ namespace DNDS::Cauchy
         bool pressureAttempted = false, coupledAttempted = false;
     };
 
+    struct OversetDeferral
+    {
+        index domain, materialId;
+        bool repeated;
+    };
+
     struct OversetDiagnostics
     {
         real seconds = 0, imbalanceBefore = 0, imbalance = 0, rhoBefore = 0, rho = 0;
@@ -44,6 +50,9 @@ namespace DNDS::Cauchy
         uint64_t epoch = 0, copies = 0, restrictions = 0, prolongations = 0;
         uint64_t foregroundGains = 0, backgroundGains = 0, backgroundGainPieces = 0;
         uint64_t remoteSamples = 0, samples = 0, deferredForeground = 0;
+        /// Local rows of the accepted publication. Domain indices use the
+        /// simulation order. Material IDs survive changes of owner.
+        std::vector<OversetDeferral> deferrals;
         uint64_t foregroundLosses = 0, backgroundLossPieces = 0, mixedParents = 0, overlapSlots = 0;
         uint64_t heldActive = 0, atRisk = 0, suppressed = 0, unsupportedSites = 0, rejectedSamples = 0;
         real coordinateError = 0, closureError = 0, materialVolumeError = 0;
@@ -56,6 +65,9 @@ namespace DNDS::Cauchy
         bool constantFallback = false;
         bool retainedWarmStart = false;
         OversetInitialRateReport initialRate;
+        /// Most recent attempted step and count within the current epoch.
+        uint64_t endpointChecks = 0;
+        real endpointContinuityRatio = 0;
         index seededRows = 0, limitedRows = 0;
         int reconstructionSweeps = 0;
         real seedRelativeUpdate = 0, reconstructionRelativeUpdate = 0, minimumTheta = 1;

@@ -1173,6 +1173,7 @@ namespace DNDS::Cauchy
     {
         std::string mode = "check";
         int traceSweeps = 1;
+        bool checkEndpoint = false;
         int outerIterations = 3, krylovIterations = 80, subspace = 24;
         real velocityScale = .01, maxVelocity = .02, maxPressure = 1, maxMomentumRate = 1;
         DNDS_DECLARE_CONFIG(OversetInitialRateSettings)
@@ -1180,6 +1181,7 @@ namespace DNDS::Cauchy
             DNDS_FIELD(mode, "Check only or attempt a bounded ACM correction before publication",
                        Config::enum_values({"check", "pressure", "coupled", "pressureThenCoupled"}));
             DNDS_FIELD(traceSweeps, "Reconstructed trace exchanges after the predictor at an ACM accepted or explicit initial state");
+            DNDS_FIELD(checkEndpoint, "Recheck moving ACM continuity with the refreshed physical endpoint packet before committing the step");
             DNDS_FIELD(outerIterations, "Maximum nonlinear continuity corrections per policy");
             DNDS_FIELD(krylovIterations, "Pressure GMRES cap per linearization");
             DNDS_FIELD(subspace, "Restart dimension of the pressure solve");
@@ -1197,6 +1199,8 @@ namespace DNDS::Cauchy
         int interfaceZone = 10001, exposedWallZone = 0;
         int transferOrder = 2;
         int backgroundMinActiveIntervals = 0;
+        bool suppressCompetition = false, rejectRepeatedDeferral = true;
+        std::optional<real> nextGapError;
         OversetInitialRateSettings initialRate;
         real motionInterval = 0;
         real overlap = 0, clearance = 0, loadTolerance = .1, localityTolerance = .2;
@@ -1215,6 +1219,9 @@ namespace DNDS::Cauchy
             DNDS_FIELD(transferOrder, "Positive quadrature order for activation and prolongation");
             DNDS_FIELD(backgroundMinActiveIntervals, "Minimum active BG lifetime before optional deactivation. Zero disables the hold.");
             DNDS_FIELD(motionInterval, "Physical duration of a fixed overset assembly, zero for stationary meshes");
+            DNDS_FIELD(suppressCompetition, "Retain optional BG fluid near competing policy B foregrounds");
+            config.field_optional(&T::nextGapError, "nextGapError", "Bound on the next distance difference error in mesh units, null assumes unknown");
+            DNDS_FIELD(rejectRepeatedDeferral, "Reject a second consecutive deferral of the same foreground material cell");
             DNDS_FIELD(clearance, "Minimum separation between active foregrounds");
             DNDS_FIELD(loadTolerance, "Soft relative load trigger for joint cuts");
             DNDS_FIELD(localityTolerance, "Soft remote support trigger for joint cuts");

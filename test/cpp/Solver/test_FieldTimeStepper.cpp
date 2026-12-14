@@ -129,6 +129,11 @@ TEST_CASE("DITR transformed algebraic rate equations have independent midpoint a
         const auto norm = [](const Eigen::Matrix2d &m)
         { return m.cwiseAbs().rowwise().sum().maxCoeff(); };
         CHECK(c.AlgebraicReciprocalCondition(theta) == doctest::Approx(1 / (norm(matrix) * norm(matrix.inverse()))));
+        const DNDS::real middleError = -matrix(0, 1) / matrix(0, 0);
+        const DNDS::real endpointError = -matrix(1, 0) * middleError / matrix(1, 1);
+        CHECK(c.AlgebraicSweepFactor(theta) == doctest::Approx(endpointError));
+        CHECK((std::abs(endpointError) > 1) == (variant == O::DITRVariant::U2R1));
+        CHECK(std::abs(c.AlgebraicSweepFactor(1.25)) < 1);
     }
 }
 TEST_CASE("Public DITR method preserves Euler one-correction sequence and I plus H stopping")

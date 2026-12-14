@@ -169,6 +169,18 @@ TEST_CASE("Moving assembly validates travel, history and external absolute kinem
     input["treeOverset"]["initialRate"]["traceSweeps"] = 0;
     CHECK_THROWS(C::SimulationConfig::ResolveCollective(input, mpi.comm));
     input = MovingInput(mpi.size, false);
+    input["treeOverset"]["initialRate"]["checkEndpoint"] = true;
+    CHECK_THROWS(C::SimulationConfig::ResolveCollective(input, mpi.comm));
+    input = MovingInput(mpi.size, false);
+    input["treeOverset"]["suppressCompetition"] = true;
+    input["treeOverset"]["nextGapError"] = -.05;
+    CHECK_THROWS(C::SimulationConfig::ResolveCollective(input, mpi.comm));
+    input["treeOverset"]["nextGapError"] = .05;
+    const auto configured = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+    CHECK(configured.TreeOverset()->suppressCompetition);
+    CHECK(configured.TreeOverset()->rejectRepeatedDeferral);
+    CHECK(configured.TreeOverset()->nextGapError.value() == .05);
+    input = MovingInput(mpi.size, false);
     input["treeOverset"]["foreground"][0]["displacement"] = 1.e-6;
     CHECK_THROWS(C::Simulation(C::SimulationConfig::ResolveCollective(input, mpi.comm), mpi.comm, T::Geometry));
     input = MovingInput(mpi.size, false);
@@ -374,6 +386,50 @@ TEST_CASE("Moving initial ACM rate checks reject bad remaps before publication")
     CHECK(simulation.GetOversetDiagnostics().epoch == 1);
 }
 
+TEST_CASE("Moving ACM screens the DITR pressure sweep separately from invertibility")
+{
+    DNDS::MPIInfo mpi;
+    mpi.setWorld();
+    auto input = FreePressureInput(mpi.size);
+    input["time"]["method"] = "ditr";
+    input["linearCoupling"] = "perDomain";
+    input["time"]["ditr"] = {{"fraction", .55}, {"variant", "U2R1"}, {"theta", .9146}};
+    CHECK_THROWS(C::SimulationConfig::ResolveCollective(input, mpi.comm));
+    input["time"]["ditr"]["theta"] = 1.25;
+    CHECK_NOTHROW(C::SimulationConfig::ResolveCollective(input, mpi.comm));
+    input["time"]["ditr"]["theta"] = .9146;
+    input["time"]["ditr"]["variant"] = "U2R2";
+    CHECK_NOTHROW(C::SimulationConfig::ResolveCollective(input, mpi.comm));
+    input["time"]["ditr"]["fraction"] = .65;
+    CHECK_THROWS(C::SimulationConfig::ResolveCollective(input, mpi.comm));
+}
+
+TEST_CASE("Moving BDF1 can reject a refreshed endpoint without publishing trial fields or routes")
+{
+    DNDS::MPIInfo mpi;
+    mpi.setWorld();
+    auto input = FreePressureInput(mpi.size);
+    // Permit the capped nonlinear iterate to reach the independent endpoint
+    // check. The wall and the initial uniform flow disagree deliberately.
+    input["defaults"]["implicit"]["algebraicRateTolerance"] = 1.e-14;
+    input["treeOverset"]["initialRate"]["checkEndpoint"] = true;
+    C::Simulation simulation(C::SimulationConfig::ResolveCollective(input, mpi.comm), mpi.comm, T::Geometry);
+    const auto before = PressureOrFlowMoments(simulation);
+    const auto checkpoint = simulation.OversetCheckpoint();
+    for (int i = 0; i < 2; ++i)
+    {
+        const auto step = simulation.Advance(.005 / (i + 1));
+        CHECK_FALSE(step.accepted);
+        CHECK(step.reason.find("refreshed endpoint") != std::string::npos);
+        CHECK(simulation.GetOversetDiagnostics().endpointChecks == uint64_t(i + 1));
+        CHECK(simulation.GetOversetDiagnostics().endpointContinuityRatio > 1);
+        CHECK(simulation.OversetCheckpoint() == checkpoint);
+        CHECK(PressureOrFlowMoments(simulation) == before);
+        CHECK(simulation.Time() == 0);
+        CHECK(simulation.Step() == 0);
+    }
+}
+
 TEST_CASE("Moving compatible ACM flow passes the explicit-start gate without pressure repair")
 {
     DNDS::MPIInfo mpi;
@@ -383,6 +439,7 @@ TEST_CASE("Moving compatible ACM flow passes the explicit-start gate without pre
     input["defaults"]["implicit"]["algebraicRateTolerance"] = 1.e-8;
     input["defaults"]["implicit"]["absoluteTolerance"] = 1.e-8;
     input["defaults"]["implicit"]["rejectUnconvergedStages"] = true;
+    input["treeOverset"]["initialRate"]["checkEndpoint"] = true;
     for (int d = 1; d <= 2; ++d)
     {
         auto &motion = input["domains"][d]["overrides"]["motion"];
@@ -393,6 +450,8 @@ TEST_CASE("Moving compatible ACM flow passes the explicit-start gate without pre
     REQUIRE(simulation.Advance(.005).accepted);
     REQUIRE(simulation.Advance(.001).accepted);
     const auto &report = simulation.GetOversetDiagnostics().initialRate;
+    CHECK(simulation.GetOversetDiagnostics().endpointChecks == 1);
+    CHECK(simulation.GetOversetDiagnostics().endpointContinuityRatio <= 1);
     CHECK(report.evaluations == 1);
     CHECK_FALSE(report.pressureAttempted);
     CHECK(report.before < 1.e-8);

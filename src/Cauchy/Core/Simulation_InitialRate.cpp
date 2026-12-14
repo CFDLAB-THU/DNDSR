@@ -39,6 +39,36 @@ namespace DNDS::Cauchy
         };
     }
 
+    real Simulation::EvaluateOversetContinuity(Domain &domain, EquationDofs &rate, real time)
+    {
+        // BDF1 has no explicit initial rate slot. Both checks still use the
+        // same physical, volume-weighted continuity norm on the active cells.
+        auto &solver = *domain._execution.implicit;
+        solver.EvaluateRate(domain._state.trial, rate, time);
+        const auto norm = solver.SubmitGlobalRateNorm(rate, 2)();
+        DNDS_check_throw_info(norm.back() > 0 && std::isfinite(norm.at(3)) && norm[3] >= 0, "invalid ACM continuity norm");
+        return std::sqrt(norm[3] / norm.back());
+    }
+
+    StepResult Simulation::CheckOversetEndpoint(real time)
+    {
+        // The endpoint packet has just been reconstructed from scratch.
+        // The last nonlinear stopping check used its own iterated traces.
+        real ratio = 0;
+        for (auto d : _placement.LocalDomains())
+        {
+            auto &domain = *_domains[d];
+            const auto rms = EvaluateOversetContinuity(domain, domain._state.residual, time);
+            ratio = std::max(ratio, rms / domain._implicitControls.algebraicRateTolerance);
+        }
+        _overset.endpointContinuityRatio = _controlReductions.Value<Runtime::Reduction::Max>(ratio);
+        ++_overset.endpointChecks;
+        if (_overset.endpointContinuityRatio <= 1)
+            return {};
+        return StepResult::Rejected("inconsistent discrete algebraic constraint at refreshed endpoint: " +
+                                    Json{{"ratio", _overset.endpointContinuityRatio}}.dump());
+    }
+
     void Simulation::CheckOversetInitialRate(std::vector<std::unique_ptr<Domain>> &domains,
                                              ConnectedPressureGauge &gauge,
                                              const std::function<void(bool)> &refresh,
@@ -81,12 +111,7 @@ namespace DNDS::Cauchy
             {
                 auto &domain = *domains[d];
                 auto &rate = *rates[d];
-                domain._execution.implicit->EvaluateRate(domain._state.trial, rate, _time);
-                // BDF1 has no explicit initial rate index. A verification
-                // probe still uses the same physical continuity norm.
-                const auto norm = domain._execution.implicit->SubmitGlobalRateNorm(rate, 2)();
-                DNDS_check_throw_info(norm.back() > 0 && std::isfinite(norm.at(3)), "invalid startup rate norm");
-                const real rms = std::sqrt(norm[3] / norm.back());
+                const real rms = EvaluateOversetContinuity(domain, rate, _time);
                 result.rms = std::max(result.rms, rms);
                 result.ratio = std::max(result.ratio, rms / domain._implicitControls.algebraicRateTolerance);
                 const auto read = rate.PhysicalField(0).Owned().Read();

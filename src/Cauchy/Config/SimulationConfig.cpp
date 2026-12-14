@@ -3,6 +3,7 @@
 #include "Cauchy/IO/HDFOutputCompression.hpp"
 #include "DNDS/Config/JsonSchema.hpp"
 #include "DNDS/MPI/Failure.hpp"
+#include "Solver/TimeIntegration/DITRCoefficients.hpp"
 #include <set>
 #include <numeric>
 #include <optional>
@@ -512,6 +513,19 @@ namespace DNDS::Cauchy
             for (real value : {startup.velocityScale, startup.maxPressure, startup.maxVelocity, startup.maxMomentumRate})
                 DNDS_check_throw_info(std::isfinite(value) && value > 0, "invalid overset initial-rate limit");
             const bool moving = group.motionInterval > 0;
+            DNDS_check_throw_info(!startup.checkEndpoint || (moving && background.settings.equation.system == "incompressibleACM"),
+                                  "overset endpoint continuity checks require moving ACM");
+            if (moving && background.settings.equation.system == "incompressibleACM" && data->time.method == "ditr")
+            {
+                const auto &ditr = data->time.ditr;
+                ditr.Validate();
+                const ODE::DITRCoefficients coefficients(ditr.fraction, ditr.variant == "U2R1" ? ODE::DITRVariant::U2R1 : ODE::DITRVariant::U2R2);
+                DNDS_check_throw_info(std::abs(coefficients.AlgebraicSweepFactor(ditr.theta)) < 1,
+                                      "moving ACM DITR requires a contractive algebraic stage sweep. Increase theta or change the intermediate fraction");
+            }
+            DNDS_check_throw_info((group.foregroundPolicy == "B" || (!group.suppressCompetition && !group.nextGapError)) &&
+                                      (!group.nextGapError || (std::isfinite(*group.nextGapError) && *group.nextGapError >= 0)),
+                                  "competition requires policy B and a finite nonnegative gap error when supplied");
             DNDS_check_throw_info(std::isfinite(group.motionInterval) && group.motionInterval >= 0,
                                   "invalid overset motion interval");
             DNDS_check_throw_info(!moving || (!data->time.steady && data->time.method != "bdf2" && data->time.method != "ssprk3" &&

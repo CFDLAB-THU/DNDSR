@@ -210,6 +210,16 @@ Moving multistep methods, steady and explicit stepping, simultaneous
 surface groups, multigrid, RANS, GPU multidomain and fixed-support
 statistics are outside this path.
 
+For moving ACM with DITR, invertibility of the two continuity equations
+alone is insufficient. Setup screens the idealized sequential pressure
+sweep as well. With intermediate fraction `a` the endpoint weight is
+`w2 = 1/2 - 1/(6*(1-a))`. Require `abs(1+c3/(theta*w2)) < 1`, where
+`c3 = -a*(1-a)` for U2R1 and `c3 = -a*a*(1-a)` for U2R2. At `a=0.55`
+and `theta=0.9146` this admits U2R2 and rejects U2R1. For U2R1,
+`theta=1.25` passes this screen. Always test the actual nonlinear
+convergence and both continuity residuals. The screen does not model
+spatial coupling or pseudo-time relaxation.
+
 ACM pressure has no physical time derivative. If an explicit initial rate
 is needed, the default `treeOverset.initialRate.mode = "check"` tests the
 discrete continuity RMS against `implicit.algebraicRateTolerance` before
@@ -222,6 +232,29 @@ momentum response in the coupled solve. Set physical limits on
 rejects excessive corrections or an unresolved constraint. Trial
 correction is confined to setup or reassembly. Explicit initial rates
 at intervening steps still have to pass the ordinary algebraic check.
+
+The accepted endpoint uses freshly reconstructed interface values. Those
+can differ from the traces in the last nonlinear residual. To test the
+endpoint too, set `treeOverset.initialRate.checkEndpoint=true` for moving
+ACM. This adds one spatial evaluation after the configured trace sweeps
+and before committing the step. A domain above its own continuity budget
+rejects the trial collectively. Diagnostics report the maximum normalized
+error and number of attempted checks in this assembly. Increasing
+`traceSweeps` can improve consistency. Verify the ratio for each case.
+
+Policy B checks the old BG for every proposed FG activation. Missing
+support defers that FG cell. The local `deferrals` list in
+`GetOversetDiagnostics()` identifies each deferred cell by simulation
+domain and material ID. A second consecutive deferral rejects the next
+assembly by default. Set `treeOverset.rejectRepeatedDeferral=false` for
+explicit review of repeated flags. The previous mask reproduces the
+first deferral on restart. The ID join follows ownership changes.
+Set `treeOverset.suppressCompetition=true` to protect BG cells near
+possible changes of winner. Without a supplied `nextGapError` the test
+treats any reachable competing body as a risk. A supplied finite bound
+must include all pairwise score uncertainty in distance units. A loose
+bound can keep too much BG active near a wall. The swept-wall safety
+check and the actual old-donor check remain mandatory.
 
 ## Single-domain CUDA halo exchanges and reductions
 

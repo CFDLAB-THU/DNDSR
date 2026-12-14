@@ -80,6 +80,8 @@ namespace DNDS::Cauchy
         std::vector<std::vector<CFV::DerivedTransferRecord>> _redistributionRecords;
         void ApplyPendingRedistribution(std::vector<std::optional<NonlinearSession>> &sessions);
         int InitialTraceSweeps() const;
+        static real EvaluateOversetContinuity(Domain &domain, EquationDofs &rate, real time);
+        StepResult CheckOversetEndpoint(real time);
         void BindCoupling(std::vector<std::unique_ptr<Domain>> &domains, std::vector<VolumeConnection> volume,
                           std::unique_ptr<InterfaceCoupling> &interfaces, std::unique_ptr<ConnectedPressureGauge> &gauge,
                           std::unique_ptr<RankLinearSystem> &linear, OversetDiagnostics &diagnostics,

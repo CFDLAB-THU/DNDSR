@@ -418,6 +418,9 @@ namespace DNDS::Cauchy
                                        "accepted overset traces");
                             refresh(endpoint, 0, true, true);
                         }
+                    if (movingOverset && _config.TreeOverset()->initialRate.checkEndpoint)
+                        if (auto result = CheckOversetEndpoint(endpoint); !result)
+                            return result;
                 }
                 // Only local lease acquisition belongs in this control-stage
                 // catch. Domain solves above contain MPI and must not be caught

@@ -336,6 +336,6 @@ namespace DNDS::Cauchy
         _interfaces.swap(interfaces);
         _pressureGauge.swap(gauge);
         _rankLinear.swap(linear);
-        _overset = diagnostics;
+        _overset = std::move(diagnostics);
     }
 }

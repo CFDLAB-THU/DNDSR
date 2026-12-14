@@ -102,7 +102,7 @@ namespace DNDS::Geom::TreeOverset
             std::optional<Runtime::Array<uint32_t>> backgroundAge;
             std::optional<Runtime::Array<int64_t>> geometricWitness;
             std::vector<LeafDecision> decisions;
-            std::vector<size_t> deferredForeground;
+            std::vector<size_t> deferredForeground, repeatedDeferredForeground;
             std::vector<std::vector<BodyDistanceStack<dim>>> stack;
             std::shared_ptr<const GapNeighborhood> gap;
             std::shared_ptr<const typename SharedDistanceField<dim>::Layout> traceLayout;
@@ -816,7 +816,8 @@ namespace DNDS::Geom::TreeOverset
             if (margins.handoff.Enabled() && previous)
                 result->deferredForeground = FilterForegroundGains(previous->Overlay(), previous->_state->foregroundActive,
                                                                    previous->_state->backgroundActive, result->overlay,
-                                                                   result->foregroundActive, margins.handoff, result->counters.handoff);
+                                                                   result->foregroundActive, margins.handoff, result->counters.handoff,
+                                                                   ForegroundDeferralHistory{previous->DeferredForegroundRows(), result->repeatedDeferredForeground});
             std::optional<AcceptedMask> saved;
             if (restore)
             {
@@ -919,6 +920,9 @@ namespace DNDS::Geom::TreeOverset
         /// Sparse local rows in Overlay().Owned(). Use (body, persistentId)
         /// from that publication to track repeated deferrals across migration.
         const auto &DeferredForegroundRows() const { return _state->deferredForeground; }
+        /// Subset also deferred at the previous committed epoch, in ascending
+        /// local row order. An initial or replayed epoch has no predecessor.
+        const auto &RepeatedDeferralRows() const { return _state->repeatedDeferredForeground; }
         auto ReadBackgroundActive() const { return _state->backgroundActive.Read(); }
         auto ReadSupportActive() const { return _state->supportActive.Read(); }
         auto ReadHoleWitness() const { return _state->holeWitness.Read(); }

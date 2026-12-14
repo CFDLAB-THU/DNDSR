@@ -5,6 +5,7 @@
 #include "Geom/TreeOverset/OversetFaceGeometryPlan.hpp"
 #include "Geom/Quadratures/Quadrature.hpp"
 #include "Geom/Unstructured/UnstructuredMesh.hpp"
+#include <algorithm>
 
 namespace DNDS::Cauchy
 {
@@ -357,6 +358,16 @@ namespace DNDS::Cauchy
                 context->LocalStage([&]
                                     {
                     const auto &overlay=epoch.Masks().Overlay();
+                    const auto &repeated = epoch.Masks().RepeatedDeferralRows();
+                    for (const size_t row : epoch.Masks().DeferredForegroundRows())
+                    {
+                        const auto &cell = overlay.Owned().at(row);
+                        const bool again = std::binary_search(repeated.begin(), repeated.end(), row);
+                        diagnostics.deferrals.push_back({ids.at(cell.body), cell.persistentId, again});
+                        DNDS_check_throw_info(!again || !group.rejectRepeatedDeferral,
+                                              "repeated FG deferral for domain " + group.foreground.at(cell.body).domain +
+                                              " material cell " + std::to_string(cell.persistentId));
+                    }
                     const auto membership=overlay.ReadLeafSupport();
                     const auto cells=active.Background().AcquireRead();
                     const auto mesh=epoch.Background().AcquireRead();
@@ -638,7 +649,8 @@ namespace DNDS::Cauchy
 
             if (group.foregroundPolicy == "B")
             {
-                settings.margins.handoff.mode = O::CompetitionMode::Observe;
+                settings.margins.handoff.mode = group.suppressCompetition ? O::CompetitionMode::Suppress : O::CompetitionMode::Observe;
+                settings.margins.handoff.nextGapError = group.nextGapError;
                 settings.margins.handoff.additionalSites = [rule = CFV::TransferQuadrature{dim, group.transferOrder}](const auto &cell)
                 { return rule.Sites(cell); };
             }

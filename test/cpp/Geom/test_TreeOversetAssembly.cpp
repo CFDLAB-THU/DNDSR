@@ -212,6 +212,36 @@ TEST_CASE("Competition suppression prevents foreign-only takeover across FG migr
     CHECK(std::accumulate(desired.begin(), desired.begin() + 72, 0) == 0);
     const auto original = GlobalBGActivity(baseline, 4);
     CHECK(std::accumulate(original.begin(), original.end(), 0) == 112);
+    // Unavailable BG forces every gain to defer. Only the rows of body 1
+    // were deferred in the previous epoch. Reorder the material cells
+    // across ranks while joining by identity.
+    {
+        const auto uniform = [](size_t n, uint8_t value)
+        {
+            return R::BuildArrayRows<uint8_t>(n, [](size_t)
+                                              { return 1; }, [&](size_t, auto row)
+                                              { row[0] = value; }, 1);
+        };
+        const auto inactive = uniform(old.Owned().size(), 0);
+        const auto unavailable = uniform(oldTree.OwnedCount(), 0);
+        auto gains = uniform(next.Owned().size(), 1);
+        std::vector<size_t> prior, repeated;
+        for (size_t row = 0; row < old.Owned().size(); ++row)
+            if (old.Owned()[row].body == 1)
+                prior.push_back(row);
+        O::HandoffCounters counts;
+        O::HandoffSettings observe;
+        observe.mode = Mode::Observe;
+        auto held = O::FilterForegroundGains(old, inactive, unavailable, next, gains, observe, counts,
+                                             O::ForegroundDeferralHistory{prior, repeated});
+        CHECK(Sum(held.size()) == 144);
+        CHECK(Sum(repeated.size()) == 72);
+        CHECK(std::is_sorted(repeated.begin(), repeated.end()));
+        for (size_t row : repeated)
+            CHECK(next.Owned().at(row).body == 1);
+        for (size_t row : prior)
+            CHECK(inactive.Read().View()(row, 0) == 0);
+    }
     for (auto mode : {Mode::Observe, Mode::Suppress})
     {
         margins.handoff.mode = mode;
@@ -244,6 +274,7 @@ TEST_CASE("Competition suppression prevents foreign-only takeover across FG migr
         CHECK(Sum(retry.Counters().handoff.proposedForeground) == (protect ? 0 : 72));
         CHECK(Sum(retry.Counters().handoff.deferredForeground) == 0);
         CHECK(retry.DeferredForegroundRows().empty());
+        CHECK(retry.RepeatedDeferralRows().empty());
         CHECK(GlobalFixtureActivity(retry, material, true) == desired);
         CHECK(Sum(first.Counters().activeBackground) == (protect ? 256 : 112));
     }

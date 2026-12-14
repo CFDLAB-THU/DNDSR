@@ -173,16 +173,39 @@ namespace DNDS::Geom::TreeOverset
     template <int dim>
     std::vector<size_t> FilterForegroundGains(const SpatialOverlay<dim> &previous, const Runtime::Array<uint8_t> &previousFG,
                                               const Runtime::Array<uint8_t> &previousBG, const SpatialOverlay<dim> &next,
-                                              Runtime::Array<uint8_t> &proposed, const HandoffSettings &settings, HandoffCounters &counters)
+                                              Runtime::Array<uint8_t> &proposed, const HandoffSettings &settings, HandoffCounters &counters,
+                                              std::optional<ForegroundDeferralHistory> history)
     {
         const auto &tree = previous.Tree();
         const auto context = next.Tree().Context();
-        context->Preflight(tree.Context()->SharesResource(*context) && previous.Padding().size() == next.Padding().size() &&
-                               previous.Root().origin == next.Root().origin && previous.Root().axes == next.Root().axes &&
-                               previous.Root().side == next.Root().side && previousFG.RowCount() == previous.Owned().size() &&
-                               previousBG.RowCount() == size_t(tree.OwnedCount()) && proposed.RowCount() == next.Owned().size(),
-                           "FG handoff requires a common communicator, root, body set and matching masks");
-        const auto old = PreviousActivity(context, previous.Owned(), previousFG, next.Owned(), next.Padding().size());
+        // Encode the previous deferral alongside the binary mask only on
+        // ranks that have one. Both bits follow the same ID join. Fold
+        // local packing into the existing validation collective even on
+        // ranks with neither source rows nor any requested history.
+        constexpr uint8_t activeFlag = 1, deferredFlag = 2;
+        auto priorFlags = previousFG;
+        context->LocalStage([&]
+                            {
+            DNDS_check_throw_info(tree.Context()->SharesResource(*context) && previous.Padding().size() == next.Padding().size() &&
+                                  previous.Root().origin == next.Root().origin && previous.Root().axes == next.Root().axes &&
+                                  previous.Root().side == next.Root().side && previousFG.RowCount() == previous.Owned().size() &&
+                                  previousBG.RowCount() == size_t(tree.OwnedCount()) && proposed.RowCount() == next.Owned().size(),
+                                  "FG handoff requires a common communicator, root, body set and matching masks");
+            if (!history) return;
+            DNDS_check_throw_info(&history->repeated != &history->previous, "aliased deferral history");
+            history->repeated.clear();
+            if (history->previous.empty()) return;
+            const auto source = previousFG.Read();
+            priorFlags = Runtime::BuildArrayRows<uint8_t>(previousFG.RowCount(), [](size_t) { return size_t(1); },
+                [&](size_t row, auto out) { out[0] = source.View()(row, 0); }, 1);
+            auto packed = priorFlags.Write();
+            for (const size_t row : history->previous)
+            {
+                DNDS_check_throw_info(row < previous.Owned().size() && previous.Owned()[row].role == MaterialRole::Foreground &&
+                                      packed.View()(row, 0) == 0, "invalid prior FG deferral");
+                packed.View()(row, 0) = deferredFlag;
+            } });
+        const auto old = PreviousActivity(context, previous.Owned(), priorFlags, next.Owned(), next.Padding().size());
         const RootGeometry<dim> root(previous.Root(), tree.Topology().Height());
         std::vector<DyadicTree::LatticeBox<dim>> boxes;
         std::vector<ElementsGeometry::GeometryPoint> normalized;
@@ -193,7 +216,7 @@ namespace DNDS::Geom::TreeOverset
             for (size_t row = 0; row < next.Owned().size(); ++row)
             {
                 const auto &cell = next.Owned()[row];
-                if (cell.role != MaterialRole::Foreground || !active.View()(row, 0) || prior.View()(row, 0))
+                if (cell.role != MaterialRole::Foreground || !active.View()(row, 0) || (prior.View()(row, 0) & activeFlag))
                     continue;
                 ++counters.proposedForeground;
                 for (const auto &site : GainSites(cell, settings))
@@ -243,7 +266,7 @@ namespace DNDS::Geom::TreeOverset
         std::vector<size_t> deferred;
         context->LocalStage([&]
                             {
-            const auto oldBG = flags.Read();
+            const auto oldBG = flags.Read(), prior = old.Read();
             auto mask = proposed.Write();
             for (size_t q = 0; q < gains.size(); ++q)
             {
@@ -255,7 +278,11 @@ namespace DNDS::Geom::TreeOverset
                 ++counters.unsupportedSites;
                 auto &value = mask.View()(gains[q], 0);
                 if (value)
+                {
                     deferred.push_back(gains[q]);
+                    if (history && (prior.View()(gains[q], 0) & deferredFlag))
+                        history->repeated.push_back(gains[q]);
+                }
                 value = 0;
             }
             counters.deferredForeground = deferred.size(); });
@@ -264,6 +291,6 @@ namespace DNDS::Geom::TreeOverset
 
     template CompetitionRisk AssessCompetition<2>(const std::vector<BodyDistanceStack<2>> &, const ElementsGeometry::QueryBox &, uint32_t, const std::vector<real> &, std::optional<real>);
     template CompetitionRisk AssessCompetition<3>(const std::vector<BodyDistanceStack<3>> &, const ElementsGeometry::QueryBox &, uint32_t, const std::vector<real> &, std::optional<real>);
-    template std::vector<size_t> FilterForegroundGains<2>(const SpatialOverlay<2> &, const Runtime::Array<uint8_t> &, const Runtime::Array<uint8_t> &, const SpatialOverlay<2> &, Runtime::Array<uint8_t> &, const HandoffSettings &, HandoffCounters &);
-    template std::vector<size_t> FilterForegroundGains<3>(const SpatialOverlay<3> &, const Runtime::Array<uint8_t> &, const Runtime::Array<uint8_t> &, const SpatialOverlay<3> &, Runtime::Array<uint8_t> &, const HandoffSettings &, HandoffCounters &);
+    template std::vector<size_t> FilterForegroundGains<2>(const SpatialOverlay<2> &, const Runtime::Array<uint8_t> &, const Runtime::Array<uint8_t> &, const SpatialOverlay<2> &, Runtime::Array<uint8_t> &, const HandoffSettings &, HandoffCounters &, std::optional<ForegroundDeferralHistory>);
+    template std::vector<size_t> FilterForegroundGains<3>(const SpatialOverlay<3> &, const Runtime::Array<uint8_t> &, const Runtime::Array<uint8_t> &, const SpatialOverlay<3> &, Runtime::Array<uint8_t> &, const HandoffSettings &, HandoffCounters &, std::optional<ForegroundDeferralHistory>);
 }

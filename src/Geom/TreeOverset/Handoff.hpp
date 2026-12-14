@@ -53,6 +53,14 @@ namespace DNDS::Geom::TreeOverset
                                       const ElementsGeometry::QueryBox &box, uint32_t witness,
                                       const std::vector<real> &displacement, std::optional<real> nextGapError);
 
+    /// Optional history in the two overlays' owned row orders. The gain
+    /// filter joins by (body, persistent ID) even after repartition.
+    struct ForegroundDeferralHistory
+    {
+        const std::vector<size_t> &previous;
+        std::vector<size_t> &repeated;
+    };
+
     /// Exact node mean, plus halfway points from the mean to each vertex
     /// for simplices. Additional user sites are validated before posing.
     std::vector<ElementsGeometry::GeometryPoint> GainSites(const MaterialCell &cell, const HandoffSettings &settings);
@@ -64,5 +72,6 @@ namespace DNDS::Geom::TreeOverset
     template <int dim>
     std::vector<size_t> FilterForegroundGains(const SpatialOverlay<dim> &previous, const Runtime::Array<uint8_t> &previousFG,
                                               const Runtime::Array<uint8_t> &previousBG, const SpatialOverlay<dim> &next,
-                                              Runtime::Array<uint8_t> &proposed, const HandoffSettings &settings, HandoffCounters &counters);
+                                              Runtime::Array<uint8_t> &proposed, const HandoffSettings &settings, HandoffCounters &counters,
+                                              std::optional<ForegroundDeferralHistory> history = {});
 }
