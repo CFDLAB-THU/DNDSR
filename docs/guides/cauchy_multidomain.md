@@ -216,9 +216,20 @@ sweep as well. With intermediate fraction `a` the endpoint weight is
 `w2 = 1/2 - 1/(6*(1-a))`. Require `abs(1+c3/(theta*w2)) < 1`, where
 `c3 = -a*(1-a)` for U2R1 and `c3 = -a*a*(1-a)` for U2R2. At `a=0.55`
 and `theta=0.9146` this admits U2R2 and rejects U2R1. For U2R1,
-`theta=1.25` passes this screen. Always test the actual nonlinear
-convergence and both continuity residuals. The screen does not model
-spatial coupling or pseudo-time relaxation.
+`theta=1.25` passes this algebraic screen. A rotating ACM solve can
+still diverge at high pseudo-CFL and produce a nonfinite momentum flux.
+Check nonlinear convergence and both continuity residuals.
+
+A useful U2R1 starting point for moving ACM is
+`time.ditr = {"variant":"U2R1","fraction":0.3333333333333333,"theta":0.8888888888888888}`.
+This is an explicit choice. At one third the two simultaneous equations
+reduce to [two-stage Radau IIA](https://assets.cambridge.org/97805218/06152/excerpt/9780521806152_excerpt.pdf#page=6).
+The middle row has weights 5/12 and −1/12
+and the endpoint row has weights 3/4 and 1/4. The weight 8/9 cancels the
+lagged endpoint rate in the transformed middle pressure equation.
+Inexact corrections and interface coupling still affect the result.
+Cauchy evaluates the initial rate and enforces the usual startup check
+even when its integration weight vanishes.
 
 ACM pressure has no physical time derivative. If an explicit initial rate
 is needed, the default `treeOverset.initialRate.mode = "check"` tests the
@@ -241,6 +252,9 @@ and before committing the step. A domain above its own continuity budget
 rejects the trial collectively. Diagnostics report the maximum normalized
 error and number of attempted checks in this assembly. Increasing
 `traceSweeps` can improve consistency. Verify the ratio for each case.
+If it stops improving, check convergence of the nonlinear solve itself.
+An extra trace exchange leaves the candidate means fixed. The final
+clock alone can hide an earlier over-budget step.
 
 Policy B checks the old BG for every proposed FG activation. Missing
 support defers that FG cell. The local `deferrals` list in

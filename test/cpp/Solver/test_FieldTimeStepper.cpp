@@ -136,6 +136,22 @@ TEST_CASE("DITR transformed algebraic rate equations have independent midpoint a
         CHECK(std::abs(c.AlgebraicSweepFactor(1.25)) < 1);
     }
 }
+TEST_CASE("U2R1 at one third recovers the two-stage Radau IIA rows")
+{
+    constexpr double theta = 8. / 9.;
+    const O::DITRCoefficients c(1. / 3., O::DITRVariant::U2R1);
+    const auto &w = c.integration;
+    const auto &h = c.interpolation;
+    CHECK(std::abs(w[0]) < 1.e-15);
+    CHECK(w[1] == doctest::Approx(.75));
+    CHECK(w[2] == doctest::Approx(.25));
+    // Eliminate the endpoint state in H using the integration equation.
+    CHECK(h[0] + h[1] == doctest::Approx(1.));
+    CHECK(std::abs(h[2] + h[1] * w[0]) < 1.e-15);
+    CHECK(h[1] * w[1] == doctest::Approx(5. / 12.));
+    CHECK(h[3] + h[1] * w[2] == doctest::Approx(-1. / 12.));
+    CHECK(std::abs(c.AlgebraicSweepFactor(theta)) < 1.e-15);
+}
 TEST_CASE("Public DITR method preserves Euler one-correction sequence and I plus H stopping")
 {
     const A::DofSpace space(1);

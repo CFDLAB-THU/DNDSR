@@ -435,7 +435,16 @@ TEST_CASE("Moving compatible ACM flow passes the explicit-start gate without pre
     DNDS::MPIInfo mpi;
     mpi.setWorld();
     auto input = FreePressureInput(mpi.size);
-    input["time"]["method"] = "esdirk2";
+    SUBCASE("ESDIRK2 with rank-local correction")
+    {
+        input["time"]["method"] = "esdirk2";
+    }
+    SUBCASE("U2R1 with the two-stage Radau IIA coefficients")
+    {
+        input["linearCoupling"] = "perDomain";
+        input["time"]["method"] = "ditr";
+        input["time"]["ditr"] = {{"variant", "U2R1"}, {"fraction", 1. / 3.}, {"theta", 8. / 9.}};
+    }
     input["defaults"]["implicit"]["algebraicRateTolerance"] = 1.e-8;
     input["defaults"]["implicit"]["absoluteTolerance"] = 1.e-8;
     input["defaults"]["implicit"]["rejectUnconvergedStages"] = true;
