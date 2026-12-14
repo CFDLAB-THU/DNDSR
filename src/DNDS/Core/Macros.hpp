@@ -5,15 +5,22 @@
 
 #include <string>
 
-/// Bind a borrowed result to the access scope on host Clang. Place after
-/// the member function's cv-qualifiers to annotate the implicit object.
+/// Host Clang lifetime diagnostics. Bind the result to the backing parameter
+/// or, after the member's cv-qualifiers, to the implicit object. Mark only
+/// genuinely non-owning pointer-like types with DNDS_GSL_POINTER.
 #if defined(__clang__) && !defined(__CUDACC__) && !defined(__CUDA__)
 #    if __has_cpp_attribute(clang::lifetimebound)
 #        define DNDS_LIFETIME_BOUND [[clang::lifetimebound]]
 #    endif
+#    if __has_cpp_attribute(gsl::Pointer)
+#        define DNDS_GSL_POINTER [[gsl::Pointer]]
+#    endif
 #endif
 #ifndef DNDS_LIFETIME_BOUND
 #    define DNDS_LIFETIME_BOUND
+#endif
+#ifndef DNDS_GSL_POINTER
+#    define DNDS_GSL_POINTER
 #endif
 
 // #define EIGEN_USE_BLAS

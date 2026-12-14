@@ -198,6 +198,7 @@ set(CPPS
     IO/CPU/OutputFieldsKernels.cpp
     IO/Simulation_Checkpoint.cpp
     IO/ProgressOutput.cpp
+    IO/BoundaryIntegration.cpp
     IO/BoundaryName.cpp
     IO/RunControl.cpp
     IO/ControlServer.cpp

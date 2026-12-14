@@ -1,11 +1,11 @@
 #include "Cauchy/IO/BoundaryName.hpp"
 
-#include "DNDS/Core/Errors.hpp"
-
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <map>
 #include <set>
+#include <utility>
 
 namespace DNDS::Cauchy
 {
@@ -88,37 +88,8 @@ namespace DNDS::Cauchy
         return out;
     }
 
-    bool HasIntegratedBoundaries(const DomainSettings &settings)
+    void BoundaryOutputDetail::DisambiguateBoundaryNames(std::vector<BoundaryIntegrationSpec> &specs)
     {
-        for (const auto &[zone, condition] : settings.boundaries)
-        {
-            (void)zone;
-            if (condition.integrateFlux)
-                return true;
-        }
-        return false;
-    }
-
-    std::vector<BoundaryIntegrationSpec> ResolveBoundaryIntegrationSpecs(const DomainSettings &settings)
-    {
-        std::vector<int> zones;
-        for (const auto &[zoneKey, condition] : settings.boundaries)
-            if (condition.integrateFlux)
-                zones.push_back(std::stoi(zoneKey));
-        std::sort(zones.begin(), zones.end());
-        zones.erase(std::unique(zones.begin(), zones.end()), zones.end());
-
-        std::vector<BoundaryIntegrationSpec> specs;
-        specs.reserve(zones.size());
-        for (const int zone : zones)
-        {
-            std::string raw;
-            for (const auto &[name, id] : settings.mesh.boundaryIds)
-                if (id == zone && (raw.empty() || name < raw))
-                    raw = name;
-            specs.push_back({zone, raw, CanonicalizeBoundaryName(raw, zone)});
-        }
-
         // Count case-insensitive collisions across all opted-in zones so colliding
         // names are deterministically disambiguated with _z<zone>.
         std::map<std::string, int> counts;
@@ -144,6 +115,5 @@ namespace DNDS::Cauchy
                 candidate = base + "_" + std::to_string(attempt++);
             spec.canonicalName = std::move(candidate);
         }
-        return specs;
     }
 }

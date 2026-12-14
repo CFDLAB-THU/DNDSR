@@ -468,10 +468,17 @@ auto read = array.Read();
 auto held = read.View();                  // Keep read active through the last use.
 ```
 
+For `SpanView` and `Runtime::RowSpan`, the pointer constructor borrows the
+backing elements. `DNDS_GSL_POINTER` marks the descriptor as non-owning on
+host Clang. Together with `DNDS_LIFETIME_BOUND` on the pointer parameter,
+this lets Clang diagnose both a temporary container's `.data()` saved in a
+span and a returned span into a local array. A short-lived descriptor over
+storage that stays alive is fine. These annotations add no storage or checks.
+
 With tests enabled in a Clang 14+ build, run
 `ctest --test-dir build -R '^dnds_borrowed_view_lifetimes$' --output-on-failure`.
 The syntax-only test checks the location and text of expected warnings.
-GCC and CUDA translation units see an empty macro. A projection can lose
+GCC and CUDA translation units see empty macros. A projection can lose
 the lifetime information. For example, changing `auto scalar` above to
 `const auto &scalar` can silently retain a reference after the lease ends.
 These diagnostics cannot prove that an explicit `Wait()`, `Complete()`,

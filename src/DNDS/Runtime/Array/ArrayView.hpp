@@ -100,7 +100,7 @@ namespace DNDS::Runtime
     /// scope, not this trivially copied row, retains values and shape metadata.
     template <class T, bool Checked = AccessBoundsChecks, size_t Width = DynamicExtent,
               size_t Capacity = DynamicExtent, size_t ComponentStride = DynamicExtent>
-    class RowSpan
+    class DNDS_GSL_POINTER RowSpan
     {
         Detail::RowSpanStorage<T, Width == DynamicExtent, ComponentStride == DynamicExtent> _storage;
 
@@ -108,7 +108,7 @@ namespace DNDS::Runtime
         using value_type = T;
         static constexpr size_t row_width = Width, row_capacity = Capacity, component_stride = ComponentStride;
         DNDS_DEVICE_CALLABLE RowSpan() = default;
-        DNDS_DEVICE_CALLABLE RowSpan(T *data, index size, index stride = 1) : _storage(data, size, stride) {}
+        DNDS_DEVICE_CALLABLE RowSpan(T *data DNDS_LIFETIME_BOUND, index size, index stride = 1) : _storage(data, size, stride) {}
         template <class U, bool OtherChecked, size_t W, size_t C, size_t S,
                   std::enable_if_t<std::is_convertible_v<U *, T *> && (Width == DynamicExtent || Width == W) &&
                                        (Capacity == DynamicExtent || Capacity == C) &&

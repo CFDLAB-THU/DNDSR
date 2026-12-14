@@ -1,5 +1,6 @@
 // Clang -verify, syntax only. Escapes must warn on the marked line. All other
 // calls, including immediate copies and projections of a held view, must pass.
+#include "DNDS/Core/Span.hpp"
 #include "DNDS/Runtime/Array/Array.hpp"
 #include "Geom/Access/CellFaceIncidence.hpp"
 #include "Geom/Access/EntityField.hpp"
@@ -11,11 +12,38 @@
 #include "CFV/Plans/QuadratureLayout.hpp"
 #include "CFV/Detail/CartesianSweepStorage.hpp"
 #include "CFV/Detail/ReconstructionDeviceView.hpp"
+#include <array>
+#include <vector>
 
 namespace DNDS
 {
     namespace R = Runtime;
     namespace C = Geom::Cartesian;
+
+    void CheckSpanConstruction()
+    {
+        using Storage = std::vector<real>;
+        using Fixed = std::array<real, 2>;
+        SpanView<const real> expired(Storage{1}.data(), 1); // expected-warning {{destroyed at the end of the full-expression}}
+        R::RowSpan<const real> row{Fixed{}.data(), 2};      // expected-warning {{destroyed at the end of the full-expression}}
+
+        Storage retained{1, 2};
+        auto sub = SpanView<real>{retained.data(), 2}.Subspan(0, 1);
+        R::RowSpan<const real> held = R::RowSpan<real>{retained.data(), 2};
+        const auto scalar = SpanView<const real>{Storage{1}.data(), 1}[0];
+    }
+
+    SpanView<const real> ReturnExpiredSpan()
+    {
+        real local[1]{};
+        return {local, 1}; // expected-warning {{address of stack memory}}
+    }
+
+    R::RowSpan<const real> ReturnExpiredRow()
+    {
+        real local[1]{};
+        return {local, 1}; // expected-warning {{address of stack memory}}
+    }
 
     void CheckRuntime(R::Buffer &buffer, R::Array<real> &a, const R::ArrayPair<real> &pair)
     {

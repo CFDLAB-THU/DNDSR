@@ -18,7 +18,7 @@ namespace DNDS
      * backend synchronization. Device use requires device-accessible storage.
      */
     template <class T, bool Checked = SpanBoundsChecks>
-    class SpanView
+    class DNDS_GSL_POINTER SpanView
     {
         T *_data = nullptr;
         index _size = 0;
@@ -26,7 +26,7 @@ namespace DNDS
     public:
         using value_type = T;
         DNDS_DEVICE_CALLABLE SpanView() = default;
-        DNDS_DEVICE_CALLABLE SpanView(T *data, index count)
+        DNDS_DEVICE_CALLABLE SpanView(T *data DNDS_LIFETIME_BOUND, index count)
             : _data(data), _size(count)
         {
             DNDS_HD_assert(count >= 0 && (!count || data));
