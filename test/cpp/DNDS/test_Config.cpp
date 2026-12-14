@@ -1,6 +1,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest.h"
 #include "DNDS/Config/ConfigParam.hpp"
+#include "DNDS/Config/EnvValue.hpp"
 #include "DNDS/Config/JsonPointer.hpp"
 #include "DNDS/Config/JsonSchema.hpp"
 #include <atomic>
@@ -10,6 +11,20 @@
 #include <thread>
 
 using Json = nlohmann::ordered_json;
+
+TEST_CASE("Environment value parsing preserves prefixes and caller defaults")
+{
+    namespace V = DNDS::EnvValue;
+    CHECK(V::Integer(" -12ms", 3) == -12);
+    CHECK(V::Integer("9999999999999999999999", 3) == 3);
+    CHECK(V::Double("1.25e2suffix", -1.) == 125.);
+    CHECK(V::Double("invalid", -1.) == -1.);
+    CHECK(V::Boolean("YeS", false));
+    CHECK_FALSE(V::Boolean("OfF", true));
+    CHECK(V::Boolean("", true));
+    CHECK_FALSE(V::Boolean("maybe", false));
+    CHECK(V::Boolean("maybe", true));
+}
 
 TEST_CASE("Configuration paths escape each token once and match whole ancestors")
 {

@@ -46,6 +46,7 @@ Core/Defines.cpp
 Core/Errors.cpp
 IO/CsvRecords.cpp
 Config/EnvReader.cpp
+Config/EnvValue.cpp
 Device/DeviceStorage.cpp
 Runtime/Storage/Buffer.cpp
 Runtime/Storage/AllocationDiagnostics.cpp

@@ -14,6 +14,7 @@ set(CPPS
     Geometry/GeometryRedistribution.cpp
     Core/DomainMesh.cpp
     Core/DomainPlacement.cpp
+    Core/DomainRankGroup.cpp
     Core/DomainExecutionContext.cpp
     Core/NumericalReductions.cpp
     Core/DomainComponents.cpp

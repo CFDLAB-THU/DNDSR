@@ -1,6 +1,6 @@
 #pragma once
 
-#include "DNDS/Core/Defines.hpp"
+#include "DNDS/Core/Types.hpp"
 #include "DNDS/Core/Errors.hpp"
 
 #include <algorithm>

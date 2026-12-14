@@ -504,6 +504,20 @@ These diagnostics cannot prove that an explicit `Wait()`, `Complete()`,
 move or stream retirement is safe. A queued operation must still retain
 its accesses until completion.
 
+Host Clang also follows the input borrow through `ProjectKernelView` and
+`ProjectKernelPair`. References to the metadata returned by
+`RowLayout::Offsets()`, `RowLayout::Sizes()` and `StreamEvent::Provider()`
+require a live layout or event. Copy the owning handle if it must survive.
+Temporary descriptors can legitimately point into retained storage.
+
+For checks that depend on Runtime operations, use the optional
+[Runtime checker](../../scripts/diagnostics/runtime_check/README.md).
+For example, `read.Complete(done)` registers completion while
+`read.Wait()` ends the lease. A saved view used after that wait can dangle
+even when the local variable `read` is still in scope. The checker also
+tracks explicit dependencies between locally constructed eager lanes.
+Keep the runtime access checks and the caller's ordering guarantees.
+
 ## What tests establish
 
 Tests exercise immediate conflict errors, stale version/schema rejection,

@@ -2,6 +2,8 @@
 // calls, including immediate copies and projections of a held view, must pass.
 #include "DNDS/Core/Span.hpp"
 #include "DNDS/Runtime/Array/Array.hpp"
+#include "DNDS/Runtime/Execution/EagerArray.hpp"
+#include "DNDS/Runtime/Execution/KernelViews.hpp"
 #include "Geom/Access/CellFaceIncidence.hpp"
 #include "Geom/Access/EntityField.hpp"
 #include "Geom/Access/MeshFacade.hpp"
@@ -90,6 +92,38 @@ namespace DNDS
         const auto ghost = combined.BorrowRow(1);
         const auto flatRead = buffer.Read();
         const auto data = flatRead.BorrowData<real>();
+    }
+
+    void CheckMetadataAndProjections(const R::Array<real> &a, const R::ArrayPair<real> &pair)
+    {
+        using Metadata = R::MetadataBuffer<index>;
+        const std::vector<index> indices{1, 2};
+        const auto device = R::Device::Host();
+        const auto &offsets = R::RowLayout::Ragged({1, 2}).Offsets();         // expected-warning {{temporary bound to local reference}}
+        const auto &sizes = R::RowLayout::Padded({1, 2}, 2).Sizes();          // expected-warning {{temporary bound to local reference}}
+        const auto &provider = R::StreamEvent{}.Provider();                   // expected-warning {{temporary bound to local reference}}
+        auto projected = R::ProjectKernelView<R::TableRows>(a.Read().View()); // expected-warning {{temporary whose address}}
+        auto planes = R::ProjectKernelPair<R::TableRows>(pair.Read().View()); // expected-warning {{temporary whose address}}
+
+        const Metadata metadata(indices);
+        // A temporary shallow copy can share storage with a retained publication.
+        const auto pinned = Metadata(metadata).HostView();
+        const auto owner = R::RowLayout::Ragged({1, 2}).Offsets();
+        const auto eventOwner = R::StreamEvent{}.Provider();
+        const auto scalar = Metadata(indices)[0];
+        const auto span = metadata.HostView();
+        const auto published = R::MetadataArrayView(Metadata(metadata), device);
+        const auto lease = a.Read();
+        const auto both = pair.Read();
+        auto table = R::ProjectKernelView<R::TableRows>(lease.View());
+        auto held = R::ProjectKernelPair<R::TableRows>(both.View());
+
+        // A named intermediate exposes the actual owner to stock Clang.
+        auto row = a.Read().BorrowRow(0); // expected-warning {{temporary whose address}}
+        auto it = row.begin();
+        auto typed = a.Read().View<R::TableRows>(); // expected-warning {{temporary whose address}}
+        auto erased = typed.DynamicView();
+        auto valid = lease.BorrowRow(0).begin();
     }
 
     auto ReturnExpiredRowView(const R::Array<real> &a)

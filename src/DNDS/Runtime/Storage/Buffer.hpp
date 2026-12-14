@@ -1,7 +1,7 @@
 #pragma once
 
 #include "DNDS/Core/Errors.hpp"
-#include "DNDS/Core/Defines.hpp"
+#include "DNDS/Core/Types.hpp"
 #include "DNDS/Core/CheckedSize.hpp"
 #include "DNDS/Runtime/Execution/Device.hpp"
 #include "DNDS/Runtime/Execution/StreamResource.hpp"

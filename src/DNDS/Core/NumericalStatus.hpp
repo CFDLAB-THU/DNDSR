@@ -1,6 +1,7 @@
 #pragma once
 
-#include "DNDS/Core/Defines.hpp"
+#include "DNDS/Core/DeviceMacros.hpp"
+#include "DNDS/Core/Types.hpp"
 #include <type_traits>
 #include <utility>
 

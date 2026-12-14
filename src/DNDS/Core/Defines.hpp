@@ -3,9 +3,10 @@
 /// @brief Core type aliases, constants, and metaprogramming utilities for the DNDS framework.
 
 #include "DNDS/Core/Macros.hpp"
-// #define NDEBUG
 #include "DNDS/Core/Errors.hpp"
 #include "DNDS/Support/PCH/EigenPCH.hpp"
+#include "DNDS/Core/Types.hpp"
+#include "DNDS/Core/Logging.hpp"
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -60,69 +61,10 @@ namespace DNDS
     }
 }
 
-/***************/
-
-#ifdef DNDS_USE_CUDA
-#    include <cuda_runtime.h>
-#endif
-
-#if defined(DNDS_USE_CUDA)
-#    define DNDS_DEVICE_CALLABLE __host__ __device__
-#    define DNDS_DEVICE __device__
-#    define DNDS_HOST __host__
-#    define DNDS_GLOBAL __global__
-#    define DNDS_CONSTANT __constant__
-#else
-#    define DNDS_DEVICE_CALLABLE
-#    define DNDS_DEVICE
-#    define DNDS_HOST
-#    define DNDS_GLOBAL
-#    define DNDS_CONSTANT
-#endif
-
-// NOLINTBEGIN(bugprone-macro-parentheses)
-// Rationale: T and T_Self are type names used in constructor / assignment
-// operator signatures; parenthesizing a type in a parameter list is not
-// valid C++.
-#define DNDS_DEVICE_TRIVIAL_COPY_DEFINE(T, T_Self)               \
-    DNDS_DEVICE_CALLABLE T() = default;                          \
-    DNDS_DEVICE_CALLABLE T(const T_Self &) = default;            \
-    DNDS_DEVICE_CALLABLE T(T_Self &&) = default;                 \
-    DNDS_DEVICE_CALLABLE T &operator=(const T_Self &) = default; \
-    DNDS_DEVICE_CALLABLE T &operator=(T_Self &&) = default;      \
-    DNDS_DEVICE_CALLABLE ~T() = default;
-
-#define DNDS_DEVICE_TRIVIAL_COPY_DEFINE_NO_EMPTY_CTOR(T, T_Self) \
-    DNDS_DEVICE_CALLABLE T(const T_Self &) = default;            \
-    DNDS_DEVICE_CALLABLE T(T_Self &&) = default;                 \
-    DNDS_DEVICE_CALLABLE T &operator=(const T_Self &) = default; \
-    DNDS_DEVICE_CALLABLE T &operator=(T_Self &&) = default;      \
-    DNDS_DEVICE_CALLABLE ~T() = default;
-// NOLINTEND(bugprone-macro-parentheses)
-
-/***************/
-
-static_assert(sizeof(uint8_t) == 1, "bad uint8_t");
+#include "DNDS/Core/DeviceMacros.hpp"
 
 namespace DNDS
 {
-    /// @brief Canonical floating-point scalar used throughout DNDSR (double precision).
-    using real = double;
-    /// @brief Global row / DOF index type (signed 64-bit; handles multi-billion-cell meshes).
-    using index = int64_t;
-    /// @brief Row-width / per-row element-count type (signed 32-bit).
-    using rowsize = int32_t;
-    /// @brief Integer type with the same width as #real (used for type-punning / packing).
-    using real_sized_index = int64_t;
-    /// @brief Integer type with half the width of #real.
-    using real_half_sized_index = int32_t;
-    static_assert(sizeof(real_sized_index) == sizeof(real) && sizeof(real_half_sized_index) == sizeof(real) / 2);
-
-#define DNDS_INDEX_MAX INT64_MAX
-#define DNDS_INDEX_MIN INT64_MIN
-#define DNDS_ROWSIZE_MAX INT32_MAX
-#define DNDS_ROWSIZE_MIN INT32_MIN
-
     /// @brief Default column separator for CLI / log output (tab character).
     static const char *outputDelim = "\t";
 
@@ -137,39 +79,6 @@ namespace DNDS
         index end = index(rank + 1) * nGlobal / index(nRanks);
         return {start, end};
     }
-
-    /// @brief Shortened alias for `std::shared_ptr` used pervasively in DNDSR.
-    template <typename T>
-    using ssp = std::shared_ptr<T>;
-
-    /// @brief Type trait that detects whether a type is a std::shared_ptr wrapping.
-    template <typename T>
-    struct is_ssp : std::false_type
-    {
-    };
-
-    template <typename T>
-    struct is_ssp<ssp<T>> : std::true_type
-    {
-    };
-
-    template <typename T>
-    inline constexpr bool is_ssp_v = is_ssp<T>::value;
-
-    /// @brief Convenience `remove_cv` + `remove_reference` composition (C++17 port of C++20's `std::remove_cvref_t`).
-    template <typename T>
-    using remove_cvref_t = std::remove_cv_t<std::remove_reference_t<T>>;
-
-    /// @brief Vector of row widths (one `rowsize` per row).
-    using t_RowsizeVec = std::vector<rowsize>;
-    /// @brief Vector of index values (global offsets, local ids, etc.).
-    using t_IndexVec = std::vector<index>;
-    /// @brief Shared pointer alias to t_IndexVec (used by mapping tables shared
-    /// between arrays, see IndexMapping.hpp).
-    using t_pIndexVec = ssp<t_IndexVec>;
-
-    /// @brief Paired indices, typically `(start, size)` or `(first, last)`.
-    using t_indexerPair = std::tuple<index, index>;
 
     /// @brief Minimum representable #index value (= @ref INT64_MIN).
     DNDS_CONSTANT const index indexMin = INT64_MIN;
@@ -321,41 +230,6 @@ namespace DNDS
         else
             return fmt::format("{}", al);
     }
-}
-
-namespace DNDS
-{
-    /// @brief Shared output stream: where `DNDS::log()` writes progress / diagnostics.
-    /// @details Defaults to `std::cout` when #useCout is true; otherwise refers
-    /// to the file/stream installed via #setLogStream.
-    extern ssp<std::ostream> logStream;
-
-    /// @brief Whether `DNDS::log()` is currently routed to `std::cout`.
-    extern bool useCout;
-
-    /// @brief Return the current DNDSR log stream (either `std::cout` or the installed file).
-    std::ostream &log();
-
-    /// @brief Heuristic detection of whether `ostream` is attached to a terminal.
-    bool ostreamIsTTY(std::ostream &ostream);
-
-    /// @brief Convenience: #ostreamIsTTY applied to the current #log() stream.
-    bool logIsTTY();
-
-    /// @brief Redirect `log()` output to a user-supplied stream. Ownership is shared.
-    void setLogStream(ssp<std::ostream> nstream);
-
-    /// @brief Redirect `log()` to a file at @p path while duplicating output to `std::cout`.
-    void setLogFile(const std::string &path);
-
-    /// @brief Restore the default `std::cout` routing for `log()`.
-    void setLogStreamCout();
-
-    /// @brief Terminal width in columns (falls back to a fixed default when not a TTY).
-    int get_terminal_width();
-
-    /// @brief Render a textual progress bar to `os` for `progress` in `[0, 1]`.
-    void print_progress(std::ostream &os, double progress);
 }
 
 namespace DNDS
@@ -956,32 +830,3 @@ namespace DNDS
     /// returns the current value. Written into HDF5 attributes for traceability.
     std::string GetSetVersionName(const std::string &ver = "");
 }
-
-/*
-
-
-
-
-
-
-
-
-
-
-
-*/
-
-#if defined(_MSC_VER)
-/// @brief `restrict`-pointer attribute (MSVC spelling).
-#    define DNDS_RESTRICT __restrict
-/// @brief Force-inline attribute (MSVC spelling).
-#    define DNDS_FORCEINLINE __forceinline
-#elif defined(__GNUC__) || defined(__clang__)
-/// @brief `restrict`-pointer attribute (GCC/Clang spelling).
-#    define DNDS_RESTRICT __restrict__
-/// @brief Force-inline attribute (GCC/Clang spelling).
-#    define DNDS_FORCEINLINE inline __attribute__((always_inline))
-#else
-#    define DNDS_RESTRICT
-#    define DNDS_FORCEINLINE
-#endif

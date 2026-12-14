@@ -1,7 +1,10 @@
 #pragma once
 
-#include "DNDS/Core/Defines.hpp"
+#include "DNDS/Core/Types.hpp"
+#include "DNDS/Core/Errors.hpp"
 #include <array>
+#include <cmath>
+#include <string>
 #include <utility>
 
 namespace DNDS::Physics

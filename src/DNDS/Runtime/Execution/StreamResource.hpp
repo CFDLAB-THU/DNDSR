@@ -3,6 +3,7 @@
 #include "DNDS/Runtime/Execution/Device.hpp"
 #include <atomic>
 #include <exception>
+#include <utility>
 
 namespace DNDS::Runtime
 {
