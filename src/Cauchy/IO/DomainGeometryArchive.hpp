@@ -20,10 +20,12 @@ namespace DNDS::Cauchy
         void Write(const std::shared_ptr<Runtime::CommunicationContext> &io,
                    const Serializer::SerializerBaseSSP &serializer) const;
         /// Authoritative Cartesian ingress, before Domain/state construction.
-        /// Reads a contiguous even partition, reconstructs topology and replays
-        /// complete solid records/patch zones; no external wall file is needed.
+        /// Apply one row selection to the leaf keys, holes and solid records.
+        /// The default redistributes evenly. Use ArrayGlobalOffset_Unknown
+        /// to replay the writer's SFC cuts on the same number of ranks.
         static PreparedDomainGeometry ReadCartesian(
             int dimension, const std::shared_ptr<Runtime::CommunicationContext> &context,
-            const Serializer::SerializerBaseSSP &serializer);
+            const Serializer::SerializerBaseSSP &serializer,
+            Serializer::ArrayGlobalOffset partition = Serializer::ArrayGlobalOffset_EvenSplit);
     };
 }

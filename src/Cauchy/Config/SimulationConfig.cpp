@@ -12,6 +12,13 @@ namespace DNDS::Cauchy
 {
     namespace
     {
+        void RequireContractiveMotionSweep(const DITRTimeSettings &ditr)
+        {
+            ditr.Validate();
+            const ODE::DITRCoefficients coefficients(ditr.fraction, ditr.variant == "U2R1" ? ODE::DITRVariant::U2R1 : ODE::DITRVariant::U2R2);
+            DNDS_check_throw_info(std::abs(coefficients.AlgebraicSweepFactor(ditr.theta)) < 1,
+                                  "moving ACM DITR requires a contractive algebraic stage sweep. Increase theta or change the intermediate fraction");
+        }
         std::string Escape(std::string text)
         {
             std::string result;
@@ -516,13 +523,7 @@ namespace DNDS::Cauchy
             DNDS_check_throw_info(!startup.checkEndpoint || (moving && background.settings.equation.system == "incompressibleACM"),
                                   "overset endpoint continuity checks require moving ACM");
             if (moving && background.settings.equation.system == "incompressibleACM" && data->time.method == "ditr")
-            {
-                const auto &ditr = data->time.ditr;
-                ditr.Validate();
-                const ODE::DITRCoefficients coefficients(ditr.fraction, ditr.variant == "U2R1" ? ODE::DITRVariant::U2R1 : ODE::DITRVariant::U2R2);
-                DNDS_check_throw_info(std::abs(coefficients.AlgebraicSweepFactor(ditr.theta)) < 1,
-                                      "moving ACM DITR requires a contractive algebraic stage sweep. Increase theta or change the intermediate fraction");
-            }
+                RequireContractiveMotionSweep(data->time.ditr);
             DNDS_check_throw_info((group.foregroundPolicy == "B" || (!group.suppressCompetition && !group.nextGapError)) &&
                                       (!group.nextGapError || (std::isfinite(*group.nextGapError) && *group.nextGapError >= 0)),
                                   "competition requires policy B and a finite nonnegative gap error when supplied");
@@ -691,6 +692,42 @@ namespace DNDS::Cauchy
         const bool selectedInternalVisualization = hasInternalSnapshots(data->output.visualizationSnapshots, "output.visualizationSnapshots");
         const bool internalCheckpointEnabled = data->output.implicit.checkpointInterval > 0 || selectedInternalCheckpoint;
         const bool internalVisualizationEnabled = internalVisualization > 0 || selectedInternalVisualization;
+        for (const auto &domain : data->domains)
+        {
+            const auto &s = domain.settings;
+            const auto &wall = s.immersedWall;
+            if (!wall.enabled)
+                continue;
+            DNDS_check_throw_info(data->domains.size() == 1 && domain.placement.ranks.size() == size_t(size) &&
+                                      !data->treeOverset && data->interfaces.empty() && s.mesh.kind == "cartesian" &&
+                                      s.execution.device == "cpu" && !s.bodyForcing.enabled && !s.implicit.multigrid.levels &&
+                                      s.motion.angularVelocity == Vector3{} && s.motion.translationVelocity == Vector3{},
+                                  "immersed wall requires a single stationary CPU Cartesian tree on all assigned ranks without overset, FAS or body forcing");
+            DNDS_check_throw_info(!data->time.steady && data->time.method != "bdf2" && data->time.method != "ssprk3" &&
+                                      !internalCheckpointEnabled && !internalVisualizationEnabled && !s.statistics.enabled,
+                                  "immersed wall requires single-step implicit evolution and accepted-step output without fixed-mask statistics");
+            DNDS_check_throw_info(s.equation.system == "incompressibleACM" && s.equation.transport == "Newtonian" &&
+                                      s.equation.viscosity > 0 && s.equation.source == "none" && s.equation.rans.model == "none" &&
+                                      s.numerics.reconstruction == "gradient" && s.numerics.gradient == "greenGauss" &&
+                                      s.numerics.P1Limiter() == "none" && !s.numerics.firstOrderConvection,
+                                  "immersed wall requires laminar Newtonian ACM and unlimited direct Green-Gauss P1");
+            const auto &cart = s.mesh.cartesian;
+            const bool analytic = cart.wall.file.empty();
+            DNDS_check_throw_info(analytic ? cart.solids.size() == 1 && cart.solids[0].region.kind == "sphere" : cart.solids.empty() && cart.wall.bodies.size() == 1, "immersed wall requires one disk, sphere or convex CGNS body");
+            const int zone = analytic ? cart.solids.front().zone : cart.wall.bodies.front().zone;
+            const auto found = s.boundaries.find(std::to_string(zone));
+            DNDS_check_throw_info(found != s.boundaries.end() && found->second.kind == "noSlipWall" &&
+                                      found->second.velocity == Vector3{} && found->second.wallFunction == "resolved",
+                                  "immersed wall requires a resolved noSlipWall zone with velocity supplied only through immersedWall.motion");
+            for (int a = 0; a < 2 * s.mesh.dimension; ++a)
+                DNDS_check_throw_info(cart.periodicAxes[a / 2] || cart.boundaryZones[a] != zone,
+                                      "immersed wall zone cannot be shared with a Cartesian root side");
+            DNDS_check_throw_info(wall.maximumTravelFraction > 0 && wall.maximumTravelFraction <= .5,
+                                  "immersed wall maximumTravelFraction must be in (0,0.5]");
+            if (data->time.method == "ditr")
+                RequireContractiveMotionSweep(data->time.ditr);
+            wall.motion.Validate(s.mesh.dimension);
+        }
         DNDS_check_throw_info(!internalCheckpointEnabled || data->domains.size() == 1,
                               "exact internal checkpoints currently require one domain");
         DNDS_check_throw_info((!internalCheckpointEnabled && !internalVisualizationEnabled) ||
@@ -698,6 +735,17 @@ namespace DNDS::Cauchy
                               "internal-iteration output requires an implicit method");
         return SimulationConfig(std::move(data));
     }
+    SimulationConfig SimulationConfig::WithImmersedTrajectory(std::shared_ptr<const PrescribedTrajectory> trajectory) const
+    {
+        DNDS_check_throw_info(trajectory && Domains().size() == 1 && Domains().front().settings.immersedWall.enabled,
+                              "prescribed immersed motion requires an enabled immersed domain");
+        auto data = std::make_shared<Data>(*_data);
+        auto &s = data->domains.front().settings;
+        s.immersedWall.motion.trajectory = std::move(trajectory);
+        s.immersedWall.motion.Validate(s.mesh.dimension);
+        return SimulationConfig(std::move(data));
+    }
+
     SimulationConfig SimulationConfig::WithTrajectory(const std::string &foreground,
                                                       std::shared_ptr<const PrescribedTrajectory> trajectory) const
     {

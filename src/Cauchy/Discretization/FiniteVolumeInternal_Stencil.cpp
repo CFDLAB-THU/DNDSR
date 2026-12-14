@@ -1,4 +1,5 @@
 #include "Cauchy/Discretization/FiniteVolumeInternal.hpp"
+#include "ImmersedWall.hpp"
 #include "DNDS/Core/Algorithm.hpp"
 #include "DNDS/Core/IndexBounds.hpp"
 #include "Cauchy/Config/LinearProvider.hpp"
@@ -10,6 +11,8 @@ namespace DNDS::Cauchy
     {
         namespace R = Runtime;
         const MPIInfo mpi(metrics.Communicator());
+        DNDS_check_throw_info(settings.immersedWall.enabled == bool(geometry.Immersed()),
+                              "immersed wall must be prepared through Simulation");
         std::optional<CFV::FiniteVolumeTopologyRead> topologyRead;
         if (!metrics.IsCartesian())
             topologyRead.emplace(metrics.AcquireTopologyRead());
@@ -61,6 +64,8 @@ namespace DNDS::Cauchy
             {
                 zoneSlots.emplace(zoneIds[i], i);
                 boundaryConditions.push_back(boundary.At(zoneIds[i]));
+                if (geometry.Immersed() && zoneIds[i] == geometry.Immersed()->surface.Zone())
+                    boundaryConditions.back().immersed = true;
             }
             boundaryConditions.emplace_back();
             for (index iCell = 0; iCell < owned; ++iCell)

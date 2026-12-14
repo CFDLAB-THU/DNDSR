@@ -152,6 +152,27 @@ namespace DNDS::Geom::Cartesian
         }
     }
 
+    PreparedBoundaryQueries ReadCartesianWall(int dim, const CartesianInput::CartesianWallSettings &settings,
+                                              const std::shared_ptr<Runtime::CommunicationContext> &context)
+    {
+        Geom::BoundaryCGNSOptions options;
+        context->LocalStage([&]
+                            {
+            options.physicalDimension = dim;
+            options.readerRank = settings.readerRank;
+            for (const auto &input : settings.bodies)
+            {
+                Geom::BoundaryWallSelection selection{input.id, input.name, {}};
+                for (const auto &patch : input.patches)
+                    selection.patches.push_back({patch.id, patch.nameOrPath});
+                options.walls.push_back(std::move(selection));
+            } });
+        auto wall = Geom::ReadBoundaryCGNS(MPIInfo(context->Communicator()), settings.file, options, context);
+        BoundaryQuerySettings queries;
+        queries.maximumRequestsPerRound = size_t(settings.maximumRequestsPerRound);
+        return PreparedBoundaryQueries::Prepare(std::move(wall), context, queries);
+    }
+
     DyadicTree::BalanceMode StaticBalance(const CartesianInput::CartesianMeshSettings &settings)
     {
         if (settings.balance == "face")
@@ -223,28 +244,19 @@ namespace DNDS::Geom::Cartesian
         if (!settings.wall.file.empty())
         {
             auto stage = progress.Stage("mesh/read-boundary");
-            Geom::BoundaryCGNSOptions options;
             std::vector<WallSizeRule> sizing;
             context->LocalStage([&]
                                 {
-                options.physicalDimension = dim;
-                options.readerRank = settings.wall.readerRank;
                 for (const auto &input : settings.wall.bodies)
                 {
-                    Geom::BoundaryWallSelection selection{input.id, input.name, {}};
-                    for (const auto &patch : input.patches)
-                        selection.patches.push_back({patch.id, patch.nameOrPath});
-                    options.walls.push_back(std::move(selection));
                     wallZones.push_back({input.id, input.zone, {}});
                     const real cap = input.size > 0 ? input.size : settings.wallResolution;
                     if (cap > 0)
                         sizing.push_back({input.id, cap, input.band});
                     surfaceRules.push_back({input.id, cap > 0 ? cap : settings.baseSize, 0});
                 } });
-            wall.emplace(Geom::ReadBoundaryCGNS(MPIInfo(context->Communicator()), settings.wall.file, options, context));
-            BoundaryQuerySettings queries;
-            queries.maximumRequestsPerRound = size_t(settings.wall.maximumRequestsPerRound);
-            boundary.emplace(PreparedBoundaryQueries::Prepare(*wall, context, queries));
+            boundary.emplace(ReadCartesianWall(dim, settings.wall, context));
+            wall.emplace(boundary->Source());
             if (!sizing.empty())
                 sizingPreparation = PreparedWallSizing<dim>::Prepare(
                                         *wall, context, std::move(sizing), {size_t(settings.wall.maximumFacetsPerRound), 1})

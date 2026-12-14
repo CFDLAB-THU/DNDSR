@@ -1,5 +1,5 @@
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    set_source_files_properties(Geometry/PreparedDomainGeometry.cpp
+    set_source_files_properties(Core/Simulation_Immersed.cpp Discretization/ImmersedWall.cpp Geometry/PreparedDomainGeometry.cpp
         Geometry/PrepareCartesianDomainGeometry.cpp Geometry/StaticTreeOverset.cpp Geometry/OversetResume.cpp
         Geometry/DomainGeometryAdmission.cpp Geometry/GeometryRedistribution.cpp
         Core/ConnectedPressureGauge.cpp Core/Simulation_InitialRate.cpp IO/Domain_CheckpointRead.cpp
@@ -18,6 +18,7 @@ set(CPPS
     Core/NumericalReductions.cpp
     Core/DomainComponents.cpp
     Core/Domain_Migration.cpp
+    Core/Simulation_Immersed.cpp
     Core/Simulation_Overset.cpp
     Core/Simulation_InitialRate.cpp
     Core/Domain_Operations.cpp
@@ -104,6 +105,7 @@ set(CPPS
     Discretization/FiniteVolume_AuxiliaryQueued.cpp
     Discretization/FiniteVolume_Workspace.cpp
     Discretization/FiniteVolume_WorkspaceFactory.cpp
+    Discretization/ImmersedWall.cpp
     Discretization/FiniteVolume_Evaluation.cpp
     Discretization/FiniteVolume_Profiling.cpp
     Discretization/FiniteVolume_ReconstructionState.cpp

@@ -63,6 +63,24 @@ namespace DNDS::Cauchy
     {
         if (!(index(point.size()) == _components))
             return NumericalStatus{NumericalError::InvalidState, 1, -1};
+        if (condition.immersed)
+        {
+            if (!_equation.IsACM() || _components != 4 || !interfaceValues.data || interfaceRow < 0 ||
+                interfaceRow >= interfaceValues.RowCount() || interfaceValues.Width() != 4)
+                return NumericalStatus{NumericalError::InvalidState, 4, -1};
+            // At the full face, sample the extension directly for Green–
+            // Gauss and the viscous penalty. Only velocity is Dirichlet.
+            // Reflecting the fitted pressure too would put the extrapolation
+            // error into ACM's dissipative continuity flux and overprescribe
+            // the wall. Use the one-sided reconstructed pressure there.
+            const bool exterior = stateKind == BoundaryPointStateKind::ExteriorState;
+            for (int j = 0; j < (exterior ? 3 : 4); ++j)
+            {
+                const real trace = interfaceValues(interfaceRow, j);
+                point[j] = exterior ? 2 * trace - point[j] : trace;
+            }
+            return {};
+        }
         if (condition.kind == BoundaryKind::Interface)
         {
             if (!(

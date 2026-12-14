@@ -144,19 +144,7 @@ namespace DNDS::Cauchy
                               const auto &config = _config.Domains()[i];
                               auto &next = replacement[i] = std::make_unique<Domain>(
                                   config.placement.name, std::move(sources[i].value()), config.settings, _config.Time());
-                              next->_state.epoch = old._state.epoch;
-                              next->_state.trialEpoch = next->_state.epoch;
-                              next->_state.time = next->_state.trialTime = _time;
-                              next->_state.nextTrial = old._state.nextTrial;
-                              next->_state.lastAcceptedDt = old._state.lastAcceptedDt;
-                              next->_progressObserver = old._progressObserver;
-                              next->_stateBoundsHistoryInterval = old._stateBoundsHistoryInterval;
-                              next->_boundaryFluxHistoryInterval = old._boundaryFluxHistoryInterval;
-                              next->_boundaryFluxZones = old._boundaryFluxZones;
-                              next->_reportReconstructionPositivity = old._reportReconstructionPositivity;
-                              next->_quiescentObserver = old._quiescentObserver;
-                              next->_lastImplicit = old._lastImplicit;
-                              next->UpdateImplicitSettings(old._implicitControls);
+                              next->InheritAcceptedControls(old);
                               if (!request.reconstruct)
                                   continue;
                               const auto &fv = old.Discretization();

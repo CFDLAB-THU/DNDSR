@@ -13,6 +13,7 @@
 #include "Cauchy/Operators/Source/ChemicalSource.hpp"
 #include "Cauchy/Implicit/NonlinearOperators.hpp"
 #include "Cauchy/Geometry/PreparedDomainGeometry.hpp"
+#include "Cauchy/Discretization/ImmersedWall.hpp"
 
 namespace DNDS::Cauchy
 {
@@ -268,8 +269,26 @@ namespace DNDS::Cauchy
             return StepResult::Rejected("chemical source candidate is inadmissible");
         return {};
     }
+    void Domain::InheritAcceptedControls(const Domain &source)
+    {
+        _state.epoch = _state.trialEpoch = source._state.epoch;
+        _state.time = _state.trialTime = source._state.time;
+        _state.nextTrial = source._state.nextTrial;
+        _state.lastAcceptedDt = source._state.lastAcceptedDt;
+        _progressObserver = source._progressObserver;
+        _stateBoundsHistoryInterval = source._stateBoundsHistoryInterval;
+        _boundaryFluxHistoryInterval = source._boundaryFluxHistoryInterval;
+        _boundaryFluxZones = source._boundaryFluxZones;
+        _reportReconstructionPositivity = source._reportReconstructionPositivity;
+        _quiescentObserver = source._quiescentObserver;
+        _lastImplicit = source._lastImplicit;
+        UpdateImplicitSettings(source._implicitControls);
+    }
+
     StepResult Domain::PrepareStep(real dt)
     {
+        DNDS_check_throw_info(!_problem.finiteVolume.PreparedGeometry().Immersed(),
+                              "immersed wall motion must advance through Simulation");
         DNDS_check_throw_info(!_problem.finiteVolume.HasInterfaces(),
                               "interface domains must advance through their Simulation");
         if (auto start = BeginStep(dt); !start)
@@ -713,7 +732,23 @@ namespace DNDS::Cauchy
         // convention rather than a volume-averaged residual.
         const bool available = _problem.finiteVolume.Reductions().Value<Runtime::Reduction::Min>(int(bool(rhs))) != 0;
         result[4] = available ? std::sqrt(result[4]) : std::numeric_limits<real>::quiet_NaN();
-        const auto force = available ? _problem.finiteVolume.LastBoundaryForce(*_execution.workspace, forceZones, _execution.ComputeStream()) : Vector3{};
+        const auto &geometry = _problem.finiteVolume.PreparedGeometry();
+        const auto &wall = geometry.Immersed();
+        Vector3 force{};
+        if (wall && std::find(forceZones.begin(), forceZones.end(), wall->surface.Zone()) != forceZones.end())
+        {
+            // Full-box transport across the surrogate faces is not a load
+            // integral. Replace this zone only with physical-wall traction.
+            auto other = forceZones;
+            other.erase(std::remove(other.begin(), other.end(), wall->surface.Zone()), other.end());
+            if (available && !other.empty())
+                force = _problem.finiteVolume.LastBoundaryForce(*_execution.workspace, other, _execution.ComputeStream());
+            const auto loads = wall->Measure(geometry, _state.accepted.CoupledField().Owned(), _state.time);
+            for (int d = 0; d < 3; ++d)
+                force[d] += loads.pressureForce[d] + loads.viscousForce[d];
+        }
+        else if (available)
+            force = _problem.finiteVolume.LastBoundaryForce(*_execution.workspace, forceZones, _execution.ComputeStream());
         for (int d = 0; d < 3; ++d)
             result[5 + d] = force[d];
         result[8] = _problem.finiteVolume.LastReconstructionIterations(*_execution.workspace);

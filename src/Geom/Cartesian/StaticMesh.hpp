@@ -2,10 +2,16 @@
 
 #include "CartesianMeshSettings.hpp"
 #include "CartesianSolid.hpp"
+#include "Geom/Boundary/PreparedBoundaryQueries.hpp"
 #include "DNDS/Diagnostics/SetupProgress.hpp"
 
 namespace DNDS::Geom::Cartesian
 {
+    /// Read one immutable material surface with the same labels and query
+    /// budgets for Cartesian sizing, static masks and immersed geometry.
+    PreparedBoundaryQueries ReadCartesianWall(int dim, const CartesianInput::CartesianWallSettings &settings,
+                                              const std::shared_ptr<Runtime::CommunicationContext> &context);
+
     DyadicTree::BalanceMode StaticBalance(const CartesianInput::CartesianMeshSettings &settings);
 
     template <int dim>

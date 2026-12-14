@@ -20,6 +20,7 @@
 #include "Cauchy/State/EquationDofAlgebra.hpp"
 #include "Cauchy/State/EquationDofCommunication.hpp"
 #include "DNDS/MPI/CollectiveStage.hpp"
+#include "ImmersedWall.hpp"
 
 namespace DNDS::Cauchy
 {
@@ -162,6 +163,13 @@ namespace DNDS::Cauchy
             if (_data->settings.CheckHaloFreshness())
                 for (index field = 0; field < state.PhysicalFieldNumber(); ++field)
                     reconstruction.meanHalo[field].RequireCurrent(state.PhysicalField(field), reconstruction.meanEpoch); });
+        if (_data->geometry.Immersed())
+        {
+            compute.Record().WaitHost();
+            if (!work.immersed)
+                work.immersed = std::make_shared<ImmersedTrace>();
+            incoming.Emplace(work.immersed->Evaluate(*this, state.CoupledField().Owned(), time));
+        }
         EnsureMeanGradientWorkspace(state, work);
         auto &gradients = *work.meanGradients;
         OperatorSchedule schedule(engine, compute, communication, false);
@@ -397,6 +405,17 @@ namespace DNDS::Cauchy
             }
             _data->partition.Validate();
             work.boundaryMomentumCurrent = work.boundaryFacialFluxCurrent = false; });
+        if (_data->geometry.Immersed())
+        {
+            // Join the producing stream before the matching host donor pull.
+            // Direct P1 shares the face-center packet between GG and the flux.
+            stream.Record().WaitHost();
+            if (!work.immersed)
+                work.immersed = std::make_shared<ImmersedTrace>();
+            const auto &traces = work.immersed->Evaluate(*this, state.CoupledField().Owned(), time);
+            incomingCenters.Emplace(traces);
+            incoming.Emplace(traces);
+        }
         if (gradientAuxiliary || centerSourceGradient || ransP1Overlay)
             EnsureMeanGradientWorkspace(state, work);
         // Mean-only Barth bounds require no raw-gradient halo. Publish both

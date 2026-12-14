@@ -13,6 +13,11 @@ existing all-active contract. Coupled tree/unstructured interfaces, production
 mesh motion and solution projection through refinement/coarsening are separate
 extensions.
 
+For one prescribed moving body on a fixed CPU tree, use the
+[immersed-wall contract](CartesianImmersedWall.md). It replaces the
+static whole-box mask with endpoint center classification and dependent
+ghost traces at full Cartesian faces.
+
 ## Generate a static mesh
 
 Both the Geom executable and Cauchy use

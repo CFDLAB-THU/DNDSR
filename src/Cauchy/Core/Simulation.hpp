@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Cauchy/Core/Domain.hpp"
+#include "Cauchy/Discretization/ImmersedDiagnostics.hpp"
 #include "Cauchy/Interface/InterfaceDiagnostics.hpp"
 #include "CFV/Transition/DerivedDataTransfer.hpp"
 #include "Cauchy/Geometry/PreparedDomainGeometry.hpp"
@@ -56,7 +57,22 @@ namespace DNDS::Cauchy
         DomainPlacement _placement;
         OversetDiagnostics _overset;
         std::unique_ptr<TreeOversetRuntime> _tree;
-        bool _awaitingOversetRestart = false;
+        bool _awaitingOversetRestart = false, _awaitingImmersedRestart = false;
+        ImmersedUpdate _immersedUpdate;
+        /// A crossing builds provisional operator and field owners over the
+        /// same tree. Keep the accepted domain intact through rejection.
+        class ImmersedTrial
+        {
+            Simulation &_simulation;
+            std::unique_ptr<Domain> _previous;
+            ImmersedUpdate _update;
+
+        public:
+            ImmersedTrial(Simulation &simulation, real end);
+            ~ImmersedTrial();
+            void Commit();
+        };
+        std::unique_ptr<Domain> BeginImmersedTrial(real end, ImmersedUpdate &update);
         NumericalReductions _controlReductions{_placement.Control()};
         std::vector<std::unique_ptr<Domain>> _domains;
         std::vector<DomainSetupTimings> _setupTimings;
@@ -137,6 +153,11 @@ namespace DNDS::Cauchy
         real PreparePhysicalInterval();
         const DomainPlacement &Placement() const { return _placement; }
         bool Local(index domain) const;
+        const ImmersedUpdate &LastImmersedUpdate() const { return _immersedUpdate; }
+        /// Collective at an idle accepted state. Integrated on the physical
+        /// wall, independent of the full-box boundary flux diagnostics.
+        ImmersedLoads MeasureImmersedLoads();
+        /// Reacquire after Advance when immersed motion can replace a mask.
         Domain &GetDomain(index domain);
         const Domain &GetDomain(index domain) const;
         real Time() const { return _time; }

@@ -16,6 +16,7 @@
 
 namespace DNDS::Cauchy
 {
+    class ImmersedTrace;
     namespace R = Runtime;
     namespace FiniteVolumeDetail
     {
@@ -285,6 +286,7 @@ namespace DNDS::Cauchy
         /// their allocation/publication identity; each evaluation pins the
         /// numeric rows through its final dependent consumer.
         std::optional<BoundaryInputs> incoming;
+        std::shared_ptr<ImmersedTrace> immersed;
         /// Operator-owned packed auxiliary channels needed by flux profiles
         /// whose RHS cannot be evaluated from one face pair alone. Ordinary
         /// fluxes avoid this allocation and their existing fused path.

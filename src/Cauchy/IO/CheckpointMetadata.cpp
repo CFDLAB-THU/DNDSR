@@ -1,5 +1,6 @@
 #include "Cauchy/IO/CheckpointMetadata.hpp"
 #include "Cauchy/Core/Domain.hpp"
+#include "Cauchy/Discretization/ImmersedWall.hpp"
 #include "Cauchy/Geometry/PreparedDomainGeometry.hpp"
 #include "Geom/DyadicTree/Sfc.hpp"
 #include "Geom/Unstructured/UnstructuredMesh.hpp"
@@ -312,16 +313,27 @@ namespace DNDS::Cauchy::CheckpointMetadata
         std::array<real, 3> translation;
         std::copy_n(frame.pose.rotation.data(), 9, rotation.data());
         std::copy_n(frame.pose.translation.data(), 3, translation.data());
-        return {{"convention", "absolute-velocity-and-energy-in-mesh-axes"}, {"law", fv.Motion().Settings()}, {"rotation_column_major", rotation}, {"translation", translation}};
+        Json result{{"convention", "absolute-velocity-and-energy-in-mesh-axes"}, {"law", fv.Motion().Settings()}, {"rotation_column_major", rotation}, {"translation", translation}};
+        if (const auto &wall = fv.PreparedGeometry().Immersed())
+        {
+            const auto &law = wall->motion.Settings();
+            const auto k = wall->motion.Sample(time);
+            DNDS_check_throw_info(k.acceleration && k.angularAcceleration, "immersed checkpoint needs acceleration data");
+            result["immersed"] = {{"body", wall->surface.Body()}, {"zone", wall->surface.Zone()}, {"material", wall->surface.Fingerprint()}, {"law", law}, {"revision", law.trajectory ? law.trajectory->revision : 0}, {"center", k.center}, {"orientation", k.orientation}, {"velocity", k.velocity}, {"omega", k.angularVelocity}, {"acceleration", *k.acceleration}, {"alpha", *k.angularAcceleration}};
+        }
+        return result;
     }
     bool CompatibleFrame(const Json &metadata, const FiniteVolume &fv, real time)
     {
         if (!metadata.is_object() || !metadata.contains("frame"))
-            return !fv.Motion().At(0).moving;
+            return !fv.Motion().At(0).moving && !fv.PreparedGeometry().Immersed();
         try
         {
             const auto expected = FrameMetadata(fv, time);
             const auto &stored = metadata["frame"];
+            if (stored.contains("immersed") != expected.contains("immersed") ||
+                (stored.contains("immersed") && nlohmann::json(stored.at("immersed")) != nlohmann::json(expected.at("immersed"))))
+                return false;
             if (stored.at("convention") != expected["convention"] || stored.at("law") != expected["law"])
                 return false;
             for (const auto *name : {"rotation_column_major", "translation"})

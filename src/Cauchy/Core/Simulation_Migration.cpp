@@ -14,6 +14,7 @@ namespace DNDS::Cauchy
     }
     void Simulation::QueueRedistribution(GeometryRedistributionRequest request, index afterIteration, int ghostLayers)
     {
+        DNDS_check_throw_info(!_config.Domains().front().settings.immersedWall.enabled, "immersed motion requires fixed tree ownership");
         auto &domains = request.domains;
         DNDS_check_throw_info(!_config.TreeOverset(), "static treeOverset ownership is fixed after assembly");
         DNDS_check_throw_info(!_config.RankLocalLinear(), "rankLocal ownership is fixed after setup");

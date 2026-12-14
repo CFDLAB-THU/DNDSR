@@ -7,6 +7,8 @@
 
 namespace DNDS::Cauchy
 {
+    struct ImmersedWall;
+
     template <int dim>
     struct CartesianDomainSource
     {
@@ -27,6 +29,7 @@ namespace DNDS::Cauchy
         std::shared_ptr<const void> _publication;
         std::shared_ptr<const Geom::TreeOverset::ActiveCellFaces> _active;
         std::optional<Runtime::Array<uint32_t>> _backgroundAge;
+        std::shared_ptr<const ImmersedWall> _immersed;
         int _interfaceZone = 0;
         MPI_Comm _communicator = MPI_COMM_NULL;
 
@@ -34,9 +37,10 @@ namespace DNDS::Cauchy
         explicit PreparedDomainGeometry(ssp<Geom::UnstructuredMesh> mesh);
         template <int dim>
         PreparedDomainGeometry(Geom::Cartesian::CartesianCellSpace<dim> space,
-                               Geom::Cartesian::CartesianSolidMask<dim> solid)
+                               Geom::Cartesian::CartesianSolidMask<dim> solid,
+                               std::shared_ptr<const ImmersedWall> immersed = {})
             : _source(CartesianDomainSource<dim>{space, std::move(solid)}), _publication(space.Mesh().Publication()),
-              _communicator(space.Mesh().Topology().Context()->Communicator())
+              _immersed(std::move(immersed)), _communicator(space.Mesh().Topology().Context()->Communicator())
         {
             Validate();
         }
@@ -47,6 +51,7 @@ namespace DNDS::Cauchy
         PreparedDomainGeometry WithActivity(Geom::TreeOverset::ActiveCellFaces active, int interfaceZone,
                                             std::optional<Runtime::Array<uint32_t>> age = {}) const;
         const auto &BackgroundAge() const { return _backgroundAge; }
+        const auto &Immersed() const { return _immersed; }
         const auto &Activity() const { return _active; }
         int InterfaceZone() const { return _interfaceZone; }
         /// Exact physical-domain identity, independent of numerical degree,

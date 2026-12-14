@@ -26,6 +26,7 @@ namespace DNDS::Cauchy
         std::shared_ptr<TemporalStatistics> _statistics;
         void RecordStatistics(real previousTime);
         void InitializeStatistics();
+        void InheritAcceptedControls(const Domain &source);
         friend class AsyncOutput;
         friend class ConnectedPressureGauge;
         PreparedCheckpoint CaptureCheckpoint(std::shared_ptr<Runtime::CommunicationContext>, CheckpointPreparation,

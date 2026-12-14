@@ -14,6 +14,7 @@
 #include "Cauchy/Config/RedistributionSettings.hpp"
 #include "Cauchy/Config/CartesianMeshSettings.hpp"
 #include "Cauchy/Config/BodyForcingSettings.hpp"
+#include "Cauchy/Config/ImmersedWallSettings.hpp"
 #include "Cauchy/Config/WallRaySearchSettings.hpp"
 #include <map>
 #include <optional>
@@ -832,6 +833,7 @@ namespace DNDS::Cauchy
     {
         EquationSettings equation;
         BodyForcingSettings bodyForcing;
+        ImmersedWallSettings immersedWall;
         ExecutionSettings execution;
         MeshSettings mesh;
         RigidMotionSettings motion;
@@ -870,6 +872,7 @@ namespace DNDS::Cauchy
         DNDS_DECLARE_CONFIG(DomainSettings)
         {
             config.field_section(&T::equation, "equation", "Equation and constitutive laws");
+            config.field_section(&T::immersedWall, "immersedWall", "Immersed body on a stationary Cartesian mesh");
             config.field_section(&T::bodyForcing, "bodyForcing", "Optional static-solid cell-mean mechanical relaxation");
             config.field_section(&T::execution, "execution", "Explicit execution capabilities");
             config.field_section(&T::mesh, "mesh", "Mesh input");
@@ -1272,6 +1275,7 @@ namespace DNDS::Cauchy
         /// The saved object is a resolved Root(), not layered user input.
         SimulationConfig WithCheckpointConfiguration(const Json &saved, int simulationSize) const;
         /// Attach a host-only trajectory to a configured moving overset FG.
+        SimulationConfig WithImmersedTrajectory(std::shared_ptr<const PrescribedTrajectory> trajectory) const;
         SimulationConfig WithTrajectory(const std::string &foreground,
                                         std::shared_ptr<const PrescribedTrajectory> trajectory) const;
         const Json &Root() const { return _data->root; }

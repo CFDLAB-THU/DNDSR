@@ -5,6 +5,7 @@
 #include "Cauchy/Implicit/RankLinearSystem.hpp"
 #include "Cauchy/IO/ProgressOutput.hpp"
 #include "Cauchy/Core/DomainMesh.hpp"
+#include "Cauchy/Discretization/ImmersedWall.hpp"
 #include "DNDS/Core/OMP.hpp"
 #include "DNDS/Runtime/Communication/CollectiveValidation.hpp"
 
@@ -30,7 +31,8 @@ namespace DNDS::Cauchy
     {
         const auto *checkpoint = factory.target<CheckpointGeometry>();
         _awaitingOversetRestart = checkpoint && bool(checkpoint->resume);
-        if (_awaitingOversetRestart)
+        _awaitingImmersedRestart = checkpoint && _config.Domains().front().settings.immersedWall.enabled;
+        if (_awaitingOversetRestart || _awaitingImmersedRestart)
             _time = checkpoint->time;
         // Start tracking before mesh/field setup. Do not disable diagnostics belonging
         // to another live simulation in this process.
@@ -130,6 +132,8 @@ namespace DNDS::Cauchy
                     "factory geometry communicator differs from its assigned domain"); }, "invalid domain factory geometry on another rank");
             if (factory)
                 _setupTimings[iDomain].meshIngress = MPI_Wtime() - started;
+            if (domain.settings.immersedWall.enabled)
+                geometry = ImmersedWall::Initialize(geometry, domain.settings, _time, _immersedUpdate);
             sources[iDomain].emplace(std::move(geometry));
             progressByDomain[iDomain].emplace(std::move(progress));
         }
@@ -143,7 +147,7 @@ namespace DNDS::Cauchy
             _domains[iDomain] = std::make_unique<Domain>(
                 domain.placement.name, std::move(geometry), domain.settings,
                 _config.Time(), progress);
-            if (_awaitingOversetRestart)
+            if (_awaitingOversetRestart || _awaitingImmersedRestart)
                 _domains[iDomain]->_state.time = _domains[iDomain]->_state.trialTime = _time;
             _setupTimings[iDomain].domainSetup = MPI_Wtime() - domainStarted;
         }

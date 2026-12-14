@@ -50,14 +50,12 @@ namespace DNDS::Cauchy
     {
         template <int dim>
         PreparedDomainGeometry ReadTree(const std::shared_ptr<Runtime::CommunicationContext> &context,
-                                        const Serializer::SerializerBaseSSP &serializer)
+                                        const Serializer::SerializerBaseSSP &serializer, Serializer::ArrayGlobalOffset partition)
         {
             namespace C = Geom::Cartesian;
             Runtime::Array<uint8_t> holes;
-            auto mesh = C::CartesianTreeMesh<dim>::ReadArchive(context, serializer, "cartesian_tree", holes,
-                                                               Serializer::ArrayGlobalOffset_EvenSplit);
-            auto snapshot = C::CartesianSolidSnapshot<dim>::ReadArchive(context, serializer, "cartesian_solid",
-                                                                        Serializer::ArrayGlobalOffset_EvenSplit);
+            auto mesh = C::CartesianTreeMesh<dim>::ReadArchive(context, serializer, "cartesian_tree", holes, partition);
+            auto snapshot = C::CartesianSolidSnapshot<dim>::ReadArchive(context, serializer, "cartesian_solid", partition);
             context->LocalStage([&]
                                 {
                 DNDS_check_throw_info(holes.RowCount() == snapshot.NumOwned(), "tree and solid archive row counts differ");
@@ -74,11 +72,11 @@ namespace DNDS::Cauchy
 
     PreparedDomainGeometry DomainGeometryArchive::ReadCartesian(
         int dimension, const std::shared_ptr<Runtime::CommunicationContext> &context,
-        const Serializer::SerializerBaseSSP &serializer)
+        const Serializer::SerializerBaseSSP &serializer, Serializer::ArrayGlobalOffset partition)
     {
         DNDS_check_throw_info(context, "geometry archive requires a communication context");
         context->LocalStage([&]
                             { DNDS_check_throw_info(dimension == 2 || dimension == 3, "invalid Cartesian archive dimension"); });
-        return dimension == 2 ? ReadTree<2>(context, serializer) : ReadTree<3>(context, serializer);
+        return dimension == 2 ? ReadTree<2>(context, serializer, partition) : ReadTree<3>(context, serializer, partition);
     }
 }

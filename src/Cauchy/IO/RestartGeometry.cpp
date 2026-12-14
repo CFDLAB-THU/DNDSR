@@ -86,6 +86,12 @@ namespace DNDS::Cauchy
                 } });
         }
         CheckpointGeometry source;
+        if (config.Domains().front().settings.immersedWall.enabled)
+        {
+            DNDS_check_throw_info(entries.count("accepted_time"), "immersed checkpoint lacks its accepted clock");
+            serializer->ReadReal("accepted_time", source.time);
+            DNDS_check_throw_info(std::isfinite(source.time) && source.time >= 0, "invalid immersed restart time");
+        }
         if (entries.count("tree_overset_json"))
         {
             std::string encoded;
@@ -137,8 +143,21 @@ namespace DNDS::Cauchy
                                                             "an overset restart requires the committed Cartesian tree"); });
                 if (sections.count("cartesian_tree"))
                 {
+                    auto partition = Serializer::ArrayGlobalOffset_EvenSplit;
+                    if (domain.settings.immersedWall.enabled && !domain.settings.mesh.repartition)
+                    {
+                        // Rank-local ILU depends on the exact tree cuts. Even a
+                        // uniform split can round a cut differently on restart.
+                        const auto previous = input->GetCurrentPath();
+                        input->GoToPath("cell_ids");
+                        int ranks = 0;
+                        input->ReadInt("writer_ranks", ranks);
+                        input->GoToPath(previous);
+                        if (ranks == mpi.size)
+                            partition = Serializer::ArrayGlobalOffset_Unknown;
+                    }
                     auto geometry = DomainGeometryArchive::ReadCartesian(domain.settings.mesh.dimension,
-                                                                         context->WithPreflight(domain.settings.implicit.collectiveChecks), input);
+                                                                         context->WithPreflight(domain.settings.implicit.collectiveChecks), input, partition);
                     input->CloseFile();
                     return geometry;
                 }

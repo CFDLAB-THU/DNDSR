@@ -52,8 +52,8 @@ namespace DNDS::Cauchy
         index RANSFirst() const { return _ransFirst; }
 
         /// Synchronous point kernel. `mean` is required only by a two-equation
-        /// no-slip RANS wall. The interface row view is required exactly for an
-        /// Interface condition and is otherwise ignored. Point storage is
+        /// no-slip RANS wall. Interface receivers and immersed ghost traces
+        /// require their corresponding row view. Point storage is
         /// operator-local scratch and may be mutated; no Array ownership escapes.
         /// Nonthrowing kernel entry. Outputs are invalid on failure.
         NumericalStatus TryEvaluate(

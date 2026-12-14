@@ -5,7 +5,7 @@
 set(LIBNAME cfv)
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    set_source_files_properties(Transition/CellAverageTransfer.cpp PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
+    set_source_files_properties(Prepare/ImmersedExtension.cpp Transition/CellAverageTransfer.cpp PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
     set_source_files_properties(Math/CartesianTaylorBasis.cpp Detail/CartesianReconstructionBank.cpp
         Prepare/FiniteVolumePlan_Cartesian.cpp Prepare/FiniteVolumePlan_CartesianReconstruction.cpp
         Detail/CartesianSweepStorage.cpp Prepare/CartesianReconstructionLaunch.cpp
@@ -44,6 +44,7 @@ Prepare/CellQuadrature.cpp
 Prepare/CellPolynomialSampling.cpp
 Prepare/FiniteVolumePlan_Reconstruction.cpp
 Transition/ReconstructionMigration.cpp
+Prepare/ImmersedExtension.cpp
 Transition/CellAverageTransfer.cpp
 Prepare/ReconstructionAMGPlan.cpp
 Detail/ReconstructionData_FaceBasis.cpp

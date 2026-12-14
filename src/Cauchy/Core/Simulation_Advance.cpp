@@ -65,7 +65,7 @@ namespace DNDS::Cauchy
                                    std::optional<real> acceptedTime)
     {
         const TimelineScope timeline("Cauchy/Step", std::int64_t(_step));
-        DNDS_check_throw_info(!_awaitingOversetRestart, "read accepted overset fields before stepping");
+        DNDS_check_throw_info(!_awaitingOversetRestart && !_awaitingImmersedRestart, "read accepted moving geometry fields before stepping");
         real limits[2]{dt, -dt};
         int valid = std::isfinite(dt) && dt > 0;
         valid = _controlReductions.Value<Runtime::Reduction::Min>(valid);
@@ -102,6 +102,9 @@ namespace DNDS::Cauchy
             DNDS_check_throw_info(dt <= remaining + 32 * std::numeric_limits<real>::epsilon() * std::max(real(1), std::abs(_time)),
                                   "physical step exceeds the admitted overset interval");
         }
+        std::optional<ImmersedTrial> immersed;
+        if (_config.Domains().front().settings.immersedWall.enabled)
+            immersed.emplace(*this, acceptedTime.value_or(_time + dt));
         // A one-domain simulation is the degenerate coordinated case. Keep one
         // accepted-step transaction and one stage cursor regardless of rank
         // placement; standalone Domain::Advance remains a debugging oracle.
@@ -490,6 +493,8 @@ namespace DNDS::Cauchy
                         domain->SnapAcceptedTime(_time);
             }
             ++_step;
+            if (immersed)
+                immersed->Commit();
             if (_config.Output().statistics.enabled)
             {
                 candidates.clear();

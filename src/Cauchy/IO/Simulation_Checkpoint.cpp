@@ -62,7 +62,7 @@ namespace DNDS::Cauchy
     }
     Json Simulation::OversetCheckpoint() const
     {
-        DNDS_check_throw_info(!_awaitingOversetRestart, "cannot checkpoint empty restart geometry");
+        DNDS_check_throw_info(!_awaitingOversetRestart && !_awaitingImmersedRestart, "cannot checkpoint empty restart geometry");
         if (!_tree)
             return {};
         Json state;
@@ -239,6 +239,8 @@ namespace DNDS::Cauchy
         serializer.CloseFile();
         MPI::LocalStage(control, [&]
                         {
+            if (_config.Domains().front().settings.immersedWall.enabled)
+                DNDS_check_throw_info(_awaitingImmersedRestart && resume && _time == time, "prepare the immersed checkpoint geometry at the accepted time before resuming");
             DNDS_check_throw_info(!_awaitingOversetRestart || !history.empty(),"missing overset restart history");
             if (!history.empty())
             {
@@ -335,7 +337,7 @@ namespace DNDS::Cauchy
         }
         _time = time;
         _step = uint64_t(step);
-        _awaitingOversetRestart = false;
+        _awaitingOversetRestart = _awaitingImmersedRestart = false;
         _restoredOutputController = std::move(outputController);
     }
     void Simulation::WriteVisualization(const std::string &prefix, int hdfDeflateLevel)

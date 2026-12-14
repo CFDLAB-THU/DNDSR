@@ -203,7 +203,10 @@ namespace DNDS::Cauchy
             // Publish callbacks only after fallible output/resource setup.
             // A failed constructor has no Data destructor to withdraw them.
             InstallObservers();
-            if (control)
+            // A provisional immersed mask cannot be checkpointed mid-stage.
+            // PollControl(Step) consumes all pending requests, including
+            // iteration requests, after the field and mask commit together.
+            if (control && !config.Domains().front().settings.immersedWall.enabled)
                 simulation._stopAfterCorrection = [this](index stage, index completedIteration)
                 {
                     iterationStop = PollControl(ControlBoundary::Iteration, false, stage, completedIteration) == RunStop::Requested;
