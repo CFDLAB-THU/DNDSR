@@ -21,6 +21,7 @@ namespace DNDS::Cauchy
     {
         std::reference_wrapper<Domain> domain;
         std::unique_ptr<IO::DomainCheckpointRead> candidate;
+        std::shared_ptr<FiniteVolume::ReconstructionState> traces;
         Data(Domain &owner, std::unique_ptr<IO::DomainCheckpointRead> value)
             : domain(owner), candidate(std::move(value)) {}
     };
@@ -218,7 +219,7 @@ namespace DNDS::Cauchy
     }
     InterfaceDonorPublication
     Domain::PrepareCheckpointInterfaceDonor(
-        CheckpointCandidate &candidate)
+        CheckpointCandidate &candidate, bool reconstructed)
     {
         DNDS_check_throw_info(
             candidate._data &&
@@ -227,6 +228,28 @@ namespace DNDS::Cauchy
                 !candidate._data->candidate->source,
             "interface donor requires this domain's unreserved checkpoint candidate");
         auto &guess = candidate._data->candidate->equationGuess;
+        if (reconstructed)
+        {
+            // DITR consumes accepted traces before the first implicit group.
+            // Work on a separate candidate so a failed restore cannot warm
+            // the live reconstruction or replace the archived guess.
+            auto &traces = candidate._data->traces;
+            const auto &fv = _problem.finiteVolume;
+            if (!traces)
+            {
+                traces = fv.BuildReconstructionState(_state.trial);
+                if (guess)
+                {
+                    const auto &history = candidate._data->candidate->limitedVRHistory;
+                    fv.RestoreReconstructionGuess(*traces, *guess,
+                                                  history ? OptionalRef<const Runtime::Array<real>>(*history) : OptionalRef<const Runtime::Array<real>>{});
+                }
+            }
+            fv.Execute(_state.trial, *traces, *_execution.workspace, _execution.Context(),
+                       FiniteVolumeEvaluation::Reconstruction(candidate.Time()));
+            _execution.Synchronize();
+            return fv.PublishInterfaceDonor(_state.trial, *traces, *_execution.workspace, true);
+        }
         const auto restored = _execution.ComputeStream().Record();
         const auto exchange = [&](CFV::FVField &field)
         {

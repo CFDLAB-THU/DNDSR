@@ -504,7 +504,7 @@ namespace DNDS::Cauchy
             DNDS_check_throw_info(!interfaceCadence || *interfaceCadence == "nonlinearIteration",
                                   "overset and surface connections require a common nonlinearIteration cadence");
             const auto &startup = group.initialRate;
-            DNDS_check_throw_info(startup.outerIterations > 0 && startup.krylovIterations > 0 &&
+            DNDS_check_throw_info(startup.traceSweeps > 0 && startup.outerIterations > 0 && startup.krylovIterations > 0 &&
                                       startup.subspace > 0 && startup.subspace <= startup.krylovIterations &&
                                       (startup.mode == "check" || startup.mode == "pressure" ||
                                        startup.mode == "coupled" || startup.mode == "pressureThenCoupled"),

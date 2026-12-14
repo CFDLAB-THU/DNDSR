@@ -1172,12 +1172,14 @@ namespace DNDS::Cauchy
     struct OversetInitialRateSettings
     {
         std::string mode = "check";
+        int traceSweeps = 1;
         int outerIterations = 3, krylovIterations = 80, subspace = 24;
         real velocityScale = .01, maxVelocity = .02, maxPressure = 1, maxMomentumRate = 1;
         DNDS_DECLARE_CONFIG(OversetInitialRateSettings)
         {
             DNDS_FIELD(mode, "Check only or attempt a bounded ACM correction before publication",
                        Config::enum_values({"check", "pressure", "coupled", "pressureThenCoupled"}));
+            DNDS_FIELD(traceSweeps, "Reconstructed trace exchanges after the predictor at an ACM accepted or explicit initial state");
             DNDS_FIELD(outerIterations, "Maximum nonlinear continuity corrections per policy");
             DNDS_FIELD(krylovIterations, "Pressure GMRES cap per linearization");
             DNDS_FIELD(subspace, "Restart dimension of the pressure solve");

@@ -3,6 +3,8 @@
 #include <unistd.h>
 #include "StaticOversetFixture.hpp"
 #include "Cauchy/Geometry/TreeOversetRuntime.hpp"
+#include "Cauchy/Implicit/InterfaceLinearization.hpp"
+#include "Cauchy/Physics/ACMFlux.hpp"
 
 namespace
 {
@@ -133,6 +135,8 @@ TEST_CASE("Moving BDF1 rebinds donors, rejects interval overruns and reassembles
         CHECK(simulation.Step() == 0);
         CHECK_THROWS(simulation.UpdateTreeOverset({}));
         REQUIRE(simulation.Advance(.002).accepted);
+        CHECK(simulation.GetOversetDiagnostics().stageRoutes > 0);
+        CHECK(simulation.GetOversetDiagnostics().stageGraphs == 1);
         CHECK(simulation.GetInterfaceDiagnostics().mapBuilds > builds);
         CHECK(simulation.GetOversetDiagnostics().epoch == epoch);
         CHECK(simulation.PreparePhysicalInterval() == doctest::Approx(.003));
@@ -160,6 +164,9 @@ TEST_CASE("Moving assembly validates travel, history and external absolute kinem
     DNDS::MPIInfo mpi;
     mpi.setWorld();
     auto input = MovingInput(mpi.size, false, "bdf2");
+    CHECK_THROWS(C::SimulationConfig::ResolveCollective(input, mpi.comm));
+    input = MovingInput(mpi.size, false);
+    input["treeOverset"]["initialRate"]["traceSweeps"] = 0;
     CHECK_THROWS(C::SimulationConfig::ResolveCollective(input, mpi.comm));
     input = MovingInput(mpi.size, false);
     input["treeOverset"]["foreground"][0]["displacement"] = 1.e-6;
@@ -332,6 +339,7 @@ TEST_CASE("Moving initial ACM rate checks reject bad remaps before publication")
     auto input = FreePressureInput(mpi.size);
     input["defaults"]["implicit"]["algebraicRateTolerance"] = 1.e-12;
     input["time"]["method"] = "esdirk2";
+    input["treeOverset"]["initialRate"]["traceSweeps"] = 3;
     CHECK_THROWS(C::Simulation(C::SimulationConfig::ResolveCollective(input, mpi.comm), mpi.comm, T::Geometry));
     input["time"]["method"] = "bdf1";
     // A static transaction using the same fitted collars and deliberately
@@ -388,4 +396,249 @@ TEST_CASE("Moving compatible ACM flow passes the explicit-start gate without pre
     CHECK(report.evaluations == 1);
     CHECK_FALSE(report.pressureAttempted);
     CHECK(report.before < 1.e-8);
+}
+
+TEST_CASE("Moving directed blocks differentiate the donor state in its own axes")
+{
+    DNDS::MPIInfo mpi;
+    mpi.setWorld();
+    constexpr double c = .8, s = .6, scale = .7, diffusion = .09, lambda = 1.45;
+    DNDS::Geom::tGPoint rotation;
+    rotation << c, -s, 0, s, c, 0, 0, 0, 1;
+    const C::InterfaceLinearization face{{.6, -.8, 0.}, .29, {.17, -.09, 0.}, rotation};
+    const double speed = .17 * .6 + .09 * .8;
+    const auto compare = [&](const auto &blocks, auto q, const auto &flux)
+    {
+        constexpr double eps = 2.e-5;
+        for (size_t j = 0; j < q.size(); ++j)
+        {
+            auto l = q, r = q;
+            l[j] -= eps;
+            r[j] += eps;
+            const auto lo = flux(l), hi = flux(r);
+            for (size_t i = 0; i < q.size(); ++i)
+            {
+                const auto fd = scale * face.measure * (hi[i] - lo[i]) / (2 * eps);
+                CHECK(std::abs(blocks.other(i, j) - fd) < 2.e-8);
+            }
+        }
+    };
+
+    {
+        const auto config = C::SimulationConfig::ResolveCollective(MovingInput(mpi.size, false), mpi.comm);
+        C::Simulation simulation(config, mpi.comm, T::Geometry);
+        const auto &fv = simulation.GetDomain(0).Discretization();
+        const C::FlowState left{1.02, .1, .06, 0., 2.7}, right{1.13, .27, -.15, .08, 2.9};
+        compare(face.Evaluate<5>(fv, left, right, scale, lambda, diffusion, false), right, [&](auto state)
+                {
+            const double mx = state[1], my = state[2];
+            state[1] = c * mx - s * my;
+            state[2] = s * mx + c * my;
+            const double vn = (.6 * state[1] - .8 * state[2]) / state[0];
+            const double pressure = fv.Equation().Gas().Pressure(state);
+            C::FlowState value{};
+            for (int j = 0; j < 5; ++j)
+                value[j] = .5 * ((vn - speed) * state[j] - (lambda + diffusion) * (state[j] - left[j]));
+            value[1] += .5 * .6 * pressure;
+            value[2] -= .5 * .8 * pressure;
+            value[4] += .5 * vn * pressure;
+            return value; });
+    }
+    for (const auto flux : {"Roe", "rusanov"})
+    {
+        auto input = FreePressureInput(mpi.size);
+        input["defaults"]["numerics"]["flux"] = flux;
+        C::Simulation simulation(C::SimulationConfig::ResolveCollective(input, mpi.comm), mpi.comm, T::Geometry);
+        const auto &fv = simulation.GetDomain(0).Discretization();
+        const std::array<double, 4> left{.2, -.3, .1, .4}, right{.1, .2, -.3, .2};
+        auto physics = fv.Equation().ACMParameters();
+        physics.roe = std::string(flux) == "Roe";
+        compare(face.Evaluate<4>(fv, left, right, scale, lambda, diffusion, false), right, [&](auto state)
+                {
+            const double u = state[0], v = state[1];
+            state[0] = c * u - s * v;
+            state[1] = s * u + c * v;
+            std::array<double, 4> value{};
+            C::ACM::NumericalFlux(physics, left, state, face.normal, value, 4, speed);
+            for (int j = 0; j < 3; ++j)
+                value[j] -= .5 * diffusion * (state[j] - left[j]);
+            return value; });
+    }
+}
+
+TEST_CASE("Moving DITR reconstructs accepted traces after loading transformed material geometry exactly once")
+{
+    DNDS::MPIInfo mpi;
+    mpi.setWorld();
+    int pid = getpid();
+    MPI_Bcast(&pid, 1, MPI_INT, 0, mpi.comm);
+    const auto dir = std::filesystem::temp_directory_path() / ("cauchy-transformed-" + std::to_string(pid));
+    if (!mpi.rank)
+        REQUIRE(std::filesystem::create_directory(dir));
+    MPI_Barrier(mpi.comm);
+    auto input = MovingInput(mpi.size, false, "ditr");
+    input["linearCoupling"] = "perDomain";
+    input["time"]["ditr"] = {{"variant", "U2R2"}, {"fraction", .55}};
+    const auto base = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+    const double scale = 1.01, degrees = 3., angle = degrees * std::acos(-1.) / 180;
+    for (int id : {1, 2})
+    {
+        const auto material = T::Geometry(id, base.Domains()[id], mpi);
+        const auto file = (dir / ("material-" + std::to_string(id))).string();
+        T::G::SerializeMesh(*material.UnstructuredOwner(), file, DNDS::Serializer::SerializerFactory("H5"));
+        auto &domain = input["domains"][id]["overrides"];
+        domain["mesh"] = {{"file", file + ".dnds.h5"}, {"scale", scale}, {"rotationZDegrees", degrees}};
+        const double x = (id == 1 ? -1.65 : 1.65) * scale;
+        domain["motion"]["center"] = {x * std::cos(angle), x * std::sin(angle), 0.};
+        auto &body = input["treeOverset"]["foreground"][id - 1];
+        body["solidPoint"] = domain["motion"]["center"];
+        body["motionRadius"] = 2.03;
+    }
+    const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+    C::Simulation original(config, mpi.comm);
+    REQUIRE(original.Advance(.001).accepted);
+    const auto path = (dir / "accepted.h5").string();
+    original.WriteCheckpoint(path, true);
+    auto resolved = C::Simulation::ResolveRestartConfiguration(config, path, mpi.comm);
+    C::Simulation next(resolved, mpi.comm, C::Simulation::RestartGeometryFactory(resolved, path, mpi.comm));
+    next.ReadCheckpoint(path);
+    CHECK(next.OversetCheckpoint() == original.OversetCheckpoint());
+    const auto check = [&]
+    {
+        const auto expected = PressureOrFlowMoments(original), actual = PressureOrFlowMoments(next);
+        for (size_t i = 0; i < actual.size(); ++i)
+            CHECK(actual[i] == doctest::Approx(expected[i]).epsilon(5.e-11));
+    };
+    check();
+    REQUIRE(original.Advance(.001).accepted);
+    REQUIRE(next.Advance(.001).accepted);
+    check();
+    MPI_Barrier(mpi.comm);
+    if (!mpi.rank)
+        std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("Moving numerical rejection preserves the accepted addresses and supports a shorter retry")
+{
+    DNDS::MPIInfo mpi;
+    mpi.setWorld();
+    auto input = MovingInput(mpi.size, false);
+    auto &controls = input["defaults"]["implicit"];
+    controls["iterations"] = 1;
+    controls["minIterations"] = 1;
+    controls["rejectUnconvergedStages"] = true;
+    controls["absoluteTolerance"] = 1.e-15;
+    controls["relativeTolerance"] = 1.e-13;
+    const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+    C::Simulation trial(config, mpi.comm, T::Geometry);
+    const auto original = PressureOrFlowMoments(trial);
+    const auto addresses = [](const C::Simulation &sim)
+    {
+        std::vector<std::array<DNDS::index, 6>> rows;
+        for (const auto &a : sim.LocalInterfaceDonors())
+            rows.push_back({a.receiver, a.packetRow, a.donor, a.donorOwnedCell, a.donorRank, a.center});
+        return rows;
+    };
+    const auto initial = addresses(trial);
+    const auto header = trial.OversetCheckpoint();
+    const auto rejected = trial.Advance(.005);
+    REQUIRE_FALSE(rejected.accepted);
+    CHECK(rejected.reason.find("correction cap") != std::string::npos);
+    CHECK(addresses(trial) == initial);
+    CHECK(PressureOrFlowMoments(trial) == original);
+    CHECK(trial.OversetCheckpoint() == header);
+    CHECK(trial.Time() == 0);
+    CHECK(trial.Step() == 0);
+    C::Simulation fresh(config, mpi.comm, T::Geometry);
+    for (auto *sim : {&trial, &fresh})
+    {
+        for (auto d : sim->Placement().LocalDomains())
+        {
+            auto relaxed = config.Domains()[d].settings.implicit;
+            relaxed.iterations = 60;
+            relaxed.absoluteTolerance = 1.e-10;
+            relaxed.relativeTolerance = 1.e-6;
+            sim->GetDomain(d).UpdateImplicitSettings(relaxed);
+        }
+        REQUIRE(sim->Advance(.001).accepted);
+        CHECK(sim->GetOversetDiagnostics().epoch == 0);
+    }
+    const auto got = PressureOrFlowMoments(trial), expected = PressureOrFlowMoments(fresh);
+    for (size_t k = 0; k < got.size(); ++k)
+        CHECK(got[k] == doctest::Approx(expected[k]).epsilon(2.e-11));
+    CHECK(addresses(trial) == addresses(fresh));
+    REQUIRE(trial.Advance(.004).accepted);
+    CHECK_THROWS((void)trial.Advance(.001, .007));
+    CHECK(trial.GetOversetDiagnostics().epoch == 0);
+    CHECK(trial.PreparePhysicalInterval() == doctest::Approx(.005));
+    CHECK(trial.GetOversetDiagnostics().epoch == 1);
+}
+
+TEST_CASE("Moving fitted three-dimensional shell crosses a periodic face-edge balanced tree")
+{
+    DNDS::MPIInfo mpi;
+    mpi.setWorld();
+    auto input = ImplicitOverset(mpi.size, false, "gradient");
+    input["defaults"]["mesh"]["dimension"] = 3;
+    input["defaults"]["implicit"]["iterations"] = 50;
+    input["defaults"]["implicit"]["rejectUnconvergedStages"] = true;
+    input["defaults"]["implicit"]["absoluteTolerance"] = 1.e-9;
+    input["defaults"]["implicit"]["relativeTolerance"] = 1.e-5;
+    input["domains"].erase(2);
+    input["treeOverset"]["foreground"].erase(1);
+    input["treeOverset"]["motionInterval"] = .002;
+    auto &fg = input["treeOverset"]["foreground"][0];
+    fg["solidPoint"] = {0., 0., 0.};
+    fg["motionRadius"] = 3.91;
+    fg["displacement"] = .004;
+    auto &motion = input["domains"][1]["overrides"]["motion"];
+    motion["translationVelocity"] = {.1, 0., .05};
+    motion["angularVelocity"] = {.12, -.18, .08};
+    C::CartesianMeshSettings root;
+    root.origin = {-4., -4., -4.};
+    root.side = 8;
+    root.baseSize = 1;
+    root.height = 7;
+    root.maximumLevel = 4;
+    root.periodicAxes = {true, true, true};
+    root.balance = "faceEdge";
+    input["domains"][0]["overrides"]["mesh"] = {{"kind", "cartesian"}, {"dimension", 3}, {"cartesian", root}};
+    C::Simulation sim(C::SimulationConfig::ResolveCollective(input, mpi.comm), mpi.comm, T::BoxShell);
+    REQUIRE(sim.Advance(.002).accepted);
+    REQUIRE(sim.Advance(.001).accepted);
+    CHECK(sim.GetOversetDiagnostics().epoch == 1);
+    CHECK(sim.GetOversetDiagnostics().stageGraphs == 1);
+    CHECK(sim.GetOversetDiagnostics().stageRoutes > 0);
+    CHECK(sim.GetOversetDiagnostics().closureError < 1.e-12);
+}
+
+TEST_CASE("Stationary repeated AMR and migration retain uniform fluid at one physical clock")
+{
+    DNDS::MPIInfo mpi;
+    mpi.setWorld();
+    auto input = ImplicitOverset(mpi.size, false, "gradient");
+    input["defaults"]["initialPrimitive"] = {1., 0., 0., 0., 1.};
+    C::Simulation sim(C::SimulationConfig::ResolveCollective(input, mpi.comm), mpi.comm, T::Geometry);
+    C::OversetUpdateRequest request;
+    auto &size = request.size.emplace();
+    size.settings.maximumLevel = 6;
+    size.settings.minimumSide = .15625;
+    size.settings.balanceRoundLimit = 9;
+    size.settings.redistributeRefinement = true;
+    std::array<std::array<double, 3>, 2> expected{};
+    for (int step = 0; step < 6; ++step)
+    {
+        size.version = step + 1;
+        size.backgroundCap = step % 2 ? .3125 : .15625;
+        sim.UpdateTreeOverset(request);
+        CHECK(sim.Time() == 0);
+        CHECK(sim.Step() == 0);
+        CHECK(sim.GetOversetDiagnostics().epoch == uint64_t(step + 1));
+        CHECK_FALSE(sim.GetOversetDiagnostics().constantFallback);
+        const auto actual = PressureOrFlowMoments(sim);
+        if (step < 2)
+            expected[step] = actual;
+        for (size_t k = 0; k < actual.size(); ++k)
+            CHECK(actual[k] == doctest::Approx(expected[step % 2][k]).epsilon(2.e-12));
+    }
 }

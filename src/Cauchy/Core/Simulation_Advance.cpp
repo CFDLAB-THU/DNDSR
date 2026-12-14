@@ -74,14 +74,6 @@ namespace DNDS::Cauchy
             SpanView<real>{limits, 2});
         DNDS_check_throw_info(limits[0] == -limits[1], "simulation ranks requested different timesteps");
         const bool movingOverset = _tree && _config.TreeOverset()->motionInterval > 0;
-        if (movingOverset)
-        {
-            DNDS_check_throw_info(std::isfinite(dt) && dt > 0 && dt <= _config.TreeOverset()->motionInterval + 32 * std::numeric_limits<real>::epsilon() * std::max(real(1), std::abs(_time)),
-                                  "invalid step or step larger than the overset interval");
-            const real remaining = PreparePhysicalInterval();
-            DNDS_check_throw_info(dt <= remaining + 32 * std::numeric_limits<real>::epsilon() * std::max(real(1), std::abs(_time)),
-                                  "physical step exceeds the admitted overset interval");
-        }
         int targetFlags[2]{int(acceptedTime.has_value()), -int(acceptedTime.has_value())};
         _controlReductions.Reduce<Runtime::Reduction::Min>(
             SpanView<int>{targetFlags, 2});
@@ -99,6 +91,16 @@ namespace DNDS::Cauchy
                                    std::max({real(1), std::abs(expected), std::abs(acceptedTarget)});
             DNDS_check_throw_info(std::abs(expected - acceptedTarget) <= tolerance,
                                   "exact accepted time is inconsistent with the requested timestep");
+        }
+        // Check all externally supplied clock values before an endpoint
+        // can consume a pending reassembly or advance the BG lifetime.
+        if (movingOverset)
+        {
+            DNDS_check_throw_info(std::isfinite(dt) && dt > 0 && dt <= _config.TreeOverset()->motionInterval + 32 * std::numeric_limits<real>::epsilon() * std::max(real(1), std::abs(_time)),
+                                  "invalid step or step larger than the overset interval");
+            const real remaining = PreparePhysicalInterval();
+            DNDS_check_throw_info(dt <= remaining + 32 * std::numeric_limits<real>::epsilon() * std::max(real(1), std::abs(_time)),
+                                  "physical step exceeds the admitted overset interval");
         }
         // A one-domain simulation is the degenerate coordinated case. Keep one
         // accepted-step transaction and one stage cursor regardless of rank
@@ -154,7 +156,12 @@ namespace DNDS::Cauchy
                                               : uint64_t(prepared);
                 const bool rematched = movingOverset && !_interfaces->HasVolumeTime(coupledStage, time);
                 if (rematched)
+                {
+                    const real start = MPI_Wtime();
                     _interfaces->SetVolumeRoutes(_config, _tree->Routes(_config, _placement, time), time, coupledStage);
+                    _overset.stageRoutesSeconds += MPI_Wtime() - start;
+                    ++_overset.stageRoutes;
+                }
                 _interfaces->Refresh(ports(prepared, coupledStage), time, epoch);
                 if (rematched && _pressureGauge && _pressureGauge->Enabled())
                     _pressureGauge->ValidateStage(_config, _domains, _interfaces->DonorRows(coupledStage));
@@ -217,7 +224,12 @@ namespace DNDS::Cauchy
             {
                 const TimelineScope stageTimeline("Cauchy/Stage", description.stage);
                 if (movingOverset && _rankLinear)
+                {
+                    const real start = MPI_Wtime();
                     _rankLinear = std::make_unique<RankLinearSystem>(_config, _placement, _interfaces->DonorRows(), description.times[0]);
+                    _overset.stageGraphSeconds += MPI_Wtime() - start;
+                    ++_overset.stageGraphs;
+                }
                 NonlinearSolveGroup group;
                 group.rankLinear = _rankLinear.get();
                 group.communication = _placement.ControlContext();
@@ -339,10 +351,14 @@ namespace DNDS::Cauchy
                                        { domain.PrepareInterface(slot, false, time); },
                                        "interface predictor halos");
                             refresh(time, group.stage, false, false, slot);
-                            localPhase([&](index, Domain &domain)
-                                       { domain.PrepareInterface(slot, true, time); },
-                                       "interface donor reconstruction");
-                            refresh(time, group.stage, true, false, slot);
+                            const int sweeps = group.implicit ? 1 : InitialTraceSweeps();
+                            for (int sweep = 0; sweep < sweeps; ++sweep)
+                            {
+                                localPhase([&](index, Domain &domain)
+                                           { domain.PrepareInterface(slot, true, time); },
+                                           "interface donor reconstruction");
+                                refresh(time, group.stage, true, false, slot);
+                            }
                         }
 
                     if (group.implicit)
@@ -394,13 +410,14 @@ namespace DNDS::Cauchy
                     refresh(endpoint, 0, false, true);
                     // DITR evaluates its initial rate during BeginStep,
                     // before the first per-group packet refresh.
-                    if (_tree && _config.TreeOverset()->motionInterval > 0)
-                    {
-                        localPhase([&](index, Domain &domain)
-                                   { domain.PrepareInterface(0, true, endpoint); },
-                                   "accepted DITR traces");
-                        refresh(endpoint, 0, true, true);
-                    }
+                    if (movingOverset || (_tree && _config.Time().method == "ditr"))
+                        for (int sweep = 0; sweep < InitialTraceSweeps(); ++sweep)
+                        {
+                            localPhase([&](index, Domain &domain)
+                                       { domain.PrepareInterface(0, true, endpoint); },
+                                       "accepted overset traces");
+                            refresh(endpoint, 0, true, true);
+                        }
                 }
                 // Only local lease acquisition belongs in this control-stage
                 // catch. Domain solves above contain MPI and must not be caught

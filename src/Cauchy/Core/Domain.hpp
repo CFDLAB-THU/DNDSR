@@ -209,7 +209,7 @@ namespace DNDS::Cauchy
         InternalCheckpointCandidate PrepareInternalCheckpoint(
             const std::string &path, const Json &resolved);
         InterfaceDonorPublication PrepareCheckpointInterfaceDonor(
-            CheckpointCandidate &candidate);
+            CheckpointCandidate &candidate, bool reconstructed = false);
         void ReserveCheckpoint(CheckpointCandidate &candidate, bool collectiveChecks = true);
         void CommitCheckpoint(CheckpointCandidate &candidate);
         void CommitInternalCheckpoint(InternalCheckpointCandidate &candidate);

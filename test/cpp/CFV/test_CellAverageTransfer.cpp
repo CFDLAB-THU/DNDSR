@@ -51,6 +51,47 @@ static void CheckDyadic(D::SfcOrdering order)
     compare(fine.front(), children);
     const auto merge = Plan::Prepare(C::CartesianTransition<dim>(b, a));
     compare(merge.Apply({fine.front()}, 1).front(), parent);
+    // Independent box average of sum_j (j+1) x_j^3. A point at the
+    // child center misses the x_j h^2/4 term and breaks sibling closure.
+    const auto cubic = [](const G::tPoint &p, double h)
+    {
+        double mean = 1;
+        for (int j = 0; j < dim; ++j)
+            mean += (j + 1) * p[j] * (p[j] * p[j] + h * h / 4);
+        return mean;
+    };
+    const auto cellMeans = [&](const auto &mesh, double h)
+    {
+        const auto &tree = mesh.Mesh().Topology();
+        const C::RootQueryGeometry<dim> root(mesh.Mesh().Root(), tree.Topology().Height());
+        return R::BuildArrayRows<double>(tree.OwnedCount(), [](size_t)
+                                         { return 1; }, [&](size_t i, auto row)
+                                         { row[0] = cubic(root.Sample(tree.OwnedNode(i), 1u << dim), h); }, 1);
+    };
+    const auto coarseCubic = cellMeans(a, 1.);
+    const auto fineCubic = split.Apply({coarseCubic}, 1, [&](size_t, const auto &route)
+                                       { return R::BuildArrayRows<double>(route.Size(), [](size_t)
+                                                                          { return 1; }, [&](size_t i, auto row)
+                                                                          { row[0] = cubic(route.Get(i).donorPoint, 0); }, 1); });
+    compare(fineCubic.front(), cellMeans(b, .25));
+    compare(merge.Apply({fineCubic.front()}, 1).front(), coarseCubic);
+
+    // A rejected individual site is invisible to a check of the mean.
+    // Only one rank injects it, and every rank must discard the trial.
+    const auto badPoint = [](size_t, const auto &route)
+    {
+        return R::BuildArrayRows<double>(route.Size(), [](size_t)
+                                         { return 1; }, [&](size_t i, auto row)
+                                         { row[0] = world.rank == 0 && i == 0 ? -1. : 4.; }, 1);
+    };
+    const auto positive = [](size_t, const double *v)
+    { return v[0] > 0; };
+    CHECK_FALSE(split.TryApply({parent}, 1, badPoint, {}, positive));
+    CHECK(split.TryApply({parent}, 1, {}, {}, positive).has_value());
+    const auto labels = R::BuildArrayRows<Row>(b.Cells().NumOwned(), [](size_t)
+                                               { return 1; }, [&](size_t i, auto row)
+                                               { row[0] = (Row(1) << 57) + (world.rank == 0 && i == 0); }, 1);
+    CHECK_THROWS(merge.TransferLabels({labels}, 1));
     const auto identity = Plan::Prepare(C::CartesianTransition<dim>(b, b));
     CHECK(identity.SameSupports());
     CHECK_FALSE(split.SameSupports());
@@ -125,6 +166,8 @@ TEST_CASE("Stationary AMR and separating foregrounds sample the retiring assembl
     CHECK(total(count.foregroundGains) > 0);
     CHECK(total(count.backgroundGainPieces) > 0);
     CHECK(total(count.restrictions) > 0);
+    CHECK(count.closureError < 1.e-12);
+    CHECK(plan.MaterialVolumes(0).size() + plan.MaterialVolumes(1).size() == size_t(count.foregroundGains));
     std::vector<std::optional<Array>> state;
     for (const auto *faces : {&*source.Foreground()[0], &*source.Foreground()[1], &source.Background()})
     {
@@ -146,6 +189,46 @@ TEST_CASE("Stationary AMR and separating foregrounds sample the retiring assembl
             CHECK(read.View()(row, 1) == doctest::Approx(plan.Active(d)[row] ? -2. : 0.));
         }
     }
+    // Evaluate an affine polynomial in the old donor's *material*
+    // coordinates and check every target independently in the shared
+    // world frame. Old hole means are still poisoned. Mixed parents
+    // combine direct active pieces with samples from a retiring FG.
+    const auto &old = source.AssemblyEpoch(), &next = destination.AssemblyEpoch();
+    const auto from = old.Motion().Poses(1.), to = next.Motion().Poses(0.);
+    const auto mean = [&](const auto &epoch, const auto &frames, size_t d, Row i)
+    {
+        if (d == 2)
+        {
+            const auto &mesh = epoch.BackgroundCells().Mesh();
+            const C::RootQueryGeometry<2> geometry(mesh.Root(), mesh.Topology().Topology().Height());
+            return Affine(geometry.Sample(mesh.Topology().OwnedNode(i), 4));
+        }
+        const auto xyz = epoch.Snapshots()[d]->cells.at(i).Geometry().Coordinates();
+        const G::tPoint centroid = xyz.rowwise().mean();
+        return Affine(frames[d].Apply(G::ElementsGeometry::GeometryPoint::FromCoordinates(centroid)).Approximate().value);
+    };
+    for (size_t d = 0; d < state.size(); ++d)
+    {
+        auto write = state[d]->Write();
+        for (Row i = 0; i < state[d]->RowCount(); ++i)
+            if (std::isfinite(write.View()(i, 0)))
+                write.View()(i, 0) = mean(old, from, d, i);
+    }
+    const auto result = plan.Apply(state, 2, [&](size_t d, const auto &route)
+                                   { return R::BuildArrayRows<double>(route.Size(), [](size_t)
+                                                                      { return 2; }, [&](size_t i, auto row)
+                                                                      {
+            const auto material = route.Get(i).donorPoint;
+            const auto point = d == 2 ? material : from[d].Apply(G::ElementsGeometry::GeometryPoint::FromCoordinates(material)).Approximate().value;
+            row[0] = Affine(point);
+            row[1] = -2.; }, 2); });
+    for (size_t d = 0; d < result.size(); ++d)
+    {
+        const auto read = result[d].Read();
+        for (Row row = 0; row < result[d].RowCount(); ++row)
+            CHECK(read.View()(row, 0) == doctest::Approx(plan.Active(d)[row] ? mean(next, to, d, row) : 0.).epsilon(1.e-12));
+    }
+    CHECK(total(count.mixedParents) > 0);
     pending.Discard();
     CHECK(manager.Current()->Publication() == source.AssemblyEpoch().Publication());
 }

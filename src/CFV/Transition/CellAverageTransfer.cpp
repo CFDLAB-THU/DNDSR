@@ -16,7 +16,7 @@ namespace DNDS::CFV
             real weight;
         };
 
-        std::vector<WeightedSite> MaterialRule(const O::MaterialCell &cell, TransferQuadrature settings)
+        std::vector<WeightedSite> MaterialRule(const O::MaterialCell &cell, TransferQuadrature settings, real *measure = nullptr)
         {
             const E::Quadrature rule(E::Element{cell.type}, settings.order);
             const Geom::tSmallCoords coordinates = cell.Geometry().Coordinates();
@@ -34,6 +34,8 @@ namespace DNDS::CFV
                 volume += weight;
             }
             DNDS_check_throw_info(std::isfinite(volume) && volume > 0, "invalid transfer volume");
+            if (measure)
+                *measure = volume;
             for (auto &site : sites)
                 site.weight /= volume;
             return sites;
@@ -52,6 +54,7 @@ namespace DNDS::CFV
             std::vector<Contribution> direct;
             std::vector<Geom::DonorPointMatch> matches;
             std::vector<Contribution> sampled;
+            std::vector<std::pair<index, real>> materialVolumes;
             std::optional<Geom::DistributedDonorPointRoute> samples;
 
             explicit TransferDomain(const R::RowTransferPlan &map, index rows)
@@ -159,6 +162,7 @@ namespace DNDS::CFV
                 };
                 copyFlags(overset->Source().Foreground()[b], out.source);
                 copyFlags(overset->Candidate().Foreground()[b], out.active);
+                counts.foregroundLosses += index(move.lost.size());
                 out.unchanged = out.active;
                 const auto &epoch = overset->Candidate().AssemblyEpoch();
                 const auto &pose = epoch.Masks().Overlay().Poses()[b];
@@ -167,8 +171,10 @@ namespace DNDS::CFV
                     out.unchanged.at(row) = 0;
                     ++counts.foregroundGains;
                     const auto &cell = epoch.Snapshots()[b]->cells.at(row);
-                    for (auto &site : MaterialRule(cell, {dim, order}))
+                    real volume = 0;
+                    for (auto &site : MaterialRule(cell, {dim, order}, &volume))
                         query(b, row, pose.Apply(site.point), site.weight);
+                    out.materialVolumes.emplace_back(row, volume);
                 }
                 for (index row = 0; row < move.route.DestinationRows(); ++row)
                     if (out.unchanged[row])
@@ -186,17 +192,23 @@ namespace DNDS::CFV
             {
                 const auto begin = forward.Offsets()[row], end = forward.Offsets()[row + 1];
                 DNDS_check_throw_info(end > begin, "Cartesian destination without an overlap");
+                counts.overlapSlots += end - begin;
                 if (!forward.Pairs()[begin].destinationActive)
+                {
+                    for (index slot = begin; slot < end; ++slot)
+                        counts.backgroundLossPieces += forward.Pairs()[slot].sourceActive;
                     continue;
+                }
                 out.active[row] = 1;
                 const auto key = mesh.Topology().OwnedNode(row);
-                bool gained = false;
+                bool gained = false, inherited = false;
                 for (index slot = begin; slot < end; ++slot)
                 {
                     const auto &pair = forward.Pairs()[slot];
                     const real fraction = std::ldexp(1., dim * std::min(0, pair.levelChange));
                     if (pair.sourceActive && pair.levelChange <= 0)
                     {
+                        inherited = true;
                         out.direct.push_back({bg, row, slot, fraction});
                         if (pair.SameKey())
                         {
@@ -236,6 +248,7 @@ namespace DNDS::CFV
                     }
                 }
                 counts.backgroundGains += gained;
+                counts.mixedParents += gained && inherited;
             } });
         if (overset)
         {
@@ -265,8 +278,8 @@ namespace DNDS::CFV
                     }
             for (size_t d = 0; d < domains.size(); ++d)
                 for (size_t row = 0; row < weights[d].size(); ++row)
-                    DNDS_check_throw_info(std::abs(weights[d][row] - domains[d].active[row]) < 1e-11,
-                                          "transfer contributions do not cover exactly the active rows"); });
+                    counts.closureError = std::max(counts.closureError, std::abs(weights[d][row] - domains[d].active[row]));
+            DNDS_check_throw_info(counts.closureError < 1e-11, "transfer contributions do not cover exactly the active rows"); });
         // Keep both publications alive even when their numeric epoch IDs
         // could repeat after a rejected trial. No queries touch a live manager.
         for (size_t d = 0; d <= bg; ++d)
@@ -324,9 +337,18 @@ namespace DNDS::CFV
     std::vector<Runtime::Array<real>> CellAverageTransferPlan<dim>::Apply(
         const std::vector<std::optional<Array>> &source, index width, const Evaluator &evaluate, const Transform &transform) const
     {
+        return TryApply(source, width, evaluate, transform, {}).value();
+    }
+
+    template <int dim>
+    std::optional<std::vector<Runtime::Array<real>>> CellAverageTransferPlan<dim>::TryApply(
+        const std::vector<std::optional<Array>> &source, index width, const Evaluator &evaluate,
+        const Transform &transform, const Admit &admit) const
+    {
         const auto &domains = _data->domains;
         const auto context = domains.back().route.Context();
-        Geom::Setup::AgreeControl(context, std::array<uint64_t, 2>{uint64_t(width), bool(evaluate)});
+        Geom::Setup::AgreeControl(context, std::array<uint64_t, 4>{uint64_t(width), bool(evaluate), bool(transform), bool(admit)});
+        int valid = 1;
         std::vector<Array> result;
         context->LocalStage([&]
                             {
@@ -358,11 +380,17 @@ namespace DNDS::CFV
                 DNDS_check_throw_info(item.slot >= 0 && item.slot < values.RowCount(), "invalid transfer sample index");
                 auto dest = outputs[item.domain].View();
                 const bool convert = transform && donor != item.domain;
-                if (convert)
+                if (convert || admit)
                 {
                     for (index k = 0; k < width; ++k)
                         components[k] = read.View()(item.slot, k);
-                    transform(donor, item.domain, components.data());
+                    if (convert)
+                        transform(donor, item.domain, components.data());
+                    if (admit && !admit(item.domain, components.data()))
+                    {
+                        valid = 0;
+                        continue;
+                    }
                 }
                 for (index k = 0; k < width; ++k)
                 {
@@ -402,7 +430,19 @@ namespace DNDS::CFV
                 DNDS_check_throw_info(values.RowCount() == map.Size(), "incomplete transfer sampling");
                 reduce(d, values, domain.sampled); });
         }
+        if (admit)
+        {
+            MPI_Allreduce(MPI_IN_PLACE, &valid, 1, MPI_INT, MPI_MIN, context->Communicator());
+            if (!valid)
+                return std::nullopt;
+        }
         return result;
+    }
+
+    template <int dim>
+    const std::vector<std::pair<index, real>> &CellAverageTransferPlan<dim>::MaterialVolumes(size_t d) const
+    {
+        return _data->domains.at(d).materialVolumes;
     }
 
     template <int dim>

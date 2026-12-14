@@ -12,7 +12,8 @@ namespace DNDS::CFV
         index copies = 0, restrictions = 0, prolongations = 0;
         index foregroundGains = 0, backgroundGainPieces = 0, backgroundGains = 0;
         index remoteSamples = 0, samples = 0;
-        real coordinateError = 0;
+        index foregroundLosses = 0, backgroundLossPieces = 0, mixedParents = 0, overlapSlots = 0;
+        real coordinateError = 0, closureError = 0;
     };
 
     /// The same rule must be installed before handoff and used after
@@ -60,6 +61,14 @@ namespace DNDS::CFV
         using Transform = std::function<void(size_t donor, size_t receiver, real *components)>;
         std::vector<Array> Apply(const std::vector<std::optional<Array>> &source, index width,
                                  const Evaluator &evaluate = {}, const Transform &transform = {}) const;
+        /// Check each contribution in receiver coordinates before summation.
+        /// A single rejected point discards the entire batch on every rank.
+        /// The caller may retry with a constant donor on the same plan.
+        using Admit = std::function<bool(size_t receiver, const real *components)>;
+        std::optional<std::vector<Array>> TryApply(const std::vector<std::optional<Array>> &source, index width,
+                                                   const Evaluator &evaluate, const Transform &transform, const Admit &admit) const;
+        /// Positive unnormalized volumes for material activation rows only.
+        const std::vector<std::pair<index, real>> &MaterialVolumes(size_t domain) const;
         /// Transfer integer labels exactly. All active contributors to a
         /// destination must agree, including mixed parents and activation
         /// donors. Used for pressure component identity, never averaged.

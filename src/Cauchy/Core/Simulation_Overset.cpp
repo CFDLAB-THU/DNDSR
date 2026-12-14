@@ -111,6 +111,22 @@ namespace DNDS::Cauchy
                                                                    request.reconstruct, request.allowConstantFallback, request.refreshReconstruction,
                                                                    bool(request.size), bool(request.partition), request.localRowSeed, request.verifyInitialRate});
         const auto widths = FieldWidths(_domains, _placement);
+        const bool acm = _config.Domains().front().settings.equation.system == "incompressibleACM";
+        DNDS_check_throw_info(widths.size() == 1 && widths[0] == (acm ? 4 : 5),
+                              "overset reassembly requires one laminar physical flow field");
+        const auto &group = *_config.TreeOverset();
+        const auto &bg = std::find_if(_config.Domains().begin(), _config.Domains().end(),
+                                      [&](const auto &d)
+                                      { return d.placement.name == group.background; })
+                             ->settings.numerics;
+        DNDS_check_throw_info(!request.size || !request.reconstruct || group.transferOrder >= 2 ||
+                                  bg.reconstruction != "variational" || bg.cfv.maxOrder < 2,
+                              "Cartesian polynomial refinement needs at least two Gauss points per direction");
+        int validSource = 1;
+        for (auto i : _placement.LocalDomains())
+            validSource &= int(_domains[i]->Admissible(_domains[i]->Dofs()));
+        MPI_Allreduce(MPI_IN_PLACE, &validSource, 1, MPI_INT, MPI_MIN, control);
+        DNDS_check_throw_info(validSource, "inadmissible accepted overset means");
         Domains replacement(_domains.size());
         std::unique_ptr<InterfaceCoupling> interfaces;
         std::unique_ptr<RankLinearSystem> linear;
@@ -120,6 +136,7 @@ namespace DNDS::Cauchy
                       [&](const std::vector<index> &ids, const OversetTransfer &transfer,
                           OversetSources &&sources, std::vector<VolumeConnection> &&volume)
                       {
+                          const auto start = MPI_Wtime();
                           std::vector<std::optional<AcceptedDonor>> donors(_domains.size());
                           for (auto i : _placement.LocalDomains())
                           {
@@ -158,6 +175,8 @@ namespace DNDS::Cauchy
                               execution.Synchronize();
                               donor.publication.emplace(fv.PublishInterfaceDonor(donor.state, *donor.reconstruction, *donor.workspace, true));
                           }
+                          const auto moved = MPI_Wtime();
+                          diagnostics.domainSeconds = moved - start;
                           const auto apply = [&](const auto &plan, bool reconstruct)
                           {
                               for (index f = 0; f < index(widths.size()); ++f)
@@ -173,9 +192,6 @@ namespace DNDS::Cauchy
                                   typename std::decay_t<decltype(plan)>::Transform transform;
                                   if (_config.TreeOverset()->motionInterval)
                                   {
-                                      const bool acm = _config.Domains().front().settings.equation.system == "incompressibleACM";
-                                      DNDS_check_throw_info(widths.size() == 1 && widths[f] == (acm ? 4 : 5),
-                                                            "moving overset requires one physical flow field");
                                       std::vector<RigidFrame> frames;
                                       for (auto id : ids)
                                       {
@@ -189,7 +205,16 @@ namespace DNDS::Cauchy
                                           std::copy(local.begin(), local.end(), v);
                                       };
                                   }
-                                  const auto result = plan.Apply(values, widths[f], evaluate, transform);
+                                  const auto result = plan.TryApply(values, widths[f], evaluate, transform,
+                                                                    [&](size_t receiver, const real *row)
+                                                                    {
+                                                                        const auto &target = *replacement[ids[receiver]];
+                                                                        const bool valid = target._problem.admissibility->View().Admissible(row);
+                                                                        diagnostics.rejectedSamples += !valid;
+                                                                        return valid;
+                                                                    });
+                                  if (!result)
+                                      return false;
                                   MPI::LocalStage(MPIInfo(control), [&]
                                                   {
                         for (size_t d = 0; d < ids.size(); ++d)
@@ -199,7 +224,7 @@ namespace DNDS::Cauchy
                                 const auto &active = plan.Active(d);
                                 DNDS_check_throw_info(field.Owned().RowCount() == index(active.size()) &&
                                                       index(field.Width()) == widths[f], "replacement mean field schema mismatch");
-                                const auto read = result[d].Read();
+                                const auto read = result->at(d).Read();
                                 auto write = field.Owned().Write();
                                 for (index row = 0; row < index(active.size()); ++row)
                                     if (active[row])
@@ -216,12 +241,31 @@ namespace DNDS::Cauchy
                           };
                           std::visit([&](const auto &plan)
                                      {
+                _placement.ControlContext()->LocalStage([&]
+                {
+                    for (size_t d = 0; d < ids.size(); ++d)
+                        if (!plan.MaterialVolumes(d).empty())
+                        {
+                            const auto geometry = replacement.at(ids[d])->Discretization().Metrics().AcquireRead();
+                            geometry.VisitCells([&](const auto &view)
+                            {
+                                for (const auto &[row, volume] : plan.MaterialVolumes(d))
+                                {
+                                    const auto metric = view.GetCellVol(row);
+                                    const auto error = std::abs(metric-volume) / volume;
+                                    DNDS_check_throw_info(view.IsActive(row) && error < 1e-10,
+                                                          "material activation quadrature and FV volume disagree");
+                                    diagnostics.materialVolumeError = std::max(diagnostics.materialVolumeError, error);
+                                }
+                            });
+                        }
+                });
                 if (!apply(plan, request.reconstruct))
                 {
                     // A common zero slope preserves every complete family.
                     // Never clip individual children independently.
                     DNDS_check_throw_info(request.reconstruct && request.allowConstantFallback && apply(plan, false),
-                                          "inadmissible transferred means");
+                                          "inadmissible transferred point or mean");
                     diagnostics.constantFallback = true;
                 }
                 if (_pressureGauge && _pressureGauge->Enabled())
@@ -283,7 +327,10 @@ namespace DNDS::Cauchy
                                   EquationDofOperations::Copy(execution.Engine(), execution.ComputeStream(), next->_state.trial, next->Dofs());
                                   execution.Synchronize();
                               }
+                          const auto bound = MPI_Wtime();
+                          diagnostics.transferSeconds = bound - moved;
                           BindCoupling(replacement, std::move(volume), interfaces, gauge, linear, diagnostics, &request);
+                          diagnostics.couplingSeconds = MPI_Wtime() - bound;
                       });
         _domains.swap(replacement);
         _interfaces.swap(interfaces);

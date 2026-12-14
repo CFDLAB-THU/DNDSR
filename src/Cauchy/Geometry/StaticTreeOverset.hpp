@@ -44,7 +44,15 @@ namespace DNDS::Cauchy
         uint64_t epoch = 0, copies = 0, restrictions = 0, prolongations = 0;
         uint64_t foregroundGains = 0, backgroundGains = 0, backgroundGainPieces = 0;
         uint64_t remoteSamples = 0, samples = 0, deferredForeground = 0;
-        real coordinateError = 0;
+        uint64_t foregroundLosses = 0, backgroundLossPieces = 0, mixedParents = 0, overlapSlots = 0;
+        uint64_t heldActive = 0, atRisk = 0, suppressed = 0, unsupportedSites = 0, rejectedSamples = 0;
+        real coordinateError = 0, closureError = 0, materialVolumeError = 0;
+        /// Rank-local phases. Stage totals accumulate inside this interval,
+        /// including attempted work when a step is rejected.
+        real assemblySeconds = 0, projectionSeconds = 0, transferPlanSeconds = 0;
+        real domainSeconds = 0, transferSeconds = 0, couplingSeconds = 0;
+        real stageRoutesSeconds = 0, stageGraphSeconds = 0;
+        uint64_t stageRoutes = 0, stageGraphs = 0;
         bool constantFallback = false;
         bool retainedWarmStart = false;
         OversetInitialRateReport initialRate;

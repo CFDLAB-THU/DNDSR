@@ -132,7 +132,8 @@ namespace DNDS::Cauchy
             }
             gauge.ProjectProbe();
             refresh(false);
-            refresh(true);
+            for (int sweep = 0; sweep < InitialTraceSweeps(); ++sweep)
+                refresh(true);
             return measure();
         };
         const auto admissible = [&](const ProbeRate &rate)

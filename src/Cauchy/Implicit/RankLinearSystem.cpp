@@ -1,8 +1,6 @@
 #include "Cauchy/Implicit/RankLinearSystem.hpp"
-#include "Cauchy/Implicit/ACMJacobianRow.hpp"
+#include "Cauchy/Implicit/InterfaceLinearization.hpp"
 #include "Cauchy/Implicit/NonlinearIteration.hpp"
-#include "Cauchy/Physics/PerfectGasCharacteristics.hpp"
-#include "Cauchy/Physics/PerfectGasCompute.hpp"
 #include "Cauchy/State/EquationDofAlgebra.hpp"
 #include "DNDS/Runtime/Communication/SparseBatchExchange.hpp"
 #include "DNDS/Diagnostics/Timeline.hpp"
@@ -20,11 +18,7 @@ namespace DNDS::Cauchy
         struct InterfaceSample
         {
             index row, column, slot, auxiliary;
-            Vector3 normal;
-            real measure;
-            Vector3 grid;
-            real gridNormal;
-            Geom::tGPoint donorToReceiver;
+            InterfaceLinearization geometry;
         };
 
         struct DomainMap
@@ -84,64 +78,6 @@ namespace DNDS::Cauchy
                 .Bind(field.Owned(), field.Ghost());
         }
 
-        // Match the interior Jacobian convention. The closed-cell sum of
-        // centered own-state flux derivatives cancels for compressible flow.
-        // Keep only its dissipation term, as on an ordinary internal face.
-        template <class Block>
-        void AddGasSample(const DomainLinearRows &input, const InterfaceSample &sample, const FlowState &left,
-                          const FlowState &right, real convection, real diffusion, Block &&diagonal, Block &&other)
-        {
-            using Matrix = Eigen::Matrix<real, 5, 5>;
-            const auto &gas = input.fv.Equation().Gas();
-            Matrix dissipation = Matrix::Identity() * (convection + diffusion);
-            if (input.settings.roeDissipation)
-            {
-                const auto basis = TryPerfectGasCharacteristics(gas, left, right, sample.normal);
-                DNDS_check_throw_info(basis && !basis.value.componentwiseFallback, "invalid rank interface Roe states");
-                const auto acoustic = [&](const FlowState &state)
-                {
-                    const real p = gas.Pressure(state);
-                    return Riemann::AcousticState{{state, p}, std::sqrt(gas.gamma * p / state[0])};
-                };
-                const auto l = acoustic(left), r = acoustic(right);
-                const auto &numerics = input.fv.Settings().numerics;
-                const auto kind = Riemann::RiemannFlux::Resolve(numerics.flux).Kind();
-                const auto signals = EvaluatePerfectGasRiemann(gas, kind, l, r, l, r, sample.normal,
-                                                               sample.grid, sample.normal, numerics.riemann.KernelSettings(kind));
-                Eigen::Matrix<real, 5, 1> speeds;
-                speeds << signals.contact, signals.contact, signals.contact, signals.acousticPlus, signals.acousticMinus;
-                dissipation = Eigen::Map<const Matrix>(basis.value.inverse.data()) * speeds.asDiagonal() *
-                              Eigen::Map<const Matrix>(basis.value.forward.data());
-                dissipation.diagonal().array() += diffusion;
-            }
-            const auto derivative = gas.FluxJacobian(right, sample.normal);
-            const real scale = .5 * input.residualScale * sample.measure;
-            diagonal += scale * dissipation;
-            other += scale * (Eigen::Map<const Matrix>(derivative.data()) - dissipation);
-            other.diagonal().array() -= scale * sample.gridNormal;
-        }
-
-        template <class Block>
-        void AddACMSample(const DomainLinearRows &input, const InterfaceSample &sample,
-                          const std::array<real, 4> &left, const std::array<real, 4> &right,
-                          real diffusion, Block &&diagonal, Block &&other)
-        {
-            auto physics = input.fv.Equation().ACMParameters();
-            physics.roe = input.fv.Settings().numerics.flux == "Roe";
-            const auto flux = [&](const auto &l, const auto &r, auto &value)
-            {
-                ACM::NumericalFlux(physics, l, r, sample.normal, value, 4, sample.gridNormal);
-                for (int j = 0; j < 3; ++j)
-                    value[j] -= .5 * diffusion * (r[j] - l[j]);
-                return NumericalStatus{};
-            };
-            const real scale = input.residualScale * sample.measure;
-            const auto lhs = ACM::AddACMFluxDerivative<4>(left, scale, [&](const auto &q, auto &v)
-                                                          { return flux(q, right, v); }, diagonal);
-            const auto rhs = ACM::AddACMFluxDerivative<4>(right, scale, [&](const auto &q, auto &v)
-                                                          { return flux(left, q, v); }, other);
-            DNDS_check_throw_info(lhs && rhs, "nonfinite rank interface ACM derivative");
-        }
     }
 
     struct RankLinearSystem::Data
@@ -256,9 +192,8 @@ namespace DNDS::Cauchy
                             columns[row].push_back(target);
                             const auto &receiver = frames[domain];
                             const auto grid = receiver.GridVelocity(p.point);
-                            const real normal = std::inner_product(grid.begin(), grid.end(), p.normal.begin(), real(0));
-                            map.samples.push_back({row, target, -1, index(it - auxiliary.begin()), p.normal, weight,
-                                                   grid, normal, receiver.pose.rotation.transpose() * frames[edge.donor].pose.rotation});
+                            map.samples.push_back({row, target, -1, index(it - auxiliary.begin()),
+                                                   {p.normal, weight, grid, receiver.pose.rotation.transpose() * frames[edge.donor].pose.rotation}});
                         }
                     });
                     for (size_t i = 0; i < points.size(); ++i)
@@ -368,7 +303,6 @@ namespace DNDS::Cauchy
         template <int N>
         void AddInterfaces(const std::vector<DomainLinearRows> &domains)
         {
-            using Matrix = Eigen::Matrix<real, N, N>;
             const auto localRead = means->Owned().Read(), ghostRead = means->Ghost().Read();
             const auto values = localRead.View<R::UniformTableRows>(), ghost = ghostRead.View<R::UniformTableRows>();
             const auto state = [&](index row)
@@ -392,23 +326,11 @@ namespace DNDS::Cauchy
                 const auto radius = read.View<R::UniformTableRows>();
                 for (const auto &s : map.samples)
                 {
-                    const auto l = state(s.row);
-                    auto r = state(s.column);
-                    constexpr int first = N == 4 ? 0 : 1;
-                    Eigen::Map<Geom::tPoint> vector(r.data() + first);
-                    vector = (s.donorToReceiver * vector).eval();
-                    Matrix own = Matrix::Zero(), other = Matrix::Zero();
-                    if constexpr (N == 4)
-                        AddACMSample(input, s, l, r, radius(s.auxiliary, 1), own, other);
-                    else
-                        AddGasSample(input, s, l, r, radius(s.auxiliary, 0), radius(s.auxiliary, 1), own, other);
-                    DNDS_check_throw_info(own.allFinite() && other.allFinite(), "nonfinite rank interface block");
+                    const auto [own, other] = s.geometry.Evaluate<N>(
+                        input.fv, state(s.row), state(s.column), input.residualScale,
+                        radius(s.auxiliary, 0), radius(s.auxiliary, 1), input.settings.roeDissipation);
                     for (int j = 0; j < N * N; ++j)
                         diagonal(s.row, j) += own.data()[j];
-                    // Chain the donor-axis increment through the same
-                    // rotation as the sampled absolute velocity or momentum.
-                    other.template middleCols<3>(first) =
-                        (other.template middleCols<3>(first) * s.donorToReceiver).eval();
                     off(s.row, s.slot) += other;
                 }
             }

@@ -152,6 +152,13 @@ namespace DNDS::Cauchy
         BindCoupling(_domains, std::move(volume), _interfaces, _pressureGauge, _rankLinear, _overset);
     }
 
+    int Simulation::InitialTraceSweeps() const
+    {
+        return _tree && _config.Domains().front().settings.equation.system == "incompressibleACM"
+                   ? _config.TreeOverset()->initialRate.traceSweeps
+                   : 1;
+    }
+
     void Simulation::BindCoupling(std::vector<std::unique_ptr<Domain>> &domains, std::vector<VolumeConnection> volume,
                                   std::unique_ptr<InterfaceCoupling> &interfaces, std::unique_ptr<ConnectedPressureGauge> &gauge,
                                   std::unique_ptr<RankLinearSystem> &linear, OversetDiagnostics &diagnostics,
@@ -219,8 +226,16 @@ namespace DNDS::Cauchy
                         diagnostics.seedRelativeUpdate = std::max(diagnostics.seedRelativeUpdate,
                                                                   fv.LastReconstructionUpdate(*execution.workspace));
                     }
-            initialize(true);
             if (update && update->refreshReconstruction)
+            {
+                initialize(true);
+                // A requested extra limiter pass may warm the reconstruction.
+                // Start a consistency probe with the same predictor as its
+                // subsequent residual evaluations.
+                if (gauge->Enabled())
+                    initialize(false);
+            }
+            for (int sweep = 0; sweep < InitialTraceSweeps(); ++sweep)
                 initialize(true);
             if (update)
                 for (auto &d : domains)

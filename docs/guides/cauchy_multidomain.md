@@ -66,7 +66,7 @@ domain, this search misses that wall. Relative motion can also change which
 wall is nearest. Include this limitation when interpreting turbulence sources
 near a moving interface. The moving-disk SA/SST qualification covers wall-free transport.
 
-## Static TreeOverset
+## TreeOverset on the CPU
 
 Multidomain execution requires CPU kernels on every domain. Supply the
 simulation communicator and give each domain its ordered subset of ranks.
@@ -94,7 +94,8 @@ Use `retain` for independent, partially shared or disjoint rank lists. Joint
 `weightedSFC` requires identical ordered groups. It uses the BG ordering,
 active weights and configured load and locality thresholds. `forceCuts`
 applies the proposed initial cuts unconditionally. The final owner map,
-holes, donor assignments and sampling plans stay fixed until reassembly.
+holes and entity indices stay fixed until reassembly. A moving interval
+updates point locations and donor addresses at each requested physical stage.
 
 At an idle accepted boundary, every control rank can call
 `Simulation::UpdateTreeOverset` with an `OversetUpdateRequest` from
@@ -108,12 +109,16 @@ Old active means are copied on equal cells and volume-weighted on complete
 coarsening pieces. Strict children and activations sample the old accepted
 polynomial using `treeOverset.transferOrder` (default 2). Use a positive
 interior rule. Setting `reconstruct=false` requests piecewise constants.
-On inadmissible reconstructed means, `allowConstantFallback` retries all
-pieces at constant order to preserve complete sibling averages. A missing
-donor is an error. A pure ownership change can preserve compatible VR
-guesses. Changed supports start with zero modes and run the configured
-reconstruction. `refreshReconstruction` requests an extra pass with updated
-interface traces. This operation requires one complete overset group,
+For Cartesian degree two or three use order 2 or higher. Each contribution
+must pass the receiver's physical admissibility policy. The final means
+must pass too. On failure, `allowConstantFallback` retries the whole transfer
+at constant order to preserve complete sibling averages. Missing donors and
+disagreements with the FV volume reject the transaction. There is no promise
+of conservation across different domains. A pure ownership change can
+preserve compatible VR guesses. Changed supports start with zero modes.
+`localRowSeed` adds one frozen-neighbor sweep before ordinary reconstruction,
+and `refreshReconstruction` requests an extra limiter and reconstruction
+pass with updated traces. Reassembly requires one complete overset group,
 single-step history and disabled fixed-mesh statistics.
 
 Use closed, consistently oriented, star-shaped walls with a supplied interior
@@ -137,6 +142,86 @@ numeric tables, including both native ILU value buffers. Increment and frozen
 mean bytes count logical incoming halo values. The collective
 `GetInterfaceDiagnostics` reports cumulative remote sample bytes separately.
 These counts exclude MPI protocol overhead.
+
+### Prescribed rigid motion with fitted walls
+
+Set `treeOverset.motionInterval` to a positive physical duration. Each FG
+entry needs a reference ball radius `motionRadius` about its motion center
+and a fixed upper bound `displacement` on the travel of any material point
+in the ball over one interval. Include rotation in this bound. The root and
+the BG stay fixed. A zero interval selects stationary operation.
+
+For instance, these settings apply to a foreground named `collar` whose
+material mesh fits inside a ball of radius 2 about the origin. Provide its
+mesh, rank group, wall conditions and the BG in the usual domain inputs.
+
+```json
+{
+  "time": {"method": "bdf1", "dt": 0.005, "steps": 40},
+  "treeOverset": {
+    "background": "fluid",
+    "motionInterval": 0.01,
+    "foregroundPolicy": "B",
+    "foreground": [
+      {"domain": "collar", "wallZones": [101], "farZones": [102],
+       "solidPoint": [0, 0, 0], "motionRadius": 2, "displacement": 0.006}
+    ],
+    "overlap": 0.08
+  }
+}
+```
+
+On that domain use `overrides.motion.center = [0,0,0]`,
+`translationVelocity = [0.1,0,0]` and `angularVelocity = [0,0,0.2]`.
+The speed bound is 0.5 and the travel is at most 0.005. The margin and
+mesh must also admit the complete swept geometry. Keep fitted walls active,
+keep the body clear of periodic image crossings, and leave
+`exposedWallZone` zero. A swept solid touching unsupported active BG fluid
+or an exposed fitted face fails admission. Reduce the interval or change
+the mesh before starting. There is no moving immersed-boundary model here.
+
+For a general trajectory, attach a `PrescribedTrajectory` from
+`Cauchy/Motion/RigidMotion.hpp` to the resolved configuration with
+`WithTrajectory(domainName, provider)`. Use a deterministic function of
+physical time on every rank. Return the world center, unit quaternion
+(scalar first), translational and angular velocities and optional
+accelerations. Provide `travelUpper(begin,end,radius)` for the entire path
+and a stable revision. Endpoint or stage checks cannot establish a valid
+continuous bound on an arbitrary callback. Retain absolute fluid velocities
+or momenta in each domain's axes. The flux accounts for grid velocity.
+
+The driver uses the same `Simulation` clock and nonlinear loop as ordinary
+domains. At a pending endpoint call `UpdateTreeOverset(request)` if the next
+interval needs new sizing or placement controls. Otherwise
+`PreparePhysicalInterval()` reassembles it automatically. Cap the next
+whole step by the returned budget. `Advance(dt, acceptedTime)` also checks
+the limit. A rejected trial can be retried with a shorter step on the
+published assembly. A failed remap leaves the old epoch in place. Query
+`GetOversetDiagnostics()` for local transfer, guard and phase counters.
+Stage timing includes rejected work. Interface payload counters are global
+and restart with the new interface object.
+
+Use BDF1 as the baseline. Trapezoidal (`trapz`), `esdirk2`, `esdirk3`,
+`esdirk4` and `ditr` have separate time and initial-rate checks. Use
+`perDomain` for DITR, with both of its stage times. A one-slot
+`rankLocal` correction is unavailable there. Enable
+`implicit.rejectUnconvergedStages` to make an iteration cap a failed step.
+Moving multistep methods, steady and explicit stepping, simultaneous
+surface groups, multigrid, RANS, GPU multidomain and fixed-support
+statistics are outside this path.
+
+ACM pressure has no physical time derivative. If an explicit initial rate
+is needed, the default `treeOverset.initialRate.mode = "check"` tests the
+discrete continuity RMS against `implicit.algebraicRateTolerance` before
+publishing the remap. `traceSweeps` (default 1) controls reconstructed
+exchanges following the predictor. The optional `pressure`, `coupled`
+and `pressureThenCoupled` policies are bounded direct-gradient experiments.
+They hold velocity fixed first in the pressure solve or allow a scaled
+momentum response in the coupled solve. Set physical limits on
+`maxPressure`, `maxVelocity` and `maxMomentumRate`. The computation
+rejects excessive corrections or an unresolved constraint. Trial
+correction is confined to setup or reassembly. Explicit initial rates
+at intervening steps still have to pass the ordinary algebraic check.
 
 ## Single-domain CUDA halo exchanges and reductions
 
@@ -252,7 +337,17 @@ destinations before any accepted states are published. Interface packets are
 refreshed at the restored physical time. This is coordinated software failure
 handling, not recovery from a lost MPI process.
 
-Construct the destination meshes first, then call `ReadCheckpoint`. Persistent
+For an overset restart use `ResolveRestartConfiguration` and
+`Simulation::RestartGeometryFactory` before constructing the simulation,
+then call `ReadCheckpoint` before scheduling. The accepted checkpoint
+carries the Cartesian tree, active masks, BG age when enabled, accepted
+interval and placement history. Retain the FG source files unless the full
+geometry is archived. Supply the same external trajectory revision and
+semantics again. A custom material factory needs identity preprocessing.
+File-backed transformed FG geometry may be read from the input or the full
+archive. Internal nonlinear checkpoints are separate from this path.
+
+For ordinary restarts construct the destination meshes first, then call `ReadCheckpoint`. Persistent
 cell IDs allow a different MPI count, partition/order and supported field layout.
 Domain names/order, physical model and validated mesh identity must remain
 compatible; this is not arbitrary remeshing interpolation. The default solution checkpoint stores mesh fingerprints. Enable

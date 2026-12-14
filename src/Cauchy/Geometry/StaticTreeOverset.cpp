@@ -330,6 +330,11 @@ namespace DNDS::Cauchy
                 using Tree = DT::DistributedDyadicTree<dim>;
                 diagnostics.epoch = epoch.Id();
                 diagnostics.deferredForeground = epoch.Masks().Counters().handoff.deferredForeground;
+                const auto &mask = epoch.Masks().Counters();
+                diagnostics.heldActive = mask.heldActiveBackground;
+                diagnostics.atRisk = mask.handoff.atRiskBackground;
+                diagnostics.suppressed = mask.handoff.suppressedBackground;
+                diagnostics.unsupportedSites = mask.handoff.unsupportedSites;
                 diagnostics.assemblies = epoch.Counters().assemblies;
                 diagnostics.repartitioned = epoch.Decision().action == O::PartitionAction::Repartition;
                 diagnostics.migrated = epoch.Migration().Total();
@@ -502,7 +507,11 @@ namespace DNDS::Cauchy
                 auto next = std::make_shared<Frame>(Frame{Active::Build(prepared.Candidate(), farZones), current->bg, begin, end, {}});
                 Sources sources(config.Domains().size());
                 next->sizeVersion = request.size ? request.size->version : current->sizeVersion;
+                const auto projected = MPI_Wtime();
+                diagnostics.assemblySeconds = projected - start;
                 auto volume = Project(config, placement, sources, diagnostics, *next, bool(request.size), acceptedTime);
+                const auto planned = MPI_Wtime();
+                diagnostics.projectionSeconds = planned - projected;
                 const O::OversetTransition<dim> transition(prepared, current->active, next->active, false);
                 std::optional<Geom::EntitySpace> bgCells;
                 if (current->bg)
@@ -518,6 +527,12 @@ namespace DNDS::Cauchy
                 diagnostics.remoteSamples = stats.remoteSamples;
                 diagnostics.samples = stats.samples;
                 diagnostics.coordinateError = stats.coordinateError;
+                diagnostics.foregroundLosses = stats.foregroundLosses;
+                diagnostics.backgroundLossPieces = stats.backgroundLossPieces;
+                diagnostics.mixedParents = stats.mixedParents;
+                diagnostics.overlapSlots = stats.overlapSlots;
+                diagnostics.closureError = stats.closureError;
+                diagnostics.transferPlanSeconds = MPI_Wtime() - planned;
                 consume(ids, transfer, std::move(sources), std::move(volume));
                 transition.ValidateFor(prepared);
                 Publish(prepared, std::move(next));

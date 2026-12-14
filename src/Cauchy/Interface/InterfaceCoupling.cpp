@@ -168,12 +168,15 @@ namespace DNDS::Cauchy
                 std::optional<InterfacePacketOperator> packet;
                 std::optional<StateEpoch> epoch;
                 uint64_t mapGeneration = 0;
-                std::vector<InterfaceDonorRow> donorRows;
+                std::shared_ptr<const std::vector<InterfaceDonorRow>> donorRows;
                 index remoteRows = 0;
             };
             // DITR needs both poses and persistent bindings alive throughout
             // its nonlinear loop. Ordinary DIRK reuses slot zero between stages.
             std::map<uint64_t, StageRoute> stageRoutes;
+            // Keep only the accepted addresses for idle observations.
+            // A failed solve can leave the reusable map at a trial pose.
+            std::shared_ptr<const std::vector<InterfaceDonorRow>> acceptedRows;
             /// Collective, immutable donor physical grouping: mode, logical
             /// component count, then one logical-component map per field.
             std::vector<index> donorDescriptor;
@@ -511,8 +514,11 @@ namespace DNDS::Cauchy
         std::vector<InterfaceDonorRow> result;
         for (const auto &connection : _data->connections)
         {
-            const auto &rows = connection.stageRoutes.at(slot).donorRows;
-            result.insert(result.end(), rows.begin(), rows.end());
+            const auto &rows = !slot && _data->useAccepted && connection.acceptedRows
+                                   ? connection.acceptedRows
+                                   : connection.stageRoutes.at(slot).donorRows;
+            DNDS_check_throw_info(rows, "interface donor addresses have not been prepared");
+            result.insert(result.end(), rows->begin(), rows->end());
         }
         return result;
     }
@@ -531,6 +537,9 @@ namespace DNDS::Cauchy
     void InterfaceCoupling::Commit() noexcept
     {
         auto session = _data->Enter(true);
+        for (auto &connection : _data->connections)
+            if (auto it = connection.stageRoutes.find(0); it != connection.stageRoutes.end())
+                connection.acceptedRows = it->second.donorRows;
         _data->incoming.swap(_data->accepted);
         _data->useAccepted = true;
     }
@@ -860,15 +869,16 @@ namespace DNDS::Cauchy
                     const auto previous = previousRead.View<R::FixedRows<1>>();
                     const auto rowsRead = connection.receiverRows.Read();
                     const auto rows = rowsRead.View<R::FixedRows<1>>();
-                    route.donorRows.clear();
+                    auto addresses = std::make_shared<std::vector<InterfaceDonorRow>>();
+                    route.donorRows = addresses;
                     route.remoteRows = 0;
-                    route.donorRows.reserve(map.Size());
+                    addresses->reserve(map.Size());
                     for(index iPoint=0;iPoint<map.Size();++iPoint)
                     {
                         const auto owner = map.Get(iPoint);
                         const auto sample = rows(iPoint, 0);
                         route.remoteRows += owner.donorRank != data.mpi.rank;
-                        route.donorRows.push_back({connection.receiver, sample.row, connection.donor,
+                        addresses->push_back({connection.receiver, sample.row, connection.donor,
                                                    owner.donorOwnedCell, owner.donorRank, sample.faceCenter});
                         donorRows(iPoint,0)=owner.donorCellId;
                         if (surface)

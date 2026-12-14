@@ -278,16 +278,26 @@ namespace DNDS::Cauchy
             std::vector<InterfaceDomainInput> ports;
             MPI::LocalStage(control, [&]
                             { ports.resize(_domains.size()); });
-            LocalDomains(_placement, [&](index iDomain)
-                         {
-                auto &domain = GetDomain(iDomain);
-                auto &candidate = *checkpoints[iDomain];
-                ports[iDomain] = {domain.PrepareCheckpointInterfaceDonor(candidate)}; });
             StateEpoch epoch;
             epoch.acceptedStep = uint64_t(step);
-            _interfaces->Refresh(ports, time, epoch);
-            LocalDomains(_placement, [&](index iDomain)
-                         { if (const auto input = _interfaces->Inputs(iDomain)) GetDomain(iDomain).BindInterfaceInputs(*input); });
+            const auto publish = [&](bool reconstructed)
+            {
+                LocalDomains(_placement, [&](index iDomain)
+                             {
+                    auto &domain = GetDomain(iDomain);
+                    auto &candidate = *checkpoints[iDomain];
+                    ports[iDomain] = {domain.PrepareCheckpointInterfaceDonor(candidate, reconstructed)}; });
+                _interfaces->Refresh(ports, time, epoch);
+                LocalDomains(_placement, [&](index iDomain)
+                             { if (const auto input = _interfaces->Inputs(iDomain)) GetDomain(iDomain).BindInterfaceInputs(*input); });
+            };
+            publish(false);
+            if (_tree && (_config.TreeOverset()->motionInterval > 0 || _config.Time().method == "ditr"))
+                for (int sweep = 0; sweep < InitialTraceSweeps(); ++sweep)
+                {
+                    ++epoch.couplingIteration;
+                    publish(true);
+                }
         }
         try
         {
