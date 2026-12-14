@@ -1,0 +1,143 @@
+// Clang -verify, syntax only. Escapes must warn on the marked line. All other
+// calls, including immediate copies and projections of a held view, must pass.
+#include "DNDS/Runtime/Array/Array.hpp"
+#include "Geom/Access/CellFaceIncidence.hpp"
+#include "Geom/Access/EntityField.hpp"
+#include "Geom/Access/MeshFacade.hpp"
+#include "Geom/Access/RelationAccess.hpp"
+#include "Geom/Cartesian/CartesianSolid.hpp"
+#include "Geom/Compat/LegacyMeshRead.hpp"
+#include "CFV/Plans/FiniteVolumePlan.hpp"
+#include "CFV/Plans/QuadratureLayout.hpp"
+#include "CFV/Detail/CartesianSweepStorage.hpp"
+#include "CFV/Detail/ReconstructionDeviceView.hpp"
+
+namespace DNDS
+{
+    namespace R = Runtime;
+    namespace C = Geom::Cartesian;
+
+    void CheckRuntime(R::Buffer &buffer, R::Array<real> &a, const R::ArrayPair<real> &pair)
+    {
+        auto span = buffer.Read().View<real>();                    // expected-warning {{temporary whose address}}
+        auto writable = buffer.Write().View<real>();               // expected-warning {{temporary whose address}}
+        auto values = a.Read().View();                             // expected-warning {{temporary whose address}}
+        auto typed = a.Write().View<R::TableRows>();               // expected-warning {{temporary whose address}}
+        auto dynamic = a.Read().DynamicView();                     // expected-warning {{temporary whose address}}
+        const real &element = a.Read().At(0, 0);                   // expected-warning {{temporary bound to local reference}}
+        auto both = pair.Read().View();                            // expected-warning {{temporary whose address}}
+        auto typedPair = pair.ReadCombined().View<R::TableRows>(); // expected-warning {{temporary whose address}}
+        auto dynamicPair = pair.Read().DynamicView();              // expected-warning {{temporary whose address}}
+
+        const auto scalar = a.Read().View()(0, 0);
+        const auto checked = a.Read().At(0, 0);
+        a.Write().At(0, 0) = checked;
+        const auto read = buffer.Read();
+        auto retained = read.View<real>();
+        // A lease owns its pin even when acquired through a temporary handle.
+        const auto lease = R::Array<real>(a).Read();
+        auto projected = lease.View<R::TableRows>().DynamicView();
+        const auto combined = pair.Read();
+        auto held = combined.View();
+    }
+
+    auto ReturnExpiredView(const R::Array<real> &a)
+    {
+        const auto lease = a.Read();
+        return lease.View(); // expected-warning {{address of stack memory}}
+    }
+
+    void CheckMesh(Geom::UnstructuredMesh &mesh, const Geom::MeshFacade &facade,
+                   const Geom::CellFaceIncidenceStorage &incidence, const Geom::MeshAdjacency &adjacency,
+                   Geom::EntityField<real> &field, const Geom::EntitySpace &space)
+    {
+        auto host = mesh.AcquireRead().HostView();                      // expected-warning {{temporary whose address}}
+        auto device = mesh.AcquireRead().DeviceView();                  // expected-warning {{temporary whose address}}
+        auto legacy = mesh.AcquireRead().LegacyHostView();              // expected-warning {{temporary whose address}}
+        auto legacyDevice = mesh.AcquireRead().LegacyDeviceView();      // expected-warning {{temporary whose address}}
+        const auto &readHost = mesh.AcquireLegacyRead().HostView();     // expected-warning {{temporary bound to local reference}}
+        const auto &readDevice = mesh.AcquireLegacyRead().DeviceView(); // expected-warning {{temporary bound to local reference}}
+        auto ptr = mesh.AcquireLegacyRead().operator->();               // expected-warning {{temporary whose address}}
+        auto faces = incidence.AcquireRead().View();                    // expected-warning {{temporary whose address}}
+        auto relation = adjacency.Read().View();                        // expected-warning {{temporary whose address}}
+        auto values = field.Read(space).View();                         // expected-warning {{temporary whose address}}
+        auto writable = field.Write(space).View();                      // expected-warning {{temporary whose address}}
+        auto unified = facade.AcquireRead().HostView();                 // expected-warning {{temporary whose address}}
+
+        const int dimension = mesh.AcquireLegacyRead()->dim;
+        const auto read = mesh.AcquireRead();
+        auto retained = read.HostView();
+        const auto incidenceRead = incidence.AcquireRead();
+        auto faceRows = incidenceRead.View();
+        const auto facadeRead = facade.AcquireRead();
+        auto meshView = facadeRead.HostView();
+        const auto links = adjacency.Read();
+        auto connected = links.View();
+        const auto rows = field.Read(space);
+        auto held = rows.View();
+    }
+
+    void CheckCartesian(const C::CartesianTreeMesh<3> &tree, const C::CellActivity &activity,
+                        const C::CartesianSolidMask<3> &solid)
+    {
+        auto kernel = tree.AcquireRead().View();           // expected-warning {{temporary whose address}}
+        auto host = tree.AcquireRead().HostView();         // expected-warning {{temporary whose address}}
+        auto device = tree.AcquireRead().DeviceView();     // expected-warning {{temporary whose address}}
+        auto activityView = activity.AcquireRead().View(); // expected-warning {{temporary whose address}}
+        auto active = activity.AcquireRead().HostView();   // expected-warning {{temporary whose address}}
+        auto solidView = solid.AcquireRead().View();       // expected-warning {{temporary whose address}}
+        auto mask = solid.AcquireRead().HostView();        // expected-warning {{temporary whose address}}
+
+        const auto read = tree.AcquireRead();
+        auto retained = read.HostView();
+        const auto flags = activity.AcquireRead();
+        auto activeRows = flags.View();
+        const auto solids = solid.AcquireRead();
+        auto retainedMask = solids.HostView();
+    }
+
+    void CheckMetrics(const CFV::FiniteVolumePlan &fv, const CFV::WallDistanceSamples &wall,
+                      const CFV::QuadratureLayout &layout, const CFV::QuadratureLayout &uniformLayout)
+    {
+        auto topology = fv.AcquireTopologyRead().View();   // expected-warning {{temporary whose address}}
+        auto metrics = fv.AcquireRead().View();            // expected-warning {{temporary whose address}}
+        auto host = fv.AcquireRead().HostView();           // expected-warning {{temporary whose address}}
+        auto solids = fv.AcquireRead().SolidRecords();     // expected-warning {{temporary whose address}}
+        auto distance = wall.AcquireRead().View();         // expected-warning {{temporary whose address}}
+        auto hostDistance = wall.AcquireRead().HostView(); // expected-warning {{temporary whose address}}
+        auto offsets = layout.AcquireRead().StoredView();  // expected-warning {{temporary whose address}}
+
+        const auto read = fv.AcquireRead();
+        auto retained = read.HostView();
+        const auto topologyRead = fv.AcquireTopologyRead();
+        auto faces = topologyRead.View();
+        const auto wallRead = wall.AcquireRead();
+        auto distances = wallRead.View();
+        const auto prefix = layout.AcquireRead();
+        auto stored = prefix.StoredView();
+        const auto uniform = uniformLayout.AcquireRead().UniformView();
+    }
+
+    void CheckReconstruction(const CFV::VariationalReconstructionPlan &vr,
+                             const CFV::Detail::CartesianSweepStorage &sweep,
+                             const CFV::Detail::CartesianReconstructionBank<3> &bank)
+    {
+        auto host = vr.AcquireBasisRead().HostView();              // expected-warning {{temporary whose address}}
+        const auto &eval = vr.AcquireBasisRead().EvaluationView(); // expected-warning {{temporary bound to local reference}}
+        auto placed = vr.AcquireResidentRead().DeviceView();       // expected-warning {{temporary whose address}}
+        auto metrics = vr.AcquireResidentRead().MetricView();      // expected-warning {{temporary whose address}}
+        auto basis = vr.AcquireResidentRead().BasisView();         // expected-warning {{temporary whose address}}
+        auto point = vr.AcquireResidentRead().PointBasisView();    // expected-warning {{temporary whose address}}
+        const auto &table = sweep.AcquireRead().View();            // expected-warning {{temporary bound to local reference}}
+        const auto &cartesian = bank.AcquireRead().View();         // expected-warning {{temporary bound to local reference}}
+
+        const auto read = vr.AcquireBasisRead();
+        const auto &retained = read.EvaluationView();
+        const auto resident = vr.AcquireResidentRead();
+        auto operands = resident.DeviceView();
+        const auto storage = sweep.AcquireRead();
+        const auto &rows = storage.View();
+        const auto bankRead = bank.AcquireRead();
+        const auto &coefficients = bankRead.View();
+    }
+}

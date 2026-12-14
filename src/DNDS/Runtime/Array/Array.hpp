@@ -303,21 +303,21 @@ namespace DNDS::Runtime
             return _layout->rows;
         }
         template <bool Checked = AccessBoundsChecks>
-        ArrayView<Value, Checked> View() const
+        ArrayView<Value, Checked> View() const DNDS_LIFETIME_BOUND
         {
             auto flat = _lease.template View<T>();
             const auto &r = _layout->rows;
             return {flat.data, _layout->Offsets(_lease.GetDevice()), r.RowCount(), r.Width(), r.Stride(), _layout->Sizes(_lease.GetDevice()), r.Kind(), _lease.GetDevice()};
         }
         template <class LayoutPolicy, bool Checked = AccessBoundsChecks>
-        ArrayView<Value, Checked, LayoutPolicy> View() const
+        ArrayView<Value, Checked, LayoutPolicy> View() const DNDS_LIFETIME_BOUND
         {
             return Detail::ProjectView<Value, Checked, LayoutPolicy>(View<Checked>(), _layout->rows);
         }
         template <bool Checked = AccessBoundsChecks>
-        ArrayView<Value, Checked> DynamicView() const { return View<Checked>().DynamicView(); }
+        ArrayView<Value, Checked> DynamicView() const DNDS_LIFETIME_BOUND { return View<Checked>().DynamicView(); }
         /// Checked host access for frontends, never used inside native kernels.
-        Value &At(index row, index component) const
+        Value &At(index row, index component) const DNDS_LIFETIME_BOUND
         {
             DNDS_check_throw_info(GetDevice() == Device::Host(), "host indexing requires a host Array");
             DNDS_check_throw_info(row >= 0 && component >= 0 && row < Layout().RowCount() &&
@@ -462,11 +462,11 @@ namespace DNDS::Runtime
         {
             typename Array<T>::ReadLease owned, ghost;
             template <bool Checked = AccessBoundsChecks>
-            PairReadView<T, Checked> View() const { return {owned.template View<Checked>(), ghost.template View<Checked>()}; }
+            PairReadView<T, Checked> View() const DNDS_LIFETIME_BOUND { return {owned.template View<Checked>(), ghost.template View<Checked>()}; }
             template <class Policy, bool Checked = AccessBoundsChecks>
-            PairReadView<T, Checked, Policy> View() const { return {owned.template View<Policy, Checked>(), ghost.template View<Policy, Checked>()}; }
+            PairReadView<T, Checked, Policy> View() const DNDS_LIFETIME_BOUND { return {owned.template View<Policy, Checked>(), ghost.template View<Policy, Checked>()}; }
             template <bool Checked = AccessBoundsChecks>
-            PairReadView<T, Checked> DynamicView() const { return View<Checked>(); }
+            PairReadView<T, Checked> DynamicView() const DNDS_LIFETIME_BOUND { return View<Checked>(); }
             void Complete(Completion done)
             {
                 owned.Complete(done);

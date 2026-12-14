@@ -227,7 +227,7 @@ namespace DNDS::Runtime
     public:
         ReadAccess() = default;
         template <class T>
-        Span<const T> View() const
+        Span<const T> View() const DNDS_LIFETIME_BOUND
         {
             static_assert(std::is_trivially_copyable_v<T>);
             auto *p = static_cast<const T *>(Pointer(alignof(T), sizeof(T)));
@@ -243,7 +243,7 @@ namespace DNDS::Runtime
     public:
         WriteAccess() = default;
         template <class T>
-        Span<T> View() const
+        Span<T> View() const DNDS_LIFETIME_BOUND
         {
             static_assert(std::is_trivially_copyable_v<T>);
             auto *p = static_cast<T *>(Pointer(alignof(T), sizeof(T)));

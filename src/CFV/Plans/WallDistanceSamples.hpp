@@ -44,10 +44,10 @@ namespace DNDS::CFV
         friend class WallDistanceSamples;
 
     public:
-        WallDistanceView HostView() const;
+        WallDistanceView HostView() const DNDS_LIFETIME_BOUND;
         /// Residency-tagged numerical views. Retain this access scope through
         /// asynchronous completion, or include its arrays in tracked operands.
-        WallDistanceView View() const;
+        WallDistanceView View() const DNDS_LIFETIME_BOUND;
     };
 
     struct WallCellDistance

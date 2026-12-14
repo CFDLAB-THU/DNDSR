@@ -86,7 +86,7 @@ namespace DNDS::Geom
 
         public:
             template <class Policy = Runtime::RowLayout, bool Checked = false>
-            auto View() const
+            auto View() const DNDS_LIFETIME_BOUND
             {
                 DNDS_check_throw_info(_state && !_sealed, "entity field read is moved or sealed");
                 return _read.template View<Policy, Checked>();
@@ -124,7 +124,7 @@ namespace DNDS::Geom
 
         public:
             template <class Policy = Runtime::RowLayout, bool Checked = false>
-            auto View() const
+            auto View() const DNDS_LIFETIME_BOUND
             {
                 DNDS_check_throw_info(_state && !_sealed, "entity field write is moved or sealed");
                 return _write.template View<Policy, Checked>();

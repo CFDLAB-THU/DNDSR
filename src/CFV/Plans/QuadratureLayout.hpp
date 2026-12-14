@@ -135,7 +135,7 @@ namespace DNDS::CFV
             DNDS_check_throw_info(IsUniform(), "stored quadrature has no uniform view");
             return std::get<UniformQuadratureView<>>(_data->payload);
         }
-        StoredPrefixQuadratureView<> StoredView() const
+        StoredPrefixQuadratureView<> StoredView() const DNDS_LIFETIME_BOUND
         {
             DNDS_check_throw_info(!IsUniform(), "uniform quadrature has no stored prefix view");
             const auto &offsets = std::get<Runtime::Array<LocalIndex>>(_data->payload);

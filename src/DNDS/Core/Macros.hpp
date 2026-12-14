@@ -5,6 +5,17 @@
 
 #include <string>
 
+/// Bind a borrowed result to the access scope on host Clang. Place after
+/// the member function's cv-qualifiers to annotate the implicit object.
+#if defined(__clang__) && !defined(__CUDACC__) && !defined(__CUDA__)
+#    if __has_cpp_attribute(clang::lifetimebound)
+#        define DNDS_LIFETIME_BOUND [[clang::lifetimebound]]
+#    endif
+#endif
+#ifndef DNDS_LIFETIME_BOUND
+#    define DNDS_LIFETIME_BOUND
+#endif
+
 // #define EIGEN_USE_BLAS
 // #define EIGEN_USE_LAPACKE_STRICT
 

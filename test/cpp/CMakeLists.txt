@@ -251,6 +251,16 @@ dnds_add_unit_test(core_algorithms "DNDS/test_CoreAlgorithms.cpp" "dnds")
 add_dependencies(dnds_unit_tests dnds_test_core_algorithms)
 dnds_add_unit_test(runtime "DNDS/test_Runtime.cpp" "dnds")
 dnds_add_unit_test(runtime_array "DNDS/test_RuntimeArray.cpp" "dnds")
+if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 14)
+    # Check each expected diagnostic at its source line. Never link or execute
+    # the deliberately dangling examples, or change production warning flags.
+    dnds_register_test(dnds_test_runtime_array dnds_borrowed_view_lifetimes
+        COMMAND ${CMAKE_CXX_COMPILER} -std=c++17 -fsyntax-only -Xclang -verify
+            -Wno-unknown-warning-option -Wdangling -Wreturn-stack-address
+            "-I$<JOIN:$<TARGET_PROPERTY:dnds_test_runtime_array,INCLUDE_DIRECTORIES>,$<SEMICOLON>-I>"
+            "${CMAKE_CURRENT_SOURCE_DIR}/DNDS/verify_BorrowedViews.cpp"
+            COMMAND_EXPAND_LISTS)
+endif()
 dnds_add_unit_test(runtime_element_schema "DNDS/test_RuntimeElementSchema.cpp" "dnds")
 add_dependencies(dnds_unit_tests dnds_test_runtime_element_schema)
 dnds_add_unit_test(legacy_array_bridge "DNDS/test_LegacyArrayBridge.cpp" "dnds")

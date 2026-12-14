@@ -629,24 +629,24 @@ namespace DNDS::CFV
         DNDS_check_throw_info(_device, "reconstruction plan has no non-host placement");
         return ReconstructionResidentRead(_device);
     }
-    Detail::ReconstructionDeviceView ReconstructionResidentRead::DeviceView() const
+    Detail::ReconstructionDeviceView ReconstructionResidentRead::DeviceView() const DNDS_LIFETIME_BOUND
     {
         DNDS_check_throw_info(_data, "resident reconstruction read was moved/released");
         return _data->view;
     }
-    FiniteVolumeHostView ReconstructionResidentRead::MetricView() const
+    FiniteVolumeHostView ReconstructionResidentRead::MetricView() const DNDS_LIFETIME_BOUND
     {
         DNDS_check_throw_info(_data && _data->options.metrics,
                               "resident reconstruction metrics were not requested");
         return _data->metricView;
     }
-    ReconstructionBasisHostView ReconstructionResidentRead::BasisView() const
+    ReconstructionBasisHostView ReconstructionResidentRead::BasisView() const DNDS_LIFETIME_BOUND
     {
         DNDS_check_throw_info(_data && _data->options.basis && _data->settings.cacheDiffBase,
                               "resident cached basis was not requested; use PointBasisView for on-demand evaluation");
         return _data->basisView;
     }
-    ReconstructionPointBasisView ReconstructionResidentRead::PointBasisView() const
+    ReconstructionPointBasisView ReconstructionResidentRead::PointBasisView() const DNDS_LIFETIME_BOUND
     {
         DNDS_check_throw_info(_data && _data->options.basis, "resident point basis was not requested");
         return _data->pointBasisView;

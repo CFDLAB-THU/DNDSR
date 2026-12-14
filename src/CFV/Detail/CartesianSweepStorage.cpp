@@ -29,15 +29,6 @@ namespace DNDS::CFV::Detail
         index quadratures = 0;
         bool quantized = false;
         CartesianRegularSweep regular;
-
-        CartesianSweepView View(R::ExecutionContext context) const
-        {
-            const auto g = groups.Read(context);
-            const auto m = matrices.Read(context), s = sources.Read(context), i = inverse.Read(context);
-            const auto m32 = matrices32.Read(context), s32 = sources32.Read(context), i32 = inverse32.Read(context);
-            return {g.View(), m.View(), s.View(), i.View(), m32.View(), s32.View(), i32.View(),
-                    modes, quadratures, settings.Raw(), settings.inverseTriangle, quantized};
-        }
     };
 
     namespace
@@ -210,7 +201,8 @@ namespace DNDS::CFV::Detail
             data->inverse32 = Quantize(data->inverse, storage);
             data->inverse = Empty<real>(inverseWidth, storage);
         }
-        data->View(R::ExecutionContext::Host()).ValidateDevice(R::Device::Host());
+        // Read validates the assembled descriptor while all seven leases are held.
+        const Read validated(data, R::ExecutionContext::Host());
         return CartesianSweepStorage(std::move(data));
     }
 
@@ -249,7 +241,7 @@ namespace DNDS::CFV::Detail
         data->matrices = packB ? Empty<real>(_data->matrices.Layout().Width(), data->settings, device) : Place(_data->matrices, context, data->settings);
         data->sources = quantized ? Empty<real>(_data->sources.Layout().Width(), data->settings, device) : Place(_data->sources, context, data->settings);
         data->inverse = packInverse ? Empty<real>(_data->inverse.Layout().Width(), data->settings, device) : Place(_data->inverse, context, data->settings);
-        data->View(context).ValidateDevice(device);
+        const Read validated(data, context);
         return CartesianSweepStorage(std::move(data));
     }
 

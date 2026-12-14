@@ -453,6 +453,31 @@ ordering. Callers must serialize control-thread mutation/submission. Checked UT
 callers can reject coherently; production solver exception scopes still abort
 without attempting distributed recovery. No additional MPI agreement is added.
 
+## Host diagnostics for borrowed views
+
+On host Clang, `DNDS_LIFETIME_BOUND` marks the access object that keeps a
+Runtime span, array view, Geom mesh view or CFV plan view valid. Apply it
+after the member's `const` on both the declaration and definition. A view
+projected from another descriptor still borrows the original storage. Leave
+such projections and factories returning self-retaining leases unannotated.
+
+```cpp
+auto expired = array.Read().View();       // Clang warns about the temporary lease.
+auto scalar = array.Read().View()(0, 0);  // Copies a host value immediately.
+auto read = array.Read();
+auto held = read.View();                  // Keep read active through the last use.
+```
+
+With tests enabled in a Clang 14+ build, run
+`ctest --test-dir build -R '^dnds_borrowed_view_lifetimes$' --output-on-failure`.
+The syntax-only test checks the location and text of expected warnings.
+GCC and CUDA translation units see an empty macro. A projection can lose
+the lifetime information. For example, changing `auto scalar` above to
+`const auto &scalar` can silently retain a reference after the lease ends.
+These diagnostics cannot prove that an explicit `Wait()`, `Complete()`,
+move or stream retirement is safe. A queued operation must still retain
+its accesses until completion.
+
 ## What tests establish
 
 Tests exercise immediate conflict errors, stale version/schema rejection,
