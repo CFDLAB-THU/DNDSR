@@ -286,6 +286,7 @@ dnds_add_mpi_test(cauchy_boundary_inputs "Cauchy/test_BoundaryInputs.cpp" "cauch
 dnds_add_mpi_test(cauchy_wall_distance "Cauchy/test_WallDistanceSamples.cpp" "cauchy;cfv;geom;dnds")
 dnds_add_mpi_test(cauchy_rans_fv "Cauchy/test_RANSFiniteVolume.cpp" "cauchy;physics;cfv;geom;dnds")
 dnds_add_mpi_test(cauchy_static_overset "Cauchy/test_StaticOverset.cpp" "cauchy;cfv;geom;dnds")
+target_sources(dnds_test_cauchy_static_overset PRIVATE Cauchy/MovingOversetCases.cpp)
 dnds_add_mpi_test(cauchy_multidomain "Cauchy/test_Multidomain.cpp" "cauchy;cfv;geom;dnds")
 dnds_add_mpi_test(cauchy_migration "Cauchy/test_Migration.cpp" "cauchy;cfv;geom;dnds")
 # Fixture-only exact predicates use CGAL's header-only Boost backend. Disable

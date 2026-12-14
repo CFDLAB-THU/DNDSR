@@ -1,4 +1,5 @@
 #include "Cauchy/Core/Simulation.hpp"
+#include "Cauchy/Geometry/TreeOversetRuntime.hpp"
 #include "Cauchy/Core/ConnectedPressureGauge.hpp"
 #include "Cauchy/Interface/InterfaceCoupling.hpp"
 #include "Cauchy/Implicit/RankLinearSystem.hpp"
@@ -128,7 +129,7 @@ namespace DNDS::Cauchy
             sources[iDomain].emplace(std::move(geometry));
             progressByDomain[iDomain].emplace(std::move(progress));
         }
-        auto volume = PrepareStaticTreeOverset(_config, _placement, sources, _overset);
+        auto volume = PrepareStaticTreeOverset(_config, _placement, sources, _overset, _tree);
         for (auto iDomain : _placement.LocalDomains())
         {
             const auto &domain = _config.Domains()[iDomain];
@@ -142,18 +143,25 @@ namespace DNDS::Cauchy
         }
         if (_domains.size() == 1 && _placement.Group(0).ranks.size() == size_t(_placement.Size()))
             _controlReductions = _domains[0]->Discretization().Reductions();
+        BindCoupling(_domains, std::move(volume), _interfaces, _pressureGauge, _rankLinear);
+    }
+
+    void Simulation::BindCoupling(std::vector<std::unique_ptr<Domain>> &domains, std::vector<VolumeConnection> volume,
+                                  std::unique_ptr<InterfaceCoupling> &interfaces, std::unique_ptr<ConnectedPressureGauge> &gauge,
+                                  std::unique_ptr<RankLinearSystem> &linear, bool extraReconstruction)
+    {
         if (!_config.Interfaces().empty() || _config.TreeOverset())
         {
-            std::vector<std::optional<FiniteVolume>> local(_domains.size());
+            std::vector<std::optional<FiniteVolume>> local(domains.size());
             std::vector<std::optional<Physics::Chemistry::ChemicalWorkerPool>>
-                workers(_domains.size());
-            for (index iDomain = 0; iDomain < index(_domains.size()); ++iDomain)
-                if (_domains[iDomain])
+                workers(domains.size());
+            for (index iDomain = 0; iDomain < index(domains.size()); ++iDomain)
+                if (domains[iDomain])
                 {
-                    local[iDomain] = _domains[iDomain]->Discretization();
-                    workers[iDomain] = _domains[iDomain]->ChemicalWorkers();
+                    local[iDomain] = domains[iDomain]->Discretization();
+                    workers[iDomain] = domains[iDomain]->ChemicalWorkers();
                 }
-            _interfaces = std::make_unique<InterfaceCoupling>(
+            interfaces = std::make_unique<InterfaceCoupling>(
                 _config, _placement.ControlContext(), local, workers, std::move(volume));
 
             // Establish accepted-time traces before CFL/diagnostics or the
@@ -161,38 +169,40 @@ namespace DNDS::Cauchy
             // Separate packet allocations preserve these traces on rejection.
             const auto initialize = [&](bool prepared)
             {
-                for (auto &domain : _domains)
+                for (auto &domain : domains)
                     if (domain)
                     {
                         auto &control = *domain;
-                        control.PrepareInterface(0, prepared, 0);
+                        control.PrepareInterface(0, prepared, _time);
                     }
-                std::vector<InterfaceDomainInput> ports(_domains.size());
-                for (index iDomain = 0; iDomain < index(_domains.size());
+                std::vector<InterfaceDomainInput> ports(domains.size());
+                for (index iDomain = 0; iDomain < index(domains.size());
                      ++iDomain)
-                    if (auto &domain = _domains[iDomain])
+                    if (auto &domain = domains[iDomain])
                         ports[iDomain] = {
                             domain->PublishInterfaceDonor(0, prepared)};
-                _interfaces->Refresh(ports, 0, {});
-                for (index iDomain = 0; iDomain < index(_domains.size());
+                interfaces->Refresh(ports, _time, {});
+                for (index iDomain = 0; iDomain < index(domains.size());
                      ++iDomain)
-                    if (_domains[iDomain])
-                        if (const auto input = _interfaces->Inputs(iDomain))
-                            _domains[iDomain]->BindInterfaceInputs(
+                    if (domains[iDomain])
+                        if (const auto input = interfaces->Inputs(iDomain))
+                            domains[iDomain]->BindInterfaceInputs(
                                 *input);
             };
             initialize(false);
-            _pressureGauge = std::make_unique<ConnectedPressureGauge>(_config, _placement, _domains, _interfaces->DonorRows());
+            gauge = std::make_unique<ConnectedPressureGauge>(_config, _placement, domains, interfaces->DonorRows());
             // The pressure graph uses actual matched samples. Refresh the donor
             // means in the admitted gauge before reconstructing the first trace.
-            if (_pressureGauge->Enabled())
+            if (gauge->Enabled())
                 initialize(false);
             initialize(true);
-            _interfaces->Commit();
+            if (extraReconstruction)
+                initialize(true);
+            interfaces->Commit();
         }
         if (_config.RankLocalLinear())
-            _rankLinear = std::make_unique<RankLinearSystem>(_config, _placement,
-                                                             _interfaces ? _interfaces->DonorRows() : std::vector<InterfaceDonorRow>{});
+            linear = std::make_unique<RankLinearSystem>(_config, _placement,
+                                                        interfaces ? interfaces->DonorRows() : std::vector<InterfaceDonorRow>{});
     }
 
     Simulation::~Simulation() = default;

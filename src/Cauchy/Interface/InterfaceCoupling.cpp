@@ -13,6 +13,16 @@
 
 namespace DNDS::Cauchy
 {
+    CFV::DonorInputs InterfaceDonorPublication::SamplingInputs(index field) const
+    {
+        const auto &mean = _means.PhysicalField(field);
+        if (_kind == Kind::Gradient)
+            return CFV::DonorInputs::Gradient(mean, _gradients.at(field));
+        if (_kind == Kind::Variational)
+            return CFV::DonorInputs(mean, _coefficients->PhysicalField(field));
+        return CFV::DonorInputs(mean);
+    }
+
     namespace R = Runtime;
     namespace
     {
@@ -900,24 +910,7 @@ namespace DNDS::Cauchy
                 {
                     std::optional<CFV::DonorInputs> input;
                     if (publication)
-                    {
-                        const auto &mean = publication->_means.PhysicalField(iField);
-                        switch (publication->_kind)
-                        {
-                        case InterfaceDonorPublication::Kind::Constant:
-                            input.emplace(mean);
-                            break;
-                        case InterfaceDonorPublication::Kind::Gradient:
-                            input.emplace(CFV::DonorInputs::Gradient(
-                                mean, publication->_gradients[size_t(iField)]));
-                            break;
-                        case InterfaceDonorPublication::Kind::Variational:
-                            input.emplace(
-                                mean,
-                                publication->_coefficients->PhysicalField(iField));
-                            break;
-                        }
-                    }
+                        input.emplace(publication->SamplingInputs(iField));
                     route.sampling->EvaluateDonors(
                         data.Lane(connection.receiver).engine, data.Lane(connection.receiver).compute, input,
                         *route.fields[size_t(iField)].workspace);

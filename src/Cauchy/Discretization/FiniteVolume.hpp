@@ -15,6 +15,11 @@
 #include "CFV/Plans/GradientPlan.hpp"
 #include "DNDS/Runtime/Execution/EagerEngine.hpp"
 
+namespace DNDS::CFV
+{
+    struct DonorInputs;
+}
+
 namespace DNDS::Geom
 {
     class BoundaryPatch;
@@ -1098,6 +1103,8 @@ namespace DNDS::Cauchy
         /// Historical packet provenance remains valid after these arrays advance.
         const std::vector<uint64_t> &MeanVersions() const { return _meanVersions; }
         const std::vector<uint64_t> &ReconstructionVersions() const { return _reconstructionVersions; }
+        /// The same finalized coefficients serve face and volume samples.
+        CFV::DonorInputs SamplingInputs(index field) const;
         /// Pre-sampling local validation; no leases, MPI, sampling or refresh.
         /// Do not revalidate against live arrays when consuming a frozen packet.
         void Validate() const;

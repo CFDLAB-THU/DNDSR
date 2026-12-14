@@ -43,6 +43,7 @@ namespace DNDS::Cauchy
         SimulationConfig _config;
         DomainPlacement _placement;
         OversetDiagnostics _overset;
+        std::unique_ptr<TreeOversetRuntime> _tree;
         NumericalReductions _controlReductions{_placement.Control()};
         std::vector<std::unique_ptr<Domain>> _domains;
         std::vector<DomainSetupTimings> _setupTimings;
@@ -65,6 +66,9 @@ namespace DNDS::Cauchy
         std::optional<PendingRedistribution> _pendingRedistribution;
         std::vector<std::vector<CFV::DerivedTransferRecord>> _redistributionRecords;
         void ApplyPendingRedistribution(std::vector<std::optional<NonlinearSession>> &sessions);
+        void BindCoupling(std::vector<std::unique_ptr<Domain>> &domains, std::vector<VolumeConnection> volume,
+                          std::unique_ptr<InterfaceCoupling> &interfaces, std::unique_ptr<ConnectedPressureGauge> &gauge,
+                          std::unique_ptr<RankLinearSystem> &linear, bool extraReconstruction = false);
 
     public:
         /// Queue a collective same-geometry redistribution of the complete
@@ -102,6 +106,9 @@ namespace DNDS::Cauchy
         ~Simulation();
         const SimulationConfig &Config() const { return _config; }
         const OversetDiagnostics &GetOversetDiagnostics() const { return _overset; }
+        /// Collective at an accepted boundary. Success replaces all domain
+        /// objects. Reacquire GetDomain references after a mesh update.
+        void UpdateTreeOverset(const OversetUpdateRequest &request);
         const DomainPlacement &Placement() const { return _placement; }
         bool Local(index domain) const;
         Domain &GetDomain(index domain);

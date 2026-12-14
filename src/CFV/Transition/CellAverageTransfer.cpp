@@ -81,6 +81,7 @@ namespace DNDS::CFV
     {
         std::vector<TransferDomain> domains;
         MeanTransferCounters counters;
+        bool sameSupports = false;
     };
 
     template <int dim>
@@ -287,6 +288,14 @@ namespace DNDS::CFV
                 context, std::move(cells), std::move(domain.matches), std::move(pin), std::move(validate),
                 std::move(id), {d, epochId, timeId, uint64_t(order)}));
         }
+        int unchanged = 1;
+        for (const auto &pair : forward.Pairs())
+            unchanged &= pair.SameKey() && pair.sourceActive == pair.destinationActive;
+        if (overset)
+            for (const auto &body : overset->Foreground())
+                unchanged &= body.gained.empty() && body.lost.empty();
+        MPI_Allreduce(MPI_IN_PLACE, &unchanged, 1, MPI_INT, MPI_MIN, context->Communicator());
+        data->sameSupports = unchanged;
         return CellAverageTransferPlan(std::move(data));
     }
 
@@ -381,6 +390,35 @@ namespace DNDS::CFV
                 reduce(values, domain.sampled); });
         }
         return result;
+    }
+
+    template <int dim>
+    bool CellAverageTransferPlan<dim>::SameSupports() const { return _data->sameSupports; }
+
+    template <int dim>
+    Runtime::Array<real> CellAverageTransferPlan<dim>::CopyCompatible(
+        size_t d, const std::optional<Array> &source, index width) const
+    {
+        const auto &domain = _data->domains.at(d);
+        const auto context = domain.route.Context();
+        Geom::Setup::AgreeControl(context, std::array<uint64_t, 2>{d, uint64_t(width)});
+        Array masked;
+        context->LocalStage([&]
+                            {
+            domain.samples->Validate();
+            DNDS_check_throw_info(SameSupports() && width > 0 && (source ? source->RowCount() : 0) == domain.route.SourceRows() &&
+                                  (!source || (source->Layout().Width() == width && source->GetDevice() == R::Device::Host())),
+                                  "non-bijective or incompatible warm field transfer");
+            masked = Array(R::RowLayout::Dense(domain.route.SourceRows(), width));
+            if (source)
+            {
+                const auto read = source->Read();
+                auto write = masked.Write();
+                for (index row = 0; row < masked.RowCount(); ++row)
+                    for (index k = 0; k < width; ++k)
+                        write.View()(row, k) = domain.source[row] ? read.View()(row, k) : 0;
+            } });
+        return Send(domain.route, masked);
     }
 
     template <int dim>

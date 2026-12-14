@@ -62,6 +62,10 @@ namespace DNDS::CFV
         const MeanTransferCounters &Counters() const;
         const std::vector<uint8_t> &Active(size_t domain) const;
         const std::vector<uint8_t> &Unchanged(size_t domain) const;
+        /// True only for a group-wide owner change without AMR or changed
+        /// activity. Warm data on such a plan may be copied without sampling.
+        bool SameSupports() const;
+        Array CopyCompatible(size_t domain, const std::optional<Array> &source, index width) const;
     };
     extern template class CellAverageTransferPlan<2>;
     extern template class CellAverageTransferPlan<3>;

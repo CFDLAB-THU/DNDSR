@@ -1169,6 +1169,7 @@ namespace DNDS::Cauchy
         std::string background, placement = "retain", foregroundPolicy = "B";
         std::vector<TreeForegroundSettings> foreground;
         int interfaceZone = 10001, exposedWallZone = 0;
+        int transferOrder = 2;
         real overlap = 0, clearance = 0, loadTolerance = .1, localityTolerance = .2;
         bool forceCuts = false;
         DNDS_DECLARE_CONFIG(TreeOversetSettings)
@@ -1181,6 +1182,7 @@ namespace DNDS::Cauchy
             DNDS_FIELD(interfaceZone, "Positive synthetic zone for BG fluid receivers");
             DNDS_FIELD(exposedWallZone, "Physical wall BC for completely solid BG patches, zero rejects exposure");
             DNDS_FIELD(overlap, "Stationary BG collar width");
+            DNDS_FIELD(transferOrder, "Positive quadrature order for activation and prolongation");
             DNDS_FIELD(clearance, "Minimum separation between active foregrounds");
             DNDS_FIELD(loadTolerance, "Soft relative load trigger for joint cuts");
             DNDS_FIELD(localityTolerance, "Soft remote support trigger for joint cuts");

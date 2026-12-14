@@ -18,6 +18,7 @@ set(CPPS
     Core/NumericalReductions.cpp
     Core/DomainComponents.cpp
     Core/Domain_Migration.cpp
+    Core/Simulation_Overset.cpp
     Core/Domain_Operations.cpp
     Core/DomainStateSnapshot.cpp
     Core/Domain.cpp

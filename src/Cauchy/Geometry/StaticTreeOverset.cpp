@@ -1,4 +1,4 @@
-#include "StaticTreeOverset.hpp"
+#include "TreeOversetRuntime.hpp"
 #include "Cauchy/Config/SimulationConfig.hpp"
 #include "Cauchy/Core/DomainPlacement.hpp"
 #include "Geom/TreeOverset/OversetFaceGeometryPlan.hpp"
@@ -122,8 +122,238 @@ namespace DNDS::Cauchy
         };
 
         template <int dim>
+        struct RuntimeOwner final : TreeOversetRuntime
+        {
+            using Manager = O::TreeOversetManager<dim>;
+            using Active = O::ActiveAssembly<dim>;
+            using Background = std::optional<CartesianDomainSource<dim>>;
+            struct Frame
+            {
+                Active active;
+                Background bg;
+            };
+
+            ssp<R::CommunicationContext> context;
+            Manager manager;
+            std::vector<index> ids;
+            std::vector<int> ranks;
+            std::vector<std::vector<int32_t>> farZones;
+            std::shared_ptr<const Frame> current;
+
+            explicit RuntimeOwner(ssp<R::CommunicationContext> coupling)
+                : context(std::move(coupling)), manager(context) {}
+
+            std::vector<VolumeConnection> Project(const SimulationConfig &config, const DomainPlacement &placement,
+                                                  Sources &sources, OversetDiagnostics &diagnostics,
+                                                  Frame &frame, bool adapted) const
+            {
+                const auto &group = *config.TreeOverset();
+                const auto bodies = group.foreground.size();
+                const auto background = ids.back();
+                auto &bg = frame.bg;
+                const auto &active = frame.active;
+                const auto &epoch = active.AssemblyEpoch();
+                using Tree = DT::DistributedDyadicTree<dim>;
+                diagnostics.epoch = epoch.Id();
+                diagnostics.deferredForeground = epoch.Masks().Counters().handoff.deferredForeground;
+                diagnostics.assemblies = epoch.Counters().assemblies;
+                diagnostics.repartitioned = epoch.Decision().action == O::PartitionAction::Repartition;
+                diagnostics.migrated = epoch.Migration().Total();
+                diagnostics.imbalanceBefore = epoch.BeforePlacement().imbalance;
+                diagnostics.imbalance = epoch.Placement().imbalance;
+                diagnostics.rhoBefore = epoch.BeforePlacement().rho;
+                diagnostics.rho = epoch.Placement().rho;
+                diagnostics.rhoAnchorBefore = epoch.BeforePlacement().rhoAnchor;
+                diagnostics.rhoAnchor = epoch.Placement().rhoAnchor;
+                const auto &counters = epoch.Counters();
+                for (const auto &pass : counters.overlays)
+                    diagnostics.overlayBytes += pass.headers.sentBytes + pass.geometrySentBytes;
+                for (const auto &pass : counters.partitionPasses)
+                    diagnostics.partitionBytes += pass.anchorWeights.sentBytes + pass.anchorCodeSentBytes;
+                diagnostics.solidAndBackgroundBytes = counters.solidMigration.sentBytes + counters.backgroundMigration.sentBytes;
+
+                // A large requested overlap can make the whole-cell cover
+                // certificate fail even deep inside a body. Reject an unresolved
+                // wall instead of placing a fluid unknown at a solid center.
+                context->LocalStage([&]
+                                    {
+                    const auto &overlay=epoch.Masks().Overlay();
+                    const auto membership=overlay.ReadLeafSupport();
+                    const auto cells=active.Background().AcquireRead();
+                    const auto mesh=epoch.Background().AcquireRead();
+                    const auto activeView=cells.HostView();
+                    const auto meshView=mesh.HostView();
+                    for (index i=0;i<activeView.ownedCells;++i)
+                    {
+                        if (!activeView.IsActive(i)) continue;
+                        for (auto entry:membership.View()[i])
+                        {
+                            const auto &cell=overlay.Support()[entry].material;
+                            if (cell.role!=O::MaterialRole::Solid) continue;
+                            const auto center=meshView.CellCenter(i);
+                            Geom::tPoint point=Geom::tPoint::Zero();
+                            std::copy_n(center.begin(),dim,point.data());
+                            DNDS_check_throw_info(cell.Geometry().PointCell(point).status==Geom::ElementsGeometry::QueryStatus::Outside,
+                                "active BG center in unresolved solid of foreground "+std::to_string(cell.body)+
+                                " at local leaf "+std::to_string(i)+". Refine the background or reduce the overlap");
+                        }
+                    } });
+                auto layout = O::FaceSamplingLayout<dim>::Build(active, 1, [&](uint32_t d, const auto &, Geom::Elem::ElemType type)
+                                                                {
+                    std::vector<O::FacialSamplePoint> points(1);
+                    const auto &numerics = config.Domains()[ids[d]].settings.numerics;
+                    if (numerics.reconstruction == "variational")
+                    {
+                        const Geom::Elem::Quadrature rule(Geom::Elem::Element{type}, numerics.RHSIntegrationOrder());
+                        for (int q = 0; q < rule.GetNumPoints(); ++q)
+                            points.push_back({false, std::get<0>(rule.GetQuadraturePointInfo(q)), 1});
+                    }
+                    return points; }, true);
+                using Plan = O::OversetFaceGeometryPlan<dim>;
+                auto plan = std::make_shared<Plan>(Plan::Prepare(std::move(layout), 0, 1, 65536, false));
+                std::vector<Lane> lanes(2 * bodies);
+                std::unordered_map<index, int> bgZones;
+                context->LocalStage([&]
+                                    {
+                    const auto &samples = plan->Layout().Samples();
+                    const auto &locations = plan->Donors().Locations();
+                    for (size_t i = 0; i < samples.size(); ++i)
+                    {
+                        const auto &sample = samples[i];
+                        const auto &location = locations.at(i);
+                        const auto face = sample.receiver.incidence.face;
+                        if (sample.domain == bodies)
+                        {
+                            const int zone = location.solid ? group.exposedWallZone : 0;
+                            DNDS_check_throw_info(!location.solid || zone > 0, "exposed background wall needs exposedWallZone");
+                            DNDS_check_throw_info(bgZones.emplace(face, zone).first->second == zone,
+                                                  "mixed fluid and solid samples at BG face "+std::to_string(face)+" sample "+std::to_string(sample.sample));
+                        }
+                        if (location.solid)
+                        {
+                            DNDS_check_throw_info(sample.domain == bodies, "foreground receiver lies inside a solid");
+                            ++diagnostics.solidSamples;
+                            continue;
+                        }
+                        auto &lane = lanes.at(sample.domain == bodies ? 2 * location.donorDomain : 2 * sample.domain + 1);
+                        lane.rows.push_back({sample.receiver.cell, face, sample.sample - 1});
+                        auto match = location.match;
+                        match.donorRank = ranks.at(match.donorRank);
+                        lane.matches.push_back(match);
+                    }
+                    for (size_t b = 0; b < bodies; ++b)
+                        if (epoch.Foreground()[b].mesh)
+                            sources[ids[b]] = PreparedDomainGeometry(epoch.Foreground()[b].mesh)
+                                .WithActivity(*active.Foreground()[b], farZones[b].front()); });
+                O::RunForegroundDomain(context, bool(bg), [&]
+                                       {
+                    const auto domainContext = bg->space.Mesh().Topology().Context();
+                    if (diagnostics.repartitioned || adapted)
+                    {
+                        auto replacement = Tree::FromOwnedArray(domainContext, epoch.Background().Topology().Topology().Height(), epoch.Background().Topology().Codec().Ordering(),
+                                                                epoch.Background().Topology().OwnedKeys());
+                        const auto space = CT::CartesianCellSpace<dim>::Build(bg->space.Mesh().Rebuilt(std::move(replacement)));
+                        bg = CartesianDomainSource<dim>{space, CT::CartesianSolidMask<dim>::Prepare(space, {})};
+                    }
+                    std::vector<uint8_t> mask(bg->space.Cells().NumOwned());
+                    const auto activity = active.Background().AcquireRead();
+                    const auto original = activity.HostView();
+                    domainContext->LocalStage([&]
+                    {
+                        DNDS_check_throw_info(original.ownedCells == index(mask.size()), "background placement changed");
+                        for (index cell = 0; cell < original.ownedCells; ++cell)
+                        {
+                            DNDS_check_throw_info(bg->space.Mesh().Topology().OwnedNode(cell) == epoch.Background().Topology().OwnedNode(cell),
+                                                  "background SFC order changed");
+                            mask[cell] = original.IsActive(cell);
+                        }
+                    });
+                    O::InactiveBoundaryPolicy policy;
+                    policy.kind = O::InactiveBoundaryPolicy::Kind::Classified;
+                    policy.identity = 1;
+                    policy.oversetZone = group.interfaceZone;
+                    policy.physicalZone = [&](index, index face, index) { return bgZones.at(face); };
+                    const auto &mesh = bg->space.Mesh();
+                    const auto read = mesh.AcquireRead();
+                    auto projection = O::ActiveCellFaces::Prepare(domainContext, bg->space.Cells(), read.HostView().Incidence(),
+                        std::move(mask), {}, mesh.Publication(), active.Publication(), [active] { active.Validate(); }, policy);
+                    sources[background] = PreparedDomainGeometry(bg->space, bg->solid).WithActivity(std::move(projection), group.interfaceZone); }, "background active topology failed on a domain member");
+
+                std::vector<VolumeConnection> result;
+                for (size_t i = 0; i < lanes.size(); ++i)
+                {
+                    const size_t donor = i % 2 ? bodies : i / 2;
+                    const size_t receiver = i % 2 ? i / 2 : bodies;
+                    std::optional<Geom::EntitySpace> cells;
+                    if (sources[ids[donor]])
+                        cells = sources[ids[donor]]->Activity()->Cells();
+                    auto route = Geom::DistributedDonorPointRoute::Prepare(placement.ControlContext(), std::move(cells), std::move(lanes[i].matches), plan, [plan]
+                                                                           { plan->Donors().Validate(); }, [epoch, donor, bodies](index cell)
+                                                                           { return donor == bodies ? epoch.BackgroundCells().OwnedRouteCellId(cell)
+                                                                                                    : epoch.Snapshots()[donor]->cells.at(cell).persistentId; }, {uint64_t(ids[donor]), epoch.Id(), 1, i + 1}, true);
+                    result.push_back({ids[donor], ids[receiver], std::move(lanes[i].rows), std::move(route)});
+                }
+                for (auto id : ids)
+                    if (sources[id])
+                    {
+                        const auto &faces = *sources[id]->Activity();
+                        diagnostics.owned += faces.Cells().NumOwned();
+                        diagnostics.active += faces.NumActiveOwned();
+                        diagnostics.receivers += faces.NumReceivers();
+                    }
+                return result;
+            }
+
+            void Publish(typename Manager::PreparedOversetUpdate &prepared, std::shared_ptr<Frame> next)
+            {
+                prepared.AttachConsumer(next, [next]
+                                        { next->active.Validate(); });
+                prepared.Commit();
+                current = std::move(next);
+            }
+
+            void Update(const SimulationConfig &config, const DomainPlacement &placement, const OversetUpdateRequest &request,
+                        OversetDiagnostics &diagnostics, const PrepareConsumer &consume) override
+            {
+                const auto start = MPI_Wtime();
+                const auto &group = *config.TreeOverset();
+                const auto &epoch = current->active.AssemblyEpoch();
+                context->LocalStage([&]
+                                    {
+                    DNDS_check_throw_info(!request.partition || group.placement == "weightedSFC",
+                                          "joint partition control requires weightedSFC placement");
+                    DNDS_check_throw_info(!request.size || !request.size->settings.redistributeRefinement ||
+                                          placement.Group(ids.back()).ranks.size() == ranks.size(),
+                                          "refinement redistribution requires all coupling ranks in the background"); });
+                auto prepared = manager.PrepareNext(epoch.Motion().Bodies(), epoch.Motion().EndTimeId() + 1, request.size, request.partition);
+                auto next = std::make_shared<Frame>(Frame{Active::Build(prepared.Candidate(), farZones), current->bg});
+                Sources sources(config.Domains().size());
+                auto volume = Project(config, placement, sources, diagnostics, *next, bool(request.size));
+                const O::OversetTransition<dim> transition(prepared, current->active, next->active, false);
+                std::optional<Geom::EntitySpace> bgCells;
+                if (current->bg)
+                    bgCells = current->bg->space.Cells();
+                const auto transfer = CFV::CellAverageTransferPlan<dim>::Prepare(transition, group.transferOrder, bgCells);
+                const auto &stats = transfer.Counters();
+                diagnostics.copies = stats.copies;
+                diagnostics.prolongations = stats.prolongations;
+                diagnostics.restrictions = stats.restrictions;
+                diagnostics.foregroundGains = stats.foregroundGains;
+                diagnostics.backgroundGains = stats.backgroundGains;
+                diagnostics.backgroundGainPieces = stats.backgroundGainPieces;
+                diagnostics.remoteSamples = stats.remoteSamples;
+                diagnostics.samples = stats.samples;
+                diagnostics.coordinateError = stats.coordinateError;
+                consume(ids, transfer, std::move(sources), std::move(volume));
+                transition.ValidateFor(prepared);
+                Publish(prepared, std::move(next));
+                diagnostics.seconds = MPI_Wtime() - start;
+            }
+        };
+
+        template <int dim>
         std::vector<VolumeConnection> Assemble(const SimulationConfig &config, const DomainPlacement &placement,
-                                               Sources &sources, OversetDiagnostics &diagnostics)
+                                               Sources &sources, OversetDiagnostics &diagnostics, std::unique_ptr<TreeOversetRuntime> &runtime)
         {
             const auto &group = *config.TreeOverset();
             const size_t bodies = group.foreground.size();
@@ -216,164 +446,29 @@ namespace DNDS::Cauchy
             if (settings.margins.buildErodedPermission)
                 settings.margins.foregroundPolicy = O::ForegroundPolicy::Staircase;
 
-            O::TreeOversetManager<dim> manager(context);
-            auto prepared = manager.PrepareInitial(std::move(tree), description.root, std::move(foreground),
-                                                   std::move(solid), settings, std::move(stationary), 0, 1);
-            const auto epoch = prepared.Candidate();
-            diagnostics.assemblies = epoch.Counters().assemblies;
-            diagnostics.repartitioned = epoch.Decision().action == O::PartitionAction::Repartition;
-            diagnostics.migrated = epoch.Migration().Total();
-            diagnostics.imbalanceBefore = epoch.BeforePlacement().imbalance;
-            diagnostics.imbalance = epoch.Placement().imbalance;
-            diagnostics.rhoBefore = epoch.BeforePlacement().rho;
-            diagnostics.rho = epoch.Placement().rho;
-            diagnostics.rhoAnchorBefore = epoch.BeforePlacement().rhoAnchor;
-            diagnostics.rhoAnchor = epoch.Placement().rhoAnchor;
-            const auto &counters = epoch.Counters();
-            for (const auto &pass : counters.overlays)
-                diagnostics.overlayBytes += pass.headers.sentBytes + pass.geometrySentBytes;
-            for (const auto &pass : counters.partitionPasses)
-                diagnostics.partitionBytes += pass.anchorWeights.sentBytes + pass.anchorCodeSentBytes;
-            diagnostics.solidAndBackgroundBytes = counters.solidMigration.sentBytes + counters.backgroundMigration.sentBytes;
-            const auto active = O::ActiveAssembly<dim>::Build(epoch, farZones);
-            // A large requested overlap can make the whole-cell cover
-            // certificate fail even deep inside a body. Reject an unresolved
-            // wall instead of placing a fluid unknown at a solid center.
-            context->LocalStage([&]
-                                {
-                const auto &overlay=epoch.Masks().Overlay();
-                const auto membership=overlay.ReadLeafSupport();
-                const auto cells=active.Background().AcquireRead();
-                const auto mesh=epoch.Background().AcquireRead();
-                const auto activeView=cells.HostView();
-                const auto meshView=mesh.HostView();
-                for (index i=0;i<activeView.ownedCells;++i)
-                {
-                    if (!activeView.IsActive(i)) continue;
-                    for (auto entry:membership.View()[i])
-                    {
-                        const auto &cell=overlay.Support()[entry].material;
-                        if (cell.role!=O::MaterialRole::Solid) continue;
-                        const auto center=meshView.CellCenter(i);
-                        Geom::tPoint point=Geom::tPoint::Zero();
-                        std::copy_n(center.begin(),dim,point.data());
-                        DNDS_check_throw_info(cell.Geometry().PointCell(point).status==Geom::ElementsGeometry::QueryStatus::Outside,
-                            "active BG center in unresolved solid of foreground "+std::to_string(cell.body)+
-                            " at local leaf "+std::to_string(i)+". Refine the background or reduce the overlap");
-                    }
-                } });
-            auto layout = O::FaceSamplingLayout<dim>::Build(active, 1, [&](uint32_t d, const auto &, Geom::Elem::ElemType type)
-                                                            {
-                std::vector<O::FacialSamplePoint> points(1);
-                const auto &numerics = config.Domains()[ids[d]].settings.numerics;
-                if (numerics.reconstruction == "variational")
-                {
-                    const Geom::Elem::Quadrature rule(Geom::Elem::Element{type}, numerics.RHSIntegrationOrder());
-                    for (int q = 0; q < rule.GetNumPoints(); ++q)
-                        points.push_back({false, std::get<0>(rule.GetQuadraturePointInfo(q)), 1});
-                }
-                return points; }, true);
-            using Plan = O::OversetFaceGeometryPlan<dim>;
-            auto plan = std::make_shared<Plan>(Plan::Prepare(std::move(layout), 0, 1, 65536, false));
-            std::vector<Lane> lanes(2 * bodies);
-            std::unordered_map<index, int> bgZones;
-            context->LocalStage([&]
-                                {
-                const auto &samples = plan->Layout().Samples();
-                const auto &locations = plan->Donors().Locations();
-                for (size_t i = 0; i < samples.size(); ++i)
-                {
-                    const auto &sample = samples[i];
-                    const auto &location = locations.at(i);
-                    const auto face = sample.receiver.incidence.face;
-                    if (sample.domain == bodies)
-                    {
-                        const int zone = location.solid ? group.exposedWallZone : 0;
-                        DNDS_check_throw_info(!location.solid || zone > 0, "exposed background wall needs exposedWallZone");
-                        DNDS_check_throw_info(bgZones.emplace(face, zone).first->second == zone,
-                                              "mixed fluid and solid samples at BG face "+std::to_string(face)+" sample "+std::to_string(sample.sample));
-                    }
-                    if (location.solid)
-                    {
-                        DNDS_check_throw_info(sample.domain == bodies, "foreground receiver lies inside a solid");
-                        ++diagnostics.solidSamples;
-                        continue;
-                    }
-                    auto &lane = lanes.at(sample.domain == bodies ? 2 * location.donorDomain : 2 * sample.domain + 1);
-                    lane.rows.push_back({sample.receiver.cell, face, sample.sample - 1});
-                    auto match = location.match;
-                    match.donorRank = ranks.at(match.donorRank);
-                    lane.matches.push_back(match);
-                }
-                for (size_t b = 0; b < bodies; ++b)
-                    if (sources[ids[b]])
-                        sources[ids[b]] = PreparedDomainGeometry(epoch.Foreground()[b].mesh)
-                            .WithActivity(*active.Foreground()[b], farZones[b].front()); });
-            O::RunForegroundDomain(context, bool(bg), [&]
-                                   {
-                const auto domainContext = bg->space.Mesh().Topology().Context();
-                if (diagnostics.repartitioned)
-                {
-                    auto replacement = Tree::FromOwnedArray(domainContext, description.height, description.ordering,
-                                                            epoch.Background().Topology().OwnedKeys());
-                    const auto space = CT::CartesianCellSpace<dim>::Build(bg->space.Mesh().Rebuilt(std::move(replacement)));
-                    bg = CartesianDomainSource<dim>{space, CT::CartesianSolidMask<dim>::Prepare(space, {})};
-                }
-                std::vector<uint8_t> mask(bg->space.Cells().NumOwned());
-                const auto activity = active.Background().AcquireRead();
-                const auto original = activity.HostView();
-                domainContext->LocalStage([&]
-                {
-                    DNDS_check_throw_info(original.ownedCells == index(mask.size()), "background placement changed");
-                    for (index cell = 0; cell < original.ownedCells; ++cell)
-                    {
-                        DNDS_check_throw_info(bg->space.OwnedRouteCellId(cell) == epoch.BackgroundCells().OwnedRouteCellId(cell),
-                                              "background SFC order changed");
-                        mask[cell] = original.IsActive(cell);
-                    }
-                });
-                O::InactiveBoundaryPolicy policy;
-                policy.kind = O::InactiveBoundaryPolicy::Kind::Classified;
-                policy.identity = 1;
-                policy.oversetZone = group.interfaceZone;
-                policy.physicalZone = [&](index, index face, index) { return bgZones.at(face); };
-                const auto &mesh = bg->space.Mesh();
-                const auto read = mesh.AcquireRead();
-                auto projection = O::ActiveCellFaces::Prepare(domainContext, bg->space.Cells(), read.HostView().Incidence(),
-                    std::move(mask), {}, mesh.Publication(), active.Publication(), [active] { active.Validate(); }, policy);
-                sources[background] = PreparedDomainGeometry(bg->space, bg->solid).WithActivity(std::move(projection), group.interfaceZone); }, "background active topology failed on a domain member");
-
-            std::vector<VolumeConnection> result;
-            for (size_t i = 0; i < lanes.size(); ++i)
+            if (group.foregroundPolicy == "B")
             {
-                const size_t donor = i % 2 ? bodies : i / 2;
-                const size_t receiver = i % 2 ? i / 2 : bodies;
-                std::optional<Geom::EntitySpace> cells;
-                if (sources[ids[donor]])
-                    cells = sources[ids[donor]]->Activity()->Cells();
-                auto route = Geom::DistributedDonorPointRoute::Prepare(placement.ControlContext(), std::move(cells), std::move(lanes[i].matches), plan, [plan]
-                                                                       { plan->Donors().Validate(); }, [epoch, donor, bodies](index cell)
-                                                                       { return donor == bodies ? epoch.BackgroundCells().OwnedRouteCellId(cell)
-                                                                                                : epoch.Snapshots()[donor]->cells.at(cell).persistentId; }, {uint64_t(ids[donor]), epoch.Id(), 1, i + 1}, true);
-                result.push_back({ids[donor], ids[receiver], std::move(lanes[i].rows), std::move(route)});
+                settings.margins.handoff.mode = O::CompetitionMode::Observe;
+                settings.margins.handoff.additionalSites = [rule = CFV::TransferQuadrature{dim, group.transferOrder}](const auto &cell)
+                { return rule.Sites(cell); };
             }
-            prepared.AttachConsumer(plan, [plan]
-                                    { plan->Donors().Validate(); });
-            prepared.Commit();
-            for (auto id : ids)
-                if (sources[id])
-                {
-                    const auto &faces = *sources[id]->Activity();
-                    diagnostics.owned += faces.Cells().NumOwned();
-                    diagnostics.active += faces.NumActiveOwned();
-                    diagnostics.receivers += faces.NumReceivers();
-                }
+            auto owner = std::make_unique<RuntimeOwner<dim>>(context);
+            owner->ids = std::move(ids);
+            owner->ranks = std::move(ranks);
+            owner->farZones = std::move(farZones);
+            auto prepared = owner->manager.PrepareInitial(std::move(tree), description.root, std::move(foreground),
+                                                          std::move(solid), settings, std::move(stationary), 0, 1);
+            using Frame = typename RuntimeOwner<dim>::Frame;
+            auto next = std::make_shared<Frame>(Frame{O::ActiveAssembly<dim>::Build(prepared.Candidate(), owner->farZones), std::move(bg)});
+            auto result = owner->Project(config, placement, sources, diagnostics, *next, false);
+            owner->Publish(prepared, std::move(next));
+            runtime = std::move(owner);
             return result;
         }
     }
 
     std::vector<VolumeConnection> PrepareStaticTreeOverset(const SimulationConfig &config, const DomainPlacement &placement,
-                                                           Sources &sources, OversetDiagnostics &diagnostics)
+                                                           Sources &sources, OversetDiagnostics &diagnostics, std::unique_ptr<TreeOversetRuntime> &runtime)
     {
         if (!config.TreeOverset())
             return {};
@@ -382,8 +477,8 @@ namespace DNDS::Cauchy
         const auto &domains = config.Domains();
         const auto bg = std::find_if(domains.begin(), domains.end(), [&](const auto &d)
                                      { return d.placement.name == name; });
-        auto result = bg->settings.mesh.dimension == 2 ? Assemble<2>(config, placement, sources, diagnostics)
-                                                       : Assemble<3>(config, placement, sources, diagnostics);
+        auto result = bg->settings.mesh.dimension == 2 ? Assemble<2>(config, placement, sources, diagnostics, runtime)
+                                                       : Assemble<3>(config, placement, sources, diagnostics, runtime);
         diagnostics.seconds = MPI_Wtime() - start;
         return result;
     }

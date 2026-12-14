@@ -94,7 +94,27 @@ Use `retain` for independent, partially shared or disjoint rank lists. Joint
 `weightedSFC` requires identical ordered groups. It uses the BG ordering,
 active weights and configured load and locality thresholds. `forceCuts`
 applies the proposed initial cuts unconditionally. The final owner map,
-holes, donor assignments and sampling plans stay fixed through advancement.
+holes, donor assignments and sampling plans stay fixed until reassembly.
+
+At an idle accepted boundary, every control rank can call
+`Simulation::UpdateTreeOverset` with an `OversetUpdateRequest` from
+`Cauchy/Geometry/TreeOversetRuntime.hpp`. A size update supplies the
+complete physical size field, version and refinement limits. Only joint
+placement permits new joint partition controls. Distributed refinement
+redistribution requires every rank to participate in the BG. Reacquire
+domain references after publication. The accepted clock does not advance.
+
+Old active means are copied on equal cells and volume-weighted on complete
+coarsening pieces. Strict children and activations sample the old accepted
+polynomial using `treeOverset.transferOrder` (default 2). Use a positive
+interior rule. Setting `reconstruct=false` requests piecewise constants.
+On inadmissible reconstructed means, `allowConstantFallback` retries all
+pieces at constant order to preserve complete sibling averages. A missing
+donor is an error. A pure ownership change can preserve compatible VR
+guesses. Changed supports start with zero modes and run the configured
+reconstruction. `refreshReconstruction` requests an extra pass with updated
+interface traces. This operation requires one complete overset group,
+single-step history and disabled fixed-mesh statistics.
 
 Use closed, consistently oriented, star-shaped walls with a supplied interior
 point visible from all wall facets. Configure those zones as slip or no-slip

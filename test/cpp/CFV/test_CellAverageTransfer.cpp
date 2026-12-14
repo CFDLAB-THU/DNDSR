@@ -52,6 +52,10 @@ static void CheckDyadic(D::SfcOrdering order)
     const auto merge = Plan::Prepare(C::CartesianTransition<dim>(b, a));
     compare(merge.Apply({fine.front()}, 1).front(), parent);
     const auto identity = Plan::Prepare(C::CartesianTransition<dim>(b, b));
+    CHECK(identity.SameSupports());
+    CHECK_FALSE(split.SameSupports());
+    CHECK_THROWS(split.CopyCompatible(0, parent, 1));
+    compare(identity.CopyCompatible(0, children, 1), children);
     compare(identity.Apply({children}, 1).front(), children);
     CHECK_THROWS(identity.Apply({children}, 2));
     std::vector<uint8_t> bits(b.Cells().NumOwned(), 1);

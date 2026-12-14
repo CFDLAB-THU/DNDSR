@@ -1,0 +1,39 @@
+#pragma once
+
+#include "StaticTreeOverset.hpp"
+#include "CFV/Transition/CellAverageTransfer.hpp"
+
+namespace DNDS::Cauchy
+{
+    /// Collective accepted-boundary request. Size sources are local to the
+    /// calling coupling rank and describe the complete new physical field.
+    struct OversetUpdateRequest
+    {
+        std::optional<Geom::TreeOverset::BackgroundSizeUpdate> size;
+        std::optional<Geom::TreeOverset::PartitionPolicy> partition;
+        bool reconstruct = true;
+        bool allowConstantFallback = true;
+        /// Changed supports start with zero modes. On a bijection preserve
+        /// the material warm guess and compatible limiter history.
+        bool preserveWarmStart = true;
+        /// Supply a second reconstruction/limiter pass using refreshed traces.
+        bool refreshReconstruction = false;
+    };
+
+    using OversetSources = std::vector<std::optional<PreparedDomainGeometry>>;
+    using OversetTransfer = std::variant<CFV::CellAverageTransferPlan<2>, CFV::CellAverageTransferPlan<3>>;
+
+    /// One owner for the Geom manager and accepted active publication.
+    /// Assembly always uses the same projection and directed interface path.
+    /// The callback prepares unpublished numerical state before the last
+    /// Geom vote. The caller then publishes by noexcept swaps.
+    class TreeOversetRuntime
+    {
+    public:
+        using PrepareConsumer = std::function<void(const std::vector<index> &, const OversetTransfer &,
+                                                   OversetSources &&, std::vector<VolumeConnection> &&)>;
+        virtual ~TreeOversetRuntime() = default;
+        virtual void Update(const SimulationConfig &, const DomainPlacement &, const OversetUpdateRequest &,
+                            OversetDiagnostics &, const PrepareConsumer &) = 0;
+    };
+}
