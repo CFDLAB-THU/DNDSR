@@ -47,6 +47,8 @@
 
 // assert macros
 
+#include <stdexcept>
+#include <string>
 #include <iostream>
 #include <cstdarg>
 #include <array>
@@ -59,43 +61,23 @@ namespace DNDS
     std::string getTraceString();
 
     /// @brief Low-level: print a red "DNDS_assertion failed" line and abort.
-    inline void assert_false(const char *expr, const char *file, int line)
-    {
-        std::cerr << getTraceString() << "\n";
-        std::cerr << "\033[91m DNDS_assertion failed\033[39m: \"" << expr << "\"  at [  " << file << ":" << line << "  ]" << std::endl;
-        std::abort();
-    }
+    [[noreturn]] void assert_false(const char *expr, const char *file, int line);
 
     /// @brief Variant of #assert_false that prints an extra `info` string.
-    inline void assert_false_info(const char *expr, const char *file, int line, const std::string &info)
-    {
-        std::cerr << getTraceString() << "\n";
-        std::cerr << "\033[91m DNDS_assertion failed\033[39m: \"" << expr << "\"  at [  " << file << ":" << line << "  ]\n"
-                  << info << std::endl;
-        std::abort();
-    }
+    [[noreturn]] void assert_false_info(const char *expr, const char *file, int line, const std::string &info);
 
     /// @brief `printf`-style variant of #assert_false. Used by @ref DNDS_assert_infof.
-    inline void assert_false_infof(const char *expr, const char *file, int line,
-                                   const char *info, ...)
-    {
-        va_list args;
-        va_start(args, info);
-        std::cerr << getTraceString() << "\n";
-        std::cerr << "\033[91m DNDS_assertion failed\033[39m: \"" << expr << "\"  at [  " << file << ":" << line << "  ]\n";
-        // Compile-time constant 1024 * 512 = 524288 fits in int32_t;
-        // no runtime overflow is possible.
-        // NOLINTNEXTLINE(bugprone-implicit-widening-of-multiplication-result)
-        std::array<char, 1024 * 512> format_buf{};
-        std::vsnprintf(format_buf.data(), format_buf.size(), info, args);
-        va_end(args);
-        std::cerr << format_buf.data() << std::endl;
-        std::abort();
-    }
+    [[noreturn]] void assert_false_infof(const char *expr, const char *file, int line,
+                                         const char *info, ...);
 
     /// Solver controllers opt in to reporting the originating check before RAII
     /// cleanup can abort a communicator while the exception is unwinding.
     inline thread_local bool reportCheckBeforeUnwind = false;
+
+    namespace ErrorDetail
+    {
+        [[noreturn]] void ThrowCheck(const char *expr, const char *file, int line, const std::string &info, bool report);
+    }
 
     /// @brief Throwing variant of #assert_false_info. Used by @ref DNDS_check_throw.
     /// @tparam TException Exception type to throw (defaults to `std::runtime_error`).
@@ -104,14 +86,7 @@ namespace DNDS
     template <class TException = std::runtime_error>
     void assert_false_info_throw(const char *expr, const char *file, int line, const std::string &info)
     {
-        if (reportCheckBeforeUnwind)
-            std::cerr << "DNDS solver check at " << file << ":" << line << ": " << info
-                      << " [" << expr << "]" << std::endl;
-        std::stringstream ss;
-        ss << getTraceString() << "\n";
-        ss << "\033[91m DNDS_assertion failed\033[39m: \"" << expr << "\"  at [  " << file << ":" << line << "  ]\n"
-           << info << std::endl;
-        throw std::runtime_error(ss.str());
+        ErrorDetail::ThrowCheck(expr, file, line, info, reportCheckBeforeUnwind);
     }
 }
 

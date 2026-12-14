@@ -1,3 +1,4 @@
+#include "DNDS/Config/JsonPointer.hpp"
 #include "DNDS/Config/JsonSchema.hpp"
 
 #include "DNDS/Core/Errors.hpp"
@@ -10,15 +11,6 @@ namespace DNDS::Config
 {
     namespace
     {
-        std::string Escape(std::string text)
-        {
-            std::string result;
-            for (const char c : text)
-                result += c == '~' ? "~0" : c == '/' ? "~1"
-                                                     : std::string(1, c);
-            return result;
-        }
-
         bool MatchesType(const nlohmann::ordered_json &value,
                          const std::string &type)
         {
@@ -32,17 +24,13 @@ namespace DNDS::Config
                    (type == "number" && value.is_number() &&
                     std::isfinite(value.get<long double>()));
         }
-
-        std::string DisplayPath(const std::string &path)
-        {
-            return path.empty() ? std::string("/") : path;
-        }
     }
 
     void ValidateJsonSchema(const nlohmann::ordered_json &value,
                             const nlohmann::ordered_json &schema,
                             const std::string &path, JsonSchemaMode mode)
     {
+        using JsonPointer::DisplayPath;
         DNDS_check_throw_info(schema.is_object(),
                               "configuration schema is not an object at " + DisplayPath(path));
         if (schema.contains("oneOf"))
@@ -90,13 +78,13 @@ namespace DNDS::Config
                 {
                     const auto name = key.get<std::string>();
                     DNDS_check_throw_info(value.contains(name),
-                                          "missing configuration field at " + DisplayPath(path + "/" + Escape(name)));
+                                          "missing configuration field at " + DisplayPath(path + "/" + JsonPointer::EscapeToken(name)));
                 }
             const auto hasProperties = schema.contains("properties");
             const auto hasAdditional = schema.contains("additionalProperties");
             for (const auto &[key, child] : value.items())
             {
-                const auto childPath = path + "/" + Escape(key);
+                const auto childPath = path + "/" + JsonPointer::EscapeToken(key);
                 if (hasProperties && schema.at("properties").contains(key))
                     ValidateJsonSchema(child, schema.at("properties").at(key), childPath, mode);
                 else if (hasAdditional && schema.at("additionalProperties").is_object())

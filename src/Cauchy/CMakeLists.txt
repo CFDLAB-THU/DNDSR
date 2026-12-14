@@ -37,6 +37,7 @@ set(CPPS
     Config/SimulationConfig_Validation.cpp
     Config/SimulationConfig_Schema.cpp
     Config/CUDAKernelDefaults.cpp
+    Config/CUDAKernelProfile.cpp
     Config/CUDARHSKernelSelector.cpp
 
     Physics/EquationSystem.cpp
@@ -201,6 +202,7 @@ set(CPPS
     IO/BoundaryIntegration.cpp
     IO/BoundaryName.cpp
     IO/RunControl.cpp
+    IO/SteeringRules.cpp
     IO/ControlServer.cpp
     IO/OutputPlan.cpp
     IO/OutputCoordinator.cpp

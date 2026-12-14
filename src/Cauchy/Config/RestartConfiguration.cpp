@@ -1,4 +1,5 @@
 #include "Cauchy/Config/SimulationConfig.hpp"
+#include "DNDS/Config/JsonPointer.hpp"
 #include "DNDS/Serializer/HDF5Compression.hpp"
 #include <functional>
 #include <set>
@@ -16,18 +17,6 @@ namespace DNDS::Cauchy
                     value[key] = child;
                 else
                     Defaults(value[key], child);
-        }
-        bool Under(const std::string &path, const std::string &parent)
-        {
-            return path == parent || path.compare(0, parent.size() + 1, parent + "/") == 0;
-        }
-        std::string Escape(const std::string &key)
-        {
-            std::string out;
-            for (const auto c : key)
-                out += c == '~' ? "~0" : c == '/' ? "~1"
-                                                  : std::string(1, c);
-            return out;
         }
     }
     Json NormalizeRestartConfiguration(Json root)
@@ -94,12 +83,12 @@ namespace DNDS::Cauchy
         std::function<void(Json &, const Json &, const std::string &)> apply;
         apply = [&](Json &now, const Json &previous, const std::string &path)
         {
-            if (Under(path, "/output/prefix") || Under(path, "/output/control"))
+            if (Config::JsonPointer::Under(path, "/output/prefix") || Config::JsonPointer::Under(path, "/output/control"))
                 return;
             auto policy = selection.defaultPolicy;
             size_t longest = 0;
             for (const auto &[parent, choice] : selection.policies)
-                if (Under(path, parent))
+                if (Config::JsonPointer::Under(path, parent))
                 {
                     used.insert(parent);
                     if (parent.size() > longest)
@@ -121,7 +110,7 @@ namespace DNDS::Cauchy
                     // A missing entry is distinct from an explicitly null value.
                     const Json absent(Json::value_t::discarded);
                     Json child = now.contains(key) ? now.at(key) : absent;
-                    apply(child, previous.contains(key) ? previous.at(key) : absent, path + "/" + Escape(key));
+                    apply(child, previous.contains(key) ? previous.at(key) : absent, path + "/" + Config::JsonPointer::EscapeToken(key));
                     if (child.is_discarded())
                         now.erase(key);
                     else
@@ -143,7 +132,7 @@ namespace DNDS::Cauchy
             auto &settings = domain["settings"];
             for (auto &[key, value] : settings.items())
                 if (key != "mesh" && key != "execution")
-                    apply(value, before.at("settings").at(key), "/domains/" + std::to_string(d) + "/settings/" + Escape(key));
+                    apply(value, before.at("settings").at(key), "/domains/" + std::to_string(d) + "/settings/" + Config::JsonPointer::EscapeToken(key));
         }
         for (const auto &[path, policy] : selection.policies)
             DNDS_check_throw_info(used.count(path), "restart policy does not select a configurable field: " + path);

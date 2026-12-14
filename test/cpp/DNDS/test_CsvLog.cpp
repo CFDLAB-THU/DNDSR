@@ -2,6 +2,7 @@
 #include "doctest.h"
 
 #include "DNDS/IO/CsvLog.hpp"
+#include "DNDS/IO/CsvRecords.hpp"
 
 #include <chrono>
 #include <filesystem>
@@ -39,9 +40,29 @@ TEST_CASE("Typed CSV rows preserve schema types blanks escaping and lazy rotatio
     REQUIRE(std::getline(a, row));
     CHECK(header == "count,value,note");
     CHECK(row == "7,2.50000000000000000e+00,\"a,\"\"b\"\"\"");
+    const auto fields = Csv::SplitRecord(row + "\r");
+    REQUIRE(fields.size() == 3);
+    CHECK(Csv::ParseFinite(fields[1]) == 2.5);
+    CHECK(fields[2] == "a,\"b\"");
     REQUIRE(std::getline(b, header));
     REQUIRE(std::getline(b, row));
     CHECK(header == "count,value,note");
     CHECK(row == "8,,");
+    CHECK(Csv::SplitRecord(row) == std::vector<std::string>{"8", "", ""});
+    std::ofstream(bare + "_10.csv");
+    std::ofstream(bare + "_2.csv");
+    std::ofstream(bare + "_other.csv");
+    std::ofstream(bare + "_3.txt");
+    const auto segments = Csv::SegmentPaths(bare + ".csv");
+    CHECK(segments == std::vector<fs::path>{bare + ".csv", bare + "_1.csv", bare + "_2.csv", bare + "_10.csv"});
     fs::remove_all(directory);
+}
+
+TEST_CASE("Numeric history rejects partial numbers and incomplete quotes")
+{
+    using namespace DNDS::Csv;
+    CHECK(ParseFinite(" +3.2e+1") == 32);
+    for (const auto &text : {"", "1.5s", "1 ", "nan", "-inf", "1e9999"})
+        CHECK_THROWS(ParseFinite(text));
+    CHECK_THROWS_AS(SplitRecord("1,\"open"), std::runtime_error);
 }

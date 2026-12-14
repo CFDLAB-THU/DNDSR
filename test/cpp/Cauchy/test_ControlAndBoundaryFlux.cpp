@@ -8,6 +8,7 @@
 #include "Cauchy/IO/ControlServer.hpp"
 #include "Cauchy/IO/OutputCoordinator.hpp"
 #include "Cauchy/IO/RunControl.hpp"
+#include "Cauchy/IO/SteeringRules.hpp"
 #include "Cauchy/IO/HistoryQuery.hpp"
 
 #include <httplib.h>
@@ -176,6 +177,27 @@ TEST_CASE("RunControl live config allow-list separates output-only and steering 
             C::Json{{"/implicit/minIterations", 10}}, C::ControlBoundary::Iteration);
         CHECK_FALSE(ok);
         CHECK(rec.state == "rejected");
+    }
+}
+
+TEST_CASE("Steering aliases retain canonical rule positions and single-domain scope")
+{
+    namespace S = DNDS::Cauchy::Steering;
+    for (int domains : {1, 2})
+    {
+        const auto rules = S::BuildRules(domains);
+        const auto lookup = S::IndexRules(rules);
+        REQUIRE(lookup.size() == rules.size());
+        for (size_t i = 0; i < rules.size(); ++i)
+            CHECK(S::FindRule(lookup, rules[i].pointer, domains) == i);
+        CHECK(S::FindRule(lookup, "/time/maxDt", domains) == lookup.at("/time/dt"));
+        CHECK(S::FindRule(lookup, "/time/maxWallSeconds", domains) == lookup.at("/time/wallSeconds"));
+        const auto cfl = S::FindRule(lookup, "/implicit/pseudoCFL", domains);
+        if (domains == 1)
+            CHECK(cfl == lookup.at("/domains/0/settings/implicit/pseudoCFL"));
+        else
+            CHECK_FALSE(cfl.has_value());
+        CHECK_FALSE(S::FindRule(lookup, "/domains/2/settings/implicit/pseudoCFL", domains).has_value());
     }
 }
 

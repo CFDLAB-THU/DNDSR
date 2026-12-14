@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Cauchy/IO/RunControl.hpp"
+#include "DNDS/IO/CsvRecords.hpp"
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -37,31 +38,6 @@ namespace DNDS::Cauchy
         std::map<std::string, Series> series;
         uint64_t serial = uint64_t(std::chrono::system_clock::now().time_since_epoch().count());
 
-        static std::vector<std::string> Split(const std::string &line)
-        {
-            std::vector<std::string> fields;
-            std::string value;
-            bool quoted = false;
-            for (size_t i = 0; i < line.size(); ++i)
-            {
-                const char c = line[i];
-                if (c == '"')
-                {
-                    if (quoted && i + 1 < line.size() && line[i + 1] == '"')
-                        value += line[++i];
-                    else
-                        quoted = !quoted;
-                }
-                else if (c == ',' && !quoted)
-                    fields.push_back(value), value.clear();
-                else if (c != '\r')
-                    value += c;
-            }
-            if (quoted)
-                throw std::runtime_error("multiline CSV records are not supported by numeric history");
-            fields.push_back(value);
-            return fields;
-        }
         static std::string Tail(const Segment &s)
         {
             std::ifstream in(s.path, std::ios::binary);
@@ -71,32 +47,6 @@ namespace DNDS::Cauchy
             in.read(text.data(), std::streamsize(n));
             text.resize(size_t(in.gcount()));
             return text;
-        }
-        static std::vector<std::filesystem::path> Paths(const std::filesystem::path &base)
-        {
-            std::map<uint64_t, std::filesystem::path> sorted;
-            const auto parent = base.has_parent_path() ? base.parent_path() : std::filesystem::path(".");
-            if (!std::filesystem::exists(parent))
-                return {};
-            const auto stem = base.stem().string(), ext = base.extension().string();
-            for (const auto &entry : std::filesystem::directory_iterator(parent))
-            {
-                if (!entry.is_regular_file())
-                    continue;
-                const auto p = entry.path();
-                if (p.filename() == base.filename())
-                    sorted[0] = p;
-                else if (p.extension() == ext && p.stem().string().find(stem + "_") == 0)
-                {
-                    const auto suffix = p.stem().string().substr(stem.size() + 1);
-                    if (!suffix.empty() && suffix.find_first_not_of("0123456789") == std::string::npos)
-                        sorted[std::stoull(suffix)] = p;
-                }
-            }
-            std::vector<std::filesystem::path> result;
-            for (const auto &item : sorted)
-                result.push_back(item.second);
-            return result;
         }
         static void Scan(Segment &s)
         {
@@ -111,7 +61,7 @@ namespace DNDS::Cauchy
                 if (!std::getline(in, line) || in.eof())
                     break; // defer incomplete tail
                 if (s.header.empty())
-                    s.header = Split(line);
+                    s.header = Csv::SplitRecord(line);
                 else
                 {
                     if (s.rows % 256 == 0)
@@ -149,14 +99,12 @@ namespace DNDS::Cauchy
                 throw std::invalid_argument("invalid kind");
             if (axis != "iteration" && axis != "time" && axis != "step" && axis != "wall")
                 throw std::invalid_argument("invalid axis");
-            auto number = [](const std::string &text)
-            { size_t used = 0; const auto v = std::stod(text, &used); if (used != text.size() || !std::isfinite(v)) throw std::invalid_argument("invalid interval"); return v; };
-            const auto lo = arg("start").empty() ? -std::numeric_limits<double>::infinity() : number(arg("start"));
-            const auto hi = arg("end").empty() ? std::numeric_limits<double>::infinity() : number(arg("end"));
+            const auto lo = arg("start").empty() ? -std::numeric_limits<double>::infinity() : Csv::ParseFinite(arg("start"));
+            const auto hi = arg("end").empty() ? std::numeric_limits<double>::infinity() : Csv::ParseFinite(arg("end"));
             if (lo > hi)
                 throw std::invalid_argument("reversed interval");
             auto &cache = series[base.string()];
-            const auto paths = Paths(base);
+            const auto paths = Csv::SegmentPaths(base);
             bool changed = cache.generation == 0 || paths.size() < cache.segments.size();
             for (size_t i = 0; !changed && i < cache.segments.size(); ++i)
             {
@@ -203,7 +151,7 @@ namespace DNDS::Cauchy
                 if (reset)
                     position = 0;
             }
-            auto columns = arg("columns").empty() ? header : Split(arg("columns"));
+            auto columns = arg("columns").empty() ? header : Csv::SplitRecord(arg("columns"));
             for (const auto &c : columns)
                 if (std::find(header.begin(), header.end(), c) == header.end() && !header.empty())
                     throw std::invalid_argument("unknown column");
@@ -226,7 +174,7 @@ namespace DNDS::Cauchy
                 for (; local < s.rows && rows.size() < limit; ++local)
                 {
                     std::getline(in, line);
-                    const auto values = Split(line);
+                    const auto values = Csv::SplitRecord(line);
                     if (values.size() != header.size())
                         throw std::runtime_error("malformed complete CSV row");
                     Json row = Json::object();
@@ -234,7 +182,7 @@ namespace DNDS::Cauchy
                     {
                         try
                         {
-                            row[header[j]] = number(values[j]);
+                            row[header[j]] = Csv::ParseFinite(values[j]);
                         }
                         catch (...)
                         {

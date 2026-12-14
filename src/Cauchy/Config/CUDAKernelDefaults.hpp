@@ -1,19 +1,12 @@
 #pragma once
 
+#include "Cauchy/Config/CUDAKernelProfile.hpp"
 #include "Cauchy/Config/SimulationConfig.hpp"
 #include "DNDS/Runtime/Execution/Device.hpp"
-#include <string_view>
+#include <string>
 
 namespace DNDS::Cauchy
 {
-    enum class CUDAKernelDeviceProfile
-    {
-        Other,
-        A100
-    };
-    /// Select a shared launch preset by product name. Device arithmetic has separate capability checks.
-    CUDAKernelDeviceProfile ClassifyCUDAKernelDevice(std::string_view name);
-
     /// @brief Query the selected device during setup, never inside a queued kernel.
     CUDAKernelDeviceProfile GetCUDAKernelDeviceProfile(Runtime::Device device);
     bool UsesA100KernelDefaults(Runtime::Device device);

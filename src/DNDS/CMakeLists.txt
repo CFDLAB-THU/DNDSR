@@ -43,6 +43,8 @@ endif()
 set(CPPS
 MPI/MPI.cpp
 Core/Defines.cpp
+Core/Errors.cpp
+IO/CsvRecords.cpp
 Config/EnvReader.cpp
 Device/DeviceStorage.cpp
 Runtime/Storage/Buffer.cpp
@@ -70,6 +72,7 @@ Serializer/SerializerJSON.cpp
 Serializer/SerializerH5.cpp
 Config/ExprtkWrapper.cpp
 Config/JsonSchema.cpp
+Config/JsonPointer.cpp
 Legacy/Vector.cpp
 Legacy/ArrayDOF_inst/ArrayDOF_op_1.cpp
 Legacy/ArrayDOF_inst/ArrayDOF_op_2.cpp

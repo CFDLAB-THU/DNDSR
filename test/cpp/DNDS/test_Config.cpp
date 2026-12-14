@@ -1,6 +1,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest.h"
 #include "DNDS/Config/ConfigParam.hpp"
+#include "DNDS/Config/JsonPointer.hpp"
 #include "DNDS/Config/JsonSchema.hpp"
 #include <atomic>
 #include <chrono>
@@ -9,6 +10,23 @@
 #include <thread>
 
 using Json = nlohmann::ordered_json;
+
+TEST_CASE("Configuration paths escape each token once and match whole ancestors")
+{
+    namespace P = DNDS::Config::JsonPointer;
+    CHECK(P::DisplayPath("") == "/");
+    CHECK(P::DisplayPath("/a/~1") == "/a/~1");
+    CHECK(P::EscapeToken("") == "");
+    CHECK(P::EscapeToken("a~/~1") == "a~0~1~01");
+    const Json object{{"a~/~1", 7}};
+    const auto key = "/" + P::EscapeToken("a~/~1");
+    CHECK(object.at(Json::json_pointer(key)) == 7);
+    CHECK(P::Under(key, ""));
+    CHECK(P::Under(key, key));
+    CHECK(P::Under(key + "/b", key));
+    CHECK_FALSE(P::Under(key + "-other", key));
+    CHECK_FALSE(P::Under("/domains/10", "/domains/1"));
+}
 
 struct IntegerConfig
 {
