@@ -452,7 +452,7 @@ namespace DNDS::Geom::TreeOverset
                     sizing.balanceMode = DyadicTree::BalanceMode::FaceEdge;
                 tree = Cartesian::PrepareDistributedSizeUpdate(tree, root, size->owned, size->backgroundCap,
                                                                size->version, sizing, &counters.size, {},
-                                                               size->requests ? &*size->requests : nullptr, source);
+                                                               size->requests ? &*size->requests : nullptr, source, periodic);
             }
             // A retained publication already passed admission. Check initial
             // and adapted octrees before building material support or traces.

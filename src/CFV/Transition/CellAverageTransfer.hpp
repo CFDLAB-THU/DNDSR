@@ -1,0 +1,68 @@
+#pragma once
+
+#include "Geom/TreeOverset/OversetTransition.hpp"
+
+namespace DNDS::CFV
+{
+    /// A collective CPU transfer at one physical pose. Domain numbers are
+    /// in Geom order (foregrounds, then background). A Cartesian-only plan
+    /// has just domain zero. Integrated quantities use a common physical frame.
+    struct MeanTransferCounters
+    {
+        index copies = 0, restrictions = 0, prolongations = 0;
+        index foregroundGains = 0, backgroundGainPieces = 0, backgroundGains = 0;
+        index remoteSamples = 0, samples = 0;
+        real coordinateError = 0;
+    };
+
+    /// The same rule must be installed before handoff and used after
+    /// repartition. A positive order-two rule reproduces affine means on
+    /// affine cells. Higher orders can be selected for Cartesian VR.
+    struct TransferQuadrature
+    {
+        int dimension = 2, order = 2;
+        std::vector<Geom::ElementsGeometry::GeometryPoint> Sites(const Geom::TreeOverset::MaterialCell &) const;
+    };
+
+    template <int dim>
+    class CellAverageTransferPlan
+    {
+        struct Data;
+        std::shared_ptr<const Data> _data;
+        explicit CellAverageTransferPlan(std::shared_ptr<const Data> data) : _data(std::move(data)) {}
+        static CellAverageTransferPlan Build(const Geom::Cartesian::CartesianTransition<dim> &,
+                                             const Geom::TreeOverset::OversetTransition<dim> *,
+                                             int order, const std::optional<Geom::EntitySpace> *background);
+
+    public:
+        using Array = Runtime::Array<real>;
+        /// The evaluator runs collectively for each donor domain. Return
+        /// rows in route order, evaluated in the donor reference frame.
+        using Evaluator = std::function<Array(size_t, const Geom::DistributedDonorPointRoute &)>;
+        static CellAverageTransferPlan Prepare(const Geom::Cartesian::CartesianTransition<dim> &change, int order = 2)
+        {
+            return Build(change, nullptr, order, nullptr);
+        }
+        static CellAverageTransferPlan Prepare(const Geom::TreeOverset::OversetTransition<dim> &change, int order = 2)
+        {
+            return Build(change.Background(), &change, order, nullptr);
+        }
+        /// When the BG solver lives on a subgroup, pass its old domain
+        /// cell space on members and nullopt on other coupling ranks.
+        static CellAverageTransferPlan Prepare(const Geom::TreeOverset::OversetTransition<dim> &change, int order,
+                                               const std::optional<Geom::EntitySpace> &background)
+        {
+            return Build(change.Background(), &change, order, &background);
+        }
+        /// Pass host arrays in source owned order. Absent domains have no
+        /// array. Without an evaluator use a bounded constant per source.
+        /// Holes are never read and are zero in the returned dense storage.
+        std::vector<Array> Apply(const std::vector<std::optional<Array>> &source, index width,
+                                 const Evaluator &evaluate = {}) const;
+        const MeanTransferCounters &Counters() const;
+        const std::vector<uint8_t> &Active(size_t domain) const;
+        const std::vector<uint8_t> &Unchanged(size_t domain) const;
+    };
+    extern template class CellAverageTransferPlan<2>;
+    extern template class CellAverageTransferPlan<3>;
+}

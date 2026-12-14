@@ -70,7 +70,10 @@ namespace DNDS::Geom::TreeOverset
         }
 
     public:
-        OversetTransition(const Pending &update, ActiveAssembly<dim> source, ActiveAssembly<dim> candidate)
+        /// A numerical transfer with its own integration sites can skip the
+        /// diagnostic center search, including its extra collective routes.
+        OversetTransition(const Pending &update, ActiveAssembly<dim> source, ActiveAssembly<dim> candidate,
+                          bool prepareCenters = true)
             : _source(std::move(source)), _candidate(std::move(candidate))
         {
             const auto &old = _source.AssemblyEpoch(), &next = _candidate.AssemblyEpoch();
@@ -98,6 +101,9 @@ namespace DNDS::Geom::TreeOverset
                 _foreground.push_back({route, Gains(route, before, after), Gains(route.Reverse(), after, before)});
             }
 
+            Setup::AgreeControl(context, std::array<uint64_t, 1>{prepareCenters});
+            if (!prepareCenters)
+                return;
             // Sample every newly active FG cell and each previously inactive
             // BG overlap separately, including mixed coarsening destinations.
             std::vector<VolumeQuery> queries;
@@ -131,13 +137,15 @@ namespace DNDS::Geom::TreeOverset
         }
         /// Additional exact world queries use the previous committed masks
         /// and end pose, independent of the candidate's new motion interval.
-        VolumeDonorPlan<dim> PrepareSupport(std::vector<VolumeQuery> queries, uint64_t layout) const
+        VolumeDonorPlan<dim> PrepareSupport(std::vector<VolumeQuery> queries, uint64_t layout, bool buildRoutes = true) const
         {
-            return VolumeDonorPlan<dim>::Prepare(_source, std::move(queries), 1, _source.AssemblyEpoch().Motion().EndTimeId(), layout);
+            return VolumeDonorPlan<dim>::Prepare(_source, std::move(queries), 1, _source.AssemblyEpoch().Motion().EndTimeId(), layout, 65536, buildRoutes);
         }
         const auto &Background() const { return *_background; }
         const auto &Foreground() const { return _foreground; }
         /// Query order is FG body then gained row, followed by BG gained slots.
-        const auto &CenterSupport() const { return *_centers; }
+        const auto &CenterSupport() const { return _centers.value(); }
+        const auto &Source() const { return _source; }
+        const auto &Candidate() const { return _candidate; }
     };
 }

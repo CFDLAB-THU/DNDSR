@@ -135,6 +135,21 @@ namespace DNDS::Geom::Cartesian
             }
             return WorldPoint(ElementsGeometry::GeometryPoint::FromCoordinates(reference).AffineImage(transform, center));
         }
+        /// Affine image of an interior reference point in (-1,1)^dim.
+        ElementsGeometry::GeometryPoint InteriorPoint(const DyadicTree::DyadicNodeKey<dim> &key, const tPoint &reference) const
+        {
+            _topology.Validate(key);
+            tPoint center = tPoint::Zero();
+            tGPoint scale = tGPoint::Zero();
+            const real unit = real(1) / real(_topology.LatticeSize());
+            for (int d = 0; d < dim; ++d)
+            {
+                DNDS_check_throw_info(std::abs(reference[d]) < 1, "Cartesian integration site must be interior");
+                scale(d, d) = .5 * real(_topology.Side(key)) * unit;
+                center[d] = real(key.anchor[d]) * unit + scale(d, d);
+            }
+            return WorldPoint(ElementsGeometry::GeometryPoint::FromCoordinates(reference).AffineImage(scale, center));
+        }
         ElementsGeometry::GeometryPoint ExactSample(const DyadicTree::DyadicNodeKey<dim> &key, unsigned sample) const
         {
             _topology.Validate(key);
