@@ -163,7 +163,7 @@ namespace DNDS::Geom::Cartesian
                 const auto read = neighbors.leaves.Read();
                 compatible.assign(parents.size(), 1);
                 for (size_t query = 0; query < parents.size(); ++query)
-                    for (const auto &neighbor : read.View()[index(query)])
+                    for (const auto &neighbor : read.BorrowRow(index(query)))
                         if (neighbor.key.level > parents[query].level + 1)
                             compatible[query] = 0; });
             if (periodic.Mask())

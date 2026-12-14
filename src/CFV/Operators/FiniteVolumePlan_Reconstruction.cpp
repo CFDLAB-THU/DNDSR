@@ -564,9 +564,9 @@ namespace DNDS::CFV
             return Detail::CartesianBoundaryPoint(_data, iPoint);
         DNDS_check_throw_info(!_device, "boundary quadrature geometry is a host setup query");
         auto indices = _data->Unstructured().boundaryPoints.Read();
-        const auto entry = indices.View<R::FixedRows<4>, true>()[iPoint];
+        const auto entry = indices.BorrowRow<R::FixedRows<4>, true>(iPoint);
         auto geometry = Metrics()._data->Unstructured().faceQuadrature.Read();
-        const auto values = geometry.View<R::FixedRows<7>>()[entry[3]];
+        const auto values = geometry.BorrowRow<R::FixedRows<7>>(entry[3]);
         return {entry[0], entry[1], int(entry[2]), {values[0], values[1], values[2]}, {values[3], values[4], values[5]}};
     }
     FaceCharacteristicTransform VariationalReconstructionPlan::BuildFaceTransform(index first, index count) const

@@ -35,7 +35,7 @@ namespace DNDS::Runtime
                 DNDS_check_throw_info(starts && starts->size() == CheckedSize::Add(rows, size_t(1)),
                                       "legacy CSR offset count does not match rows");
                 auto read = starts->HostRead();
-                const auto *offsets = read.template View<index>().data;
+                const auto *offsets = read.template BorrowData<index>();
                 DNDS_check_throw_info(offsets[0] == 0, "legacy CSR must start at zero");
                 std::vector<size_t> lengths;
                 lengths.reserve(rows);
@@ -59,7 +59,7 @@ namespace DNDS::Runtime
                     return RowLayout::Padded({}, capacity);
                 DNDS_check_throw_info(sizes && sizes->size() == rows, "legacy padded size count does not match rows");
                 auto read = sizes->HostRead();
-                const auto *used = read.template View<rowsize>().data;
+                const auto *used = read.template BorrowData<rowsize>();
                 std::vector<size_t> lengths;
                 lengths.reserve(rows);
                 for (size_t i = 0; i < rows; ++i)

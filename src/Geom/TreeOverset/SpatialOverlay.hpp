@@ -153,7 +153,7 @@ namespace DNDS::Geom::TreeOverset
                 for (size_t row = 0; row < result->owned->size(); ++row)
                 {
                     const auto &cell = (*result->owned)[row];
-                    const auto hits = read.View()[row];
+                    const auto hits = read.BorrowRow(row);
                     DNDS_check_throw_info(!hits.empty(), "complete material envelope has no BG support");
                     result->counters.requestedIncidences += hits.size();
                     for (const auto &hit : hits)
@@ -177,7 +177,7 @@ namespace DNDS::Geom::TreeOverset
                 for (int rank = 0; rank < mpi.size; ++rank)
                     for (index row = incoming.sourceOffsets[size_t(rank)]; row < incoming.sourceOffsets[size_t(rank) + 1]; ++row)
                     {
-                        const auto fields = read.View()[size_t(row)];
+                        const auto fields = read.BorrowRow(size_t(row));
                         DNDS_check_throw_info(fields[0] < uint64_t(tree.OwnedCount()) && fields[1] <= uint64_t(INT64_MAX), "invalid overlay incidence row");
                         DNDS_check_throw_info(fields[2] < padding.size() && fields[3] <= 1 && fields[4] < Elem::ElemType_NUM && fields[5] <= uint64_t(INT64_MAX), "invalid overlay material header");
                         // Each source usually emits all hits of a row together.
@@ -221,7 +221,7 @@ namespace DNDS::Geom::TreeOverset
                 for (size_t row = 0; row < result->supportGeometry.size(); ++row)
                 {
                     auto &material = result->supportGeometry[row];
-                    const auto fields = values.View()[row];
+                    const auto fields = values.BorrowRow(row);
                     MaterialPayload::Decode(fields, material);
                     material.Validate(dim);
                 }

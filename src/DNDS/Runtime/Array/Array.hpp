@@ -316,6 +316,19 @@ namespace DNDS::Runtime
         }
         template <bool Checked = AccessBoundsChecks>
         ArrayView<Value, Checked> DynamicView() const DNDS_LIFETIME_BOUND { return View<Checked>().DynamicView(); }
+        /// Project a retained host borrow directly from the access. These use
+        /// the same indexing policy as View(), without the extra checks of At().
+        template <bool Checked = AccessBoundsChecks>
+        DNDS_FORCEINLINE auto BorrowRow(index row) const DNDS_LIFETIME_BOUND { return View<Checked>()[row]; }
+        template <class Policy, bool Checked = AccessBoundsChecks>
+        DNDS_FORCEINLINE auto BorrowRow(index row) const DNDS_LIFETIME_BOUND { return View<Policy, Checked>()[row]; }
+        template <bool Checked = AccessBoundsChecks>
+        DNDS_FORCEINLINE Value &BorrowElement(index row, index column) const DNDS_LIFETIME_BOUND { return View<Checked>()(row, column); }
+        template <class Policy, bool Checked = AccessBoundsChecks>
+        DNDS_FORCEINLINE Value &BorrowElement(index row, index column) const DNDS_LIFETIME_BOUND { return View<Policy, Checked>()(row, column); }
+        /// Raw storage for host adapters. A row pointer does not imply unit stride.
+        DNDS_FORCEINLINE Value *BorrowData() const DNDS_LIFETIME_BOUND { return View().data; }
+        DNDS_FORCEINLINE Value *BorrowData(index row) const DNDS_LIFETIME_BOUND { return View().Row(row); }
         /// Checked host access for frontends, never used inside native kernels.
         Value &At(index row, index component) const DNDS_LIFETIME_BOUND
         {
@@ -467,6 +480,11 @@ namespace DNDS::Runtime
             PairReadView<T, Checked, Policy> View() const DNDS_LIFETIME_BOUND { return {owned.template View<Policy, Checked>(), ghost.template View<Policy, Checked>()}; }
             template <bool Checked = AccessBoundsChecks>
             PairReadView<T, Checked> DynamicView() const DNDS_LIFETIME_BOUND { return View<Checked>(); }
+            /// The combined lease pins the owned and ghost parts of this row space.
+            template <bool Checked = AccessBoundsChecks>
+            DNDS_FORCEINLINE auto BorrowRow(index row) const DNDS_LIFETIME_BOUND { return View<Checked>()[row]; }
+            template <class Policy, bool Checked = AccessBoundsChecks>
+            DNDS_FORCEINLINE auto BorrowRow(index row) const DNDS_LIFETIME_BOUND { return View<Policy, Checked>()[row]; }
             void Complete(Completion done)
             {
                 owned.Complete(done);

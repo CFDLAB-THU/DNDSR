@@ -134,7 +134,7 @@ namespace DNDS::Geom
                 for (size_t row = 0; row < cellTypes.size(); ++row)
                 {
                     cellTypes[row] = {info.View()(row, 0).type};
-                    for (auto value : pbi.View()[row]) cellBits[row].push_back(uint8_t(value));
+                    for (auto value : pbi.BorrowRow(row)) cellBits[row].push_back(uint8_t(value));
                 }
                 types = IndexRows(cellTypes, 1);
                 bits = IndexRows(cellBits);
@@ -172,7 +172,7 @@ namespace DNDS::Geom
                     for (size_t candidate = starts[boundary]; candidate < starts[boundary + 1]; ++candidate)
                     {
                         Elem::Element element{static_cast<Elem::ElemType>(info.View()(candidate, 0))};
-                        const auto values = nodes.View()[candidate], labels = pbi.View()[candidate];
+                        const auto values = nodes.BorrowRow(candidate), labels = pbi.BorrowRow(candidate);
                         std::vector<index> parent(values.begin(), values.end()), parentFrames(labels.begin(), labels.end());
                         for (t_index face = 0; face < element.GetNumFaces(); ++face)
                         {
@@ -255,9 +255,9 @@ namespace DNDS::Geom
                 for (size_t boundary = 0; boundary < size_t(input.boundaries.NumOwned()); ++boundary)
                 {
                     Elem::Element cell{static_cast<Elem::ElemType>(elementTypes.View()(boundary, 0))};
-                    const auto source = nodes.View()[boundary];
+                    const auto source = nodes.BorrowRow(boundary);
                     std::vector<index> parent(source.begin(), source.end());
-                    const auto target = boundaryNodes.View()[boundary];
+                    const auto target = boundaryNodes.BorrowRow(boundary);
                     std::vector<index> expected(target.begin(), target.end());
                     std::sort(expected.begin(), expected.end());
                     bool matched = false;
@@ -284,7 +284,7 @@ namespace DNDS::Geom
                 auto read = array->Read();
                 ghosts.reserve(ghosts.size() + read.View().RowCount() * 2);
                 for (size_t row = 0; row < read.View().RowCount(); ++row)
-                    for (auto global : read.View()[row])
+                    for (auto global : read.BorrowRow(row))
                         if (input.nodes.Owner(global) != input.mpi.rank)
                             ghosts.push_back(global);
             }

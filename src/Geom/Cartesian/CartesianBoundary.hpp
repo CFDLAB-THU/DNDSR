@@ -98,7 +98,7 @@ namespace DNDS::Geom::Cartesian
                     if (periodic.enabled[axis])
                     {
                         auto &row = _periodic[face];
-                        for (const auto &entry : neighbors.View()[cell])
+                        for (const auto &entry : neighbors.BorrowRow(cell))
                         {
                             if (entry.image[axis] != (map.boxSide % 2 ? 1 : -1)) continue;
                             const auto &other = _closure.CellKey(entry.cell);

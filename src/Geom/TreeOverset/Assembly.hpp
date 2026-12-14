@@ -254,7 +254,7 @@ namespace DNDS::Geom::TreeOverset
                         sampleBounds[sample] = exactPoints.back().Bounds();
                     }
                 }
-                for (index record : membership.View()[size_t(leaf)])
+                for (index record : membership.BorrowRow(size_t(leaf)))
                 {
                     const auto &support = overlay.Support()[size_t(record)];
                     const auto &cell = support.material;
@@ -380,7 +380,7 @@ namespace DNDS::Geom::TreeOverset
                 gap->offsets.push_back(0);
                 for (index leaf = 0; leaf < tree.OwnedCount(); ++leaf)
                 {
-                    for (const auto &neighbor : read.View()[size_t(leaf)])
+                    for (const auto &neighbor : read.BorrowRow(size_t(leaf)))
                     {
                         ++gap->candidates;
                         if (!world.WithinDistance(tree.OwnedNode(leaf), neighbor.key, margins.clearance))
@@ -665,7 +665,7 @@ namespace DNDS::Geom::TreeOverset
             {
                 const auto &box = scratch.leafBounds[size_t(leaf)];
                 std::map<uint32_t, CoverPatch> cover;
-                for (index row : membership.View()[size_t(leaf)])
+                for (index row : membership.BorrowRow(size_t(leaf)))
                 {
                     const auto &support = overlay.Support()[size_t(row)];
                     const auto &cell = support.material;

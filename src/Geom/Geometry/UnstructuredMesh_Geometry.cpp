@@ -30,7 +30,7 @@ namespace DNDS::Geom
             OMP::ForSetupRows(0, view.NumNodeProc(), [&](index node)
                               {
                 const tPoint point = value(node);
-                auto output = node < view.NumNode() ? owned.View()[size_t(node)] : ghost.View()[size_t(node - view.NumNode())];
+                auto output = node < view.NumNode() ? owned.BorrowRow(size_t(node)) : ghost.BorrowRow(size_t(node - view.NumNode()));
                 for (size_t component = 0; component < 3; ++component)
                     output[component] = point[component]; });
             return result;
@@ -294,7 +294,7 @@ namespace DNDS::Geom
                     for (auto node : cone)
                     {
                         DNDS_check_throw_info(node >= 0 && node < nodes.NumLocal(), "native rectification node is unavailable");
-                        auto &value = node < nodes.NumOwned() ? local.View()(size_t(node), 0) : remote.View()(size_t(node - nodes.NumOwned()), 0);
+                        auto &value = node < nodes.NumOwned() ? local.BorrowElement(size_t(node), 0) : remote.BorrowElement(size_t(node - nodes.NumOwned()), 0);
                         value |= uint8_t(1u << (component - 1));
                     }
                 } });

@@ -337,7 +337,7 @@ namespace DNDS::Geom
                 for (size_t row = 0; row < read.View().RowCount(); ++row)
                 {
                     DNDS_check_throw_info(read.View().RowSize(row) == shape.RowSize(row), "native assembly periodic cone slot count differs");
-                    for (auto value : read.View()[row]) DNDS_check_throw_info(uint8_t(value) < 8, "native assembly periodic frame bits exceed three groups");
+                    for (auto value : read.BorrowRow(row)) DNDS_check_throw_info(uint8_t(value) < 8, "native assembly periodic frame bits exceed three groups");
                 }
             };
             periodicCone(owned.cellNodesPbi, MeshRelation::CellNodes); periodicCone(owned.bndNodesPbi, MeshRelation::BoundaryNodes);

@@ -68,7 +68,7 @@ namespace DNDS::Geom
                         const auto node = cone[slot];
                         DNDS_check_throw_info(node >= 0 && node < nodes->NumLocal() && uint8_t(bits[slot]) < 8,
                                               "native output has unavailable node or invalid periodic image");
-                        auto &mask = node < nodes->NumOwned() ? owned.View()(size_t(node), 0) : ghost.View()(size_t(node - nodes->NumOwned()), 0);
+                        auto &mask = node < nodes->NumOwned() ? owned.BorrowElement(size_t(node), 0) : ghost.BorrowElement(size_t(node - nodes->NumOwned()), 0);
                         mask |= uint8_t(1u << uint8_t(bits[slot]));
                     }
                 } });
@@ -139,7 +139,7 @@ namespace DNDS::Geom
             for (index row = 0; row < nodes->NumOwned(); ++row)
                 for (uint8_t image = 0; image < 8; ++image)
                 {
-                    auto &label = write.View()(size_t(row), image);
+                    auto &label = write.BorrowElement(size_t(row), image);
                     label = UnInitIndex;
                     if (!(mask.View()(size_t(row), 0) & (1u << image))) continue;
                     const auto destination = image == 0 ? row : nextImage++;

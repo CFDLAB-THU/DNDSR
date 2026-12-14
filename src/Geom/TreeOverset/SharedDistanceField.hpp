@@ -395,7 +395,7 @@ namespace DNDS::Geom::TreeOverset
                     for (int peer = 0; peer < mpi.size; ++peer)
                         for (index i = incoming.sourceOffsets[peer]; i < incoming.sourceOffsets[peer + 1]; ++i)
                         {
-                            const auto item = read.View()[i];
+                            const auto item = read.BorrowRow(i);
                             const auto row = size_t(item[0]);
                             if (layout.nodes.at(row).level != level) continue;
                             send[peer].push_back(index(round.send.size()));
@@ -495,7 +495,7 @@ namespace DNDS::Geom::TreeOverset
                 {
                     auto &adjacent = layout->incidence[row];
                     adjacent.push_back(insert(layout->nodes[row], mpi.rank, index(row)));
-                    for (const auto &neighbor : read.View()[index(row)])
+                    for (const auto &neighbor : read.BorrowRow(index(row)))
                         adjacent.push_back(insert(neighbor.key, neighbor.owner, neighbor.local));
                 } });
             layout->route.emplace(context, tree.OwnedCount(), index(requests.size()), requests);

@@ -104,7 +104,7 @@ namespace DNDS::Geom::Cartesian
             for (size_t query = 0; query < queries.size(); ++query)
             {
                 const auto &source = owned[querySource[query]];
-                for (const auto &leaf : read.View()[query])
+                for (const auto &leaf : read.BorrowRow(query))
                 {
                     ++routedCandidates;
                     const auto key = std::make_pair(leaf.owner, leaf.local);
@@ -130,7 +130,7 @@ namespace DNDS::Geom::Cartesian
             const auto read = incoming.rows.Read();
             for (size_t row = 0; row < size_t(incoming.rows.RowCount()); ++row)
             {
-                const auto fields = read.View()[row];
+                const auto fields = read.BorrowRow(row);
                 DNDS_check_throw_info(fields[0] < uint64_t(tree.OwnedCount()), "size contribution targets an invalid leaf");
                 result[size_t(fields[0])] = std::min(result[size_t(fields[0])], SizeDetail::Value(fields[1]));
             }

@@ -69,6 +69,41 @@ namespace DNDS
         auto held = combined.View();
     }
 
+    void CheckHostProjections(R::Buffer &buffer, R::Array<real> &a, const R::ArrayPair<real> &pair)
+    {
+        auto row = a.Read().BorrowRow(0);                           // expected-warning {{temporary whose address}}
+        auto typed = a.Write().BorrowRow<R::FixedRows<2>, true>(0); // expected-warning {{temporary whose address}}
+        auto both = pair.ReadCombined().BorrowRow(0);               // expected-warning {{temporary whose address}}
+        auto ptr = a.Read().BorrowData();                           // expected-warning {{temporary whose address}}
+        auto rowPtr = a.Write().BorrowData(0);                      // expected-warning {{temporary whose address}}
+        auto flat = buffer.Read().BorrowData<real>();               // expected-warning {{temporary whose address}}
+        auto out = buffer.Write().BorrowData<real>();               // expected-warning {{temporary whose address}}
+        const auto &ref = a.Read().BorrowElement(0, 0);             // expected-warning {{temporary bound to local reference}}
+        auto &nested = BorrowElement(a.Write().BorrowRow(0), 0);    // expected-warning {{temporary bound to local reference}}
+
+        const auto scalar = BorrowElement(a.Read().BorrowRow(0), 0);
+        const auto read = a.Read();
+        const auto kept = read.BorrowRow<R::FixedRows<2>, true>(0);
+        const auto &item = BorrowElement(read.BorrowRow(0), 0);
+        const auto pointer = read.BorrowData(0);
+        const auto combined = pair.Read();
+        const auto ghost = combined.BorrowRow(1);
+        const auto flatRead = buffer.Read();
+        const auto data = flatRead.BorrowData<real>();
+    }
+
+    auto ReturnExpiredRowView(const R::Array<real> &a)
+    {
+        const auto lease = a.Read();
+        return lease.BorrowRow(0); // expected-warning {{address of stack memory}}
+    }
+
+    auto ReturnExpiredPointer(const R::Array<real> &a)
+    {
+        const auto lease = a.Read();
+        return lease.BorrowData(); // expected-warning {{address of stack memory}}
+    }
+
     auto ReturnExpiredView(const R::Array<real> &a)
     {
         const auto lease = a.Read();
@@ -79,18 +114,20 @@ namespace DNDS
                    const Geom::CellFaceIncidenceStorage &incidence, const Geom::MeshAdjacency &adjacency,
                    Geom::EntityField<real> &field, const Geom::EntitySpace &space)
     {
-        auto host = mesh.AcquireRead().HostView();                      // expected-warning {{temporary whose address}}
-        auto device = mesh.AcquireRead().DeviceView();                  // expected-warning {{temporary whose address}}
-        auto legacy = mesh.AcquireRead().LegacyHostView();              // expected-warning {{temporary whose address}}
-        auto legacyDevice = mesh.AcquireRead().LegacyDeviceView();      // expected-warning {{temporary whose address}}
-        const auto &readHost = mesh.AcquireLegacyRead().HostView();     // expected-warning {{temporary bound to local reference}}
-        const auto &readDevice = mesh.AcquireLegacyRead().DeviceView(); // expected-warning {{temporary bound to local reference}}
-        auto ptr = mesh.AcquireLegacyRead().operator->();               // expected-warning {{temporary whose address}}
-        auto faces = incidence.AcquireRead().View();                    // expected-warning {{temporary whose address}}
-        auto relation = adjacency.Read().View();                        // expected-warning {{temporary whose address}}
-        auto values = field.Read(space).View();                         // expected-warning {{temporary whose address}}
-        auto writable = field.Write(space).View();                      // expected-warning {{temporary whose address}}
-        auto unified = facade.AcquireRead().HostView();                 // expected-warning {{temporary whose address}}
+        auto host = mesh.AcquireRead().HostView();                              // expected-warning {{temporary whose address}}
+        auto device = mesh.AcquireRead().DeviceView();                          // expected-warning {{temporary whose address}}
+        auto legacy = mesh.AcquireRead().LegacyHostView();                      // expected-warning {{temporary whose address}}
+        auto legacyDevice = mesh.AcquireRead().LegacyDeviceView();              // expected-warning {{temporary whose address}}
+        const auto &readHost = mesh.AcquireLegacyRead().HostView();             // expected-warning {{temporary bound to local reference}}
+        const auto &readDevice = mesh.AcquireLegacyRead().DeviceView();         // expected-warning {{temporary bound to local reference}}
+        auto ptr = mesh.AcquireLegacyRead().operator->();                       // expected-warning {{temporary whose address}}
+        auto faces = incidence.AcquireRead().View();                            // expected-warning {{temporary whose address}}
+        auto relation = adjacency.Read().View();                                // expected-warning {{temporary whose address}}
+        auto values = field.Read(space).View();                                 // expected-warning {{temporary whose address}}
+        auto writable = field.Write(space).View();                              // expected-warning {{temporary whose address}}
+        auto readRow = field.Read(space).BorrowRow(0);                          // expected-warning {{temporary whose address}}
+        auto writeRow = field.Write(space).BorrowRow<R::FixedRows<2>, true>(0); // expected-warning {{temporary whose address}}
+        auto unified = facade.AcquireRead().HostView();                         // expected-warning {{temporary whose address}}
 
         const int dimension = mesh.AcquireLegacyRead()->dim;
         const auto read = mesh.AcquireRead();
@@ -103,6 +140,7 @@ namespace DNDS
         auto connected = links.View();
         const auto rows = field.Read(space);
         auto held = rows.View();
+        auto boundRow = rows.BorrowRow(0);
     }
 
     void CheckCartesian(const C::CartesianTreeMesh<3> &tree, const C::CellActivity &activity,

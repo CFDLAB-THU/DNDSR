@@ -69,7 +69,10 @@ namespace DNDS::Geom::TreeOverset
                 for (int slot = 0; slot < capability.nodes; ++slot)
                 {
                     const auto node = cone[slot];
-                    const auto values = node < nodes.NumOwned() ? owned.View()[size_t(node)] : ghosts.View()[size_t(node - nodes.NumOwned())];
+                    // EntityField defaults to unchecked rows. Match the Runtime ghost row policy.
+                    const auto values = node < nodes.NumOwned()
+                                            ? owned.BorrowRow<Runtime::RowLayout, Runtime::AccessBoundsChecks>(size_t(node))
+                                            : ghosts.BorrowRow(size_t(node - nodes.NumOwned()));
                     DNDS_check_throw_info(values.size() == 2, "ghost distance descriptor needs value/error columns");
                     cell.distance[slot] = values[0];
                     cell.nodalError[slot] = values[1];

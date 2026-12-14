@@ -458,15 +458,34 @@ without attempting distributed recovery. No additional MPI agreement is added.
 On host Clang, `DNDS_LIFETIME_BOUND` marks the access object that keeps a
 Runtime span, array view, Geom mesh view or CFV plan view valid. Apply it
 after the member's `const` on both the declaration and definition. A view
-projected from another descriptor still borrows the original storage. Leave
-such projections and factories returning self-retaining leases unannotated.
+projected from another descriptor still borrows the original storage. A
+member annotation on the projection would bind it to the temporary view.
+Leave these members and factories returning self-retaining leases unannotated.
 
 ```cpp
 auto expired = array.Read().View();       // Clang warns about the temporary lease.
 auto scalar = array.Read().View()(0, 0);  // Copies a host value immediately.
 auto read = array.Read();
 auto held = read.View();                  // Keep read active through the last use.
+auto row = read.BorrowRow(0);            // Keep the row under the same lease.
+const auto &value = read.BorrowElement(0, 0);
+auto ptr = read.BorrowData(0);           // First element of the row.
+auto bad = array.Read().BorrowRow(0);    // Warning on the expiring lease.
+const auto &badRef = BorrowElement(array.Read().BorrowRow(0), 0); // Also warns.
 ```
+
+For retained host borrows, project directly from the access. The methods
+forward to the same view and preserve its layout, constness and check
+policy. For example, `read.BorrowRow<Policy, true>(i)` has the same checks as
+`read.View<Policy, true>()[i]`. A combined read provides `BorrowRow`. A buffer
+access provides `BorrowData<T>()`. Only the small row descriptor passes by
+value to the free `BorrowElement(row, j)` helper in a nested expression.
+None of these operations retain storage or wait for work. A row may be
+strided. Use its indexing operators unless the layout guarantees contiguity.
+
+Keep the usual operators for immediate values, cached views and device code.
+Clang can lose the original lease when an intermediate descriptor is saved
+in another local. The lease must still outlive every use.
 
 For `SpanView` and `Runtime::RowSpan`, the pointer constructor borrows the
 backing elements. `DNDS_GSL_POINTER` marks the descriptor as non-owning on

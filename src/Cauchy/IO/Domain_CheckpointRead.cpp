@@ -253,7 +253,7 @@ namespace DNDS::Cauchy
                 auto left=currentActivity->Read(),right=mapped.Read();
                 for (index i=0;i<mapped.RowCount();++i)
                 {
-                    const auto a=left.View()[i],b=right.View()[i];
+                    const auto a=left.BorrowRow(i),b=right.BorrowRow(i);
                     DNDS_check_throw_info(a.size()==b.size() && std::equal(a.begin(),a.end(),b.begin()),
                                           "restart changes active cells or effective boundary roles");
                 } });

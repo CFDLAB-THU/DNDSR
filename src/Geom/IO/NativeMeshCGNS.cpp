@@ -1106,7 +1106,7 @@ namespace DNDS::Geom
                 auto read = cone->Read();
                 OMP::ForIngressRows(0, cone->RowCount(), [&](index iRow)
                                   {
-                    for (auto node : read.View()[iRow])
+                    for (auto node : read.BorrowRow(iRow))
                         DNDS_check_throw_info(node >= 0 && uint64_t(node) < nn, "native serial cone node outside global range"); });
             }
             auto points = serial.coordinates.Read();

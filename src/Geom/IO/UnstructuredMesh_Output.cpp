@@ -1595,7 +1595,7 @@ namespace DNDS::Geom
 
         const index outputNodeCount = index(nativeOutput.coordinates.RowCount());
         const index outputCellCount = index(nativeOutput.types.size());
-        const real *outputCoordinates = nativeCoordinates.View().data;
+        const real *outputCoordinates = nativeCoordinates.BorrowData();
         const auto &vtkCell2nodeOffsets = nativeOutput.offsets;
         const auto &vtkCellType = nativeOutput.types;
         const auto &vtkCell2node = nativeOutput.connectivity;

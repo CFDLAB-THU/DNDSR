@@ -74,7 +74,7 @@ namespace DNDS::Geom::detail
             {
                 const auto *current = vertices.data() + size_t(cell) * maxVertices;
                 const size_t currentSize = vertexCounts[size_t(cell)];
-                for (auto neighborGlobal : neighborRows.View()[size_t(cell)])
+                for (auto neighborGlobal : neighborRows.BorrowRow(size_t(cell)))
                 {
                     if (neighborGlobal == UnInitIndex) continue;
                     DNDS_check_throw_info(neighborGlobal >= 0 && neighborGlobal < cells.NumGlobal(),
@@ -180,7 +180,7 @@ namespace DNDS::Geom::detail
                     std::vector<tPoint> facePoints;
                     for (size_t slot = 0; slot < nodes.size(); ++slot)
                     {
-                        auto row = points->View()[size_t(nodes[slot])];
+                        auto row = points->BorrowRow(size_t(nodes[slot]));
                         DNDS_check_throw_info(row.size() == 3, "owned partition coordinate width differs");
                         tPoint point{row[0], row[1], row[2]};
                         if (periodic) point = source.periodicInfo.GetCoordByBits(point, bits[slot]);

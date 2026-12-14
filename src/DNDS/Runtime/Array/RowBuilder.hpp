@@ -136,7 +136,7 @@ namespace DNDS::Runtime
             {
                 if (kind == RowLayoutKind::CSR)
                     return rowPointers[row];
-                auto *base = denseAccess.View<std::byte>().data;
+                auto *base = denseAccess.BorrowData<std::byte>();
                 return base ? base + row * capacity * elementBytes : nullptr;
             }
             static std::byte *ReserveInSlab(Slab &slab, size_t request)
@@ -227,7 +227,7 @@ namespace DNDS::Runtime
                                                      shape.Kind() == RowLayoutKind::Table ? std::optional<size_t>(shape.Width()) : std::nullopt));
             const auto device = source.Values().GetDevice();
             auto read = source.Read({device, nullptr});
-            const auto *values = read.View<std::byte>().data;
+            const auto *values = read.BorrowData<std::byte>();
             for (size_t i = 0; i < shape.RowCount(); ++i)
             {
                 draft.ResizeRow(i, shape.RowSize(i), false);
@@ -297,7 +297,7 @@ namespace DNDS::Runtime
             {
                 values = Buffer::Allocate(CheckedSize::Multiply(layout.Elements(), s.elementBytes));
                 auto write = values.Write();
-                auto *target = write.View<std::byte>().data;
+                auto *target = write.BorrowData<std::byte>();
                 for (size_t i = 0; i < s.rows; ++i)
                     if (lengths[i])
                         std::memcpy(target + layout.Offset(i) * s.elementBytes, s.Pointer(i), lengths[i] * s.elementBytes);
@@ -359,7 +359,7 @@ namespace DNDS::Runtime
                 if (shape.IsRagged())
                 {
                     _draft = std::make_unique<RowBuilder>(shape.RowCount(), bytes);
-                    auto *values = write.View<std::byte>().data;
+                    auto *values = write.BorrowData<std::byte>();
                     for (size_t i = 0; i < shape.RowCount(); ++i)
                     {
                         _draft->ResizeRow(i, shape.RowSize(i));

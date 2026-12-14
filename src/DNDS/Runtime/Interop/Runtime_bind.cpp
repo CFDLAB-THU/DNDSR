@@ -297,7 +297,7 @@ namespace DNDS::Runtime
             CheckSelection(a, rows, columns);
             py::array result(a.Dtype(), std::vector<py::ssize_t>{py::ssize_t(rows.size()), py::ssize_t(columns.size())});
             auto read = a.Read(a.Context(0));
-            const auto *source = read.View<uint8_t>().data;
+            const auto *source = read.BorrowData<uint8_t>();
             const auto stride = a.Dtype().itemsize();
             const bool contiguous = a.Layout().IsContiguousRows() && std::adjacent_find(columns.begin(), columns.end(), [](size_t x, size_t y)
                                                                                         { return y != x + 1; }) == columns.end();
@@ -316,7 +316,7 @@ namespace DNDS::Runtime
                                       size_t(values.shape(1)) == columns.size(),
                                   "element assignment dtype/shape mismatch");
             auto write = a.Write(a.Context(0));
-            auto *destination = write.View<uint8_t>().data;
+            auto *destination = write.BorrowData<uint8_t>();
             const auto stride = a.Dtype().itemsize();
             const bool contiguous = a.Layout().IsContiguousRows() && std::adjacent_find(columns.begin(), columns.end(), [](size_t x, size_t y)
                                                                                         { return y != x + 1; }) == columns.end();

@@ -154,7 +154,7 @@ namespace DNDS::Geom::DyadicTree
 
         static Key KeyAt(const State &state, index row)
         {
-            const auto values = state.pin.View()[row];
+            const auto values = state.pin.BorrowRow(row);
             Key key;
             for (int axis = 0; axis < dim; ++axis)
                 key.anchor[axis] = values[axis];
@@ -344,7 +344,7 @@ namespace DNDS::Geom::DyadicTree
                 for (int origin = 0; origin < Size(); ++origin)
                     for (index row = requested.sourceOffsets[size_t(origin)]; row < requested.sourceOffsets[size_t(origin) + 1]; ++row)
                     {
-                        const auto request = read.View()[row];
+                        const auto request = read.BorrowRow(row);
                         DNDS_check_throw_info(request[0] == Generation() && request[2] == uint64_t(points), "stale or mismatched tree query phase");
                         LatticeBox<dim> box;
                         for (int axis = 0; axis < dim; ++axis)
@@ -380,7 +380,7 @@ namespace DNDS::Geom::DyadicTree
                     uint64_t count = 0;
                     for (index row = received.sourceOffsets[size_t(peer)]; row < received.sourceOffsets[size_t(peer) + 1]; ++row)
                     {
-                        const auto reply = read.View()[row];
+                        const auto reply = read.BorrowRow(row);
                         DNDS_check_throw_info(reply[0] == Generation() && completed < destinations[size_t(peer)].size() &&
                             reply[1] == uint64_t(destinations[size_t(peer)][completed]), "unexpected tree query response");
                         if (reply[2] == 1)
@@ -406,7 +406,7 @@ namespace DNDS::Geom::DyadicTree
                                 write.View()(q, cursor[q]++) = {OwnedNode(localHits[i]), peer, localHits[i]};
                     for (index row = received.sourceOffsets[size_t(peer)]; row < received.sourceOffsets[size_t(peer) + 1]; ++row)
                     {
-                        const auto reply = read.View()[row];
+                        const auto reply = read.BorrowRow(row);
                         if (reply[2]) continue;
                         LeafLocation<dim> location;
                         DNDS_check_throw_info(reply[4] <= Topology().Height(), "invalid reply level");
@@ -616,7 +616,7 @@ namespace DNDS::Geom::DyadicTree
                 for (int origin = 0; origin < Size(); ++origin)
                     for (index row = received.sourceOffsets[size_t(origin)]; row < received.sourceOffsets[size_t(origin) + 1]; ++row)
                     {
-                        const auto record = read.View()[row];
+                        const auto record = read.BorrowRow(row);
                         DNDS_check_throw_info(record[0] == Generation() && record[1] < _state->rankExtents[size_t(origin)][2] &&
                             record[2] < Topology().Height() && record[3 + dim] < Topology().ChildCount, "invalid coarsening request");
                         Key parent;
@@ -657,7 +657,7 @@ namespace DNDS::Geom::DyadicTree
                 const auto read = decisions.rows.Read();
                 for (index row = 0; row < decisions.rows.RowCount(); ++row)
                 {
-                    const auto decision = read.View()[row];
+                    const auto decision = read.BorrowRow(row);
                     DNDS_check_throw_info(decision[0] == Generation() && decision[1] < uint64_t(OwnedCount()) &&
                         eligible[size_t(decision[1])] && !action[size_t(decision[1])] && decision[2] >= 1 && decision[2] <= 3,
                         "unexpected coarsening decision");
@@ -858,13 +858,13 @@ namespace DNDS::Geom::DyadicTree
                     return true;
                 };
                 for (size_t row = 0; row < queries.size(); ++row)
-                    for (const auto &neighbor : read.View()[index(row)]) counts[row] += accepted(row, neighbor);
+                    for (const auto &neighbor : read.BorrowRow(index(row))) counts[row] += accepted(row, neighbor);
                 result.leaves = Runtime::BuildArrayRows<LeafLocation<dim>>(queries.size(),
                     [&](size_t row) { return counts[row]; },
                     [&](size_t row, auto output)
                     {
                         size_t slot = 0;
-                        for (const auto &neighbor : read.View()[index(row)])
+                        for (const auto &neighbor : read.BorrowRow(index(row)))
                             if (accepted(row, neighbor)) output[slot++] = neighbor;
                     }); });
             return result;
@@ -902,7 +902,7 @@ namespace DNDS::Geom::DyadicTree
                 {
                     const auto source = Bounds(nodes[row]);
                     for (unsigned face = 0; face < 2u * dim; ++face)
-                        for (const auto &neighbor : read.View()[index(row * (2 * dim) + face)])
+                        for (const auto &neighbor : read.BorrowRow(index(row * (2 * dim) + face)))
                         {
                             const auto target = Bounds(neighbor.key);
                             unsigned codimension = 0;

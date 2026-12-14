@@ -233,6 +233,9 @@ namespace DNDS::Runtime
             auto *p = static_cast<const T *>(Pointer(alignof(T), sizeof(T)));
             return {p, Bytes() / sizeof(T), GetDevice().space};
         }
+        /// Borrow the pointer with the same type and alignment checks as View<T>().
+        template <class T>
+        DNDS_FORCEINLINE const T *BorrowData() const DNDS_LIFETIME_BOUND { return View<T>().data; }
     };
 
     class WriteAccess : public Access
@@ -249,6 +252,9 @@ namespace DNDS::Runtime
             auto *p = static_cast<T *>(Pointer(alignof(T), sizeof(T)));
             return {p, Bytes() / sizeof(T), GetDevice().space};
         }
+        /// Borrow the pointer with the same type and alignment checks as View<T>().
+        template <class T>
+        DNDS_FORCEINLINE T *BorrowData() const DNDS_LIFETIME_BOUND { return View<T>().data; }
     };
 
     /// A shallow, shared handle to exactly one allocation and access controller.

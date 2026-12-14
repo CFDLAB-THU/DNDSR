@@ -379,6 +379,14 @@ namespace DNDS::Runtime
         DNDS_DEVICE_CALLABLE operator PairReadView<T, Checked, std::conditional_t<std::is_same_v<P, RowLayout>, void, RowLayout>>() const { return DynamicView(); }
     };
 
+    /// Propagate a row's borrow through a nested projection on the host.
+    /// Binding a reference parameter here would tie the element to a temporary row.
+    template <class T, bool Checked, size_t Width, size_t Capacity, size_t Stride>
+    DNDS_FORCEINLINE T &BorrowElement(RowSpan<T, Checked, Width, Capacity, Stride> row DNDS_LIFETIME_BOUND, index column)
+    {
+        return row[column];
+    }
+
     /// Validate whole-array operands once at a numerical C++ entry boundary.
     /// Row views/spans deliberately carry no placement and cannot be used here.
     template <class... Views>

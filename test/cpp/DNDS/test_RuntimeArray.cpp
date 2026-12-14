@@ -793,6 +793,10 @@ TEST_CASE("native ArrayPair core only needs owned access")
     CHECK(ring.View().RowCount() == 6);
     CHECK(ring.View()[4].size() == 2);
     CHECK(ring.View().Row(4)[1] == 7);
+    const auto ghost = ring.BorrowRow(4);
+    static_assert(std::is_same_v<decltype(BorrowElement(ghost, 1)), const double &>);
+    CHECK(&BorrowElement(ghost, 1) == &ring.View().ghost(0, 1));
+    CHECK(&ring.BorrowRow<R::FixedRows<2>, true>(4)[1] == &ring.View().ghost(0, 1));
     R::Array<double> fixed(R::RowLayout::Dense(0, 5));
     CHECK(fixed.Layout().Width() == 5);
     fixed.Reset(R::RowLayout::Dense(2, 3));
@@ -1148,6 +1152,16 @@ TEST_CASE("Physical projections are checked once and retain specialized componen
     static_assert(decltype(view)::component_stride == 8);
     static_assert(decltype(view[0])::component_stride == 8);
     static_assert(std::is_trivially_copyable_v<decltype(view)>);
+    using Layout = R::FixedWidthRows<R::TiledColMajorTable<8>, 5>;
+    const auto row = write.BorrowRow<Layout, true>(8);
+    static_assert(std::is_same_v<decltype(write.BorrowRow<Layout, true>(8)), decltype(view[8])>);
+    CHECK(write.BorrowData() == view.data);
+    CHECK(write.BorrowData(8) == &view(8, 0));
+    CHECK(&BorrowElement(row, 4) == &view(8, 4));
+    BorrowElement(row, 4) = 17;
+    CHECK(write.BorrowElement<Layout, true>(8, 4) == 17);
+    CHECK(write.BorrowElement(8, 4) == 17);
+    CHECK_THROWS(write.BorrowRow<R::TableRows>(8));
     view(8, 4) = 71;
     CHECK(write.At(8, 4) == 71);
     CHECK_THROWS(write.View<R::TiledColMajorTable<4>>());

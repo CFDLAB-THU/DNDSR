@@ -343,7 +343,7 @@ namespace DNDS::Geom
                     if (!FaceIDIsInternal(infoRead.View()(size_t(face),0).zone))
                         for (auto global : globals) if (nodes.Owner(global) == mpi.rank)
                         {
-                            auto &role = mask.View()(size_t(nodes.OwnerLocalRow(global)),0);
+                            auto &role = mask.BorrowElement(size_t(nodes.OwnerLocalRow(global)),0);
                             if (role == uint8_t(NativeSmoothingConstraint::Interior)) role = uint8_t(NativeSmoothingConstraint::OtherBoundary);
                         }
                     continue;
@@ -374,7 +374,7 @@ namespace DNDS::Geom
                     {
                         const auto local = nodes.GlobalToLocal(spanNodes[vertex]);
                         DNDS_check_throw_info(local,"native smoothing normal node is absent");
-                        const auto values = normalRead.View()[size_t(*local)];
+                        const auto values = normalRead.BorrowRow(size_t(*local));
                         for (size_t at = 0; at < values.size(); at += 3)
                         {
                             tPoint normal{values[at],values[at+1],values[at+2]};

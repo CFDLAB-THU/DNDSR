@@ -19,7 +19,7 @@ namespace DNDS::Geom
             ElementGeometryView Geometry(index iElement) const
             {
                 DNDS_check_throw_info(iElement >= 0 && iElement < index(elements.size()), "surface element outside snapshot");
-                const auto row = read->View()[iElement];
+                const auto row = read->BorrowRow(iElement);
                 return {elements[size_t(iElement)].type, row.data(), row.size() / 3};
             }
             void BuildIndex(BoundingBoxBackend backend)
@@ -86,7 +86,7 @@ namespace DNDS::Geom
         std::vector<index> keys(data->elements.size());
         OMP::ForSetupRows(0, index(data->elements.size()), [&](index iElement)
                           {
-            const auto row = data->read->View()[iElement];
+            const auto row = data->read->BorrowRow(iElement);
             DNDS_check_throw_info(row.size() % 3 == 0, "surface coordinate row is not a node triple sequence");
             data->Geometry(iElement).Validate();
             keys[size_t(iElement)] = data->elements[size_t(iElement)].id; });

@@ -143,7 +143,7 @@ namespace DNDS::Geom
         Check();
         CheckRow(row, NumCell());
         auto read = _nativeCandidate->relations[size_t(MeshRelation::CellCells)]->owned.Read();
-        const auto values = read.View()[size_t(row)];
+        const auto values = read.BorrowRow(size_t(row));
         return {values.begin(), values.end()};
     }
     void MeshEdit::SetCellNeighbor(index row, rowsize slot, index value)

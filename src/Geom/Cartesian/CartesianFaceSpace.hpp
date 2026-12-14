@@ -50,7 +50,7 @@ namespace DNDS::Geom::Cartesian
                 for (int rank = 0; rank < tree.Size(); ++rank)
                     for (index i = incoming.sourceOffsets[rank]; i < incoming.sourceOffsets[rank + 1]; ++i)
                     {
-                        const auto row = rows.View()[i];
+                        const auto row = rows.BorrowRow(i);
                         FaceKey<dim> key;
                         key.axis = uint8_t(row[1]);
                         key.level = uint8_t(row[2]);
