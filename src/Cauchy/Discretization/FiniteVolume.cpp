@@ -47,6 +47,20 @@ namespace DNDS::Cauchy
     FiniteVolume::FiniteVolume(PreparedDomainGeometry geometry, const DomainSettings &settings, const EquationSystem &equation,
                                Diagnostics::SetupProgress progress)
         : FiniteVolume(std::move(geometry), settings, equation, std::move(progress), {}) {}
+    FiniteVolume FiniteVolume::WithImmersedStage(PreparedDomainGeometry geometry) const
+    {
+        DNDS_check_throw_info(geometry.Immersed() && geometry.Immersed() == PreparedGeometry().Immersed() &&
+                                  !geometry.Activity() && !PolynomialReconstruction(),
+                              "incompatible immersed stage geometry");
+        auto metrics = geometry.VisitSource([&](const auto &source) -> CFV::FiniteVolumePlan
+                                            {
+            if constexpr (std::is_same_v<std::decay_t<decltype(source)>, ssp<Geom::UnstructuredMesh>>)
+                throw std::logic_error("immersed stage requires a Cartesian tree");
+            else
+                return Metrics().WithCartesianSolid(source.solid); });
+        return FiniteVolume(std::move(geometry), _data->settings, _data->equation, {}, std::move(metrics));
+    }
+
     FiniteVolume FiniteVolume::Redistribute(CFV::DerivedDataTransfer &transfer, CFV::DerivedDataPolicy policy,
                                             Runtime::ExecutionContext context, Diagnostics::SetupProgress progress) const
     {

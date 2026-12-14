@@ -166,6 +166,9 @@ namespace DNDS::Cauchy
                 selectedConfig = selectedConfig.WithTrajectory(domain.placement.name, trajectory);
         if (const auto &trajectory = Domains().front().settings.immersedWall.motion.trajectory)
             selectedConfig = selectedConfig.WithImmersedTrajectory(trajectory);
+        for (const auto &entry : Domains().front().settings.immersedWall.bodies)
+            if (entry.motion.trajectory)
+                selectedConfig = selectedConfig.WithImmersedTrajectory(entry.body, entry.motion.trajectory);
         return selectedConfig;
     }
 }

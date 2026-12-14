@@ -1,7 +1,6 @@
 #include "ImmersedWall.hpp"
 #include "FiniteVolume.hpp"
 #include "Geom/Setup/RecordBatch.hpp"
-#include "Solver/TimeIntegration/DIRKTableau.hpp"
 
 namespace DNDS::Cauchy
 {
@@ -22,19 +21,6 @@ namespace DNDS::Cauchy
                     throw std::logic_error("immersed wall on unstructured mesh");
                 else
                     return fn(source); });
-        }
-
-        template <int dim>
-        void RequireInterior(const C::CartesianCellSpace<dim> &space, const C::ImmersedSurface &surface,
-                             const Geom::RigidPose &pose, real travel)
-        {
-            const auto [center, radius] = surface.BoundingBall(pose);
-            const auto &root = space.Mesh().Root();
-            C::Point<dim> point;
-            std::copy_n(center.data(), dim, point.begin());
-            for (auto x : root.Normalized(point))
-                DNDS_check_throw_info(std::min(x, 1 - x) * root.side > radius + travel,
-                                      "immersed wall travel envelope touches a Cartesian outer boundary");
         }
 
         template <int dim>
@@ -70,12 +56,6 @@ namespace DNDS::Cauchy
             return sizes;
         }
 
-        template <int dim>
-        void Count(const C::CartesianSolidMask<dim> &mask, ImmersedUpdate &result)
-        {
-            result.fluid = index(mask.Summary().cells[0]);
-            result.solid = index(mask.Summary().cells[2]);
-        }
     }
 
     CFV::ImmersedSite ImmersedWall::Stage::Site(const C::WallIntercept &wall, const tPoint &x, real h, real targetSide) const
@@ -89,7 +69,7 @@ namespace DNDS::Cauchy
         return {wall, x, h, targetSide, velocity, acceleration};
     }
 
-    ImmersedWall::Stage ImmersedWall::At(real time, const Context &context) const
+    ImmersedWall::Stage ImmersedWall::Body::At(real time, const Context &context) const
     {
         Stage stage;
         std::array<uint64_t, 21> control{};
@@ -118,125 +98,29 @@ namespace DNDS::Cauchy
         return stage;
     }
 
-    PreparedDomainGeometry ImmersedWall::Initialize(const PreparedDomainGeometry &input, const DomainSettings &settings,
-                                                    real time, ImmersedUpdate &update)
+    bool ImmersedWall::HasZone(int zone) const
     {
-        return Cartesian<PreparedDomainGeometry>(input, [&](const auto &source)
-                                                 {
-            const auto &tree = source.space.Mesh().Topology();
-            const auto &context = tree.Context();
-            const auto &cart = settings.mesh.cartesian;
-            const auto &control = settings.immersedWall;
-            const int dim = settings.mesh.dimension;
-            auto surface = C::ImmersedSurface::Prepare(dim, context, cart);
-            real finest = source.space.Mesh().Root().side;
-            for (index i = 0; i < tree.OwnedCount(); ++i)
-                finest = std::min(finest, std::ldexp(source.space.Mesh().Root().side, -int(tree.OwnedNode(i).level)));
-            finest = MPI::AllreduceValue<MPI::Reduction::Min>(finest, context->Communicator());
-            const real radius = surface.RadiusAbout(tPointConstMap(control.motion.center.data()));
-            const bool centered = !cart.solids.empty() && cart.solids.front().region.center == control.motion.center;
-            auto wall = std::make_shared<const ImmersedWall>(ImmersedWall{std::move(surface), RigidMotion(control.motion, dim),
-                radius, finest, settings.equation.viscosity, control.maximumTravelFraction * finest, centered});
-            const auto stage = wall->At(time, context);
-            RequireInterior(source.space, wall->surface, stage.pose, 0);
-            const auto flags = wall->surface.Classify(source.space, stage.pose);
-            auto mask = wall->surface.Mask(source.space, flags, 1);
-            update.finestSide = finest;
-            Count(mask, update);
-            return PreparedDomainGeometry(source.space, std::move(mask), std::move(wall)); });
+        return std::any_of(bodies.begin(), bodies.end(), [zone](const Body &b)
+                           { return b.surface.Zone() == zone; });
     }
 
-    std::optional<ImmersedWall::Replacement> ImmersedWall::Prepare(const PreparedDomainGeometry &geometry,
-                                                                   const Runtime::Array<real> &accepted, real begin, real end, const TimeSettings &time, ImmersedUpdate &update) const
+    std::vector<ImmersedWall::Stage> ImmersedWall::At(real time, const Context &context) const
     {
-        const bool backwardEuler = time.method == "bdf1";
-        return Cartesian<std::optional<Replacement>>(geometry, [&](const auto &source) -> std::optional<Replacement>
-                                                     {
-            const auto &space = source.space;
-            const auto &tree = space.Mesh().Topology();
-            const auto &context = tree.Context();
-            const auto comm = context->Communicator();
-            context->LocalStage([&]
-                                {
-                update.finestSide = finest;
-                update.travelBound = motion.TravelUpper(begin, end, radius);
-                DNDS_check_throw_info(update.travelBound <= maximumTravel * (1 + 1e-12),
-                                      "immersed wall travel exceeds maximumTravelFraction of the finest tree leaf");
-                // For a spin around the center of an analytic disk/sphere
-                // the material points move but the surface does not. The
-                // zero-radius envelope must certify the center over the whole
-                // interval. Endpoint coincidence alone would be insufficient.
-                const auto &m = motion.Settings();
-                bool spin = centeredSphere && !m.trajectory && m.translationVelocity == Vector3{};
-                if (!backwardEuler && centeredSphere && m.trajectory &&
-                    m.trajectory->travelUpper(begin, end, 0) == 0)
-                {
-                    motion.ValidateTravelSample(begin, begin + .5 * (end - begin), 0, 0);
-                    motion.ValidateTravelSample(begin, end, 0, 0);
-                    spin = true;
-                }
-                DNDS_check_throw_info(backwardEuler || spin || update.travelBound == 0,
-                    "moving immersed geometry needs BDF1. Higher stages require fixed geometry and fixed equation rows");
-                if (!backwardEuler && m.trajectory)
-                {
-                    // The midpoint and endpoint checks on the path bound
-                    // do not include all DIRK abscissae. Audit the same
-                    // stage times used by the shared integrator, in order.
-                    const auto abscissae = time.method == "ditr" ? std::vector<real>{time.ditr.fraction} :
-                                           ODE::DIRKTableau(time.method).c;
-                    for (real c : abscissae)
-                    {
-                        const real t = begin + c * (end - begin);
-                        motion.ValidateTravelSample(begin, t, radius, update.travelBound);
-                        if (spin)
-                            motion.ValidateTravelSample(begin, t, 0, 0);
-                    }
-                } });
-            Geom::Setup::AgreeControl(context, std::array<uint64_t, 1>{C::SolidDetail::Bits(update.travelBound)});
-            const auto old = At(begin, context), next = At(end, context);
-            RequireInterior(space, surface, old.pose, update.travelBound);
-            const auto &active = source.solid.Activity();
-            const auto flags = surface.Classify(space, next.pose);
-            std::vector<index> fresh;
-            for (size_t i = 0; i < flags.size(); ++i)
-                if (flags[i] && !active.Flags()[i])
-                    fresh.push_back(index(i));
-                else if (!flags[i] && active.Flags()[i])
-                    ++update.retired;
-            update.fresh = MPI::AllreduceValue<MPI::Reduction::Sum>(index(fresh.size()), comm);
-            update.retired = MPI::AllreduceValue<MPI::Reduction::Sum>(update.retired, comm);
-            if (!update.fresh && !update.retired)
+        std::vector<Stage> result;
+        for (const auto &body : bodies)
+            result.push_back(body.At(time, context));
+        return result;
+    }
+
+    void ImmersedWall::CheckSupport(const std::vector<Stage> &poses, size_t body, const CFV::ImmersedSite &site) const
+    {
+        for (size_t i = 0; i < bodies.size(); ++i)
+            if (i != body)
             {
-                Count(source.solid, update);
-                return std::nullopt;
+                const auto [center, radius] = bodies[i].surface.BoundingBall(poses[i].pose);
+                DNDS_check_throw_info((site.wall.point - center).norm() > radius + CFV::ImmersedExtension::SupportRadius * site.scale,
+                                      "another body intersects the one-sided immersed donor neighborhood");
             }
-            DNDS_check_throw_info(backwardEuler, "cannot create a multistage rate at an immersed crossing");
-            auto mask = surface.Mask(space, flags, source.solid.Generation() + 1);
-            Count(mask, update);
-            std::vector<CFV::ImmersedValue> history;
-            if (update.fresh)
-            {
-                std::vector<tPoint> centers;
-                std::vector<real> sizes;
-                const auto read = space.Mesh().AcquireRead();
-                const auto view = read.HostView();
-                for (auto row : fresh)
-                {
-                    const auto x = view.CellCenter(row);
-                    tPoint point = tPoint::Zero();
-                    std::copy(x.begin(), x.end(), point.data());
-                    centers.push_back(point);
-                    sizes.push_back(view.CellSide(row));
-                }
-                const auto intercepts = surface.Project(old.pose, centers, sizes);
-                std::vector<CFV::ImmersedSite> sites;
-                for (size_t i = 0; i < fresh.size(); ++i)
-                    sites.push_back(old.Site(intercepts[i], centers[i], sizes[i], sizes[i]));
-                const auto plan = CFV::ImmersedExtension::Prepare(space, active, sites);
-                history = plan.Apply(accepted, viscosity);
-                update.remoteHistoryDonors = MPI::AllreduceValue<MPI::Reduction::Sum>(plan.Counters().remoteDonors, comm);
-            }
-            return Replacement{PreparedDomainGeometry(space, std::move(mask), geometry.Immersed()), std::move(fresh), std::move(history)}; });
     }
 
     const Runtime::Array<real> &ImmersedTrace::Evaluate(const FiniteVolume &volume, const Runtime::Array<real> &owned, real time)
@@ -252,21 +136,30 @@ namespace DNDS::Cauchy
                 const auto faces = volume.BoundaryFaces();
                 const auto read = source.space.Mesh().AcquireRead();
                 const auto view = read.HostView();
-                std::vector<tPoint> points;
-                std::vector<real> sizes, ranges;
-                _faces.clear();
-                for (size_t i = 0; i < faces.size(); ++i)
-                    if (faces[i].zone == wall.surface.Zone())
-                    {
-                        _faces.push_back(index(i));
-                        points.emplace_back(tPointConstMap(faces[i].point.data()));
-                        sizes.push_back(view.CellSide(faces[i].cell));
-                        ranges.push_back(2 * sizes.back());
-                    }
-                const auto intercepts = wall.surface.Project(stage.pose, points, ranges);
                 std::vector<CFV::ImmersedSite> sites;
-                for (size_t i = 0; i < points.size(); ++i)
-                    sites.push_back(stage.Site(intercepts[i], points[i], sizes[i], 0));
+                _faces.clear();
+                for (size_t b = 0; b < wall.bodies.size(); ++b)
+                {
+                    const auto &surface = wall.bodies[b].surface;
+                    std::vector<tPoint> points;
+                    std::vector<real> sizes, ranges;
+                    for (size_t i = 0; i < faces.size(); ++i)
+                        if (faces[i].zone == surface.Zone())
+                        {
+                            _faces.push_back(index(i));
+                            points.emplace_back(tPointConstMap(faces[i].point.data()));
+                            sizes.push_back(view.CellSide(faces[i].cell));
+                            ranges.push_back(2 * sizes.back());
+                        }
+                    const auto intercepts = surface.Project(stage[b].pose, points, ranges);
+                    context->LocalStage([&]
+                                        {
+                        for (size_t i = 0; i < points.size(); ++i)
+                        {
+                            sites.push_back(stage[b].Site(intercepts[i], points[i], sizes[i], 0));
+                            wall.CheckSupport(stage, b, sites.back());
+                        } });
+                }
                 _values = Runtime::Array<real>(Runtime::RowLayout::Dense(faces.size(), 4));
                 return CFV::ImmersedExtension::Prepare(source.space, source.solid.Activity(), sites); });
             _time = time;
@@ -282,30 +175,46 @@ namespace DNDS::Cauchy
         return _values;
     }
 
-    ImmersedLoads ImmersedWall::Measure(const PreparedDomainGeometry &geometry, const Runtime::Array<real> &state, real time) const
+    ImmersedLoads ImmersedWall::Measure(const PreparedDomainGeometry &geometry, const Runtime::Array<real> &state, real time, std::optional<index> body) const
     {
         return Cartesian<ImmersedLoads>(geometry, [&](const auto &source)
                                         {
             const auto &context = source.space.Mesh().Topology().Context();
             const auto comm = context->Communicator();
+            Geom::Setup::AgreeControl(context, std::array<uint64_t, 2>{bool(body), uint64_t(body.value_or(0))});
             const auto stage = At(time, context);
-            const auto rule = surface.Quadrature(stage.pose);
-            const auto sizes = LeafSizes(source.space, rule);
             std::vector<CFV::ImmersedSite> sites;
-            for (size_t i = 0; i < rule.size(); ++i)
-                sites.push_back(stage.Site(rule[i], rule[i].point, sizes[i], 0));
+            std::vector<size_t> owners;
+            bool found = false;
+            for (size_t b = 0; b < bodies.size(); ++b)
+            {
+                const auto &surface = bodies[b].surface;
+                if (body && *body != surface.Body()) continue;
+                found = true;
+                const auto rule = surface.Quadrature(stage[b].pose);
+                const auto sizes = LeafSizes(source.space, rule);
+                context->LocalStage([&]
+                                    {
+                    for (size_t i = 0; i < rule.size(); ++i)
+                    {
+                        sites.push_back(stage[b].Site(rule[i], rule[i].point, sizes[i], 0));
+                        CheckSupport(stage, b, sites.back());
+                        owners.push_back(b);
+                    } });
+            }
+            DNDS_check_throw_info(found, "unknown immersed load body ID");
             const auto plan = CFV::ImmersedExtension::Prepare(source.space, source.solid.Activity(), sites);
             const auto values = plan.Apply(state, viscosity);
             ImmersedLoads loads;
             loads.minimumPressure = std::numeric_limits<real>::infinity();
             loads.maximumPressure = -loads.minimumPressure;
-            for (size_t i = 0; i < rule.size(); ++i)
+            for (size_t i = 0; i < sites.size(); ++i)
             {
-                const auto &b = rule[i];
+                const auto &b = sites[i].wall;
                 const auto &v = values[i];
                 const tPoint pressure = -v.wallPressure * b.weight * b.normal;
                 const tPoint shear = viscosity * b.weight * (v.wallGradient + v.wallGradient.transpose()) * b.normal;
-                const tPoint arm = b.point - tPointConstMap(stage.sample.center.data());
+                const tPoint arm = b.point - tPointConstMap(stage[owners[i]].sample.center.data());
                 Geom::tPointMap(loads.pressureForce.data()) += pressure;
                 Geom::tPointMap(loads.viscousForce.data()) += shear;
                 Geom::tPointMap(loads.moment.data()) += arm.cross(pressure + shear);

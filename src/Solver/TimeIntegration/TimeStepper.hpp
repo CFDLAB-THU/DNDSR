@@ -135,15 +135,16 @@ namespace DNDS::ODE
         }
 
     public:
-        StateTimeStepper(const Field &prototype, std::string method, LocalStage local = {}, DITRSettings ditr = {}, Operations operations = {})
+        StateTimeStepper(const Field &prototype, std::string method, LocalStage local = {}, DITRSettings ditr = {}, Operations operations = {},
+                         RateHistory history = RateHistory::Full)
             : _operations(std::move(operations)), _method(std::move(method)), _local(std::move(local)), _ditrSettings(ditr)
         {
             if (_method == "bdf1" || _method == "bdf2")
                 _bdf = std::make_unique<BDFMethod<State, Operations>>(prototype, _method == "bdf2" ? 2 : 1, _operations);
             else if (_method == "ditr")
-                _ditr = std::make_unique<DITR>(prototype, ditr.fraction, ditr.theta, ditr.variant, _local, _operations);
+                _ditr = std::make_unique<DITR>(prototype, ditr.fraction, ditr.theta, ditr.variant, _local, _operations, history);
             else
-                _dirk = std::make_unique<DIRKMethod<State, Operations>>(prototype, _method, _operations);
+                _dirk = std::make_unique<DIRKMethod<State, Operations>>(prototype, _method, _operations, history);
         }
         StateTimeStepper(const StateTimeStepper &) = delete;
         StateTimeStepper &operator=(const StateTimeStepper &) = delete;
@@ -383,11 +384,11 @@ namespace DNDS::ODE
         /// Method-specific coupled stopping residual. Ordinary one-stage
         /// defects are assembled by the common spatial/mass operator instead.
         void AssembleStoppingResidual(const StageGroup &group,
-                                      const Field &trial, Field &residual)
+                                      const Field &trial, Field &residual, Field *middle = nullptr)
         {
             ValidateGroup(group, trial);
             DNDS_check_throw_info(_ditr, "this group uses the ordinary stage defect");
-            _ditr->AssembleStoppingResidual(trial, residual);
+            _ditr->AssembleStoppingResidual(trial, residual, middle);
         }
 
         /// Complete a successful group, publishing only method-owned stage

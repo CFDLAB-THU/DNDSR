@@ -21,6 +21,13 @@ namespace DNDS::Geom::Cartesian
         CartesianSolidMask<dim> solid;
     };
 
+    /// Reapply analytic region, contact and interior sizing to the current
+    /// distributed leaves. Preserve the frame, ordering and outer boundaries.
+    /// Return the original space when the local cuts and keys are unchanged.
+    template <int dim>
+    CartesianCellSpace<dim> UpdateAnalyticalSizing(const CartesianCellSpace<dim> &current,
+                                                   const CartesianInput::CartesianMeshSettings &settings);
+
     /// Collective static construction with optional solid-aware refinement.
     template <int dim>
     StaticMesh<dim> BuildStaticMesh(const CartesianInput::CartesianMeshSettings &settings,

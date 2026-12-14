@@ -1276,6 +1276,7 @@ namespace DNDS::Cauchy
         SimulationConfig WithCheckpointConfiguration(const Json &saved, int simulationSize) const;
         /// Attach a host-only trajectory to a configured moving overset FG.
         SimulationConfig WithImmersedTrajectory(std::shared_ptr<const PrescribedTrajectory> trajectory) const;
+        SimulationConfig WithImmersedTrajectory(index body, std::shared_ptr<const PrescribedTrajectory> trajectory) const;
         SimulationConfig WithTrajectory(const std::string &foreground,
                                         std::shared_ptr<const PrescribedTrajectory> trajectory) const;
         const Json &Root() const { return _data->root; }

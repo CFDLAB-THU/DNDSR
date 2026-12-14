@@ -1,4 +1,5 @@
 #include "Cauchy/Core/DomainMesh.hpp"
+#include "Cauchy/Discretization/ImmersedWall.hpp"
 #include "Cauchy/Geometry/PrepareCartesianDomainGeometry.hpp"
 #include "Cauchy/Core/Simulation.hpp"
 #include "Cauchy/IO/DomainGeometryArchive.hpp"
@@ -137,7 +138,12 @@ namespace DNDS::Cauchy
         }
         DNDS_check_throw_info(domain.settings.mesh.kind == "cartesian", "unknown domain geometry kind");
         const real started = MPI_Wtime();
-        auto result = PrepareCartesianDomainGeometry(domain.settings.mesh.dimension, domain.settings.mesh.cartesian,
+        const auto &settings = domain.settings;
+        std::optional<CartesianMeshSettings> posed;
+        if (settings.immersedWall.enabled && settings.immersedWall.followBand > 0)
+            communication->LocalStage([&]
+                                      { posed.emplace(ImmersedWall::Sizing(settings, 0)); });
+        auto result = PrepareCartesianDomainGeometry(settings.mesh.dimension, posed ? *posed : settings.mesh.cartesian,
                                                      communication->WithPreflight(domain.settings.implicit.collectiveChecks), progress);
         timings.meshPreparation = MPI_Wtime() - started;
         return result;

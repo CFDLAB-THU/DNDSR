@@ -12,6 +12,7 @@
 namespace DNDS::Cauchy
 {
     struct ResolvedPhysicalInputs;
+    struct ImmersedExecution;
     /// One participating domain. Placement/context ownership belongs to the
     /// simulation; this object owns only local mesh, equation, fields and
     /// numerical workspace. Simulation coordinates its accepted clock;
@@ -61,8 +62,11 @@ namespace DNDS::Cauchy
         /// time method needs no independent multistage constraint check.
         index _algebraicRateComponent = -1;
         std::array<real, 2> _coupledAlgebraicRateRMS{};
-        real AlgebraicRateRMS(const EquationDofs &rate) const;
-        StepResult ValidateAlgebraicRate(const EquationDofs &rate, const char *point) const;
+        real AlgebraicRateRMS(const EquationDofs &rate, int stage = -1) const;
+        StepResult ValidateAlgebraicRate(const EquationDofs &rate, const char *point, int stage = -1) const;
+        std::shared_ptr<ImmersedExecution> _immersed;
+        void PrepareImmersedStage();
+        NonlinearSolver &StageSolver(int stage) const;
         std::optional<DomainCoupledStageOperator> _coupledMiddle;
         PhysicalTimePositivitySettings _timePP;
         int _timeCompressionPower = 1;

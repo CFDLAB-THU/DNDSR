@@ -355,6 +355,11 @@ namespace DNDS::CFV
         static FiniteVolumePlan ConstructMetrics(const Geom::Cartesian::CartesianCellSpace<dim> &space,
                                                  const Geom::Cartesian::CartesianSolidMask<dim> &solid,
                                                  FiniteVolumeMetricOptions options = {});
+        /// Replace center activity on the identical host tree. Share field
+        /// bindings and geometric rules, invalidate numerical face partitions.
+        /// No simultaneous overset or activity-dependent wall distance.
+        template <int dim>
+        FiniteVolumePlan WithCartesianSolid(const Geom::Cartesian::CartesianSolidMask<dim> &solid) const;
         FiniteVolumePlan Redistribute(DerivedDataTransfer &, DerivedDataPolicy) const;
         const ssp<Geom::UnstructuredMesh> &MeshOwner() const;
         Geom::MeshFacade MeshOwnerFacade() const;

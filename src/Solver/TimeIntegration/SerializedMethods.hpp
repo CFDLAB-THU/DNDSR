@@ -2,6 +2,7 @@
 
 #include "Solver/TimeIntegration/BDFCoefficients.hpp"
 #include "Solver/TimeIntegration/DIRKTableau.hpp"
+#include "Solver/TimeIntegration/TimeEquation.hpp"
 #include <type_traits>
 
 namespace DNDS::ODE
@@ -111,12 +112,13 @@ namespace DNDS::ODE
     {
         Operations _operations;
         DIRKTableau _tableau;
+        RateHistory _history;
         State _initial, _source;
         std::vector<State> _rates;
 
     public:
-        DIRKMethod(const State &prototype, const std::string &method, Operations operations = {})
-            : _operations(std::move(operations)), _tableau(method),
+        DIRKMethod(const State &prototype, const std::string &method, Operations operations = {}, RateHistory history = RateHistory::Full)
+            : _operations(std::move(operations)), _tableau(method), _history(history),
               _initial(Detail::NewTimeStorage<Operations>(prototype, "DIRK/initial", 0)),
               _source(Detail::NewTimeStorage<Operations>(prototype, "DIRK/resOther", 0))
         {
@@ -150,7 +152,7 @@ namespace DNDS::ODE
                 _operations.PhysicalCopyScale(_source, inverseDt, _initial);
                 for (int previous = 0; previous < stage; ++previous)
                     if (_tableau.a[stage][previous] != 0)
-                        _operations.Axpy(_source, _tableau.a[stage][previous], _rates[previous]);
+                        Detail::AddHistoryRate(_history, _operations, _source, _tableau.a[stage][previous], _rates[previous]);
             }
             return {implicit ? inverseDt : 0, _tableau.a[stage][stage], StageTime(stage, time, dt)};
         }

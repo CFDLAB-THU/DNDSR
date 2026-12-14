@@ -59,8 +59,8 @@ namespace DNDS::Cauchy
         std::unique_ptr<TreeOversetRuntime> _tree;
         bool _awaitingOversetRestart = false, _awaitingImmersedRestart = false;
         ImmersedUpdate _immersedUpdate;
-        /// A crossing builds provisional operator and field owners over the
-        /// same tree. Keep the accepted domain intact through rejection.
+        /// A crossing or AMR update owns a provisional tree, fields and
+        /// stage bindings. Keep the accepted domain intact through rejection.
         class ImmersedTrial
         {
             Simulation &_simulation;
@@ -68,11 +68,12 @@ namespace DNDS::Cauchy
             ImmersedUpdate _update;
 
         public:
-            ImmersedTrial(Simulation &simulation, real end);
+            StepResult admission;
+            ImmersedTrial(Simulation &simulation, real dt, real end);
             ~ImmersedTrial();
             void Commit();
         };
-        std::unique_ptr<Domain> BeginImmersedTrial(real end, ImmersedUpdate &update);
+        std::unique_ptr<Domain> BeginImmersedTrial(real dt, real end, ImmersedUpdate &update, StepResult &admission);
         NumericalReductions _controlReductions{_placement.Control()};
         std::vector<std::unique_ptr<Domain>> _domains;
         std::vector<DomainSetupTimings> _setupTimings;
@@ -156,7 +157,7 @@ namespace DNDS::Cauchy
         const ImmersedUpdate &LastImmersedUpdate() const { return _immersedUpdate; }
         /// Collective at an idle accepted state. Integrated on the physical
         /// wall, independent of the full-box boundary flux diagnostics.
-        ImmersedLoads MeasureImmersedLoads();
+        ImmersedLoads MeasureImmersedLoads(std::optional<index> body = {});
         /// Reacquire after Advance when immersed motion can replace a mask.
         Domain &GetDomain(index domain);
         const Domain &GetDomain(index domain) const;

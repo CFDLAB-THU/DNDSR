@@ -316,10 +316,23 @@ namespace DNDS::Cauchy::CheckpointMetadata
         Json result{{"convention", "absolute-velocity-and-energy-in-mesh-axes"}, {"law", fv.Motion().Settings()}, {"rotation_column_major", rotation}, {"translation", translation}};
         if (const auto &wall = fv.PreparedGeometry().Immersed())
         {
-            const auto &law = wall->motion.Settings();
-            const auto k = wall->motion.Sample(time);
-            DNDS_check_throw_info(k.acceleration && k.angularAcceleration, "immersed checkpoint needs acceleration data");
-            result["immersed"] = {{"body", wall->surface.Body()}, {"zone", wall->surface.Zone()}, {"material", wall->surface.Fingerprint()}, {"law", law}, {"revision", law.trajectory ? law.trajectory->revision : 0}, {"center", k.center}, {"orientation", k.orientation}, {"velocity", k.velocity}, {"omega", k.angularVelocity}, {"acceleration", *k.acceleration}, {"alpha", *k.angularAcceleration}};
+            Json catalog = Json::array();
+            for (const auto &entry : wall->bodies)
+            {
+                const auto &law = entry.motion.Settings();
+                const auto k = entry.motion.Sample(time);
+                DNDS_check_throw_info(k.acceleration && k.angularAcceleration, "immersed checkpoint needs acceleration data");
+                Json value = {{"body", entry.surface.Body()}, {"zone", entry.surface.Zone()}, {"material", entry.surface.Fingerprint()}, {"law", law}, {"revision", law.trajectory ? law.trajectory->revision : 0}, {"center", k.center}, {"orientation", k.orientation}, {"velocity", k.velocity}, {"omega", k.angularVelocity}, {"acceleration", *k.acceleration}, {"alpha", *k.angularAcceleration}};
+                catalog.push_back(std::move(value));
+            }
+            // Preserve the original single-body checkpoint spelling.
+            if (catalog.size() == 1)
+                result["immersed"] = catalog.front();
+            else
+                result["immersed"] = std::move(catalog);
+            if (fv.Settings().immersedWall.followBand > 0)
+                result["immersedSizing"] = {{"followBand", fv.Settings().immersedWall.followBand},
+                                            {"cartesian", fv.Settings().mesh.cartesian}};
         }
         return result;
     }
@@ -331,7 +344,9 @@ namespace DNDS::Cauchy::CheckpointMetadata
         {
             const auto expected = FrameMetadata(fv, time);
             const auto &stored = metadata["frame"];
-            if (stored.contains("immersed") != expected.contains("immersed") ||
+            if (stored.contains("immersedSizing") != expected.contains("immersedSizing") ||
+                (stored.contains("immersedSizing") && nlohmann::json(stored.at("immersedSizing")) != nlohmann::json(expected.at("immersedSizing"))) ||
+                stored.contains("immersed") != expected.contains("immersed") ||
                 (stored.contains("immersed") && nlohmann::json(stored.at("immersed")) != nlohmann::json(expected.at("immersed"))))
                 return false;
             if (stored.at("convention") != expected["convention"] || stored.at("law") != expected["law"])

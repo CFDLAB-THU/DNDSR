@@ -13,7 +13,7 @@
 #include "Cauchy/Operators/Source/ChemicalSource.hpp"
 #include "Cauchy/Implicit/NonlinearOperators.hpp"
 #include "Cauchy/Geometry/PreparedDomainGeometry.hpp"
-#include "Cauchy/Discretization/ImmersedWall.hpp"
+#include "Cauchy/Core/ImmersedExecution.hpp"
 
 namespace DNDS::Cauchy
 {
@@ -347,7 +347,9 @@ namespace DNDS::Cauchy
                         // DITR retains the initial rate as a term in both
                         // implicit equations. DIRK checks its explicit stage
                         // through the ordinary CompleteGroup rate callback.
-                        if (_algebraicRateComponent >= 0)
+                        // Mapped rates already passed this check on the
+                        // original equation set, before any transfer.
+                        if (_algebraicRateComponent >= 0 && !_immersed)
                             result = ValidateAlgebraicRate(rate, "initial state");
                     },
                     _steady);
@@ -449,8 +451,12 @@ namespace DNDS::Cauchy
             if (group.coupledStages == 1 && group.times[0] != _state.time)
                 _problem.finiteVolume.ApplyRANSWallFunction(_execution.Engine(), _execution.ComputeStream(),
                                                             _state.trial, group.times[0]);
-            _problem.finiteVolume.BeginLimitedVRStage(*_state.reconstruction);
-            if (group.coupledStages == 2)
+            const auto *op = _immersed && _immersed->alternate ? &*_immersed->alternate : nullptr;
+            if (op)
+                op->volume.BeginLimitedVRStage(*op->reconstruction);
+            if (!op || group.coupledStages == 2)
+                _problem.finiteVolume.BeginLimitedVRStage(*_state.reconstruction);
+            if (!op && group.coupledStages == 2)
                 _problem.finiteVolume.BeginLimitedVRStage(*_coupledMiddle->state);
         }
         return group;
@@ -481,9 +487,10 @@ namespace DNDS::Cauchy
             {
                 if (cursor.terminal)
                 {
-                    const auto residual = _problem.finiteVolume.LastSpatialResidual(*_execution.workspace);
+                    const auto *op = _immersed && _immersed->alternate ? &*_immersed->alternate : nullptr;
+                    const auto residual = op ? op->volume.LastSpatialResidual(*op->workspace) : _problem.finiteVolume.LastSpatialResidual(*_execution.workspace);
                     DNDS_check_throw_info(residual, "terminal DIRK observation lacks its finest spatial residual");
-                    _execution.implicit->StoreSpatialRate(*residual, *rate);
+                    StageSolver(_state.stageGroup->stage).StoreSpatialRate(*residual, *rate);
                 }
                 if (observer)
                     observer(cursor);
@@ -494,11 +501,7 @@ namespace DNDS::Cauchy
                          coefficients.inverseDt, coefficients.rhsScale,
                          coefficients.time, _state.stageGroup->stage,
                          std::move(control))
-                   : _execution.implicit->PrepareSolve(
-                         *_execution.nonlinearSetup, equation.state,
-                         equation.resOther, coefficients.inverseDt,
-                         coefficients.rhsScale, coefficients.time,
-                         _state.stageGroup->stage, std::move(control));
+                   : StageSolver(_state.stageGroup->stage).PrepareSolve(*_execution.nonlinearSetup, equation.state, equation.resOther, coefficients.inverseDt, coefficients.rhsScale, coefficients.time, _state.stageGroup->stage, std::move(control));
     }
 
     StepResult Domain::FinishGroupSolve(NonlinearSession &session)
@@ -552,7 +555,7 @@ namespace DNDS::Cauchy
             for (int stage = 0; stage < 2; ++stage)
             {
                 const auto &rate = _state.timeStepper->CompletedCoupledRate(*_state.stageGroup, stage);
-                if (auto checked = ValidateAlgebraicRate(rate, stage == 0 ? "DITR midpoint" : "DITR endpoint"); !checked)
+                if (auto checked = ValidateAlgebraicRate(rate, stage == 0 ? "DITR midpoint" : "DITR endpoint", stage); !checked)
                     return checked;
             }
         if (_state.timeStepper)
@@ -564,8 +567,10 @@ namespace DNDS::Cauchy
                     // explicit first stage needs its first spatial evaluation here.
                     if (!_state.stageGroup->implicit)
                         EvaluateImplicitRate(state, rate, *_execution.workspace, time, stage);
-                    if (_algebraicRateComponent >= 0)
-                        result = ValidateAlgebraicRate(rate, stage == 0 ? "explicit initial stage" : "completed implicit stage");
+                    if (_algebraicRateComponent >= 0 && (!_immersed || _state.stageGroup->implicit))
+                        result = ValidateAlgebraicRate(rate, stage == 0 ? "explicit initial stage" : "completed implicit stage", stage);
+                    if (_immersed && _state.stageGroup->implicit && result)
+                        _immersed->stages.at(stage).Extend(state.CoupledField().Owned(), &rate.CoupledField().Owned());
                 });
         if (!result)
             return result;
@@ -691,6 +696,14 @@ namespace DNDS::Cauchy
     }
     std::vector<real> Domain::MeasureStateBounds(bool trial)
     {
+        if (trial && _immersed && _immersed->alternate && _state.stageGroup && _state.stageGroup->coupledStages == 1)
+        {
+            const auto &fv = _immersed->alternate->volume;
+            StateDiagnostics diagnostics(fv.Metrics(), _problem.equation, _execution.ComputeStream().Context(),
+                                         _execution.ChemicalWorkers(), fv.Reductions());
+            diagnostics.PrepareBounds();
+            return diagnostics.MeasureBounds(_execution.Engine(), _execution.ComputeStream(), _state.trial);
+        }
         PrepareStateBounds();
         return _execution.stateDiagnostics->MeasureBounds(_execution.Engine(), _execution.ComputeStream(), trial ? _state.trial : _state.accepted);
     }
@@ -700,6 +713,8 @@ namespace DNDS::Cauchy
         if (zones.empty())
             return {};
         _execution.Synchronize();
+        if (_immersed && _immersed->alternate && _state.stageGroup && _state.stageGroup->coupledStages == 1)
+            return _immersed->alternate->volume.LastBoundaryFluxIntegrals(*_immersed->alternate->workspace, zones, _execution.ComputeStream());
         return _problem.finiteVolume.LastBoundaryFluxIntegrals(*_execution.workspace, zones, _execution.ComputeStream());
     }
 
@@ -735,20 +750,23 @@ namespace DNDS::Cauchy
         const auto &geometry = _problem.finiteVolume.PreparedGeometry();
         const auto &wall = geometry.Immersed();
         Vector3 force{};
-        if (wall && std::find(forceZones.begin(), forceZones.end(), wall->surface.Zone()) != forceZones.end())
-        {
-            // Full-box transport across the surrogate faces is not a load
-            // integral. Replace this zone only with physical-wall traction.
-            auto other = forceZones;
-            other.erase(std::remove(other.begin(), other.end(), wall->surface.Zone()), other.end());
-            if (available && !other.empty())
-                force = _problem.finiteVolume.LastBoundaryForce(*_execution.workspace, other, _execution.ComputeStream());
-            const auto loads = wall->Measure(geometry, _state.accepted.CoupledField().Owned(), _state.time);
-            for (int d = 0; d < 3; ++d)
-                force[d] += loads.pressureForce[d] + loads.viscousForce[d];
-        }
-        else if (available)
-            force = _problem.finiteVolume.LastBoundaryForce(*_execution.workspace, forceZones, _execution.ComputeStream());
+        auto other = forceZones;
+        if (wall)
+            other.erase(std::remove_if(other.begin(), other.end(), [&](int zone)
+                                       { return wall->HasZone(zone); }),
+                        other.end());
+        if (available && !other.empty())
+            force = _problem.finiteVolume.LastBoundaryForce(*_execution.workspace, other, _execution.ComputeStream());
+        if (wall)
+            for (const auto &body : wall->bodies)
+                if (std::find(forceZones.begin(), forceZones.end(), body.surface.Zone()) != forceZones.end())
+                {
+                    // Integrate only the requested physical zones. Cartesian
+                    // boundary fluxes live on the surrogate full faces.
+                    const auto loads = wall->Measure(geometry, _state.accepted.CoupledField().Owned(), _state.time, body.surface.Body());
+                    for (int d = 0; d < 3; ++d)
+                        force[d] += loads.pressureForce[d] + loads.viscousForce[d];
+                }
         for (int d = 0; d < 3; ++d)
             result[5 + d] = force[d];
         result[8] = _problem.finiteVolume.LastReconstructionIterations(*_execution.workspace);

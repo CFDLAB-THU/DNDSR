@@ -215,10 +215,12 @@ TEST_CASE("Public DITR method preserves Euler one-correction sequence and I plus
                 }
                 method.CompleteCoupledStage(endpoint, evaluate);
             }
-            method.AssembleStoppingResidual(endpoint, stop);
+            method.AssembleStoppingResidual(endpoint, stop, iteration ? &defect : nullptr);
             const double h = 5 * (c[0] + c[1] * end - middle) + c[2] * f0 + c[3] * fe;
             const double i = 5 * (1 - end) + w0 * f0 + w1 * fm + w2 * fe;
-            CHECK(Value(stop) == doctest::Approx(i + h));
+            CHECK(Value(stop) == doctest::Approx(iteration ? i : i + h));
+            if (iteration)
+                CHECK(Value(defect) == doctest::Approx(h + .9146 * i));
             CHECK(Value(endpoint) == doctest::Approx(end));
             CHECK(Value(initial) == 1);
         }

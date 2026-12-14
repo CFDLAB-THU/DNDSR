@@ -2,6 +2,7 @@
 #include "doctest.h"
 #include "Geom/Cartesian/CartesianSolid.hpp"
 #include "Geom/Cartesian/SizeField.hpp"
+#include "Geom/Cartesian/StaticMesh.hpp"
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -24,6 +25,55 @@ TEST_CASE("Constant sizing and all-fluid masks reject an unrepresentable world e
     CHECK_THROWS(C::PrepareSizeUpdate<2>(tree, root, C::ConstantSize<2>(.5), 1, settings));
     auto space = C::CartesianCellSpace<2>::Build(C::CartesianTreeMesh<2>::Build(tree, root));
     CHECK_THROWS(C::CartesianSolidMask<2>::Prepare(space, {}));
+}
+
+TEST_CASE("Adaptive analytic size updates preserve the original Cartesian frame and ordering")
+{
+    auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    for (auto ordering : {"morton", "hilbert"})
+    {
+        G::CartesianInput::CartesianMeshSettings settings;
+        settings.ordering = ordering;
+        settings.balance = "full";
+        settings.periodicAxes[0] = true;
+        settings.baseSize = .125;
+        settings.maximumLevel = 6;
+        auto space = C::BuildStaticMesh<2>(settings, context).space;
+        auto unchanged = C::UpdateAnalyticalSizing(space, settings);
+        CHECK(space.Cells().SameOrder(unchanged.Cells()));
+        auto moved = settings;
+        moved.origin[1] += .125;
+        CHECK_THROWS(C::UpdateAnalyticalSizing(space, moved));
+        auto flipped = settings;
+        flipped.ordering = settings.ordering == "morton" ? "hilbert" : "morton";
+        CHECK_THROWS(C::UpdateAnalyticalSizing(space, flipped));
+        auto relabeled = settings;
+        relabeled.boundaryZones[3] = 7;
+        CHECK_THROWS(C::UpdateAnalyticalSizing(space, relabeled));
+
+        auto patch = settings;
+        patch.sizeRegions.push_back({});
+        patch.sizeRegions.front().region.center = {.04, .5, 0};
+        patch.sizeRegions.front().region.radius = .18;
+        patch.sizeRegions.front().size = 1. / 64;
+        auto refined = C::UpdateAnalyticalSizing(space, patch);
+        CHECK_FALSE(space.Cells().SameOrder(refined.Cells()));
+        CHECK(refined.Mesh().Topology().Codec().Ordering() == space.Mesh().Topology().Codec().Ordering());
+        CHECK(refined.Mesh().Periodic().enabled[0]);
+        const auto read = refined.Mesh().AcquireRead();
+        const auto view = read.HostView();
+        int resolution = 0;
+        for (I i = 0; i < view.ownedCells; ++i)
+        {
+            const auto x = view.CellCenter(i);
+            if (x[0] > .98 && std::abs(x[1] - .5) < .1)
+                resolution += view.CellSide(i) <= 1. / 32;
+        }
+        CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(resolution, mpi.comm) > 0);
+        const auto coarse = C::UpdateAnalyticalSizing(refined, settings);
+        const I owned = coarse.Mesh().Topology().OwnedCount();
+        CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(owned, mpi.comm) == 64);
+    }
 }
 
 template <int dim>

@@ -1,35 +1,58 @@
-# A moving immersed wall on a fixed Cartesian tree
+# Moving immersed walls on a Cartesian tree
 
-Enable `defaults.immersedWall.enabled` in a transient case. See the
-[translating and spinning disk](../../cases/cauchy/cartesian/acm_immersed_disk.json).
-Run from the build directory with the ordinary Cauchy executable.
+Enable `defaults.immersedWall.enabled` in a transient case. The
+[translating and spinning disk](../../cases/cauchy/cartesian/acm_immersed_disk.json)
+uses a fixed tree. The [moving pair](../../cases/cauchy/cartesian/acm_immersed_pair.json)
+uses two material IDs, ESDIRK2, wall-following resolution and a uniform
+co-moving fluid. Run with the ordinary Cauchy executable from the build directory.
 
 ```sh
-mpiexec -np 4 app/cauchy.exe --no-control ../cases/cauchy/cartesian/acm_immersed_disk.json
+mpiexec -np 4 app/cauchy.exe --no-control ../cases/cauchy/cartesian/acm_immersed_pair.json
 ```
 
 ## Scope
 
-One stationary CPU Cartesian domain on the supplied communicator supports
-one closed convex body. Use an analytical disk or sphere in
-`mesh.cartesian.solids`, or a selected P1 CGNS line or triangulated shell
-in `mesh.cartesian.wall`. Give it a unique resolved `noSlipWall` zone
-without an additional prescribed velocity. The equation is laminar
-Newtonian ACM with constant kinematic viscosity, no volumetric source
-and unlimited direct P1 Green–Gauss reconstruction. Set both `limiter`
-and `p1Limiter` to `none`. The [static body forcing](CauchyBodyForcing.md)
-and [separate static contract](CartesianDomain.md) remain available when
-this option is off.
+Use one CPU Cartesian domain on the supplied communicator, in fixed
+world axes. Specify analytical disks or spheres in `mesh.cartesian.solids`.
+A single convex P1 CGNS line loop or triangulated shell is also supported
+on a fixed tree via `mesh.cartesian.wall`. Assign each body a distinct
+resolved `noSlipWall` zone with zero extra prescribed velocity. Reserve
+these zones for the immersed bodies. Use laminar Newtonian ACM with
+constant kinematic viscosity, no volumetric source and unlimited direct
+P1 Green–Gauss reconstruction. Set both `limiter` and `p1Limiter` to
+`none`. The [static body forcing](CauchyBodyForcing.md) and
+[static Cartesian contract](CartesianDomain.md) remain available separately.
+GPU, FAS, steady or multistep stepping and simultaneous overset coupling
+are outside this mode.
 
-The tree comes from the usual sizing and balancing pipeline. Select
-resolution for the whole swept region before starting. Topology and
-ownership stay fixed. The initial material surface is also used by
-the static sizing pipeline. Disable interior size exclusion when a
-fine zone initially inside the solid will become fluid. Keep the wall
-resolved, well inside the root and away from periodic seams. A convex
-support check and a nonempty solid mask cannot determine whether a thin
-feature is physically resolved. There is no automatic refinement,
-redistribution, GPU path or simultaneous overset coupling in this mode.
+## Sizing and clearance
+
+* With `immersedWall.followBand = 0` the initial tree stays fixed. Resolve
+  the whole swept region in advance. Disable interior size exclusion if
+  fine leaves will be needed later inside the initial body.
+* A positive `followBand` is a **length** in world coordinates. It
+  requests `mesh.cartesian.wallResolution` across a band that follows
+  each analytical wall. Choose at least two requested wall widths. The
+  wall request must be the finest one. Check that `minimumSide` and
+  `maximumLevel` permit it. A stationary wake patch may request this
+  size or a coarser one.
+* At setup and at each trial endpoint, take the minimum of the background,
+  stationary regions and moving requests. A box certified entirely inside
+  a body sees only background sizing. Contact refinement, dyadic siblings
+  and 2:1 balance can still leave fine cells on the solid side. A
+  solid **center** alone cannot certify interior containment.
+* Update distributed leaves by coarsening, refinement and balancing on
+  the existing tree. This evaluates the field across local leaves. The
+  tree can migrate on its SFC when the peak leaf count exceeds 1.1
+  times the mean plus one. Keep this candidate order for every stage.
+  The finest realized width must stay constant.
+* Keep each body resolved and inside the root, away from periodic seams
+  and other surfaces. The initial gap between bounding balls must
+  exceed four finest widths plus twice the largest travel bound for the
+  step. Each actual projection also checks its local four-width donor
+  neighborhood against every other ball. A nonempty center mask alone
+  does not establish physical resolution. Narrow gaps and contact can
+  fail these guards.
 
 ## What the boundary condition means
 
@@ -86,10 +109,15 @@ independent ACM algebraic-rate tolerance, including cap reports.
 
 ## Moving and restarting
 
-Use `immersedWall.motion.center`, `translationVelocity` and
-`angularVelocity` for constant motion. For other trajectories supply
-`SimulationConfig::WithImmersedTrajectory` with an immutable
-`PrescribedTrajectory`. Provide consistent absolute center, unit
+For one body, use `immersedWall.motion.center`, `translationVelocity`
+and `angularVelocity` for constant motion. Alternatively populate
+`immersedWall.bodies` with one `{body, motion}` entry per analytical
+solid ID. A table is required for multiple bodies. Leave the singleton
+motion at its defaults when using this table. The motion center is the
+pivot in the reference geometry. To prescribe a general law use
+`SimulationConfig::WithImmersedTrajectory(provider)` for a singleton
+or `WithImmersedTrajectory(bodyID, provider)` for a table entry.
+Use an immutable `PrescribedTrajectory`. Provide consistent absolute center, unit
 quaternion (w, x, y, z), linear and world angular velocities and both
 accelerations at every requested time. Provide a nonzero law revision
 and an upper bound on material travel over the **whole** interval for
@@ -99,28 +127,72 @@ globally finest realized leaf width. Lower it via
 `immersedWall.maximumTravelFraction`. Include rotational travel even for
 a centered sphere. An excessive step is refused before iteration.
 
-Call `Simulation::Advance` for BDF1. At the endpoint a surviving row
-keeps its old mean. A fresh one gets an old-pose full-box extension
-from old fluid donors. A retired one leaves the equations. The endpoint
-mask stays fixed during nonlinear correction. When roles change, a
-provisional Domain reuses the tree, rebuilds activity-dependent operators
-and inherits accepted controls. Rejection retains the previous accepted
-fields, mask and clock. Reacquire domain references after each successful
-advance. Use `LastImmersedUpdate()` for global counts.
+## History and implicit stages
 
-Trapezoidal, ESDIRK2/3/4 and DITR require fixed geometry throughout the
-step. They can handle spin about a stationary analytical sphere or disk
-center. For a supplied spin, certify zero center motion via
-`travelUpper(begin,end,0)`. Endpoint coincidence alone is insufficient.
-The travel guard checks stage samples as well as the midpoint and endpoint.
-An inconsistent initial ACM rate is rejected. For DIRK tests, include
-`p` in `implicit.residualComponents` along with momentum. The pressure
-defect contains earlier stage rates. Satisfying a spatial RMS threshold
-at an early stage alone can leave later stages unable to satisfy that
-same threshold. Keep `rejectUnconvergedStages` enabled for validation.
-A moving surface would
-need consistent historical and intermediate rates for fresh rows.
-This version refuses that case, explicit stepping and BDF2.
+Call `Simulation::Advance` for `bdf1`, `trapz`, `esdirk2`, `esdirk3`,
+`esdirk4` or `ditr`. Each sampled time has its own center classification
+on the same candidate tree. ESDIRK coefficients are consumed in tableau
+order, even when stage times go backwards. A wall can uncover and cover
+a center within one step. Only sampled roles enter the discrete equations.
+
+1. For a method with an initial rate, evaluate the spatial residual at
+   the accepted pose on the accepted tree. Check its algebraic RMS there.
+   When the tree changes, map old means onto the trial tree at the old
+   pose. Use the direct P1 polynomial at child centers and volume-weighted
+   restriction. Map rates piecewise constantly on refinement and by
+   volume on coarsening. Reject any old-pose overlap of different roles.
+2. A row that needs history while its center was solid receives the
+   old-pose constrained extension, using only independent fluid rows at
+   that time. This includes centers that become fluid temporarily.
+   For missing momentum rates, differentiate no slip along the material
+   path,
+   $$\partial_t u(b,t) = a_w - (\nabla u)(b,t)\,u_w.$$
+   Fit same-time donor rates using this intercept constraint. An absent
+   pressure equation contributes zero algebraic defect. ACM pressure
+   has no physical time derivative.
+3. On each implicit stage freeze its geometry for the nonlinear solve.
+   Retired rows have no independent equation. Extend a completed DIRK
+   rate only where a later stage needs it. In coupled DITR also refresh
+   the middle and endpoint rate extensions each sweep, and the endpoint
+   means needed by middle-only rows. With different supports, evaluate
+   the endpoint integration defect and the middle equation defect
+   separately on their own fluid rows. The stopping controller takes
+   the larger component norm. With identical supports use the standard
+   combined DITR defect. Check each stage's ACM rate on its own volume.
+4. Publish the endpoint tree, mask, fields and clock only on acceptance.
+   Reacquire domain references after a successful advance. Use
+   `LastImmersedUpdate()` for global counts. Refinement, coarsening
+   and migration count target leaves. Fresh and retired count role
+   changes on the target tree between the two endpoint poses.
+
+ACM enforces continuity on the current fluid rows. For IBM,
+`RateHistory::DifferentialOnly` projects the known rates in each
+implicit equation with $M=\operatorname{diag}(1,1,1,0)$. In DIRK
+the raw pressure defect of a previously checked stage has no physical
+time derivative to contribute to the new stage. In DITR this applies
+to the initial rate and to the other iterate in each correction.
+All cross-stage momentum terms stay intact.
+
+In DITR the simultaneous continuity block for the middle and endpoint
+rates has determinant $-w_1c_3$. Enforcing the two individual stage
+constraints is equivalent for a nonsingular block with a consistent
+initial state. Where only one stage is fluid, only its diagonal
+constraint remains. The controller still measures the original coupled
+residual from both raw iterates and checks each continuity RMS. The
+contractivity restriction on the full-rate pressure sweep remains in
+force in fitted moving overset mode. Other solver modes retain their
+existing time sources.
+
+Use the momentum components for relative convergence and set
+`implicit.algebraicRateTolerance` for the independent spatial continuity
+RMS. Adding `p` to `residualComponents` also requires relative or absolute
+convergence of the assembled pressure defect. This extra condition can
+be expensive for small steps. Enable `rejectUnconvergedStages` for
+validation. Choose compatible initial data and check for rejection or
+exhausted correction budgets. The time tableau alone gives no order
+guarantee across discrete changes of support.
+
+## Output and restart
 
 Use accepted-step output, with `visualizationIncludeHoles` as desired.
 Control requests are processed at step boundaries. Fixed-mask statistics
@@ -137,5 +209,7 @@ different body or law. Callback functions are never serialized.
 viscous stress on the physical surface and reports the moment about
 the motion center per unit density, per unit depth in 2D. The rule uses
 facet centroids or fixed angular samples for analytical shapes.
-The wall zone in `output.forceZones` uses these forces. Numerical boundary
+Pass a body ID to select a single wall. Without an ID the result sums
+individual forces and moments, each taken about its own pivot. Zones
+in `output.forceZones` use the corresponding physical wall forces. Numerical boundary
 flux records still refer to full Cartesian faces.

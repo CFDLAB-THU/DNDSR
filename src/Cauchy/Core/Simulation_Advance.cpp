@@ -104,7 +104,11 @@ namespace DNDS::Cauchy
         }
         std::optional<ImmersedTrial> immersed;
         if (_config.Domains().front().settings.immersedWall.enabled)
-            immersed.emplace(*this, acceptedTime.value_or(_time + dt));
+        {
+            immersed.emplace(*this, dt, acceptedTime.value_or(_time + dt));
+            if (!immersed->admission)
+                return immersed->admission;
+        }
         // A one-domain simulation is the degenerate coordinated case. Keep one
         // accepted-step transaction and one stage cursor regardless of rank
         // placement; standalone Domain::Advance remains a debugging oracle.

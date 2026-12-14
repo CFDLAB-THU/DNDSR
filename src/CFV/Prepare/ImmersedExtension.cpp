@@ -160,7 +160,7 @@ namespace DNDS::CFV
                     (site.target - b).norm() <= 2 * h && std::abs(n.norm() - 1) < 1e-10 &&
                     site.velocity.allFinite() && site.acceleration.allFinite() &&
                     (dim == 3 || (b.z() == 0 && n.z() == 0 && site.target.z() == 0)), "invalid immersed extension site");
-                tPoint range = tPoint::Constant(4 * h);
+                tPoint range = tPoint::Constant(SupportRadius * h);
                 if (dim == 2) range.z() = 0;
                 const auto box = root.LatticeEnclosure({b - range, b + range});
                 DNDS_check_throw_info(box, "immersed support outside Cartesian root");
@@ -181,7 +181,7 @@ namespace DNDS::CFV
                 {
                     const tPoint x = root.Sample(hit.key, 1u << dim);
                     const tPoint delta = x - site.wall.point;
-                    if (site.wall.normal.dot(delta) <= .01 * site.scale || delta.norm() > 4 * site.scale)
+                    if (site.wall.normal.dot(delta) <= .01 * site.scale || delta.norm() > SupportRadius * site.scale)
                         continue;
                     const auto [it, inserted] = unique.try_emplace({hit.owner, hit.local}, index(requests.size()));
                     if (inserted) requests.push_back({hit.owner, hit.local, it->second});
@@ -262,6 +262,33 @@ namespace DNDS::CFV
                 }
                 DNDS_check_throw_info(v.velocity.allFinite() && v.wallGradient.allFinite() && v.laplacian.allFinite() &&
                                       std::isfinite(v.pressure) && std::isfinite(v.wallPressure), "invalid immersed donor state");
+            } });
+        return output;
+    }
+
+    std::vector<tPoint> ImmersedExtension::ApplyMomentumRate(const R::Array<real> &ownedRate,
+                                                             const std::vector<ImmersedValue> &state) const
+    {
+        const auto &plan = *_data->plan;
+        R::Array<real> values(plan.DestinationLayout());
+        auto binding = plan.Bind(ownedRate, values);
+        binding.Begin().Wait();
+        std::vector<tPoint> output(_data->fits.size());
+        _data->context->LocalStage([&]
+                                   {
+            DNDS_check_throw_info(output.size() == state.size(), "immersed rate and state site counts differ");
+            const auto read = values.Read();
+            const auto q = read.View();
+            for (size_t i = 0; i < output.size(); ++i)
+            {
+                const auto &fit = _data->fits[i];
+                // Differentiate no-slip along the material trajectory,
+                // then subtract convection to get the fixed-box rate.
+                const tPoint datum = fit.site.acceleration - state[i].wallGradient * fit.site.velocity;
+                output[i] = datum;
+                for (const auto &w : fit.support)
+                    output[i] += w.value * (tPoint(q(w.slot, 0), q(w.slot, 1), q(w.slot, 2)) - datum);
+                DNDS_check_throw_info(output[i].allFinite(), "invalid immersed donor rate");
             } });
         return output;
     }

@@ -1,6 +1,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT
 #include "doctest.h"
 #include "CartesianFVFixture.hpp"
+#include "Geom/Cartesian/CartesianSolid.hpp"
 #include "ReconstructionFixture.hpp"
 #include "DNDS/MPI/MPI.hpp"
 
@@ -21,6 +22,19 @@ namespace
         CHECK(plan.Cells().SameOrder(space.Cells()));
         CHECK(plan.Communication()->SharesResource(*space.Mesh().Topology().Context()));
         CHECK(plan.Space().OwnedRows() == space.Cells().NumOwned());
+        {
+            using Mask = DNDS::Geom::Cartesian::CartesianSolidMask<dim>;
+            const auto replacement = Mask::Prepare(space, {});
+            (void)plan.CellWorkPartition();
+            const auto stage = plan.WithCartesianSolid(replacement);
+            CHECK(plan.Space().Same(stage.Space()));
+            CHECK_FALSE(plan.SameNumericalDomain(stage));
+            CHECK(stage.SameNumericalDomain(stage.WithCartesianSolid(replacement)));
+            (void)stage.CellWorkPartition();
+            const auto other = T::Space<dim>(ordering, adaptive);
+            const auto otherMask = Mask::Prepare(other, {});
+            CHECK_THROWS(plan.WithCartesianSolid(otherMask));
+        }
         CHECK_THROWS(plan.MeshOwner());
         CHECK_THROWS(plan.CellVolumes());
         CHECK_THROWS(plan.CellCenters());

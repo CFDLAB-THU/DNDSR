@@ -74,6 +74,8 @@ namespace DNDS::Cauchy
                 CompleteObjectDefaults(condition, BoundarySettings{}, path + "/boundaries/" + Escape(zone), origins);
             CompleteArrayDefaults(settings.at("numerics").at("wallModel").at("search").at("regions"), WallRayRegion{},
                                   path + "/numerics/wallModel/search/regions", origins);
+            CompleteArrayDefaults(settings.at("immersedWall").at("bodies"), ImmersedBodyMotion{},
+                                  path + "/immersedWall/bodies", origins);
             auto &cartesian = settings.at("mesh").at("cartesian");
             const auto base = path + "/mesh/cartesian";
             CompleteArrayDefaults(cartesian.at("sizeRegions"), CartesianSizeRegionSettings{}, base + "/sizeRegions", origins);
@@ -713,19 +715,42 @@ namespace DNDS::Cauchy
                                   "immersed wall requires laminar Newtonian ACM and unlimited direct Green-Gauss P1");
             const auto &cart = s.mesh.cartesian;
             const bool analytic = cart.wall.file.empty();
-            DNDS_check_throw_info(analytic ? cart.solids.size() == 1 && cart.solids[0].region.kind == "sphere" : cart.solids.empty() && cart.wall.bodies.size() == 1, "immersed wall requires one disk, sphere or convex CGNS body");
-            const int zone = analytic ? cart.solids.front().zone : cart.wall.bodies.front().zone;
-            const auto found = s.boundaries.find(std::to_string(zone));
-            DNDS_check_throw_info(found != s.boundaries.end() && found->second.kind == "noSlipWall" &&
-                                      found->second.velocity == Vector3{} && found->second.wallFunction == "resolved",
-                                  "immersed wall requires a resolved noSlipWall zone with velocity supplied only through immersedWall.motion");
-            for (int a = 0; a < 2 * s.mesh.dimension; ++a)
-                DNDS_check_throw_info(cart.periodicAxes[a / 2] || cart.boundaryZones[a] != zone,
-                                      "immersed wall zone cannot be shared with a Cartesian root side");
+            DNDS_check_throw_info(analytic ? !cart.solids.empty() : cart.solids.empty() && cart.wall.bodies.size() == 1,
+                                  "immersed wall requires analytical disks/spheres or one convex CGNS body");
+            DNDS_check_throw_info(std::isfinite(wall.followBand) && wall.followBand >= 0 &&
+                                      (!wall.followBand || (analytic && cart.wallResolution > 0 &&
+                                                            cart.wallResolution <= cart.baseSize && wall.followBand >= 2 * cart.wallResolution)),
+                                  "immersed followBand requires analytic bodies and at least two wallResolution widths");
+            if (wall.followBand)
+                for (const auto &region : cart.sizeRegions)
+                    DNDS_check_throw_info(region.size >= cart.wallResolution, "wallResolution must be the finest moving size request");
+            DNDS_check_throw_info(wall.bodies.empty() ? cart.solids.size() <= 1 : (analytic && wall.bodies.size() == cart.solids.size() && wall.motion.center == Vector3{} && wall.motion.translationVelocity == Vector3{} && wall.motion.angularVelocity == Vector3{} && !wall.motion.trajectory),
+                                  "provide either one immersed motion or an explicit table covering every analytical body");
+            std::set<int> zones;
+            const auto requireZone = [&](int zone)
+            {
+                const auto found = s.boundaries.find(std::to_string(zone));
+                DNDS_check_throw_info(zones.insert(zone).second && found != s.boundaries.end() &&
+                                          found->second.kind == "noSlipWall" && found->second.velocity == Vector3{} &&
+                                          found->second.wallFunction == "resolved",
+                                      "each immersed body needs a unique resolved noSlipWall zone without another velocity");
+                for (int a = 0; a < 2 * s.mesh.dimension; ++a)
+                    DNDS_check_throw_info(cart.periodicAxes[a / 2] || cart.boundaryZones[a] != zone,
+                                          "immersed wall zone cannot be shared with a Cartesian root side");
+            };
+            if (!analytic)
+                requireZone(cart.wall.bodies.front().zone);
+            for (const auto &solid : cart.solids)
+            {
+                DNDS_check_throw_info(solid.region.kind == "sphere", "analytical immersed walls must be disks or spheres");
+                requireZone(solid.zone);
+                wall.Motion(solid.id).Validate(s.mesh.dimension);
+            }
             DNDS_check_throw_info(wall.maximumTravelFraction > 0 && wall.maximumTravelFraction <= .5,
                                   "immersed wall maximumTravelFraction must be in (0,0.5]");
-            if (data->time.method == "ditr")
-                RequireContractiveMotionSweep(data->time.ditr);
+            // IBM enforces each algebraic equation on its own stage
+            // support. The full-rate sequential sweep guard applies to
+            // fitted overset motion only. The tableau must still be nonsingular.
             wall.motion.Validate(s.mesh.dimension);
         }
         DNDS_check_throw_info(!internalCheckpointEnabled || data->domains.size() == 1,
@@ -741,9 +766,27 @@ namespace DNDS::Cauchy
                               "prescribed immersed motion requires an enabled immersed domain");
         auto data = std::make_shared<Data>(*_data);
         auto &s = data->domains.front().settings;
+        DNDS_check_throw_info(s.immersedWall.bodies.empty(), "a body ID is required with an immersed motion table");
         s.immersedWall.motion.trajectory = std::move(trajectory);
         s.immersedWall.motion.Validate(s.mesh.dimension);
         return SimulationConfig(std::move(data));
+    }
+
+    SimulationConfig SimulationConfig::WithImmersedTrajectory(index body, std::shared_ptr<const PrescribedTrajectory> trajectory) const
+    {
+        DNDS_check_throw_info(trajectory && Domains().size() == 1 && Domains().front().settings.immersedWall.enabled,
+                              "prescribed immersed motion requires an enabled immersed domain");
+        auto data = std::make_shared<Data>(*_data);
+        auto &s = data->domains.front().settings;
+        for (auto &entry : s.immersedWall.bodies)
+            if (entry.body == body)
+            {
+                entry.motion.trajectory = std::move(trajectory);
+                entry.motion.Validate(s.mesh.dimension);
+                return SimulationConfig(std::move(data));
+            }
+        DNDS_check_throw_info(false, "unknown immersed motion table ID");
+        return *this;
     }
 
     SimulationConfig SimulationConfig::WithTrajectory(const std::string &foreground,

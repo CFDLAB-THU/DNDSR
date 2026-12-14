@@ -51,7 +51,7 @@ defines cell-mean relaxation, derivative records and thermal integration limits.
 The [static Cartesian domain contract](architecture/CartesianDomain.md) covers
 admission, checkpoint geometry, output and live ownership redistribution.
 The [moving immersed-wall contract](architecture/CartesianImmersedWall.md)
-covers center-based ghost cells on a fixed Cartesian tree.
+covers rigid bodies, adaptive Cartesian sizing and implicit stage masks.
 The [Cartesian sweep storage contract](architecture/CartesianSweepStorage.md)
 describes shared operators, precision choices and retained CUDA descriptors.
 Native linear operators, Jacobian assembly, staged SGS and local ILU are described

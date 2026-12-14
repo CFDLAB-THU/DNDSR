@@ -169,6 +169,10 @@ namespace DNDS::Geom::Cartesian
                 const auto &record = recordView(other, 0);
                 DNDS_check_throw_info(record.kind == SolidCellKind::Hole && record.body >= 0 && record.zone > 0,
                                       "physical-solid neighbor lacks its body/BC identity");
+                // For center masks the halo record already carries the
+                // material body's zone. There is no whole-box certificate.
+                if (masks->bodies.empty())
+                    return record.zone;
                 const auto body = std::lower_bound(masks->bodies.begin(), masks->bodies.end(), record.body,
                                                    [](const auto &source, index id)
                                                    { return source.id < id; });
@@ -268,7 +272,7 @@ namespace DNDS::Geom::Cartesian
         static CartesianSolidMask Prepare(CartesianCellSpace<dim> space, std::vector<SolidBodyCertificate> bodies,
                                           SolidGuardSettings settings = {})
         {
-            return PrepareImpl(std::move(space), std::move(bodies), std::move(settings), nullptr, -1, 0);
+            return PrepareImpl(std::move(space), std::move(bodies), std::move(settings), nullptr);
         }
 
         /// Center-based numerical holes for one immersed body. These flags
@@ -277,13 +281,33 @@ namespace DNDS::Geom::Cartesian
         static CartesianSolidMask PrepareImmersed(CartesianCellSpace<dim> space, const std::vector<uint8_t> &fluid,
                                                   index body, int32_t zone, SolidGuardSettings settings = {})
         {
-            return PrepareImpl(std::move(space), {}, std::move(settings), &fluid, body, zone);
+            const auto context = space.Mesh().Topology().Context();
+            Setup::AgreeControl(context, std::array<uint64_t, 2>{uint64_t(body), uint64_t(zone)});
+            std::vector<SolidCellRecord> centers;
+            context->LocalStage([&]
+                                {
+                DNDS_check_throw_info(body >= 0 && zone > 0, "invalid immersed body or zone");
+                centers.resize(fluid.size());
+                for (size_t i = 0; i < fluid.size(); ++i)
+                {
+                    DNDS_check_throw_info(fluid[i] <= 1, "invalid immersed center flag");
+                    if (!fluid[i]) centers[i] = {body, zone, SolidCellKind::Hole};
+                } });
+            return PrepareImmersed(std::move(space), centers, std::move(settings));
+        }
+
+        /// Multiple material bodies. The caller resolves the center owner
+        /// before publication. Each inactive neighbor supplies its own zone.
+        static CartesianSolidMask PrepareImmersed(CartesianCellSpace<dim> space,
+                                                  const std::vector<SolidCellRecord> &centers,
+                                                  SolidGuardSettings settings = {})
+        {
+            return PrepareImpl(std::move(space), {}, std::move(settings), &centers);
         }
 
     private:
         static CartesianSolidMask PrepareImpl(CartesianCellSpace<dim> space, std::vector<SolidBodyCertificate> bodies,
-                                              SolidGuardSettings settings, const std::vector<uint8_t> *fluid,
-                                              index immersedBody, int32_t immersedZone)
+                                              SolidGuardSettings settings, const std::vector<SolidCellRecord> *centers)
         {
             const auto &mesh = space.Mesh();
             const auto &tree = mesh.Topology();
@@ -294,9 +318,8 @@ namespace DNDS::Geom::Cartesian
             context->LocalStage([&]
                                 {
                 space.ValidateFor(mesh);
-                if (fluid)
-                    DNDS_check_throw_info(immersedBody >= 0 && immersedZone > 0 && fluid->size() == size_t(space.Cells().NumOwned()),
-                                          "invalid immersed body identity or center mask");
+                if (centers)
+                    DNDS_check_throw_info(centers->size() == size_t(space.Cells().NumOwned()), "invalid immersed center count");
                 DNDS_check_throw_info(mesh.GetDevice() == Runtime::Device::Host(), "solid setup requires host Cartesian geometry");
                 // Validation is in the strict arithmetic kernel even when a
                 // numerical caller includes this template with fast-math.
@@ -332,7 +355,7 @@ namespace DNDS::Geom::Cartesian
                     DNDS_check_throw_info(probes.back().InBox(rootBox), "required fluid probe is outside the tree root");
                 } });
             (void)AgreeRoot(context, mesh.Root());
-            Setup::AgreeControl(context, std::array<uint64_t, 9>{dim, tree.Generation(), settings.generation, bodies.size(), uint64_t(immersedBody), uint64_t(immersedZone),
+            Setup::AgreeControl(context, std::array<uint64_t, 8>{dim, tree.Generation(), settings.generation, bodies.size(), bool(centers),
                                                                  settings.requiredFluidProbes.size(), SolidDetail::Bits(settings.maximumHoleVolumeFraction), SolidDetail::Bits(settings.minimumActiveVolumeFraction)});
             for (const auto &body : bodies)
             {
@@ -370,11 +393,12 @@ namespace DNDS::Geom::Cartesian
                     auto &record = records[size_t(row)];
                     // Lowest ID wins within each certificate class; any whole
                     // Inside certificate wins over a lower-ID Uncertain one.
-                    if (fluid)
+                    if (centers)
                     {
-                        DNDS_check_throw_info((*fluid)[size_t(row)] <= 1, "invalid immersed center flag");
-                        if (!(*fluid)[size_t(row)])
-                            record = {immersedBody, immersedZone, SolidCellKind::Hole};
+                        record = (*centers)[size_t(row)];
+                        DNDS_check_throw_info((record.kind == SolidCellKind::Fluid && record.zone == 0 && record.body == UnInitIndex) ||
+                                                  (record.kind == SolidCellKind::Hole && record.body >= 0 && record.zone > 0),
+                                              "invalid immersed center record");
                     }
                     else if (!bodies.empty())
                     {
@@ -418,12 +442,8 @@ namespace DNDS::Geom::Cartesian
                                       " are below configured minimum " + std::to_string(minimumActive) + SolidDetail::DescribeBodies(bodies));
                 for (const auto &body : bodies) body.validate(); });
 
-            std::function<int32_t(index, index, index)> zone;
-            if (fluid)
-                zone = [immersedZone](index, index, index)
-                { return immersedZone; };
             return PublishRecords(std::move(space), std::move(records), std::move(active),
-                                  std::move(bodies), summary, settings.generation, std::move(zone));
+                                  std::move(bodies), summary, settings.generation);
         }
 
     public:

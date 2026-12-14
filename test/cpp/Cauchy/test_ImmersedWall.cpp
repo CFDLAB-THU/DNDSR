@@ -198,12 +198,15 @@ TEST_CASE("immersed 3D coflow preserves the uniform state on a graded octree")
     tree.origin[2] = -2;
     tree.boundaryZones[4] = tree.boundaryZones[5] = 3;
     tree.sizeRegions.front().size = .125;
-    C::Simulation sphere(Config(s), mpi.comm);
-    REQUIRE(sphere.Advance(.16).accepted);
-    CHECK(sphere.LastImmersedUpdate().fresh > 0);
-    CHECK(sphere.LastImmersedUpdate().retired > 0);
-    // Sphere of radius 1/2 and disk of radius 1/2 both have measure pi.
-    Coflow(sphere);
+    for (auto method : {"bdf1", "esdirk2"})
+    {
+        C::Simulation sphere(Config(s, method), mpi.comm);
+        REQUIRE(sphere.Advance(.16).accepted);
+        CHECK(sphere.LastImmersedUpdate().fresh > 0);
+        CHECK(sphere.LastImmersedUpdate().retired > 0);
+        // Sphere of radius 1/2 and disk of radius 1/2 both have measure pi.
+        Coflow(sphere);
+    }
 }
 
 TEST_CASE("rejected immersed step retains accepted fluid and permits retry")
@@ -293,20 +296,33 @@ TEST_CASE("stage kinematics include angular and centripetal acceleration")
     CHECK((site.acceleration - tPoint(-1, 0, 0)).norm() < 1.e-14);
 }
 
-TEST_CASE("immersed temporal methods distinguish fixed spin from topology-changing motion")
+TEST_CASE("immersed temporal methods handle translating geometry and check initial rates")
 {
     auto settings = Settings();
     CHECK_THROWS(Config(settings, "bdf2"));
-    const C::Json invalidDITR{{"defaults", settings},
-                              {"time", {{"method", "ditr"}, {"ditr", {{"variant", "U2R1"}, {"fraction", .55}, {"theta", .9146}}}}}};
-    CHECK_THROWS(C::SimulationConfig::ResolveCollective(invalidDITR, mpi.comm));
+    // The unprojected sequential pressure sweep diverges at these
+    // coefficients. Independent stage constraints remove that iteration.
+    const C::Json projectedDITR{{"defaults", settings},
+                                {"time", {{"method", "ditr"}, {"ditr", {{"variant", "U2R1"}, {"fraction", .55}, {"theta", .9146}}}}}};
+    C::Simulation projected(C::SimulationConfig::ResolveCollective(projectedDITR, mpi.comm), mpi.comm);
+    REQUIRE(projected.Advance(.08).accepted);
+    Coflow(projected);
     for (const auto &method : {"trapz", "esdirk2", "esdirk3", "esdirk4", "ditr"})
     {
         INFO(std::string(method));
         auto s = settings;
-        s.implicit.rejectUnconvergedStages = false;
         C::Simulation moving(Config(s, method), mpi.comm);
-        CHECK_THROWS((void)moving.Advance(.08));
+        const auto admitted = moving.Advance(.08);
+        INFO(admitted.reason);
+        REQUIRE(admitted.accepted);
+        const auto &counts = moving.LastImmersedUpdate();
+        CHECK(counts.fresh > 0);
+        CHECK(counts.retired > 0);
+        CHECK(counts.extendedRates >= counts.fresh);
+        if (std::string(method) != "trapz")
+            CHECK(counts.stageMaskChanges > 0);
+        Coflow(moving);
+        s.implicit.rejectUnconvergedStages = false;
         s.immersedWall.motion.translationVelocity = {};
         s.immersedWall.motion.angularVelocity[2] = .4;
         s.initialState = {{"type", "primUP"}, {"state", {0, 0, 0, 0}}};
@@ -353,6 +369,267 @@ TEST_CASE("immersed temporal methods distinguish fixed spin from topology-changi
         const auto loads = spinning.MeasureImmersedLoads();
         CHECK(loads.maximumSpeed == doctest::Approx(.002));
         CHECK(loads.moment[2] < 0);
+    }
+}
+
+namespace
+{
+    C::DomainSettings DiskPairSettings()
+    {
+        auto settings = Settings();
+        auto &cart = settings.mesh.cartesian;
+        cart.solids.front().id = 19;
+        cart.solids.front().region.center[0] = -.8;
+        cart.solids.push_back(cart.solids.front());
+        cart.solids.back().region.center[0] = .8;
+        cart.solids.back().id = 6;
+        cart.solids.back().zone = 7;
+        cart.sizeRegions.clear();
+        cart.wallResolution = .0625;
+        settings.boundaries["7"] = settings.boundaries.at("2");
+        auto &wall = settings.immersedWall;
+        wall.followBand = .25;
+        wall.bodies = {{6, wall.motion}, {19, wall.motion}};
+        wall.motion = {};
+        return settings;
+    }
+
+    void CheckPair(const C::Simulation &simulation)
+    {
+        const auto &d = simulation.GetDomain(0);
+        double error = 0;
+        int bad = 0, coarseSolid = 0;
+        d.Discretization().PreparedGeometry().VisitSource([&](const auto &source)
+                                                          {
+            if constexpr (std::is_same_v<std::decay_t<decltype(source)>, C::CartesianDomainSource<2>>)
+            {
+                const auto cells = source.space.Mesh().AcquireRead();
+                const auto mesh = cells.HostView();
+                const auto mask = source.solid.AcquireRead();
+                const auto view = mask.HostView();
+                const auto state = d.Dofs().CoupledField().Owned().Read();
+                for (DNDS::index i = 0; i < mesh.ownedCells; ++i)
+                {
+                    const auto x = mesh.CellCenter(i);
+                    const double dx = x[0] - .25 * simulation.Time();
+                    const double distance = std::hypot(std::abs(dx) - .8, x[1]);
+                    const bool fluid = distance > .5;
+                    const auto record = view.Record(i);
+                    bad += record.IsActive() != fluid;
+                    bad += fluid && distance <= .75 && mesh.CellSide(i) > .0625;
+                    if (!fluid)
+                    {
+                        bad += record.body != (dx < 0 ? 19 : 6) || record.zone != (dx < 0 ? 2 : 7);
+                        coarseSolid += mesh.CellSide(i) > .0625;
+                        continue;
+                    }
+                    for (int j = 0; j < 4; ++j)
+                    {
+                        const double v = state.View()(i, j);
+                        bad += !std::isfinite(v);
+                        error = std::max(error, std::abs(v - (j ? 0. : .25)));
+                    }
+                }
+            } });
+        CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(bad, mpi.comm) == 0);
+        CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(coarseSolid, mpi.comm) > 0);
+        CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Max>(error, mpi.comm) < 1.e-10);
+    }
+}
+
+TEST_CASE("independent disks carry their zones through adaptive motion and restart")
+{
+    const auto s = DiskPairSettings();
+    for (const auto &method : {"bdf1", "trapz", "esdirk2", "esdirk3", "esdirk4", "ditr"})
+    {
+        INFO(std::string(method));
+        const auto config = Config(s, method);
+        C::Simulation flow(config, mpi.comm);
+        CheckPair(flow);
+        DNDS::index refined = 0, coarsened = 0;
+        for (int step = 0; step < 4; ++step)
+        {
+            const auto advanced = flow.Advance(.08);
+            INFO(advanced.reason);
+            REQUIRE(advanced.accepted);
+            CheckPair(flow);
+            const auto &counts = flow.LastImmersedUpdate();
+            refined += counts.refined;
+            coarsened += counts.coarsened;
+        }
+        CHECK(refined > 0);
+        CHECK(coarsened > 0);
+        const auto left = flow.MeasureImmersedLoads(19), right = flow.MeasureImmersedLoads(6);
+        CHECK(left.area == doctest::Approx(std::acos(-1.)));
+        CHECK(right.area == doctest::Approx(left.area));
+        CHECK(flow.MeasureImmersedLoads().area == doctest::Approx(2 * left.area));
+        CHECK_THROWS(flow.MeasureImmersedLoads(8));
+        if (std::string(method) != "ditr")
+            continue;
+        int pid = int(getpid());
+        MPI_Bcast(&pid, 1, MPI_INT, 0, mpi.comm);
+        const auto path = (std::filesystem::temp_directory_path() / ("adaptive-ibm-" + std::to_string(pid) + ".h5")).string();
+        flow.WriteCheckpoint(path);
+        C::Simulation replay(config, mpi.comm, C::Simulation::RestartGeometryFactory(config, path, mpi.comm));
+        replay.ReadCheckpoint(path);
+        REQUIRE(replay.Advance(.08).accepted);
+        REQUIRE(flow.Advance(.08).accepted);
+        CheckPair(replay);
+        CHECK(Active(replay) == Active(flow));
+        MPI_Barrier(mpi.comm);
+        if (!mpi.rank)
+            CHECK(std::filesystem::remove(path));
+    }
+}
+
+TEST_CASE("each physical stage publishes its own center mask and only the required cross-stage rows")
+{
+    auto s = DiskPairSettings();
+    s.immersedWall.followBand = 0;
+    s.mesh.cartesian.sizeRegions.push_back({});
+    s.mesh.cartesian.sizeRegions.front().region.radius = 1.55;
+    s.mesh.cartesian.sizeRegions.front().size = .0625;
+    s.immersedWall.bodies.front().motion.translationVelocity[0] = -.2;
+    constexpr double dt = .08;
+    for (bool coupled : {false, true})
+    {
+        const auto input = Config(s, coupled ? "ditr" : "esdirk4");
+        C::Simulation flow(input, mpi.comm);
+        const auto &domain = flow.GetDomain(0);
+        const auto &geometry = domain.Discretization().PreparedGeometry();
+        const auto &state = domain.Dofs().CoupledField().Owned();
+        const auto rate = [&]
+        {
+            DNDS::Runtime::Array<double> values(DNDS::Runtime::RowLayout::Dense(state.RowCount(), 4));
+            auto write = values.Write();
+            for (DNDS::index i = 0; i < state.RowCount(); ++i)
+                for (int j = 0; j < 4; ++j)
+                    write.View()(i, j) = 0;
+            return values;
+        };
+        C::ImmersedUpdate update;
+        const auto trial = geometry.Immersed()->Prepare(geometry, s, state, rate, {}, 0., dt, dt, input.Time(), update);
+        REQUIRE(trial.has_value());
+        const std::vector<double> fractions = coupled ? std::vector<double>{.55, 1}
+                                                      : std::vector<double>{.5, .332, .62, .849999966747388, 1};
+        int errors = 0;
+        for (size_t j = 0; j < fractions.size(); ++j)
+        {
+            const auto &stage = trial->stages.at(j + !coupled);
+            const auto &at = stage.geometry ? *stage.geometry : trial->geometry;
+            at.VisitSource([&](const auto &source)
+                           {
+                if constexpr (std::is_same_v<std::decay_t<decltype(source)>, C::CartesianDomainSource<2>>)
+                {
+                    const auto cells = source.space.Mesh().AcquireRead();
+                    const auto mesh = cells.HostView();
+                    const auto mask = source.solid.AcquireRead();
+                    const auto view = mask.HostView();
+                    std::vector<DNDS::index> expected;
+                    for (DNDS::index row = 0; row < mesh.ownedCells; ++row)
+                    {
+                        const auto x = mesh.CellCenter(row);
+                        const auto inside = [&](size_t k)
+                        {
+                            const double t = fractions[k] * dt;
+                            const double center = x[0] < 0 ? -.8 + .25 * t : .8 - .2 * t;
+                            return std::hypot(x[0] - center, x[1]) <= .5;
+                        };
+                        errors += view.Record(row).IsActive() == inside(j);
+                        if (!inside(j)) continue;
+                        errors += view.Record(row).body != (x[0] < 0 ? 19 : 6);
+                        for (size_t k = coupled ? 0 : j + 1; k < fractions.size(); ++k)
+                            if (!inside(k))
+                            {
+                                expected.push_back(row);
+                                break;
+                            }
+                    }
+                    auto actual = stage.rows;
+                    std::sort(actual.begin(), actual.end());
+                    errors += expected != actual;
+                } });
+        }
+        CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(errors, mpi.comm) == 0);
+        CHECK(flow.Step() == 0);
+    }
+}
+
+TEST_CASE("immersed body IDs, zones, travel, and adaptive rollback are guarded")
+{
+    auto s = DiskPairSettings();
+    s.immersedWall.bodies[0].body = 19;
+    CHECK_THROWS(Config(s));
+    s = DiskPairSettings();
+    s.mesh.cartesian.solids[1].zone = 2;
+    CHECK_THROWS(Config(s));
+    s = DiskPairSettings();
+    s.mesh.cartesian.solids[1].region.center[0] = .4;
+    CHECK_THROWS(C::Simulation(Config(s), mpi.comm));
+    s = DiskPairSettings();
+    s.immersedWall.bodies[0].motion.translationVelocity[0] = .5;
+    C::Simulation flow(Config(s, "ditr"), mpi.comm);
+    CHECK_THROWS((void)flow.Advance(.08));
+    const auto *domain = &flow.GetDomain(0);
+    const auto invalid = flow.Advance(.04);
+    CHECK_FALSE(invalid.accepted);
+    CHECK(invalid.reason.find("algebraic constraint") != std::string::npos);
+    CHECK(&flow.GetDomain(0) == domain);
+    CHECK(flow.Step() == 0);
+    CheckPair(flow);
+}
+
+TEST_CASE("a returning wall has temporary equations even with identical endpoint masks")
+{
+    auto s = Settings();
+    // An exactly represented contact is solid. Shift right and return so
+    // the leftmost contact is fluid only at the intermediate stage.
+    const C::Vector3 pivot{-.03125, .03125, 0};
+    s.mesh.cartesian.solids[0].region.center = pivot;
+    s.immersedWall.motion = {};
+    s.immersedWall.motion.center = pivot;
+    s.initialState = {{"type", "primUP"}, {"state", {0, 0, 0, 0}}};
+    s.boundaries["3"].state = s.boundaries["4"].state = s.initialState;
+    s.implicit.residualComponents = {"u", "v", "p"};
+    // Resolving the ACM pressure equation can take more sweeps than
+    // the velocity equations on this accelerated reversal.
+    s.implicit.iterations = 1000;
+    s.implicit.linear.iterations = 4;
+    s.implicit.absoluteTolerance = 1.e-7;
+    s.implicit.relativeTolerance = .005;
+    s.implicit.algebraicRateTolerance = 1.e-5;
+    s.implicit.pseudoCFL = 1;
+    s.implicit.maxPseudoCFL = 30;
+    s.implicit.pseudoGrowth = 1.5;
+    auto path = std::make_shared<C::PrescribedTrajectory>();
+    path->revision = 82;
+    constexpr double dt = .25, amplitude = 1.e-5;
+    path->sample = [=](double time)
+    {
+        C::RigidKinematics k;
+        const double q = time / dt, u = q * (1 - q), du = (1 - 2 * q) / dt;
+        k.center = pivot;
+        k.center[0] += 64 * amplitude * u * u * u;
+        k.velocity[0] = 192 * amplitude * u * u * du;
+        k.acceleration = C::Vector3{384 * amplitude * (u * du * du - u * u / (dt * dt)), 0, 0};
+        k.angularAcceleration = C::Vector3{};
+        return k;
+    };
+    path->travelUpper = [=](double, double, double)
+    { return 2 * amplitude; };
+    for (const auto &method : {"esdirk4", "ditr"})
+    {
+        INFO(std::string(method));
+        C::Simulation moving(Config(s, method).WithImmersedTrajectory(path), mpi.comm);
+        const auto step = moving.Advance(dt);
+        INFO(step.reason);
+        REQUIRE(step.accepted);
+        const auto &counts = moving.LastImmersedUpdate();
+        CHECK(counts.stageMaskChanges > 0);
+        CHECK(counts.extendedMeans > 0);
+        CHECK(counts.extendedRates > 0);
+        CHECK(counts.retired == 0);
+        CHECK(counts.fresh == 0);
     }
 }
 

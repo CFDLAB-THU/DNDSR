@@ -36,6 +36,7 @@ namespace DNDS::ODE
         using Binding = typename Operations::Binding;
         Operations _operations;
         DITRCoefficients _coefficients;
+        RateHistory _history;
         real _fraction, _theta, _time = 0, _inverseDt = 0, _dt = 0;
         LocalAction _local;
         State _initial, _middle, _initialRate, _middleRate, _endRate, _resOther;
@@ -67,8 +68,9 @@ namespace DNDS::ODE
 
     public:
         DITRMethod(const State &prototype, real fraction = .55, real theta = .9146,
-                   DITRVariant variant = DITRVariant::U2R2, LocalAction local = {}, Operations operations = {})
-            : _operations(std::move(operations)), _coefficients(fraction, variant), _fraction(fraction), _theta(theta), _local(std::move(local)),
+                   DITRVariant variant = DITRVariant::U2R2, LocalAction local = {}, Operations operations = {},
+                   RateHistory history = RateHistory::Full)
+            : _operations(std::move(operations)), _coefficients(fraction, variant), _history(history), _fraction(fraction), _theta(theta), _local(std::move(local)),
               _initial(Detail::NewTimeStorage<Operations>(prototype, "DITR/initial", 0)),
               _middle(Detail::NewTimeStorage<Operations>(prototype, "DITR/middle", 0)),
               _initialRate(Detail::NewTimeStorage<Operations>(prototype, "DITR/initialRate", 0)),
@@ -156,14 +158,22 @@ namespace DNDS::ODE
                 {
                     _operations.PhysicalLinearCombination(_resOther, (c[0] + _theta) * _inverseDt, _initial,
                                                           (c[1] - _theta) * _inverseDt, endpoint);
-                    _operations.Axpy(_resOther, c[2] + _theta * w[0], _initialRate);
-                    _operations.Axpy(_resOther, c[3] + _theta * w[2], _endRate);
+                    Detail::AddHistoryRate(_history, _operations, _resOther, c[2] + _theta * w[0], _initialRate);
+                    // For a semi-explicit DAE the pressure block of
+                    // [H+theta I, I] has determinant -w[1]*c[3].
+                    // With zero initial defect, eliminating its off-diagonal
+                    // entries is equivalent to enforcing g_mid = g_end = 0.
+                    // This leaves all cross-stage momentum terms intact.
+                    Detail::AddHistoryRate(_history, _operations, _resOther, c[3] + _theta * w[2], _endRate);
                     _otherBinding.emplace(endpoint); _otherRateBinding.emplace(_endRate);
                 }
                 else
                 {
-                    _operations.PhysicalStateAndRate(_resOther, _inverseDt, _initial, w[0], _initialRate);
-                    _operations.Axpy(_resOther, w[1], _middleRate);
+                    if (_history == RateHistory::DifferentialOnly)
+                        _operations.PhysicalLinearCombination(_resOther, _inverseDt, _initial, w[0], _initialRate);
+                    else
+                        _operations.PhysicalStateAndRate(_resOther, _inverseDt, _initial, w[0], _initialRate);
+                    Detail::AddHistoryRate(_history, _operations, _resOther, w[1], _middleRate);
                     _otherBinding.emplace(_middle); _otherRateBinding.emplace(_middleRate);
                 }
                 _sourceBinding.emplace(_resOther);
@@ -190,7 +200,13 @@ namespace DNDS::ODE
         /// I+H, after both corrections and their RHS refreshes. This is not
         /// max(norm(H),norm(I)); the controller alone selects norms/tolerances.
         /// Calling this closes one iteration and permits its next stage visit.
-        void AssembleStoppingResidual(const State &endpoint, State &residual)
+        /// With distinct stage supports request both physical equations.
+        /// In that case residual receives I and middle receives H + theta I.
+        /// The caller measures each on its own independent rows.
+        /// Always observe the original coupled equations with both actual
+        /// iterate rates, including when solving equivalent stage constraints.
+        /// Only the previously checked initial defect is projected here.
+        void AssembleStoppingResidual(const State &endpoint, State &residual, State *middle = nullptr)
         {
             Local([&]
                   {
@@ -200,9 +216,24 @@ namespace DNDS::ODE
                     Operations::RequireDistinct(residual, *input);
                 const auto &c = _coefficients.interpolation;
                 const auto &w = _coefficients.integration;
+                if (middle)
+                {
+                    for (const State *input : std::array<const State *, 7>{&_initial, &_middle, &endpoint, &_initialRate, &_middleRate, &_endRate, &residual})
+                        Operations::RequireDistinct(*middle, *input);
+                    _operations.PhysicalLinearCombination(residual, _inverseDt, _initial, -_inverseDt, endpoint);
+                    Detail::AddHistoryRate(_history, _operations, residual, w[0], _initialRate);
+                    _operations.Axpy(residual, w[1], _middleRate);
+                    _operations.Axpy(residual, w[2], _endRate);
+                    _operations.PhysicalLinearCombination(*middle, c[0] * _inverseDt, _initial, c[1] * _inverseDt, endpoint);
+                    _operations.PhysicalAxpy(*middle, -_inverseDt, _middle);
+                    Detail::AddHistoryRate(_history, _operations, *middle, c[2], _initialRate);
+                    _operations.Axpy(*middle, c[3], _endRate);
+                    _operations.Axpy(*middle, _theta, residual);
+                    return;
+                }
                 _operations.PhysicalLinearCombination(residual, (1 + c[0]) * _inverseDt, _initial, (c[1] - 1) * _inverseDt, endpoint);
                 _operations.PhysicalAxpy(residual, -_inverseDt, _middle);
-                _operations.Axpy(residual, w[0] + c[2], _initialRate);
+                Detail::AddHistoryRate(_history, _operations, residual, w[0] + c[2], _initialRate);
                 _operations.Axpy(residual, w[1], _middleRate);
                 _operations.Axpy(residual, w[2] + c[3], _endRate); });
             _nextCoupledStage = 0;

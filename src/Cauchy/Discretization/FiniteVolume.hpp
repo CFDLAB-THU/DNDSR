@@ -732,6 +732,9 @@ namespace DNDS::Cauchy
         /// below this facade; a new geometry never selects another schedule.
         FiniteVolume(PreparedDomainGeometry geometry, const DomainSettings &settings, const EquationSystem &equation,
                      Diagnostics::SetupProgress progress = {});
+        /// Rebuild a stage's active-face operators on the current tree and
+        /// its exact algebraic ordering. Keep the same material motion laws.
+        FiniteVolume WithImmersedStage(PreparedDomainGeometry geometry) const;
         /// Construct a detached destination with fresh routing and workspaces.
         FiniteVolume Redistribute(CFV::DerivedDataTransfer &, CFV::DerivedDataPolicy,
                                   Runtime::ExecutionContext, Diagnostics::SetupProgress = {}) const;

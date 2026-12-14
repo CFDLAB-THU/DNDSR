@@ -1,4 +1,5 @@
 #include "Cauchy/Core/Domain.hpp"
+#include "Cauchy/Core/ImmersedExecution.hpp"
 #include "Cauchy/Core/NumericalFailure.hpp"
 #include "Cauchy/State/CPU/FieldKernels.hpp"
 #include "DNDS/MPI/Failure.hpp"
@@ -95,15 +96,13 @@ namespace DNDS::Cauchy
                                   ditr}); });
         _execution.coupledFactory = [this, settings, mpi](EquationDofs &middle)
         {
-            const auto reconstruction = _problem.finiteVolume.BuildReconstructionState(middle);
-            // Endpoint and midpoint solves are serialized by the coupled DITR
-            // loop, so they reuse one allocation-independent scratch workspace.
-            // Their means, halos and durable reconstruction states stay distinct.
+            const auto *op = _immersed && _immersed->alternate ? &*_immersed->alternate : nullptr;
+            const auto reconstruction = op ? op->reconstruction : _problem.finiteVolume.BuildReconstructionState(middle);
+            // DITR can share scratch across sequential visits to the same
+            // support. A distinct middle mask owns its reconstruction,
+            // solver and workspace for the duration of the coupled solve.
             const auto workspace = _execution.workspace;
-            const auto solver = std::make_shared<NonlinearSolver>(
-                _problem.finiteVolume, middle, reconstruction, workspace,
-                _execution.Context(), settings,
-                Algebra::ComponentSelection(middle.ComponentNumber(), _ditrComponents), _state.pressureGauge);
+            const auto solver = op ? op->solver : std::make_shared<NonlinearSolver>(_problem.finiteVolume, middle, reconstruction, workspace, _execution.Context(), settings, Algebra::ComponentSelection(middle.ComponentNumber(), _ditrComponents), _state.pressureGauge);
             std::shared_ptr<PolynomialMultigrid> multigrid;
             if (settings.implicit.multigrid.levels)
                 multigrid = std::make_shared<PolynomialMultigrid>(
@@ -135,8 +134,22 @@ namespace DNDS::Cauchy
                 { solver->UpdateImplicitSettings(updated); }};
         };
         MPI::LocalStage(mpi, [&]
-                        { _state.timeStepper = std::make_unique<EquationTimeStepper>(_state.trial, _steady ? "bdf1" : time.method, [mpi, checks = settings.implicit.collectiveChecks](const auto &run)
-                                                                                     { if (checks) MPI::LocalStage(mpi, run); else run(); }, ODE::DITRSettings{time.ditr.fraction, time.ditr.theta, time.ditr.variant == "U2R1" ? ODE::DITRVariant::U2R1 : ODE::DITRVariant::U2R2}, QueuedEquationOperations(_execution.Context().ComputeStream())); });
+                        {
+            const auto local = [mpi, checks = settings.implicit.collectiveChecks](const auto &run)
+            {
+                if (checks)
+                    MPI::LocalStage(mpi, run);
+                else
+                    run();
+            };
+            const ODE::DITRSettings ditr{time.ditr.fraction, time.ditr.theta,
+                                         time.ditr.variant == "U2R1" ? ODE::DITRVariant::U2R1 : ODE::DITRVariant::U2R2};
+            // Pressure is an algebraic constraint on the current fluid
+            // support. A finite defect from a checked earlier support has
+            // no physical history to transfer to this stage.
+            const auto history = settings.immersedWall.enabled ? ODE::RateHistory::DifferentialOnly : ODE::RateHistory::Full;
+            _state.timeStepper = std::make_unique<EquationTimeStepper>(_state.trial, _steady ? "bdf1" : time.method,
+                                                                        local, ditr, QueuedEquationOperations(_execution.Context().ComputeStream()), history); });
         _execution.implicit = std::make_unique<NonlinearSolver>(
             _problem.finiteVolume, _state.trial, _state.reconstruction, _execution.workspace,
             _execution.Context(), settings,
@@ -173,6 +186,20 @@ namespace DNDS::Cauchy
         SetTimeStage(stage);
         DNDS_check_throw_info(_execution.implicit && _execution.workspace.get() == &workspace,
                               "implicit equation rate belongs to another workspace");
+        if (_immersed)
+        {
+            // DITR Begin and the explicit DIRK first stage both need the
+            // accepted-mesh rate, checked before remapping and extension.
+            DNDS_check_throw_info(time == _state.time, "unexpected immersed initial rate clock");
+            _execution.Synchronize();
+            auto &owned = rate.CoupledField().Owned();
+            const auto read = _immersed->initialRate.Read();
+            auto write = owned.Write();
+            for (index i = 0; i < owned.RowCount(); ++i)
+                for (int j = 0; j < 4; ++j)
+                    write.View()(i, j) = read.View()(i, j);
+            return;
+        }
         _execution.implicit->EvaluateRate(state, rate, time, _execution.StageDerivative(1));
     }
     bool Domain::RecordImplicitStage(NonlinearIterationReport report)
@@ -186,16 +213,16 @@ namespace DNDS::Cauchy
         // accepts the final iterate. Invalid corrections/states still throw.
         return converged || !_rejectUnconvergedStages;
     }
-    real Domain::AlgebraicRateRMS(const EquationDofs &rate) const
+    real Domain::AlgebraicRateRMS(const EquationDofs &rate, int stage) const
     {
-        const auto values = _execution.implicit->SubmitGlobalRateNorm(rate, 2)();
+        const auto values = StageSolver(stage).SubmitGlobalRateNorm(rate, 2)();
         std::array<real, 2> sums{values.at(_algebraicRateComponent), values.back()};
         DNDS_check_throw_info(sums[1] > 0 && std::isfinite(sums[1]), "invalid domain volume for algebraic rate check");
         return std::sqrt(sums[0] / sums[1]);
     }
-    StepResult Domain::ValidateAlgebraicRate(const EquationDofs &rate, const char *point) const
+    StepResult Domain::ValidateAlgebraicRate(const EquationDofs &rate, const char *point, int stage) const
     {
-        const real rms = AlgebraicRateRMS(rate);
+        const real rms = AlgebraicRateRMS(rate, stage);
         if (rms <= _implicitControls.algebraicRateTolerance)
             return {};
         return StepResult::Rejected(std::string("inconsistent discrete algebraic constraint at ") + point +
@@ -243,6 +270,8 @@ namespace DNDS::Cauchy
     }
     void Domain::PrepareGroupOperators(bool resume)
     {
+        if (_immersed)
+            PrepareImmersedStage();
         if (!_state.stageGroup || _state.stageGroup->coupledStages != 2)
             return;
         auto &middle = _state.timeStepper->GroupState(
@@ -293,34 +322,44 @@ namespace DNDS::Cauchy
         DNDS_check_throw_info(_execution.nonlinearSetup,
                               "DITR update policy was not resolved");
         using Observation = std::function<std::vector<real>()>;
-        const auto pending = std::make_shared<std::array<Observation, 3>>();
+        const auto pending = std::make_shared<std::array<Observation, 4>>();
         const auto endpointPublication = std::make_shared<std::function<void()>>();
         return NonlinearSession::Prepare(
             *_execution.nonlinearSetup, 0,
             {std::move(coupledControl), std::move(initial), _coupledReconstructionTolerance, [this, pending]
-             { _state.timeStepper->AssembleStoppingResidual(
-                   *_state.stageGroup, _state.trial,
-                   *_execution.coupledResidual);
+             { auto *middle = _immersed && _immersed->middleResidual ? &*_immersed->middleResidual : nullptr;
+               _state.timeStepper->AssembleStoppingResidual(*_state.stageGroup, _state.trial,
+                                                            *_execution.coupledResidual, middle);
+               if (middle)
+                   (*pending)[3] = StageSolver(0).SubmitGlobalRateNorm(*middle, _implicitControls.normOrder);
                (*pending)[0] = _execution.implicit->SubmitGlobalRateNorm(*_execution.coupledResidual, _implicitControls.normOrder);
                if (_algebraicRateComponent >= 0)
                    for (int stage = 0; stage < 2; ++stage)
                    {
                        const auto &rate = _state.timeStepper->CompletedCoupledRate(*_state.stageGroup, stage);
-                       (*pending)[stage + 1] = _execution.implicit->SubmitGlobalRateNorm(rate, 2, stage + 1);
+                       (*pending)[stage + 1] = StageSolver(stage).SubmitGlobalRateNorm(rate, 2, stage + 1);
                    } },
              [this, pending, endpointPublication](auto &norms)
              {
             _execution.implicit->ObservePendingChecks();
             if (*endpointPublication) std::exchange(*endpointPublication, {})();
             auto sum = std::exchange((*pending)[0], {})();
+            if ((*pending)[3])
+            {
+                // Each equation has a different set of independent rows.
+                // Require both defects to satisfy the convergence controls.
+                const auto middle = std::exchange((*pending)[3], {})();
+                for (size_t j = 0; j < norms.size(); ++j)
+                    sum[j] = std::max(sum[j], middle[j]);
+            }
             if (_algebraicRateComponent >= 0)
                 for (int stage = 0; stage < 2; ++stage)
-                    sum.push_back(std::exchange((*pending)[stage + 1], {})().at(_algebraicRateComponent));
-            const real volume = sum[norms.size()];
-            DNDS_check_throw_info(std::isfinite(volume) && volume > 0, "invalid DITR global volume");
-            if (_algebraicRateComponent >= 0)
-                for (int stage = 0; stage < 2; ++stage)
-                    _coupledAlgebraicRateRMS[stage] = std::sqrt(sum[norms.size() + 1 + stage] / volume);
+                {
+                    const auto components = std::exchange((*pending)[stage + 1], {})();
+                    const real volume = components.back();
+                    DNDS_check_throw_info(std::isfinite(volume) && volume > 0, "invalid DITR stage volume");
+                    _coupledAlgebraicRateRMS[stage] = std::sqrt(components.at(_algebraicRateComponent) / volume);
+                }
             for (index j = 0; j < index(norms.size()); ++j)
                 norms[j] = _implicitControls.normOrder == 1 ? sum[j] : std::sqrt(sum[j]); },
              [this]
@@ -350,9 +389,10 @@ namespace DNDS::Cauchy
                                       : _execution.implicit->CorrectOnce(_state.trial, equation.resOther, c.inverseDt, c.rhsScale, c.time,
                                                                coupledStage, correction, rate, _execution.StageDerivative(1));
                 NonlinearDetail::AccumulateWork(iteration, work);
+                std::vector<CFV::ImmersedValue> extension;
                 _state.timeStepper->CompleteEquation(
                     *_state.stageGroup, _state.trial,
-                    [this, endpointPublication, ordinal = applyCorrection ? correction.iterationOrdinal : iteration.iterations](EquationDofs &state, EquationDofs &rate, real time,
+                    [this, endpointPublication, &extension, ordinal = applyCorrection ? correction.iterationOrdinal : iteration.iterations](EquationDofs &state, EquationDofs &rate, real time,
                            int stage)
                     {
                         if (stage == 0)
@@ -363,7 +403,18 @@ namespace DNDS::Cauchy
                             DNDS_check_throw_info(!*endpointPublication, "unobserved DITR endpoint rate");
                             *endpointPublication = _execution.implicit->SubmitCoupledRate(state, rate, time, _execution.StageDerivative(1), stage, ordinal);
                         }
-                    }); },
+                        if (_immersed && _immersed->stages.at(stage).extension)
+                        {
+                            if (*endpointPublication) std::exchange(*endpointPublication, {})();
+                            _execution.Synchronize();
+                            extension = _immersed->stages[stage].Extend(state.CoupledField().Owned(), &rate.CoupledField().Owned());
+                        }
+                    });
+                // The interpolation equation also consumes endpoint means
+                // on rows that have retired by t_{n+1}. Publish these only
+                // after the evaluator has released its immutable input.
+                if (_immersed && coupledStage == 1)
+                    _immersed->stages[1].WriteMeans(_state.trial.CoupledField().Owned(), extension); },
              {},
              _algebraicRateComponent < 0 ? std::function<real()>{} : [this]
                  { return std::max(_coupledAlgebraicRateRMS[0], _coupledAlgebraicRateRMS[1]) /

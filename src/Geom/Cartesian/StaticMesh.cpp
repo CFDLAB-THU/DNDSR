@@ -79,6 +79,26 @@ namespace DNDS::Geom::Cartesian
             };
         }
 
+        template <int dim>
+        void ConfigureSizing(const CartesianInput::CartesianMeshSettings &settings, SizeField<dim> &field,
+                             SizeUpdateSettings &adaptation, std::vector<SolidBodyCertificate> &bodies)
+        {
+            std::vector<SizeField<dim>> providers{Geom::Sizing::ConstantSize<dim>(settings.baseSize)};
+            for (const auto &input : settings.sizeRegions)
+                providers.push_back(Geom::Sizing::RegionSize<dim>(input.region.Build(dim), input.size, settings.baseSize));
+            field = Geom::Sizing::MinimumSizeField<dim>(std::move(providers), 1);
+            adaptation.minimumSide = settings.minimumSide > 0 ? settings.minimumSide : std::ldexp(settings.side, -settings.maximumLevel);
+            adaptation.maximumLevel = unsigned(settings.maximumLevel);
+            // Permit finite level-wise propagation of balancing repairs;
+            // zero is an intentional no-repair budget in the tree API.
+            adaptation.balanceRoundLimit = unsigned(settings.maximumLevel) + 1;
+            adaptation.balanceMode = StaticBalance(settings);
+            for (const auto &input : settings.solids)
+                bodies.push_back(SolidBodyCertificate::Analytic(input.id, input.zone, input.region.Build(dim)));
+            if (settings.wall.file.empty() || !settings.excludeSolidInteriorFromSizing)
+                field = AnalyticalSizing<dim>(std::move(field), bodies, settings.baseSize, settings.wallResolution, settings.excludeSolidInteriorFromSizing);
+        }
+
         // Project only certified interior spans. Redistribution changes rank
         // cuts, while every descendant remains in its seed's SFC interval.
         using Span = std::array<uint64_t, 2>;
@@ -216,24 +236,11 @@ namespace DNDS::Geom::Cartesian
             }
             for (int side = 0; side < 2 * dim; ++side)
                 zones[side] = periodic.enabled[side / 2] ? 0 : settings.boundaryZones[side];
-            std::vector<SizeField<dim>> providers{Geom::Sizing::ConstantSize<dim>(settings.baseSize)};
-            for (const auto &input : settings.sizeRegions)
-                providers.push_back(Geom::Sizing::RegionSize<dim>(input.region.Build(dim), input.size, settings.baseSize));
-            field = Geom::Sizing::MinimumSizeField<dim>(std::move(providers), 1);
-            adaptation.minimumSide = settings.minimumSide > 0 ? settings.minimumSide : std::ldexp(settings.side, -settings.maximumLevel);
-            adaptation.maximumLevel = unsigned(settings.maximumLevel);
-            // Permit finite level-wise propagation of balancing repairs;
-            // zero is an intentional no-repair budget in the tree API.
-            adaptation.balanceRoundLimit = unsigned(settings.maximumLevel) + 1;
-            adaptation.balanceMode = StaticBalance(settings);
+            ConfigureSizing<dim>(settings, field, adaptation, bodies);
             guards.maximumHoleVolumeFraction = settings.maximumHoleVolumeFraction;
             guards.minimumActiveVolumeFraction = settings.minimumActiveVolumeFraction;
             for (const auto &point : settings.requiredFluidProbes)
-                guards.requiredFluidProbes.emplace_back(point[0], point[1], point[2]);
-            for (const auto &input : settings.solids)
-                bodies.push_back(SolidBodyCertificate::Analytic(input.id, input.zone, input.region.Build(dim)));
-            if (settings.wall.file.empty() || !settings.excludeSolidInteriorFromSizing)
-                field = AnalyticalSizing<dim>(std::move(field), bodies, settings.baseSize, settings.wallResolution, settings.excludeSolidInteriorFromSizing); });
+                guards.requiredFluidProbes.emplace_back(point[0], point[1], point[2]); });
 
         std::optional<Geom::BoundaryGeometry> wall;
         SizePreparation<dim> sizingPreparation;
@@ -346,6 +353,68 @@ namespace DNDS::Geom::Cartesian
         return {std::move(space), std::move(solid)};
     }
 
+    template <int dim>
+    CartesianCellSpace<dim> UpdateAnalyticalSizing(const CartesianCellSpace<dim> &current,
+                                                   const CartesianInput::CartesianMeshSettings &settings)
+    {
+        const auto &mesh = current.Mesh();
+        const auto &old = mesh.Topology();
+        const auto &context = old.Context();
+        SizeField<dim> field;
+        SizeUpdateSettings adaptation;
+        std::string controls;
+        context->LocalStage([&]
+                            {
+            current.ValidateFor(mesh);
+            settings.Validate(dim);
+            const auto ordering = settings.ordering == "morton" ? DyadicTree::SfcOrdering::Morton : DyadicTree::SfcOrdering::Hilbert;
+            DNDS_check_throw_info(settings.wall.file.empty() && settings.side == mesh.Root().side &&
+                                      unsigned(settings.height) == old.Topology().Height() && ordering == old.Codec().Ordering(),
+                                  "analytical adaptation requires a compatible tree and analytic sizes");
+            for (int axis = 0; axis < dim; ++axis)
+            {
+                DNDS_check_throw_info(mesh.Root().origin[axis] == settings.origin[axis] &&
+                                          mesh.Periodic().enabled[axis] == settings.periodicAxes[axis],
+                                      "analytical adaptation cannot change the root or periodic axes");
+                for (int row = 0; row < dim; ++row)
+                    DNDS_check_throw_info(mesh.Root().axes[row][axis] == settings.axes[row][axis],
+                                          "analytical adaptation cannot rotate the root");
+                if (!settings.periodicAxes[axis])
+                    for (int side : {2 * axis, 2 * axis + 1})
+                        DNDS_check_throw_info(mesh.BoundaryZones()[side] == settings.boundaryZones[side],
+                                              "analytical adaptation cannot relabel the root");
+            }
+            std::vector<SolidBodyCertificate> bodies;
+            ConfigureSizing<dim>(settings, field, adaptation, bodies);
+            controls = nlohmann::ordered_json(settings).dump(); });
+        Setup::AgreeControl(context, controls);
+        // This is an update of distributed leaves. Permit coarsening on
+        // retreat and keep ownership unless an SFC cut becomes overloaded.
+        DyadicTree::LeafFaceContacts<dim> contacts;
+        auto tree = PrepareSizeUpdate<dim>(old, mesh.Root(), field, 1, adaptation, {}, nullptr,
+                                           {}, {}, nullptr, mesh.Periodic(), &contacts);
+        const auto count = tree.OwnedCount();
+        const auto total = MPI::AllreduceValue<MPI::Reduction::Sum>(count, context->Communicator());
+        const auto peak = MPI::AllreduceValue<MPI::Reduction::Max>(count, context->Communicator());
+        const bool redistribute = peak > 1.1 * double(total) / tree.Size() + 1;
+        if (redistribute)
+        {
+            const auto cuts = tree.WeightedCuts(std::vector<double>(size_t(count), 1));
+            tree = tree.Repartition(cuts);
+            contacts = {};
+        }
+        int changed = tree.OwnedCount() != old.OwnedCount();
+        for (index i = 0; !changed && i < tree.OwnedCount(); ++i)
+            changed = !(old.OwnedNode(i) == tree.OwnedNode(i));
+        if (!MPI::AllreduceValue<MPI::Reduction::Max>(changed, context->Communicator()))
+            return current;
+        return CartesianCellSpace<dim>::Build(CartesianTreeMesh<dim>::Build(std::move(tree), mesh.Root(), nullptr,
+                                                                            mesh.BoundaryZones(), mesh.Periodic(),
+                                                                            redistribute ? nullptr : &contacts));
+    }
+
+    template CartesianCellSpace<2> UpdateAnalyticalSizing<2>(const CartesianCellSpace<2> &, const CartesianInput::CartesianMeshSettings &);
+    template CartesianCellSpace<3> UpdateAnalyticalSizing<3>(const CartesianCellSpace<3> &, const CartesianInput::CartesianMeshSettings &);
     template StaticMesh<2> BuildStaticMesh<2>(const CartesianInput::CartesianMeshSettings &, const std::shared_ptr<Runtime::CommunicationContext> &, Diagnostics::SetupProgress, bool);
     template StaticMesh<3> BuildStaticMesh<3>(const CartesianInput::CartesianMeshSettings &, const std::shared_ptr<Runtime::CommunicationContext> &, Diagnostics::SetupProgress, bool);
 }

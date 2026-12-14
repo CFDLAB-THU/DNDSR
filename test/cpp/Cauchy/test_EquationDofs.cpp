@@ -555,6 +555,43 @@ TEST_CASE("Constant-density physical accumulation omits only the algebraic press
             check(3, 1);
             C::EquationDofOperations::AssembleTimeResidual(result, state, state, state, 2, 3);
             check(2, 4);
+
+            // A finite algebraic defect remains measurable in the cache.
+            // Project only the algebraic slots out of new sources.
+            using namespace DNDS::ODE;
+            using Ops = C::EquationDofOperations;
+            for (auto history : {RateHistory::Full, RateHistory::DifferentialOnly})
+            {
+                const double include = history == RateHistory::Full;
+                DIRKMethod<C::EquationDofs, Ops> method(state, "trapz", {}, history);
+                method.Begin(state);
+                Ops::Copy(method.Rate(0), state);
+                method.PrepareSource(1, 0., .5);
+                Ops::Copy(result, method.Source());
+                check(2.5, include * .5);
+                Ops::Copy(result, method.Rate(0));
+                check(1, 1);
+
+                DITRMethod<C::EquationDofs, Ops> coupled(state, .5, 1, DITRVariant::U2R2, {}, {}, history);
+                auto end = Ops::NewVector(state);
+                const auto evaluate = [&](auto &, auto &rate, double, int)
+                { Ops::Copy(rate, state); };
+                coupled.Begin(state, end, 0, .5, evaluate);
+                const DITRCoefficients tableau(.5, DITRVariant::U2R2);
+                const auto &w = tableau.integration;
+                const auto &c = tableau.interpolation;
+                Ops::Copy(result, coupled.PrepareCoupledStage(end, 0).resOther);
+                check(2 + c[2] + c[3] + w[0] + w[2], include * (c[2] + w[0] + c[3] + w[2]));
+                coupled.CompleteCoupledStage(end, evaluate);
+                Ops::Copy(result, coupled.PrepareCoupledStage(end, 1).resOther);
+                check(2 + w[0] + w[1], include * (w[0] + w[1]));
+                coupled.CompleteCoupledStage(end, evaluate);
+                auto middle = Ops::NewVector(state);
+                coupled.AssembleStoppingResidual(end, result, &middle);
+                check(1, include * w[0] + w[1] + w[2]);
+                Ops::Copy(result, middle);
+                check(1 + c[2] + c[3], include * (w[0] + c[2]) + w[1] + w[2] + c[3]);
+            }
         }
 }
 TEST_CASE("Semantic validation and writer reservation reject bad bindings without partial publication")

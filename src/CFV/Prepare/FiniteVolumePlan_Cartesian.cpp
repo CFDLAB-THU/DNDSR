@@ -255,6 +255,30 @@ namespace DNDS::CFV
     }
     template FiniteVolumePlan FiniteVolumePlan::ConstructMetrics<2>(const Geom::Cartesian::CartesianCellSpace<2> &, const Geom::Cartesian::CartesianSolidMask<2> &, FiniteVolumeMetricOptions);
     template FiniteVolumePlan FiniteVolumePlan::ConstructMetrics<3>(const Geom::Cartesian::CartesianCellSpace<3> &, const Geom::Cartesian::CartesianSolidMask<3> &, FiniteVolumeMetricOptions);
+    template <int dim>
+    FiniteVolumePlan FiniteVolumePlan::WithCartesianSolid(const Geom::Cartesian::CartesianSolidMask<dim> &solid) const
+    {
+        using Payload = Detail::CartesianFiniteVolumeData<dim>;
+        DNDS_check_throw_info(_data, "cannot update an empty Cartesian plan");
+        std::shared_ptr<Detail::FiniteVolumeData> updated;
+        _data->communication->LocalStage([&]
+                                         {
+            Validate();
+            const auto *source = std::get_if<Payload>(&_data->payload);
+            DNDS_check_throw_info(source && Device() == R::Device::Host() && solid.GetDevice() == Device() &&
+                                      !_data->options.activity && !source->wallDistance,
+                                  "solid replacement requires bare host Cartesian metrics");
+            // Both material publication and cell ordering must agree.
+            // Equal extents alone cannot justify reusing a time-method field.
+            solid.ValidateFor(source->space);
+            updated = std::make_shared<Detail::FiniteVolumeData>(*_data);
+            std::get<Payload>(updated->payload).solid = solid;
+            updated->workPartition.reset(); });
+        return FiniteVolumePlan(std::move(updated));
+    }
+    template FiniteVolumePlan FiniteVolumePlan::WithCartesianSolid<2>(const Geom::Cartesian::CartesianSolidMask<2> &) const;
+    template FiniteVolumePlan FiniteVolumePlan::WithCartesianSolid<3>(const Geom::Cartesian::CartesianSolidMask<3> &) const;
+
     Geom::MeshFacade FiniteVolumePlan::MeshOwnerFacade() const
     {
         Validate();

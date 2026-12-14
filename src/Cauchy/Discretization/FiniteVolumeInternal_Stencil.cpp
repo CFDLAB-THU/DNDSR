@@ -64,7 +64,7 @@ namespace DNDS::Cauchy
             {
                 zoneSlots.emplace(zoneIds[i], i);
                 boundaryConditions.push_back(boundary.At(zoneIds[i]));
-                if (geometry.Immersed() && zoneIds[i] == geometry.Immersed()->surface.Zone())
+                if (geometry.Immersed() && geometry.Immersed()->HasZone(zoneIds[i]))
                     boundaryConditions.back().immersed = true;
             }
             boundaryConditions.emplace_back();

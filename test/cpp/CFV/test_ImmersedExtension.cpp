@@ -61,6 +61,20 @@ static void CheckFits()
     if (mpi.rank == 0)
         sites = {site, point, intercept};
     const auto plan = F::ImmersedExtension::Prepare(space, mask, sites);
+    // Independent Cartesian derivative of the manufactured velocity at b.
+    // The rate matches no-slip along the moving trajectory, not at fixed x.
+    const auto derivative = [&](tPoint x, double side) -> tPoint
+    {
+        const tPoint convection(0, n.dot(wallSpeed), wallSpeed.x() - (dim == 3 ? wallSpeed.z() : 0));
+        return site.acceleration - convection + velocity(x, side) - wallSpeed;
+    };
+    const auto rate = R::BuildArrayRows<double>(tree.OwnedCount(), [](size_t)
+                                                { return 4; }, [&](size_t i, auto row)
+                                                {
+            const auto key = tree.OwnedNode(i);
+            const auto du = derivative(root.Sample(key, 1u << dim), std::ldexp(1., -int(key.level)));
+            for (int j = 0; j < 4; ++j)
+                row[j] = active[i] && j < 3 ? du[j] : std::numeric_limits<double>::quiet_NaN(); }, 4);
     for (int call = 0; call < 2; ++call)
     {
         const double shift = call ? .375 : 0.;
@@ -74,9 +88,12 @@ static void CheckFits()
         }
         const auto result = plan.Apply(values, nu);
         CHECK(result.size() == sites.size());
+        const auto momentum = plan.ApplyMomentumRate(rate, result);
+        CHECK(momentum.size() == sites.size());
         for (size_t i = 0; i < sites.size(); ++i)
         {
             const auto &v = result[i];
+            CHECK((momentum[i] - derivative(sites[i].target, sites[i].targetSide)).norm() < 1e-11);
             CHECK((v.velocity - velocity(sites[i].target, sites[i].targetSide)).norm() < 5e-13);
             CHECK((v.laplacian - lap).norm() < 1e-10);
             CHECK((v.wallGradient.row(1).transpose() - n).norm() < 1e-11);
