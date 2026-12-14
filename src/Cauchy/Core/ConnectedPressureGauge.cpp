@@ -420,7 +420,7 @@ namespace DNDS::Cauchy
                                           "inconsistent checkpoint pressure component target");
                     data.targets[i]=s.lower;
                 }
-                else if (phase!=Phase::Stage) data.targets[i]=requested.value_or(mean);
+                else if (phase!=Phase::Stage && phase!=Phase::Probe) data.targets[i]=requested.value_or(mean);
                 delta[i]=data.targets[i]-mean;
                 DNDS_check_throw_info(std::isfinite(delta[i]),"invalid component pressure shift");
             } });
@@ -432,7 +432,7 @@ namespace DNDS::Cauchy
             if (!map.domain)
                 continue;
             auto &domain = *map.domain;
-            if (phase != Phase::Stage)
+            if (phase != Phase::Stage && phase != Phase::Probe)
             {
                 auto write = records(d).Write();
                 for (size_t row = 0; row < map.cells.size(); ++row)

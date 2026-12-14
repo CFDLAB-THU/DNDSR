@@ -76,6 +76,8 @@ namespace DNDS::Cauchy
         const bool movingOverset = _tree && _config.TreeOverset()->motionInterval > 0;
         if (movingOverset)
         {
+            DNDS_check_throw_info(std::isfinite(dt) && dt > 0 && dt <= _config.TreeOverset()->motionInterval + 32 * std::numeric_limits<real>::epsilon() * std::max(real(1), std::abs(_time)),
+                                  "invalid step or step larger than the overset interval");
             const real remaining = PreparePhysicalInterval();
             DNDS_check_throw_info(dt <= remaining + 32 * std::numeric_limits<real>::epsilon() * std::max(real(1), std::abs(_time)),
                                   "physical step exceeds the admitted overset interval");
@@ -380,10 +382,25 @@ namespace DNDS::Cauchy
                 if (_interfaces)
                 {
                     localPhase([](index, Domain &domain)
-                               { domain.PrepareInterface(0, false, 0); }, "accepted-time predictor halos");
+                               {
+                                   // An idle residual must read the accepted
+                                   // endpoint packet, never the previous
+                                   // nonlinear evaluation's queued input.
+                                   domain._execution.Context().ClearEvaluationDependency();
+                                   domain.PrepareInterface(0, false, 0); }, "accepted-time predictor halos");
                     // The accepted packet must use the exact controller
                     // clock. A rounded (_time + dt) can differ by an ulp.
-                    refresh(_config.Time().steady ? _time : acceptedTime.value_or(_time + dt), 0, false, true);
+                    const real endpoint = _config.Time().steady ? _time : acceptedTime.value_or(_time + dt);
+                    refresh(endpoint, 0, false, true);
+                    // DITR evaluates its initial rate during BeginStep,
+                    // before the first per-group packet refresh.
+                    if (_tree && _config.TreeOverset()->motionInterval > 0)
+                    {
+                        localPhase([&](index, Domain &domain)
+                                   { domain.PrepareInterface(0, true, endpoint); },
+                                   "accepted DITR traces");
+                        refresh(endpoint, 0, true, true);
+                    }
                 }
                 // Only local lease acquisition belongs in this control-stage
                 // catch. Domain solves above contain MPI and must not be caught
@@ -427,7 +444,10 @@ namespace DNDS::Cauchy
                 {
                     candidates[iDomain].reset();
                     if (_domains[iDomain])
+                    {
+                        _domains[iDomain]->_execution.Context().ClearEvaluationDependency();
                         _domains[iDomain]->DiscardStep();
+                    }
                 }
                 if (_interfaces)
                 {

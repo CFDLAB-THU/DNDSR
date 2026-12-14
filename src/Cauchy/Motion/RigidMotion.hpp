@@ -76,6 +76,7 @@ namespace DNDS::Cauchy
         const RigidMotionSettings &Settings() const { return _settings; }
         RigidKinematics Sample(real time) const;
         real TravelUpper(real begin, real end, real radius) const;
+        void ValidateTravelSample(real begin, real time, real radius, real bound) const;
         RigidFrame At(real time) const;
     };
 }

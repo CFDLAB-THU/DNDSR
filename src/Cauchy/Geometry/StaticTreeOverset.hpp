@@ -24,6 +24,13 @@ namespace DNDS::Cauchy
         Geom::DistributedDonorPointRoute route;
     };
 
+    struct OversetInitialRateReport
+    {
+        real before = 0, after = 0, velocityChange = 0, pressureChange = 0, momentumRateChange = 0;
+        int evaluations = 0, iterations = 0;
+        bool pressureAttempted = false, coupledAttempted = false;
+    };
+
     struct OversetDiagnostics
     {
         real seconds = 0, imbalanceBefore = 0, imbalance = 0, rhoBefore = 0, rho = 0;
@@ -39,6 +46,11 @@ namespace DNDS::Cauchy
         uint64_t remoteSamples = 0, samples = 0, deferredForeground = 0;
         real coordinateError = 0;
         bool constantFallback = false;
+        bool retainedWarmStart = false;
+        OversetInitialRateReport initialRate;
+        index seededRows = 0, limitedRows = 0;
+        int reconstructionSweeps = 0;
+        real seedRelativeUpdate = 0, reconstructionRelativeUpdate = 0, minimumTheta = 1;
     };
 
     std::vector<VolumeConnection> PrepareStaticTreeOverset(

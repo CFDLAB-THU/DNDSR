@@ -204,21 +204,31 @@ namespace DNDS::Cauchy
                 return result;
             }
 
-            void CheckSamples(const SimulationConfig &config, real time) const
+            void CheckSamples(const SimulationConfig &config, real time, const Frame *frame = nullptr) const
             {
                 for (size_t i = 0; i + 1 < ids.size(); ++i)
                 {
-                    std::array<uint64_t, 13> bits{};
+                    std::array<uint64_t, 21> bits{};
                     context->LocalStage([&]
                                         {
                         const RigidMotion provider(config.Domains()[ids[i]].settings.motion, dim);
                         const auto p = provider.Sample(time);
+                        if (frame)
+                        {
+                            const auto &motion=frame->active.AssemblyEpoch().Motion().Bodies()[i];
+                            provider.ValidateTravelSample(frame->begin,time,motion.referenceRadius,motion.travelUpper);
+                        }
                         size_t k = 0;
                         for (const auto &v : {p.center, p.velocity, p.angularVelocity})
                             for (auto x : v)
                                 bits[k++] = O::RealBits(x);
                         for (auto x : p.orientation)
-                            bits[k++] = O::RealBits(x); });
+                            bits[k++] = O::RealBits(x);
+                        for (const auto &extra:{p.acceleration,p.angularAcceleration})
+                        {
+                            bits[k++]=bool(extra);
+                            for (auto x:extra.value_or(Vector3{})) bits[k++]=O::RealBits(x);
+                        } });
                     Geom::Setup::AgreeControl(context, bits);
                 }
             }
@@ -236,7 +246,7 @@ namespace DNDS::Cauchy
                     DNDS_check_throw_info(time >= frame.begin - eps && time <= frame.end + eps,
                                           "requested stage outside the admitted overset interval");
                     lambda = std::clamp((time - frame.begin) / (frame.end - frame.begin), real(0), real(1));
-                    CheckSamples(config, StageTime(frame.begin, frame.end, lambda));
+                    CheckSamples(config, StageTime(frame.begin, frame.end, lambda), &frame);
                 }
                 plan = std::make_shared<Plan>(Plan::Prepare(*frame.layout, lambda, O::RealBits(time), 65536, false));
                 std::vector<Lane> lanes(2 * bodies);
@@ -347,6 +357,7 @@ namespace DNDS::Cauchy
                     const auto mesh=epoch.Background().AcquireRead();
                     const auto activeView=cells.HostView();
                     const auto meshView=mesh.HostView();
+                    const O::RootGeometry<dim> world(overlay.Root(),overlay.Tree().Topology().Height());
                     for (index i=0;i<activeView.ownedCells;++i)
                     {
                         if (!activeView.IsActive(i)) continue;
@@ -354,6 +365,17 @@ namespace DNDS::Cauchy
                         {
                             const auto &cell=overlay.Support()[entry].material;
                             if (cell.role!=O::MaterialRole::Solid) continue;
+                            if (group.motionInterval>0)
+                            {
+                                // No IBM closure is available. Exclude the
+                                // complete swept solid, including sub-cell
+                                // intersections missed by a center test.
+                                const auto box=world.CellBounds(overlay.Tree().OwnedNode(i));
+                                const auto padded=world.Expand(box,group.foreground[cell.body].displacement);
+                                DNDS_check_throw_info(overlay.Geometry(cell).ClipCellBox(padded).status==Geom::ElementsGeometry::QueryStatus::Outside,
+                                                      "active BG leaf may intersect a swept solid. Refine the fitted overlap");
+                                continue;
+                            }
                             const auto center=meshView.CellCenter(i);
                             Geom::tPoint point=Geom::tPoint::Zero();
                             std::copy_n(center.begin(),dim,point.data());

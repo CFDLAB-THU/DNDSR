@@ -19,6 +19,10 @@ namespace DNDS::Cauchy
         bool preserveWarmStart = true;
         /// Supply a second reconstruction/limiter pass using refreshed traces.
         bool refreshReconstruction = false;
+        /// One simultaneous block Jacobi sweep on a cold VR publication.
+        bool localRowSeed = false;
+        /// Exercise the same startup gate with BDF1 for studies.
+        bool verifyInitialRate = false;
     };
 
     using OversetSources = std::vector<std::optional<PreparedDomainGeometry>>;

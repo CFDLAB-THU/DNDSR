@@ -81,7 +81,10 @@ namespace DNDS::Cauchy
         void ApplyPendingRedistribution(std::vector<std::optional<NonlinearSession>> &sessions);
         void BindCoupling(std::vector<std::unique_ptr<Domain>> &domains, std::vector<VolumeConnection> volume,
                           std::unique_ptr<InterfaceCoupling> &interfaces, std::unique_ptr<ConnectedPressureGauge> &gauge,
-                          std::unique_ptr<RankLinearSystem> &linear, bool extraReconstruction = false);
+                          std::unique_ptr<RankLinearSystem> &linear, OversetDiagnostics &diagnostics,
+                          const OversetUpdateRequest *update = nullptr);
+        void CheckOversetInitialRate(std::vector<std::unique_ptr<Domain>> &domains, ConnectedPressureGauge &gauge,
+                                     const std::function<void(bool)> &refresh, OversetInitialRateReport &report);
 
     public:
         /// Queue a collective same-geometry redistribution of the complete

@@ -106,10 +106,10 @@ namespace DNDS::Cauchy
                                           "finish internal steps and disable fixed-mesh statistics before reassembly");
                     domain->_execution.Synchronize();
                 } });
-        Geom::Setup::AgreeControl(_placement.ControlContext(), std::array<uint64_t, 6>{
+        Geom::Setup::AgreeControl(_placement.ControlContext(), std::array<uint64_t, 8>{
                                                                    request.preserveWarmStart,
                                                                    request.reconstruct, request.allowConstantFallback, request.refreshReconstruction,
-                                                                   bool(request.size), bool(request.partition)});
+                                                                   bool(request.size), bool(request.partition), request.localRowSeed, request.verifyInitialRate});
         const auto widths = FieldWidths(_domains, _placement);
         Domains replacement(_domains.size());
         std::unique_ptr<InterfaceCoupling> interfaces;
@@ -233,7 +233,8 @@ namespace DNDS::Cauchy
                     for (size_t d=0;d<ids.size();++d)
                         if (auto &next=replacement[ids[d]]) next->_state.pressureComponents=std::move(labels[d]);
                 }
-                if (request.preserveWarmStart && plan.SameSupports())
+                diagnostics.retainedWarmStart=request.preserveWarmStart && plan.SameSupports();
+                if (diagnostics.retainedWarmStart)
                     for (size_t d = 0; d < ids.size(); ++d)
                     {
                         const auto i = ids[d];
@@ -282,7 +283,7 @@ namespace DNDS::Cauchy
                                   EquationDofOperations::Copy(execution.Engine(), execution.ComputeStream(), next->_state.trial, next->Dofs());
                                   execution.Synchronize();
                               }
-                          BindCoupling(replacement, std::move(volume), interfaces, gauge, linear, request.refreshReconstruction);
+                          BindCoupling(replacement, std::move(volume), interfaces, gauge, linear, diagnostics, &request);
                       });
         _domains.swap(replacement);
         _interfaces.swap(interfaces);

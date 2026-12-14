@@ -149,12 +149,13 @@ namespace DNDS::Cauchy
         }
         if (_domains.size() == 1 && _placement.Group(0).ranks.size() == size_t(_placement.Size()))
             _controlReductions = _domains[0]->Discretization().Reductions();
-        BindCoupling(_domains, std::move(volume), _interfaces, _pressureGauge, _rankLinear);
+        BindCoupling(_domains, std::move(volume), _interfaces, _pressureGauge, _rankLinear, _overset);
     }
 
     void Simulation::BindCoupling(std::vector<std::unique_ptr<Domain>> &domains, std::vector<VolumeConnection> volume,
                                   std::unique_ptr<InterfaceCoupling> &interfaces, std::unique_ptr<ConnectedPressureGauge> &gauge,
-                                  std::unique_ptr<RankLinearSystem> &linear, bool extraReconstruction)
+                                  std::unique_ptr<RankLinearSystem> &linear, OversetDiagnostics &diagnostics,
+                                  const OversetUpdateRequest *update)
     {
         if (!_config.Interfaces().empty() || _config.TreeOverset())
         {
@@ -201,9 +202,53 @@ namespace DNDS::Cauchy
             // means in the admitted gauge before reconstructing the first trace.
             if (gauge->Enabled())
                 initialize(false);
+            // A topology change invalidates the whole warm publication,
+            // including neighbors across a rank boundary. Use the regular
+            // frozen-neighbor sweep before the ordinary reconstruction solve.
+            if (update && update->localRowSeed && !diagnostics.retainedWarmStart)
+                for (auto &d : domains)
+                    if (d && d->Discretization().PolynomialReconstruction())
+                    {
+                        auto &execution = d->_execution;
+                        auto eval = FiniteVolumeEvaluation::Reconstruction(_time);
+                        eval.seedSweep = true;
+                        const auto &fv = d->Discretization();
+                        fv.Execute(d->_state.trial, *d->_state.reconstruction, *execution.workspace, execution.Context(), eval);
+                        execution.Synchronize();
+                        diagnostics.seededRows += fv.PreparedGeometry().Activity()->NumActiveOwned();
+                        diagnostics.seedRelativeUpdate = std::max(diagnostics.seedRelativeUpdate,
+                                                                  fv.LastReconstructionUpdate(*execution.workspace));
+                    }
             initialize(true);
-            if (extraReconstruction)
+            if (update && update->refreshReconstruction)
                 initialize(true);
+            if (update)
+                for (auto &d : domains)
+                    if (d)
+                    {
+                        const auto &fv = d->Discretization();
+                        const auto &work = *d->_execution.workspace;
+                        if (fv.PolynomialReconstruction())
+                        {
+                            diagnostics.reconstructionSweeps = std::max(diagnostics.reconstructionSweeps,
+                                                                        fv.LastReconstructionIterations(work));
+                            diagnostics.reconstructionRelativeUpdate = std::max(diagnostics.reconstructionRelativeUpdate,
+                                                                                fv.LastReconstructionUpdate(work));
+                        }
+                        if (fv.Settings().numerics.positivity)
+                        {
+                            const auto [n, theta] = fv.PositivityReconstructionStats(work);
+                            diagnostics.limitedRows += n;
+                            diagnostics.minimumTheta = std::min(diagnostics.minimumTheta, theta);
+                        }
+                    }
+            const auto &time = _config.Time();
+            const bool explicitStart = !time.steady && (time.method == "ditr" || time.method == "trapz" ||
+                                                        time.method.rfind("esdirk", 0) == 0);
+            if (_tree && !_awaitingOversetRestart && gauge->Enabled() &&
+                ((explicitStart && (update || _config.TreeOverset()->motionInterval > 0)) ||
+                 (update && update->verifyInitialRate)))
+                CheckOversetInitialRate(domains, *gauge, initialize, diagnostics.initialRate);
             interfaces->Commit();
         }
         if (_config.RankLocalLinear())

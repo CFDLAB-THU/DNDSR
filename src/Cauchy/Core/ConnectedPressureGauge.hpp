@@ -15,6 +15,7 @@ namespace DNDS::Cauchy
             Initial,
             Transferred,
             Stage,
+            Probe,
             Means,
             Resume
         };
@@ -27,6 +28,8 @@ namespace DNDS::Cauchy
                                const std::vector<std::unique_ptr<Domain>> &, const std::vector<InterfaceDonorRow> &,
                                const ConnectedPressureGauge *previous = nullptr);
         void ProjectStage(int stage) { Project(Phase::Stage, stage); }
+        /// Project unpublished trial means before rebuilding their traces.
+        void ProjectProbe() { Project(Phase::Probe, 0); }
         bool Enabled() const { return bool(_data); }
         /// Verify the stage graph without changing the accepted gauge.
         void ValidateStage(const SimulationConfig &, const std::vector<std::unique_ptr<Domain>> &,

@@ -503,6 +503,14 @@ namespace DNDS::Cauchy
                                   "weightedSFC requires the supplied common communicator on every mesh");
             DNDS_check_throw_info(!interfaceCadence || *interfaceCadence == "nonlinearIteration",
                                   "overset and surface connections require a common nonlinearIteration cadence");
+            const auto &startup = group.initialRate;
+            DNDS_check_throw_info(startup.outerIterations > 0 && startup.krylovIterations > 0 &&
+                                      startup.subspace > 0 && startup.subspace <= startup.krylovIterations &&
+                                      (startup.mode == "check" || startup.mode == "pressure" ||
+                                       startup.mode == "coupled" || startup.mode == "pressureThenCoupled"),
+                                  "invalid overset initial-rate policy or iteration counts");
+            for (real value : {startup.velocityScale, startup.maxPressure, startup.maxVelocity, startup.maxMomentumRate})
+                DNDS_check_throw_info(std::isfinite(value) && value > 0, "invalid overset initial-rate limit");
             const bool moving = group.motionInterval > 0;
             DNDS_check_throw_info(std::isfinite(group.motionInterval) && group.motionInterval >= 0,
                                   "invalid overset motion interval");

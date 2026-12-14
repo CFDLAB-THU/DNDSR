@@ -156,6 +156,9 @@ namespace DNDS::Cauchy
         /// Caller-side submission after the last spatial row and before the FV join.
         /// Queue consumers on the same compute stream. This callback is invoked inline.
         std::function<void()> submitResidualConsumer;
+        /// Limit only the optional cold-start reconstruction to one frozen
+        /// Jacobi sweep. The ordinary solver iteration budget stays intact.
+        bool seedSweep = false;
 
         static FiniteVolumeEvaluation Spatial(EquationDofs &output, real time = 0,
                                               OptionalRef<AuxiliaryValues> auxiliary = {}, OptionalRef<Runtime::Array<real>> derivative = {})
@@ -1054,7 +1057,8 @@ namespace DNDS::Cauchy
                           const Runtime::ExecutionStream &communication, real time,
                           OptionalRef<AuxiliaryValues> auxiliary = {},
                           OptionalRef<const QueuedEvaluationDependency> dependency = {}, OptionalRef<Runtime::Array<real>> sourceDerivative = {},
-                          const std::function<void()> &submitResidualConsumer = {}, OptionalRef<SpatialPublication> publication = {}) const;
+                          const std::function<void()> &submitResidualConsumer = {}, OptionalRef<SpatialPublication> publication = {},
+                          bool seedSweep = false) const;
         void ValidateEquationSourceJacobian(const EquationDofs &state,
                                             const JacobianContext &context, real time) const;
         bool AddEquationSourceJacobian(const EquationDofs &state,

@@ -2,7 +2,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     set_source_files_properties(Geometry/PreparedDomainGeometry.cpp
         Geometry/PrepareCartesianDomainGeometry.cpp Geometry/StaticTreeOverset.cpp Geometry/OversetResume.cpp
         Geometry/DomainGeometryAdmission.cpp Geometry/GeometryRedistribution.cpp
-        Core/ConnectedPressureGauge.cpp IO/Domain_CheckpointRead.cpp
+        Core/ConnectedPressureGauge.cpp Core/Simulation_InitialRate.cpp IO/Domain_CheckpointRead.cpp
         IO/DomainGeometryArchive.cpp IO/RestartGeometry.cpp Implicit/CartesianPseudoTimeScale.cpp PROPERTIES
         COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
 endif()
@@ -19,6 +19,7 @@ set(CPPS
     Core/DomainComponents.cpp
     Core/Domain_Migration.cpp
     Core/Simulation_Overset.cpp
+    Core/Simulation_InitialRate.cpp
     Core/Domain_Operations.cpp
     Core/DomainStateSnapshot.cpp
     Core/Domain.cpp

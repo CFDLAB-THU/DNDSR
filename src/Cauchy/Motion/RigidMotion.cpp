@@ -29,7 +29,28 @@ namespace DNDS::Cauchy
                               "invalid rigid travel interval or radius");
         const real bound = _settings.trajectory ? _settings.trajectory->travelUpper(begin, end, radius) : (end - begin) * (Point(_settings.translationVelocity).norm() + radius * Point(_settings.angularVelocity).norm());
         DNDS_check_throw_info(std::isfinite(bound) && bound >= 0, "invalid prescribed travel bound");
+        if (_settings.trajectory)
+        {
+            ValidateTravelSample(begin, begin + (end - begin) * .5, radius, bound);
+            ValidateTravelSample(begin, end, radius, bound);
+        }
         return bound;
+    }
+
+    void RigidMotion::ValidateTravelSample(real begin, real time, real radius, real bound) const
+    {
+        if (!_settings.trajectory)
+            return;
+        const auto start = Point(Sample(begin).center);
+        const auto current = Point(Sample(time).center);
+        const real translation = (current - start).norm();
+        // For two rotations the two nonzero singular values of their
+        // difference coincide. At least one of the antipodal maximizers
+        // has displacement at least hypot(translation, rotation chord).
+        const real chord = radius * (At(time).pose.rotation - At(begin).pose.rotation).norm() / std::sqrt(real(2));
+        const real eps = 64 * std::numeric_limits<real>::epsilon() * std::max({real(1), radius, start.norm(), current.norm()});
+        DNDS_check_throw_info(std::hypot(translation, chord) <= bound + eps,
+                              "sampled rigid motion contradicts its declared travel bound");
     }
 
     RigidKinematics RigidMotion::Sample(real time) const

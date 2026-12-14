@@ -83,7 +83,10 @@ TEST_CASE("Stationary VR remap preserves a compatible seed and reconstructs on c
     size.settings.minimumSide = .15625;
     size.settings.balanceRoundLimit = 9;
     request.refreshReconstruction = true;
+    request.localRowSeed = true;
     simulation.UpdateTreeOverset(request);
+    CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(simulation.GetOversetDiagnostics().seededRows, mpi.comm) > 0);
+    CHECK(simulation.GetOversetDiagnostics().reconstructionSweeps == 4);
     CHECK_FALSE(simulation.GetOversetDiagnostics().constantFallback);
     REQUIRE(simulation.Advance(.0001).accepted);
     size.backgroundCap = .3125;
@@ -142,7 +145,12 @@ TEST_CASE("Moving BDF1 rebinds donors, rejects interval overruns and reassembles
         CHECK(simulation.Step() == 3);
         REQUIRE(simulation.Advance(.004, .01).accepted);
         for (int step = 3; step <= 8; ++step)
+        {
             REQUIRE(simulation.Advance(.005, step * .005).accepted);
+            if (step == 6)
+                for (auto d : simulation.Placement().LocalDomains())
+                    (void)simulation.GetDomain(d).Residual();
+        }
         CHECK(simulation.Time() == .04);
     }
 }
@@ -176,6 +184,10 @@ TEST_CASE("Moving assembly validates travel, history and external absolute kinem
     const auto p = frame.WorldPoint({-.65, 0., 0.});
     CHECK(p[0] == doctest::Approx(-1.65 + .1 * std::sin(.25) + std::cos(.05)));
     CHECK(p[1] == doctest::Approx(std::sin(.05)));
+    auto wrong = std::make_shared<C::PrescribedTrajectory>(*provider);
+    wrong->travelUpper = [](double, double, double)
+    { return 0.; };
+    CHECK_THROWS(C::Simulation(config.WithTrajectory("left", wrong), mpi.comm, T::Geometry));
     C::Simulation simulation(config, mpi.comm, T::Geometry);
     REQUIRE(simulation.Advance(.005).accepted);
     REQUIRE(simulation.Advance(.001).accepted);
@@ -311,4 +323,69 @@ TEST_CASE("Moving restart restores accepted AMR, BG lifetime, interval phase and
         std::filesystem::remove(path);
         std::filesystem::remove_all(path + ".parts");
     }
+}
+
+TEST_CASE("Moving initial ACM rate checks reject bad remaps before publication")
+{
+    DNDS::MPIInfo mpi;
+    mpi.setWorld();
+    auto input = FreePressureInput(mpi.size);
+    input["defaults"]["implicit"]["algebraicRateTolerance"] = 1.e-12;
+    input["time"]["method"] = "esdirk2";
+    CHECK_THROWS(C::Simulation(C::SimulationConfig::ResolveCollective(input, mpi.comm), mpi.comm, T::Geometry));
+    input["time"]["method"] = "bdf1";
+    // A static transaction using the same fitted collars and deliberately
+    // divergent initial wall flow permits a retry with the BDF1 policy.
+    input["treeOverset"]["motionInterval"] = 0;
+    for (int d = 1; d <= 2; ++d)
+        input["domains"][d]["overrides"].erase("motion");
+    for (auto &fg : input["treeOverset"]["foreground"])
+    {
+        fg["motionRadius"] = 0.;
+        fg["displacement"] = 0.;
+    }
+    input["treeOverset"]["initialRate"] = {{"mode", "pressureThenCoupled"}, {"outerIterations", 1}, {"subspace", 2}, {"krylovIterations", 2}, {"maxPressure", 1.e-14}};
+    C::Simulation simulation(C::SimulationConfig::ResolveCollective(input, mpi.comm), mpi.comm, T::Geometry);
+    const auto initial = PressureOrFlowMoments(simulation);
+    C::OversetUpdateRequest probe;
+    probe.verifyInitialRate = true;
+    std::string reason;
+    try
+    {
+        simulation.UpdateTreeOverset(probe);
+    }
+    catch (const std::exception &e)
+    {
+        reason = e.what();
+    }
+    CHECK(reason.find("overset initial ACM rate rejected") != std::string::npos);
+    CHECK(simulation.GetOversetDiagnostics().epoch == 0);
+    CHECK(simulation.Time() == 0);
+    CHECK(PressureOrFlowMoments(simulation) == initial);
+    simulation.UpdateTreeOverset({});
+    CHECK(simulation.GetOversetDiagnostics().epoch == 1);
+}
+
+TEST_CASE("Moving compatible ACM flow passes the explicit-start gate without pressure repair")
+{
+    DNDS::MPIInfo mpi;
+    mpi.setWorld();
+    auto input = FreePressureInput(mpi.size);
+    input["time"]["method"] = "esdirk2";
+    input["defaults"]["implicit"]["algebraicRateTolerance"] = 1.e-8;
+    input["defaults"]["implicit"]["absoluteTolerance"] = 1.e-8;
+    input["defaults"]["implicit"]["rejectUnconvergedStages"] = true;
+    for (int d = 1; d <= 2; ++d)
+    {
+        auto &motion = input["domains"][d]["overrides"]["motion"];
+        motion["translationVelocity"] = {.05, 0., 0.};
+        motion["angularVelocity"] = {0., 0., 0.};
+    }
+    C::Simulation simulation(C::SimulationConfig::ResolveCollective(input, mpi.comm), mpi.comm, T::Geometry);
+    REQUIRE(simulation.Advance(.005).accepted);
+    REQUIRE(simulation.Advance(.001).accepted);
+    const auto &report = simulation.GetOversetDiagnostics().initialRate;
+    CHECK(report.evaluations == 1);
+    CHECK_FALSE(report.pressureAttempted);
+    CHECK(report.before < 1.e-8);
 }

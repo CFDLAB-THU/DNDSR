@@ -272,7 +272,7 @@ namespace DNDS::Cauchy
             DNDS_check_throw_info(!evaluation.residual && !evaluation.auxiliary && !evaluation.sourceDerivative,
                                   "reconstruction-only FV evaluation accepts no spatial outputs");
             EvaluateImpl(state, {}, reconstruction, work, engine, stream,
-                         communication, evaluation.time);
+                         communication, evaluation.time, {}, {}, {}, {}, {}, evaluation.seedSweep);
             return;
         case FiniteVolumeEvaluationMode::SamplingInputs:
             DNDS_check_throw_info(!evaluation.residual && !evaluation.auxiliary && !evaluation.sourceDerivative,
@@ -297,7 +297,8 @@ namespace DNDS::Cauchy
                                     const Runtime::ExecutionStream &communication, real time,
                                     OptionalRef<AuxiliaryValues> auxiliary,
                                     OptionalRef<const QueuedEvaluationDependency> dependency, OptionalRef<R::Array<real>> sourceDerivative,
-                                    const std::function<void()> &submitResidualConsumer, OptionalRef<SpatialPublication> publication) const
+                                    const std::function<void()> &submitResidualConsumer, OptionalRef<SpatialPublication> publication,
+                                    bool seedSweep) const
     {
         const TimelineScope timeline("Cauchy/FV/Evaluate");
         if (!auxiliary && work.rhsAuxiliary)
@@ -477,7 +478,10 @@ namespace DNDS::Cauchy
         std::vector<R::TransferOperation> firstCoefficients;
         const auto &numerics = _data->settings.numerics;
         const bool variational = !work.meanOnly && numerics.reconstruction == "variational";
-        const bool firstSweep = overlap && variational && !_data->reconstructionAMG && !work.limitedVR && numerics.reconstructionIterations > 0;
+        DNDS_check_throw_info(!seedSweep || (variational && !_data->reconstructionAMG && !residual),
+                              "a local VR seed requires the Jacobi reconstruction operator");
+        const int sweeps = seedSweep ? 1 : numerics.reconstructionIterations;
+        const bool firstSweep = overlap && variational && !_data->reconstructionAMG && !work.limitedVR && sweeps > 0;
         if (firstSweep)
             firstCoefficients = schedule.BeginAfterCompute(reconstruction.coefficientHalo);
         // Post both transfers before queueing core work. A CPU-visible MPI
@@ -642,7 +646,7 @@ namespace DNDS::Cauchy
         }
         if (variational)
         {
-            for (int iteration = 0; iteration < numerics.reconstructionIterations; ++iteration)
+            for (int iteration = 0; iteration < sweeps; ++iteration)
             {
                 std::vector<R::TransferOperation> operations;
                 if (iteration == 0 && firstSweep)
@@ -668,7 +672,7 @@ namespace DNDS::Cauchy
                 // mutation is future work, not hidden inside this segment.
                 if (numerics.reconstructionTolerance > 0 &&
                     ((iteration + 1) % numerics.reconstructionResidualCheckInterval == 0 ||
-                     iteration + 1 == numerics.reconstructionIterations))
+                     iteration + 1 == sweeps))
                 {
                     std::array<real, 2> norms{};
                     local([&]

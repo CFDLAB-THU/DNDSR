@@ -1167,6 +1167,27 @@ namespace DNDS::Cauchy
             DNDS_FIELD(nodalDistanceError, "Additional absolute uncertainty in the supplied wall distances");
         }
     };
+    /// Optional fixed-time consistency experiment. Limits use the same
+    /// code units as the admitted ACM state and spatial rate.
+    struct OversetInitialRateSettings
+    {
+        std::string mode = "check";
+        int outerIterations = 3, krylovIterations = 80, subspace = 24;
+        real velocityScale = .01, maxVelocity = .02, maxPressure = 1, maxMomentumRate = 1;
+        DNDS_DECLARE_CONFIG(OversetInitialRateSettings)
+        {
+            DNDS_FIELD(mode, "Check only or attempt a bounded ACM correction before publication",
+                       Config::enum_values({"check", "pressure", "coupled", "pressureThenCoupled"}));
+            DNDS_FIELD(outerIterations, "Maximum nonlinear continuity corrections per policy");
+            DNDS_FIELD(krylovIterations, "Pressure GMRES cap per linearization");
+            DNDS_FIELD(subspace, "Restart dimension of the pressure solve");
+            DNDS_FIELD(velocityScale, "Scale for a coupled correction from the change in momentum rate");
+            DNDS_FIELD(maxVelocity, "Maximum absolute velocity component change");
+            DNDS_FIELD(maxPressure, "Maximum pressure change in the admitted gauge");
+            DNDS_FIELD(maxMomentumRate, "Maximum change in a spatial momentum rate component");
+        }
+    };
+
     struct TreeOversetSettings
     {
         std::string background, placement = "retain", foregroundPolicy = "B";
@@ -1174,12 +1195,14 @@ namespace DNDS::Cauchy
         int interfaceZone = 10001, exposedWallZone = 0;
         int transferOrder = 2;
         int backgroundMinActiveIntervals = 0;
+        OversetInitialRateSettings initialRate;
         real motionInterval = 0;
         real overlap = 0, clearance = 0, loadTolerance = .1, localityTolerance = .2;
         bool forceCuts = false;
         DNDS_DECLARE_CONFIG(TreeOversetSettings)
         {
             DNDS_FIELD(background, "Cartesian background domain");
+            config.field_section(&T::initialRate, "initialRate", "ACM explicit-start rate admission after remapping");
             config.field_array_of<TreeForegroundSettings>(&T::foreground, "foreground", "Ordered foreground domains");
             DNDS_FIELD(placement, "Initial ownership", Config::enum_values({"retain", "weightedSFC"}));
             DNDS_FIELD(forceCuts, "Apply the proposed weighted cuts regardless of current load");
