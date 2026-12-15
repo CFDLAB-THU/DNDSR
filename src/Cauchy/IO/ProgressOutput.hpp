@@ -104,6 +104,16 @@ namespace DNDS::Cauchy
         real time = 0, dt = 0, wall = 0;
         bool steady = false;
     };
+    /// Assembly totals are global and repeated per domain. Linear work is
+    /// the domain writer's rank-local count on its current graph.
+    struct MovingStepProgress
+    {
+        index owned = 0, active = 0, fresh = 0, retired = 0, refined = 0, coarsened = 0;
+        std::optional<uint64_t> oversetEpoch;
+        real initialRMS = 0, endpointRMS = 0;
+        index repairIterations = 0;
+    };
+
     struct AcceptedStepProgress
     {
         std::array<real, 14> diagnostics{};
@@ -112,6 +122,8 @@ namespace DNDS::Cauchy
         real pseudoCFL = 0;
         index faceFallbacks = 0, retries = 0, implicitStages = 0, nonlinearIterations = 0, linearIterations = 0;
         index cappedStages = 0;
+        std::optional<MovingStepProgress> motion;
+        std::optional<uint64_t> rankSolves;
         index coupledIterations = 0, timePPLimitedCells = 0;
         std::array<real, 5> positivity{};
         real coupledResidualTargetRatio = 0, timePPMinimumAlpha = 1;

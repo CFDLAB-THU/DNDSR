@@ -25,18 +25,33 @@ namespace DNDS::Cauchy
         std::function<real(real begin, real end, real radius)> travelUpper;
     };
 
-    /// Prescribed constant angular/translation velocity. Reference coordinates
+    struct RigidExpressionSettings
+    {
+        std::vector<std::string> exprs;
+        real maxTranslationSpeed = 0, maxAngularSpeed = 0;
+        DNDS_DECLARE_CONFIG(RigidExpressionSettings)
+        {
+            DNDS_FIELD(exprs, "ExprTk program in absolute time t. Set x,y,z, qw,qx,qy,qz, linear v and angular w components and optional a,alpha components. Return zero");
+            DNDS_FIELD(maxTranslationSpeed, "Upper bound on the world center speed over the entire motion");
+            DNDS_FIELD(maxAngularSpeed, "Upper bound on the angular speed over the entire motion");
+        }
+    };
+
+    /// Prescribed constant or analytical rigid motion. Reference coordinates
     /// stay unchanged; absolute fluid vectors use the moving mesh's axes.
     struct RigidMotionSettings
     {
         Vector3 angularVelocity{}, translationVelocity{}, center{};
         std::shared_ptr<const PrescribedTrajectory> trajectory;
+        RigidExpressionSettings exprtk;
+        void BindExpression(int dimension);
         void Validate(int dimension) const;
         DNDS_DECLARE_CONFIG(RigidMotionSettings)
         {
             DNDS_FIELD(angularVelocity, "Constant angular velocity in mesh/world initial axes; 2D requires the z axis");
             DNDS_FIELD(translationVelocity, "Constant ground-frame velocity of the reference center");
             DNDS_FIELD(center, "Fixed reference rotation center at time zero");
+            config.field_section(&T::exprtk, "exprtk", "Prescribed analytical motion in world units, exclusive with constant velocities");
         }
     };
 

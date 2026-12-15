@@ -53,6 +53,8 @@ namespace DNDS::Geom::CartesianInput
                 DNDS_check_throw_info(boundaryZones[2 * axis] >= 0 && boundaryZones[2 * axis + 1] >= 0,
                                       "Cartesian nonperiodic root sides need nonnegative configured physical boundary zones");
         std::set<index> identities;
+        for (const auto &region : sizingExclusions)
+            region.Build(dimension);
         for (const auto &input : sizeRegions)
         {
             input.region.Build(dimension);

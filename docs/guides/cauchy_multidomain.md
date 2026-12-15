@@ -181,7 +181,87 @@ mesh must also admit the complete swept geometry. Keep fitted walls active,
 keep the body clear of periodic image crossings, and leave
 `exposedWallZone` zero. A swept solid touching unsupported active BG fluid
 or an exposed fitted face fails admission. Reduce the interval or change
-the mesh before starting. There is no moving immersed-boundary model here.
+the mesh before starting. A standalone moving IBM case uses its own
+immersed wall settings. It does not supply exposed walls in a fitted group.
+
+### Analytical motion in cauchy.exe
+
+The normal JSON entry point can evaluate prescribed poses and derivatives
+at arbitrary absolute times, including retries and repeated DITR stages.
+Use the same motion object for a fitted domain's `overrides.motion`, a
+single `immersedWall.motion`, or an entry of `immersedWall.bodies[].motion`.
+An immersed domain itself remains stationary. For example, this wall
+translates sinusoidally and rotates at 0.3 radians per unit time.
+
+```json
+{
+  "center": [1, 0, 0],
+  "exprtk": {
+    "maxTranslationSpeed": 0.2,
+    "maxAngularSpeed": 0.3,
+    "exprs": [
+      "x := x0 + 0.2*sin(t); vx := 0.2*cos(t); ax := -0.2*sin(t);",
+      "qw := cos(0.15*t); qz := sin(0.15*t); wz := 0.3;",
+      "0;"
+    ]
+  }
+}
+```
+
+Each evaluation starts with reference center `x0,y0,z0`, position
+`x,y,z` equal to that center, unit orientation `qw,qx,qy,qz = 1,0,0,0`
+and zero derivatives. Supply the world components `vx,vy,vz`, `wx,wy,wz`,
+`ax,ay,az` and `alphax,alphay,alphaz` for translation and rotation.
+Finish with a zero result. The program supplies the derivatives explicitly.
+Leave the constant velocity settings zero. Use only trusted expressions
+and ensure the derivatives match the pose throughout the motion.
+
+The two speed bounds must cover the **whole** time horizon. A point at
+radius at most R can travel at most Δt times (maxTranslationSpeed + R
+times maxAngularSpeed). The solver rejects contradictory samples.
+Sampling alone cannot prove that a user-supplied bound holds between
+samples. Keep the same law and reference geometry for restart.
+
+For a fitted moving grid, each entry in `treeOverset.foreground` may
+specify `sizeRegions` and `sizingExclusions`. The first uses the same
+region and side-length pairs as the Cartesian background. The second
+is an array of bare region objects. Both use **reference mesh coordinates**
+and move with the foreground frame. Stationary background regions stay
+in world coordinates. For a radius 0.5 collar centered at [1,0,0], an
+example fragment is
+
+```json
+{
+  "sizeRegions": [
+    {"region": {"kind": "sphere", "center": [1,0,0], "radius": 0.58}, "size": 0.015625}
+  ],
+  "sizingExclusions": [
+    {"kind": "sphere", "center": [1,0,0], "radius": 0.499}
+  ]
+}
+```
+
+Only exclude a region known to be inside the represented solid. The
+background base size replaces regional caps only for a fully contained
+box. Balance can still refine such boxes. Exclusions never set a hole or
+impose a wall BC. Initial assembly and each subsequent stationary update
+combine the posed and stationary caps through the same regional sizing
+function. Existing explicit API updates remain caller-controlled.
+
+The ordinary C++ application owns the time loop, HTTP steering,
+per-domain history, checkpointing and visualization for all these modes.
+Change the nonlinear limit on every rank-coupled domain in a single
+patch to `/domains/i/settings/implicit/iterations`. Avoid the deprecated
+`time.ditr.iterations` override. Use an accepted-step boundary when a
+change must first take effect at the next physical step. IBM defers
+steering to the boundary where the candidate mask and state commit.
+
+For ACM with moving support, all participating domains enforce
+[continuity at the current stage](../architecture/DITR.md#moving-acm-constraints).
+An accepted step at the iteration limit is still flagged as capped.
+Nonfinite states and invalid residuals remain fatal.
+
+### Programmatic motion and update requests
 
 For a general trajectory, attach a `PrescribedTrajectory` from
 `Cauchy/Motion/RigidMotion.hpp` to the resolved configuration with
@@ -214,9 +294,10 @@ Moving multistep methods, steady and explicit stepping, simultaneous
 surface groups, multigrid, RANS, GPU multidomain and fixed-support
 statistics are outside this path.
 
-For moving ACM with DITR, invertibility of the two continuity equations
-alone is insufficient. Setup screens the idealized sequential pressure
-sweep as well. With intermediate fraction `a` the endpoint weight is
+For moving fitted ACM with DITR, setup retains a conservative coefficient
+screen based on the unprojected sequential pressure equations. It is
+neither a stability proof nor a necessary condition for the projected
+stage constraints. With intermediate fraction `a` the endpoint weight is
 `w2 = 1/2 - 1/(6*(1-a))`. Require `abs(1+c3/(theta*w2)) < 1`, where
 `c3 = -a*(1-a)` for U2R1 and `c3 = -a*a*(1-a)` for U2R2. At `a=0.55`
 and `theta=0.9146` this admits U2R2 and rejects U2R1. For U2R1,
@@ -230,7 +311,7 @@ This is an explicit choice. At one third the two simultaneous equations
 reduce to [two-stage Radau IIA](https://assets.cambridge.org/97805218/06152/excerpt/9780521806152_excerpt.pdf#page=6).
 The middle row has weights 5/12 and −1/12
 and the endpoint row has weights 3/4 and 1/4. The weight 8/9 cancels the
-lagged endpoint rate in the transformed middle pressure equation.
+lagged endpoint rate in the transformed middle equation.
 Inexact corrections and interface coupling still affect the result.
 Cauchy evaluates the initial rate to seed both stage guesses even though
 the U2R1 interpolation and integration weights on it vanish at this fraction.

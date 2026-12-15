@@ -27,6 +27,7 @@ namespace DNDS::Cauchy
     /// never drives an iteration loop. A concrete UpdatePolicy orders calls.
     class NonlinearSession
     {
+        friend struct NonlinearSolveGroup;
         struct Data;
         std::shared_ptr<Data> _data;
         explicit NonlinearSession(std::shared_ptr<Data> data)
@@ -119,6 +120,9 @@ namespace DNDS::Cauchy
         bool AgreeTerminal() const;
         bool PublishIteration(bool terminal);
         bool FinishIteration();
+        /// Count refreshed, globally converged rounds inside the live cap.
+        index ditrConfirmations = 0;
+        bool FinishDITRIteration();
         index Iteration() const { return _iteration; }
         bool Interrupted() const { return _interrupted; }
         void RefreshInterfaces(int coupledStage, index iteration) const;

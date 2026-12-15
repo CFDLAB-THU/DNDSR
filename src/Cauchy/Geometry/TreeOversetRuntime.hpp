@@ -25,6 +25,11 @@ namespace DNDS::Cauchy
         bool verifyInitialRate = false;
     };
 
+    /// Material regions follow the accepted clock. Empty preserves the
+    /// static or externally supplied background.
+    std::optional<CartesianMeshSettings> PosedBackgroundSizing(const SimulationConfig &, real time);
+    OversetUpdateRequest ConfiguredOversetUpdate(const SimulationConfig &, real time, uint64_t version);
+
     using OversetSources = std::vector<std::optional<PreparedDomainGeometry>>;
     using OversetTransfer = std::variant<CFV::CellAverageTransferPlan<2>, CFV::CellAverageTransferPlan<3>>;
 

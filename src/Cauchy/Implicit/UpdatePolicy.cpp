@@ -56,7 +56,7 @@ namespace DNDS::Cauchy
                     group.AdvanceCoupledStage(1);
 
                     group.ObserveAll();
-                    complete = group.FinishIteration();
+                    complete = group.FinishDITRIteration();
                 }
             }
         };

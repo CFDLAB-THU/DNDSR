@@ -83,6 +83,7 @@ namespace DNDS::ODE
         bool _pending = false, _pendingSteady = false;
         LocalStage _local;
         DITRSettings _ditrSettings;
+        RateHistory _rateHistory;
         std::unique_ptr<DITR> _ditr;
         bool _stagesActive = false, _stagePrepared = false;
         std::optional<TimeEquationCoefficients> _preparedEquation;
@@ -137,7 +138,7 @@ namespace DNDS::ODE
     public:
         StateTimeStepper(const Field &prototype, std::string method, LocalStage local = {}, DITRSettings ditr = {}, Operations operations = {},
                          RateHistory history = RateHistory::Full)
-            : _operations(std::move(operations)), _method(std::move(method)), _local(std::move(local)), _ditrSettings(ditr)
+            : _operations(std::move(operations)), _method(std::move(method)), _local(std::move(local)), _ditrSettings(ditr), _rateHistory(history)
         {
             if (_method == "bdf1" || _method == "bdf2")
                 _bdf = std::make_unique<BDFMethod<State, Operations>>(prototype, _method == "bdf2" ? 2 : 1, _operations);
@@ -162,7 +163,7 @@ namespace DNDS::ODE
         /// replacing the live accepted history.
         std::unique_ptr<StateTimeStepper> Fresh() const
         {
-            return std::make_unique<StateTimeStepper>(Prototype(), _method, _local, _ditrSettings, _operations);
+            return std::make_unique<StateTimeStepper>(Prototype(), _method, _local, _ditrSettings, _operations, _rateHistory);
         }
         bool HasHistory() const { return _bdf && _bdf->HasHistory(); }
         bool HasPendingTrial() const { return _pending; }
@@ -174,8 +175,9 @@ namespace DNDS::ODE
         template <class Copy>
         void TransferFrom(const StateTimeStepper &source, Field &trial, Copy &&copy, bool currentRateReady = false)
         {
-            DNDS_check_throw_info(_method == source._method && bool(_ditr) == bool(source._ditr),
-                                  "time migration changed method");
+            DNDS_check_throw_info(_method == source._method && bool(_ditr) == bool(source._ditr) &&
+                                      _rateHistory == source._rateHistory,
+                                  "time migration changed method or rate history");
             const bool active = source._stagesActive || source._pending;
             if (_bdf)
                 _bdf->TransferFrom(*source._bdf, active, copy);

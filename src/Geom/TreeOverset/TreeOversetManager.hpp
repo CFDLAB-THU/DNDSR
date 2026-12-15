@@ -7,6 +7,7 @@
 #include "Geom/Cartesian/DistributedSizeField.hpp"
 #include "DNDS/MPI/CollectiveStage.hpp"
 #include <mutex>
+#include <variant>
 
 namespace DNDS::Geom::TreeOverset
 {
@@ -48,6 +49,9 @@ namespace DNDS::Geom::TreeOverset
         Cartesian::SizeUpdateSettings settings;
         /// Bind to the current epoch's Publication() and BackgroundCells().
         std::optional<Cartesian::AdaptationRequests> requests;
+        /// An analytic field available on every rank replaces distributed
+        /// support boxes and explicit cell requests.
+        std::variant<std::monostate, Cartesian::SizeField<2>, Cartesian::SizeField<3>> field;
     };
 
     struct OversetUpdateCounters
@@ -410,7 +414,8 @@ namespace DNDS::Geom::TreeOverset
                     DNDS_check_throw_info(settings.backgroundZones.size() == zones.size(), "expected one zone per BG root side");
                     std::copy(settings.backgroundZones.begin(), settings.backgroundZones.end(), zones.begin());
                 } });
-            Setup::AgreeControl(context, std::array<uint64_t, 10>{id, periodic.Mask(), beginTime, endTime, foreground.size(), size.has_value(),
+            Setup::AgreeControl(context, std::array<uint64_t, 11>{id, periodic.Mask(), beginTime, endTime, foreground.size(), size.has_value(),
+                                                                  size ? size->field.index() : 0,
                                                                   uint64_t(settings.ghostLayers), bool(checkpoint), uint64_t(settings.margins.foregroundPolicy),
                                                                   size ? uint64_t(size->settings.balanceMode) : 0});
             context->LocalStage([&]
@@ -420,6 +425,11 @@ namespace DNDS::Geom::TreeOverset
                 DNDS_check_throw_info(foreground.size() == settings.margins.displacement.size() && settings.ghostLayers > 0,
                                       "overset domain/margin/ghost contract mismatch");
                 if (source) source->Validate();
+                if (size && size->field.index())
+                    DNDS_check_throw_info(size->owned.empty() && !size->requests &&
+                                              std::holds_alternative<Cartesian::SizeField<dim>>(size->field) &&
+                                              bool(std::get<Cartesian::SizeField<dim>>(size->field)),
+                                          "analytic sizing requires matching dimension and no distributed requests");
                 if (size && size->requests)
                 {
                     DNDS_check_throw_info(source, "owned BG requests require a committed source epoch");
@@ -467,9 +477,13 @@ namespace DNDS::Geom::TreeOverset
                 auto sizing = size->settings;
                 if (needsEdgeBalance && sizing.balanceMode == DyadicTree::BalanceMode::Face)
                     sizing.balanceMode = DyadicTree::BalanceMode::FaceEdge;
-                tree = Cartesian::PrepareDistributedSizeUpdate(tree, root, size->owned, size->backgroundCap,
-                                                               size->version, sizing, &counters.size, {},
-                                                               size->requests ? &*size->requests : nullptr, source, periodic);
+                if (auto *field = std::get_if<Cartesian::SizeField<dim>>(&size->field))
+                    tree = Cartesian::PrepareSizeUpdate<dim>(tree, root, *field, size->version, sizing, {}, &counters.size.tree,
+                                                             {}, {}, nullptr, periodic);
+                else
+                    tree = Cartesian::PrepareDistributedSizeUpdate(tree, root, size->owned, size->backgroundCap,
+                                                                   size->version, sizing, &counters.size, {},
+                                                                   size->requests ? &*size->requests : nullptr, source, periodic);
             }
             // A retained publication already passed admission. Check initial
             // and adapted octrees before building material support or traces.

@@ -1,5 +1,6 @@
 #include "Cauchy/Config/SimulationConfig.hpp"
 #include "Cauchy/Implicit/UpdatePolicy.hpp"
+#include "Geom/Geometry/AnalyticRegion.hpp"
 
 #include "Cauchy/IO/HDFOutputCompression.hpp"
 #include "DNDS/Config/JsonSchema.hpp"
@@ -119,6 +120,7 @@ namespace DNDS::Cauchy
             auto &cartesian = settings.at("mesh").at("cartesian");
             const auto base = path + "/mesh/cartesian";
             CompleteArrayDefaults(cartesian.at("sizeRegions"), CartesianSizeRegionSettings{}, base + "/sizeRegions", origins);
+            CompleteArrayDefaults(cartesian.at("sizingExclusions"), CartesianRegionSettings{}, base + "/sizingExclusions", origins);
             CompleteArrayDefaults(cartesian.at("solids"), CartesianSolidRegionSettings{}, base + "/solids", origins);
             auto &bodies = cartesian.at("wall").at("bodies");
             CompleteArrayDefaults(bodies, CartesianWallBodySettings{}, base + "/wall/bodies", origins);
@@ -280,6 +282,13 @@ namespace DNDS::Cauchy
             Origin(group, "/treeOverset", "schema default", data->provenance);
             Merge(group, input.at("treeOverset"), "/treeOverset", "solver override", data->provenance);
             CompleteArrayDefaults(group.at("foreground"), TreeForegroundSettings{}, "/treeOverset/foreground", data->provenance);
+            for (size_t i = 0; i < group.at("foreground").size(); ++i)
+            {
+                auto &body = group.at("foreground")[i];
+                const std::string path = "/treeOverset/foreground/" + std::to_string(i);
+                CompleteArrayDefaults(body.at("sizeRegions"), CartesianSizeRegionSettings{}, path + "/sizeRegions", data->provenance);
+                CompleteArrayDefaults(body.at("sizingExclusions"), CartesianRegionSettings{}, path + "/sizingExclusions", data->provenance);
+            }
         }
         if (input.contains("interfaces"))
         {
@@ -406,6 +415,17 @@ namespace DNDS::Cauchy
             }
             defaultCompressionChunk(resolved["settings"]["mesh"], "/domains/" + std::to_string(iDomain) + "/settings/mesh", "hdf");
             DomainConfig domain{{resolved.at("name").get<std::string>(), resolved.at("ranks").get<std::vector<int>>()}, resolved.at("settings").get<DomainSettings>()};
+            auto &settings = domain.settings;
+            settings.motion.BindExpression(settings.mesh.dimension);
+            auto &immersed = settings.immersedWall;
+            immersed.motion.BindExpression(settings.mesh.dimension);
+            for (auto &body : immersed.bodies)
+                body.motion.BindExpression(settings.mesh.dimension);
+            DNDS_check_throw_info(immersed.enabled || (!immersed.motion.trajectory &&
+                                                       std::none_of(immersed.bodies.begin(), immersed.bodies.end(),
+                                                                    [](const auto &body)
+                                                                    { return bool(body.motion.trajectory); })),
+                                  "immersed expressions require immersedWall.enabled");
             const bool requestedCoreFirst = domain.settings.numerics.cfv.coreFirst;
             domain.settings = ResolveSweepOrdering(std::move(domain.settings));
             if (requestedCoreFirst != domain.settings.numerics.cfv.coreFirst)
@@ -573,9 +593,10 @@ namespace DNDS::Cauchy
                 auto &settings = domain.settings;
                 auto equation = Json(settings.equation);
                 settings.connectedPressure = settings.equation.system == "incompressibleACM";
+                settings.movingOverset = moving;
                 equation.erase("acmPressureMean");
                 DNDS_check_throw_info(equation == reference && settings.mesh.dimension == background.settings.mesh.dimension &&
-                                          ((d != bg && moving) || (settings.motion.angularVelocity == Vector3{} && settings.motion.translationVelocity == Vector3{})) &&
+                                          ((d != bg && moving) || (!settings.motion.trajectory && settings.motion.angularVelocity == Vector3{} && settings.motion.translationVelocity == Vector3{})) &&
                                           !settings.implicit.multigrid.levels && !settings.bodyForcing.enabled &&
                                           settings.equation.rans.model == "none" &&
                                           (settings.equation.system == "incompressibleACM" || settings.equation.eos == "perfectGas"),
@@ -611,6 +632,21 @@ namespace DNDS::Cauchy
             for (const auto &body : group.foreground)
             {
                 const auto d = domainIndices.at(body.domain);
+                if (!body.sizeRegions.empty() || !body.sizingExclusions.empty())
+                {
+                    const auto &mesh = background.settings.mesh;
+                    const auto &cart = mesh.cartesian;
+                    const real floor = std::max(cart.minimumSide, std::ldexp(cart.side, -cart.maximumLevel));
+                    DNDS_check_throw_info(moving, "following BG sizing needs a moving overset interval");
+                    for (const auto &region : body.sizeRegions)
+                    {
+                        DNDS_check_throw_info(std::isfinite(region.size) && region.size >= floor && region.size <= cart.baseSize,
+                                              "following size must respect the BG minimum and base size");
+                        (void)region.region.Build(mesh.dimension);
+                    }
+                    for (const auto &region : body.sizingExclusions)
+                        (void)region.Build(mesh.dimension);
+                }
                 DNDS_check_throw_info(!moving || (std::isfinite(body.displacement) && body.displacement >= 0 &&
                                                   std::isfinite(body.motionRadius) && body.motionRadius > 0),
                                       "moving overset needs a nonnegative travel budget and a positive motionRadius for each FG");
@@ -626,8 +662,14 @@ namespace DNDS::Cauchy
             }
         }
         for (const auto &domain : data->domains)
+        {
+            DNDS_check_throw_info(!domain.settings.motion.trajectory ||
+                                      (data->treeOverset && data->treeOverset->motionInterval > 0 &&
+                                       domain.placement.name != data->treeOverset->background),
+                                  "domain motion expressions require a moving overset foreground");
             for (const auto &[zone, condition] : domain.settings.boundaries)
                 DNDS_check_throw_info(condition.kind != "interface" || receivers.count({domain.placement.name, std::stoi(zone)}), "interface boundary has no incoming connection");
+        }
         const std::vector<std::string> timeMethods{"ssprk3", "bdf1", "bdf2", "trapz", "esdirk2", "esdirk3", "esdirk4", "ditr"};
         DNDS_check_throw_info(std::find(timeMethods.begin(), timeMethods.end(), data->time.method) != timeMethods.end() && std::isfinite(data->time.dt) && data->time.dt > 0 && data->time.steps >= 0 &&
                                   std::isfinite(data->time.tEnd) && data->time.tEnd >= 0 && data->time.finalTime == -1 && std::isfinite(data->time.cfl) && data->time.cfl >= 0 &&
@@ -635,6 +677,8 @@ namespace DNDS::Cauchy
                               "Cauchy requires an available time method, positive dt and nonnegative steps");
         DNDS_check_throw_info(std::isfinite(data->time.steadyTolerance) && data->time.steadyTolerance >= 0 && data->time.steadyMinSteps >= 0, "invalid steady stopping controls");
         data->time.ditr.Validate();
+        DNDS_check_throw_info(!data->time.ditr.confirmations || data->time.method == "ditr",
+                              "DITR confirmations require the ditr time method");
         data->time.positivity.Validate();
         data->time.ValidateSourceIntegration();
         if (data->time.sourceSplitting == "strang")
@@ -797,6 +841,7 @@ namespace DNDS::Cauchy
         auto data = std::make_shared<Data>(*_data);
         auto &s = data->domains.front().settings;
         DNDS_check_throw_info(s.immersedWall.bodies.empty(), "a body ID is required with an immersed motion table");
+        DNDS_check_throw_info(s.immersedWall.motion.exprtk.exprs.empty(), "immersed trajectory already supplied by ExprTk");
         s.immersedWall.motion.trajectory = std::move(trajectory);
         s.immersedWall.motion.Validate(s.mesh.dimension);
         return SimulationConfig(std::move(data));
@@ -811,6 +856,7 @@ namespace DNDS::Cauchy
         for (auto &entry : s.immersedWall.bodies)
             if (entry.body == body)
             {
+                DNDS_check_throw_info(entry.motion.exprtk.exprs.empty(), "immersed trajectory already supplied by ExprTk");
                 entry.motion.trajectory = std::move(trajectory);
                 entry.motion.Validate(s.mesh.dimension);
                 return SimulationConfig(std::move(data));
@@ -829,6 +875,7 @@ namespace DNDS::Cauchy
         auto found = std::find_if(data->domains.begin(), data->domains.end(), [&](const auto &domain)
                                   { return domain.placement.name == foreground; });
         DNDS_check_throw_info(found != data->domains.end(), "unknown prescribed foreground");
+        DNDS_check_throw_info(found->settings.motion.exprtk.exprs.empty(), "FG trajectory already supplied by ExprTk");
         found->settings.motion.trajectory = std::move(trajectory);
         found->settings.motion.Validate(found->settings.mesh.dimension);
         return SimulationConfig(std::move(data));

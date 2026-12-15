@@ -162,12 +162,13 @@ namespace DNDS::Cauchy
             input["domains"].push_back({{"name", domain.at("name")}, {"ranks", domain.at("ranks")}, {"overrides", domain.at("settings")}});
         auto selectedConfig = Resolve(input, simulationSize);
         for (const auto &domain : Domains())
-            if (const auto &trajectory = domain.settings.motion.trajectory)
+            if (const auto &trajectory = domain.settings.motion.trajectory; trajectory && domain.settings.motion.exprtk.exprs.empty())
                 selectedConfig = selectedConfig.WithTrajectory(domain.placement.name, trajectory);
-        if (const auto &trajectory = Domains().front().settings.immersedWall.motion.trajectory)
+        if (const auto &trajectory = Domains().front().settings.immersedWall.motion.trajectory;
+            trajectory && Domains().front().settings.immersedWall.motion.exprtk.exprs.empty())
             selectedConfig = selectedConfig.WithImmersedTrajectory(trajectory);
         for (const auto &entry : Domains().front().settings.immersedWall.bodies)
-            if (entry.motion.trajectory)
+            if (entry.motion.trajectory && entry.motion.exprtk.exprs.empty())
                 selectedConfig = selectedConfig.WithImmersedTrajectory(entry.body, entry.motion.trajectory);
         return selectedConfig;
     }

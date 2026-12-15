@@ -536,7 +536,10 @@ TEST_CASE("Moving compatible ACM flow passes the explicit-start gate without pre
         motion["translationVelocity"] = {.05, 0., 0.};
         motion["angularVelocity"] = {0., 0., 0.};
     }
-    C::Simulation simulation(C::SimulationConfig::ResolveCollective(input, mpi.comm), mpi.comm, T::Geometry);
+    const auto resolved = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+    for (const auto &d : resolved.Domains())
+        CHECK(d.settings.movingOverset);
+    C::Simulation simulation(resolved, mpi.comm, T::Geometry);
     REQUIRE(simulation.Advance(.005).accepted);
     REQUIRE(simulation.Advance(.001).accepted);
     const auto &report = simulation.GetOversetDiagnostics().initialRate;

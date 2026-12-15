@@ -116,8 +116,14 @@ namespace DNDS::Cauchy
             const real started = MPI_Wtime();
             if (factory)
                 OMP::set_full_parallel_OMP();
+            std::optional<DomainConfig> posed;
+            if (!factory && _config.TreeOverset() && domain.placement.name == _config.TreeOverset()->background)
+                _placement.Context(iDomain)->LocalStage([&]
+                                                        {
+                    if (auto cart = PosedBackgroundSizing(_config, _time))
+                        posed.emplace(domain).settings.mesh.cartesian = std::move(*cart); });
             auto geometry = factory ? factory(iDomain, domain, mpi)
-                                    : ReadDomainGeometry(domain, mpi,
+                                    : ReadDomainGeometry(posed ? *posed : domain, mpi,
                                                          _placement.Context(iDomain), _setupTimings[iDomain], progress);
             // Factories own any collectives they perform. Only their returned
             // local source is admitted here, before entering Domain setup.

@@ -31,6 +31,7 @@ namespace DNDS::Cauchy
         NonlinearIterationReport report;
         BasicResidualConvergence<std::vector<real>> convergence;
         index limit = 0, nextIteration = 0, currentIteration = -1;
+        index consecutiveReady = 0;
         int nextCoupledStage = 0;
         bool localConverged = false, localTerminal = false, held = false, skipNextPseudoGrowth = false;
         std::pair<index, real> reconstructionPositivity{0, 1};
@@ -73,6 +74,8 @@ namespace DNDS::Cauchy
                         std::isfinite(state.pseudoCFL) && state.pseudoCFL > 0,
                     "nonlinear resume state differs from the active equation");
                 report.iterations = state.iteration;
+                consecutiveReady = state.consecutiveReady;
+                held = consecutiveReady > 0;
                 report.residual = state.residual;
                 report.initialResidual = state.initialResidual;
                 report.referenceResidual = state.referenceResidual;
@@ -114,6 +117,7 @@ namespace DNDS::Cauchy
                     state.stage = stage;
                     state.coupledStage = -1;
                     state.iteration = 0;
+                    state.consecutiveReady = 0;
                     state.converged = state.terminal = state.capped =
                         state.rejected = false;
                     state.pseudoCFL = report.pseudoCFL;
@@ -127,6 +131,7 @@ namespace DNDS::Cauchy
                 return;
             auto &state = *problem.control.state;
             state.iteration = currentIteration;
+            state.consecutiveReady = consecutiveReady;
             state.converged = localConverged;
             state.terminal = terminal;
             state.capped = terminal && !localConverged;
@@ -578,6 +583,36 @@ namespace DNDS::Cauchy
     bool NonlinearSolveGroup::FinishIteration()
     {
         return PublishIteration(AgreeTerminal());
+    }
+
+    bool NonlinearSolveGroup::FinishDITRIteration()
+    {
+        if (!ditrConfirmations)
+            return FinishIteration();
+        // A domain can be terminal because of the cap alone. Such a
+        // domain must never count as a successful interface confirmation.
+        // Use the same collective on ranks with no participating domains.
+        index flags[]{std::numeric_limits<index>::max(), 1, 1};
+        for (NonlinearSession &session : domains)
+        {
+            const auto &s = *session._data;
+            flags[0] = std::min(flags[0], s.localConverged ? s.consecutiveReady + 1 : index(0));
+            flags[1] = std::min(flags[1], index(s.localTerminal));
+            flags[2] = std::min(flags[2], index(s.currentIteration < s.limit));
+        }
+        if (communication)
+            (reductions ? *reductions : NumericalReductions(communication->Communicator()))
+                .Reduce<Runtime::Reduction::Min>(SpanView<index>{flags, 3});
+        const bool confirmed = flags[0] > ditrConfirmations;
+        const bool terminal = confirmed || (flags[1] && !flags[2]);
+        for (NonlinearSession &session : domains)
+        {
+            auto &s = *session._data;
+            s.consecutiveReady = flags[0];
+            if (terminal && !confirmed)
+                s.localConverged = false;
+        }
+        return PublishIteration(terminal);
     }
 
     void NonlinearSolveGroup::RefreshInterfaces(int coupledStage,

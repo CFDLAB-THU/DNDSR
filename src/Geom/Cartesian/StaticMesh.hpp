@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CartesianMeshSettings.hpp"
+#include "Geom/SizeField/SizeField.hpp"
 #include "CartesianSolid.hpp"
 #include "Geom/Boundary/PreparedBoundaryQueries.hpp"
 #include "DNDS/Diagnostics/SetupProgress.hpp"
@@ -13,6 +14,10 @@ namespace DNDS::Geom::Cartesian
                                               const std::shared_ptr<Runtime::CommunicationContext> &context);
 
     DyadicTree::BalanceMode StaticBalance(const CartesianInput::CartesianMeshSettings &settings);
+
+    /// Regional caps and whole-box exclusions, independent of solid masks.
+    template <int dim>
+    Sizing::SizeField<dim> RegionalSizing(const CartesianInput::CartesianMeshSettings &settings, uint64_t version);
 
     template <int dim>
     struct StaticMesh

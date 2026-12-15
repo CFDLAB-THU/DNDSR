@@ -79,7 +79,12 @@ namespace DNDS::Cauchy
             return std::numeric_limits<real>::infinity();
         const real eps = 32 * std::numeric_limits<real>::epsilon() * std::max(real(1), std::abs(_time));
         if (std::abs(_time - _tree->EndTime()) <= eps)
-            UpdateTreeOverset({});
+        {
+            OversetUpdateRequest request;
+            _placement.ControlContext()->LocalStage([&]
+                                                    { request = ConfiguredOversetUpdate(_config, _time, _overset.epoch + 2); });
+            UpdateTreeOverset(request);
+        }
         const real remaining = _tree->EndTime() - _time;
         DNDS_check_throw_info(remaining > eps, "overset interval does not advance the accepted clock");
         return remaining;

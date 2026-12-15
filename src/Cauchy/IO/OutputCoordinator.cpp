@@ -847,6 +847,22 @@ namespace DNDS::Cauchy
                     bool useLimits, bool printConsole, bool forceHistory)
         {
             int allReached = 1;
+            std::optional<MovingStepProgress> motion;
+            const bool record = forceHistory || (output.historyInterval > 0 && simulation.Step() % uint64_t(output.historyInterval) == 0);
+            if (record && config.TreeOverset())
+            {
+                const auto &d = simulation.GetOversetDiagnostics();
+                std::array<index, 6> counts{d.owned, d.active, index(d.foregroundGains + d.backgroundGains),
+                                            index(d.foregroundLosses + d.backgroundLossPieces), index(d.prolongations), index(d.restrictions)};
+                MPI::AllreduceInPlace<MPI::Reduction::Sum>(counts, mpi.comm);
+                motion = MovingStepProgress{counts[0], counts[1], counts[2], counts[3], counts[4], counts[5], d.epoch,
+                                            d.initialRate.before, d.endpointContinuityRMS, d.initialRate.iterations};
+            }
+            else if (record && config.Domains().front().settings.immersedWall.enabled)
+            {
+                const auto &d = simulation.LastImmersedUpdate();
+                motion = MovingStepProgress{d.fluid + d.solid, d.fluid, d.fresh, d.retired, d.refined, d.coarsened, {}};
+            }
             Visit([&](index iDomain, Domain &domain)
                   {
                       const auto values = domain.Diagnostics(
@@ -892,6 +908,9 @@ namespace DNDS::Cauchy
                                       domain.LastImplicitStages()[size_t(iStage)]);
                               }
                               AcceptedStepProgress accepted;
+                              accepted.motion = motion;
+                              if (config.RankLocalLinear())
+                                  accepted.rankSolves = simulation.RankLinearWork().solves;
                               accepted.diagnostics = values;
                               accepted.stateBounds = std::move(stateBounds);
                               accepted.boundaryFluxes = std::move(bndFluxes);

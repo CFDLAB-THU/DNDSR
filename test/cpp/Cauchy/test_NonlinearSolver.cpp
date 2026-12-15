@@ -359,6 +359,58 @@ TEST_CASE("Shared nonlinear controller observes coupled updates once and advance
     CHECK(cfl == std::vector<double>{1, 2});
     CHECK(report.pseudoCFL == 2);
 }
+TEST_CASE("DITR confirmation reopens both native stages and respects the live correction cap")
+{
+    C::ImplicitSettings settings;
+    settings.iterations = 9;
+    settings.minIterations = 1;
+    settings.absoluteTolerance = .1;
+    settings.relativeTolerance = 0;
+    const auto schema = C::EquationSystem::Resolve(C::EquationSettings{}).Schema();
+    C::NonlinearSolveSetup setup(settings, schema, mpi.rank, "ditrSequential2Stage",
+                                 {2, C::NonlinearDetail::ResidualObservation::AfterUpdate, true});
+    auto state = std::make_shared<C::NonlinearSolveState>();
+    C::NonlinearProblem problem;
+    problem.control.state = state;
+    std::vector<int> applied;
+    int round = -1;
+    problem.advanceStage = [&](int slot, auto &, bool apply)
+    {
+        if (slot == 0)
+            ++round;
+        if (apply)
+            applied.push_back(2 * round + slot);
+    };
+    problem.evaluate = [] {};
+    problem.measure = [&](auto &r)
+    { r[0] = round == 2 ? 1. : .01; };
+    problem.reconstruction = []
+    { return std::make_pair(0, 0.); };
+    auto session = C::NonlinearSession::Prepare(setup, 0, std::move(problem));
+    C::NonlinearSolveGroup group;
+    group.ditrConfirmations = 2;
+    group.domains.emplace_back(session);
+    bool lower = false;
+    SUBCASE("full confirmation") {}
+    SUBCASE("live change during confirmation") { lower = true; }
+    group.stopAfterCorrection = [&]()
+    {
+        if (lower && round == 3)
+        {
+            settings.iterations = 4;
+            session.UpdateSettings(settings);
+        }
+        return false;
+    };
+    C::SolveNonlinearGroup(group);
+    CHECK(applied == std::vector<int>{2, 3, 6, 7});
+    CHECK(session.Report().iterations == (lower ? 4 : 5));
+    CHECK(session.Report().converged == !lower);
+    CHECK(state->capped == lower);
+    CHECK(state->consecutiveReady == (lower ? 2 : 3));
+    CHECK(C::NonlinearSolveState::FromJson(state->ToJson()).consecutiveReady == state->consecutiveReady);
+}
+
 TEST_CASE("Pseudo-CFL growth starts after the configured nonlinear correction")
 {
     C::ImplicitSettings settings;

@@ -100,6 +100,156 @@
                 "default": "",
                 "description": "Unstructured body"
               },
+              "sizeRegions": {
+                "type": "array",
+                "description": "BG refinement regions in the FG reference frame, posed at each accepted assembly",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "region": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "description": "Region receiving this size cap; not a solid body",
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "default": "sphere",
+                          "description": "Analytical box, sphere/disk, or capped cylinder/2D axial section",
+                          "enum": [
+                            "box",
+                            "sphere",
+                            "cylinder"
+                          ]
+                        },
+                        "center": {
+                          "type": "array",
+                          "default": [
+                            0.0,
+                            0.0,
+                            0.0
+                          ],
+                          "description": "Solver-frame center"
+                        },
+                        "axes": {
+                          "type": "array",
+                          "default": [
+                            [
+                              1.0,
+                              0.0,
+                              0.0
+                            ],
+                            [
+                              0.0,
+                              1.0,
+                              0.0
+                            ],
+                            [
+                              0.0,
+                              0.0,
+                              1.0
+                            ]
+                          ],
+                          "description": "Orthonormal axes, indexed world component then local axis"
+                        },
+                        "halfExtents": {
+                          "type": "array",
+                          "default": [
+                            0.1,
+                            0.1,
+                            0.0
+                          ],
+                          "description": "Positive box half extents; inactive third component is zero in 2D"
+                        },
+                        "radius": {
+                          "type": "number",
+                          "default": 0.1,
+                          "description": "Sphere or cylinder radius"
+                        },
+                        "halfLength": {
+                          "type": "number",
+                          "default": 0.1,
+                          "description": "Cylinder axial half length"
+                        }
+                      }
+                    },
+                    "size": {
+                      "type": "number",
+                      "default": 0.0625,
+                      "description": "Positive requested cell side inside the region"
+                    }
+                  }
+                }
+              },
+              "sizingExclusions": {
+                "type": "array",
+                "description": "Caller-certified interior regions in the FG reference frame. Suppress sizing only on fully contained boxes",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "type": "string",
+                      "default": "sphere",
+                      "description": "Analytical box, sphere/disk, or capped cylinder/2D axial section",
+                      "enum": [
+                        "box",
+                        "sphere",
+                        "cylinder"
+                      ]
+                    },
+                    "center": {
+                      "type": "array",
+                      "default": [
+                        0.0,
+                        0.0,
+                        0.0
+                      ],
+                      "description": "Solver-frame center"
+                    },
+                    "axes": {
+                      "type": "array",
+                      "default": [
+                        [
+                          1.0,
+                          0.0,
+                          0.0
+                        ],
+                        [
+                          0.0,
+                          1.0,
+                          0.0
+                        ],
+                        [
+                          0.0,
+                          0.0,
+                          1.0
+                        ]
+                      ],
+                      "description": "Orthonormal axes, indexed world component then local axis"
+                    },
+                    "halfExtents": {
+                      "type": "array",
+                      "default": [
+                        0.1,
+                        0.1,
+                        0.0
+                      ],
+                      "description": "Positive box half extents; inactive third component is zero in 2D"
+                    },
+                    "radius": {
+                      "type": "number",
+                      "default": 0.1,
+                      "description": "Sphere or cylinder radius"
+                    },
+                    "halfLength": {
+                      "type": "number",
+                      "default": 0.1,
+                      "description": "Cylinder axial half length"
+                    }
+                  }
+                }
+              },
               "motionRadius": {
                 "type": "number",
                 "default": 0.0,
@@ -604,6 +754,28 @@
                       0.0
                     ],
                     "description": "Fixed reference rotation center at time zero"
+                  },
+                  "exprtk": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "description": "Prescribed analytical motion in world units, exclusive with constant velocities",
+                    "properties": {
+                      "exprs": {
+                        "type": "array",
+                        "default": [],
+                        "description": "ExprTk program in absolute time t. Set x,y,z, qw,qx,qy,qz, linear v and angular w components and optional a,alpha components. Return zero"
+                      },
+                      "maxTranslationSpeed": {
+                        "type": "number",
+                        "default": 0.0,
+                        "description": "Upper bound on the world center speed over the entire motion"
+                      },
+                      "maxAngularSpeed": {
+                        "type": "number",
+                        "default": 0.0,
+                        "description": "Upper bound on the angular speed over the entire motion"
+                      }
+                    }
                   }
                 }
               },
@@ -650,6 +822,28 @@
                             0.0
                           ],
                           "description": "Fixed reference rotation center at time zero"
+                        },
+                        "exprtk": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "description": "Prescribed analytical motion in world units, exclusive with constant velocities",
+                          "properties": {
+                            "exprs": {
+                              "type": "array",
+                              "default": [],
+                              "description": "ExprTk program in absolute time t. Set x,y,z, qw,qx,qy,qz, linear v and angular w components and optional a,alpha components. Return zero"
+                            },
+                            "maxTranslationSpeed": {
+                              "type": "number",
+                              "default": 0.0,
+                              "description": "Upper bound on the world center speed over the entire motion"
+                            },
+                            "maxAngularSpeed": {
+                              "type": "number",
+                              "default": 0.0,
+                              "description": "Upper bound on the angular speed over the entire motion"
+                            }
+                          }
                         }
                       }
                     }
@@ -1085,6 +1279,75 @@
                       }
                     }
                   },
+                  "sizingExclusions": {
+                    "type": "array",
+                    "description": "Suppress regional refinement on fully contained boxes without changing solid or wall flags",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "default": "sphere",
+                          "description": "Analytical box, sphere/disk, or capped cylinder/2D axial section",
+                          "enum": [
+                            "box",
+                            "sphere",
+                            "cylinder"
+                          ]
+                        },
+                        "center": {
+                          "type": "array",
+                          "default": [
+                            0.0,
+                            0.0,
+                            0.0
+                          ],
+                          "description": "Solver-frame center"
+                        },
+                        "axes": {
+                          "type": "array",
+                          "default": [
+                            [
+                              1.0,
+                              0.0,
+                              0.0
+                            ],
+                            [
+                              0.0,
+                              1.0,
+                              0.0
+                            ],
+                            [
+                              0.0,
+                              0.0,
+                              1.0
+                            ]
+                          ],
+                          "description": "Orthonormal axes, indexed world component then local axis"
+                        },
+                        "halfExtents": {
+                          "type": "array",
+                          "default": [
+                            0.1,
+                            0.1,
+                            0.0
+                          ],
+                          "description": "Positive box half extents; inactive third component is zero in 2D"
+                        },
+                        "radius": {
+                          "type": "number",
+                          "default": 0.1,
+                          "description": "Sphere or cylinder radius"
+                        },
+                        "halfLength": {
+                          "type": "number",
+                          "default": 0.1,
+                          "description": "Cylinder axial half length"
+                        }
+                      }
+                    }
+                  },
                   "solids": {
                     "type": "array",
                     "description": "Analytical closed solids",
@@ -1413,6 +1676,28 @@
                   0.0
                 ],
                 "description": "Fixed reference rotation center at time zero"
+              },
+              "exprtk": {
+                "type": "object",
+                "additionalProperties": false,
+                "description": "Prescribed analytical motion in world units, exclusive with constant velocities",
+                "properties": {
+                  "exprs": {
+                    "type": "array",
+                    "default": [],
+                    "description": "ExprTk program in absolute time t. Set x,y,z, qw,qx,qy,qz, linear v and angular w components and optional a,alpha components. Return zero"
+                  },
+                  "maxTranslationSpeed": {
+                    "type": "number",
+                    "default": 0.0,
+                    "description": "Upper bound on the world center speed over the entire motion"
+                  },
+                  "maxAngularSpeed": {
+                    "type": "number",
+                    "default": 0.0,
+                    "description": "Upper bound on the angular speed over the entire motion"
+                  }
+                }
               }
             }
           },
@@ -4192,6 +4477,28 @@
                     0.0
                   ],
                   "description": "Fixed reference rotation center at time zero"
+                },
+                "exprtk": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "description": "Prescribed analytical motion in world units, exclusive with constant velocities",
+                  "properties": {
+                    "exprs": {
+                      "type": "array",
+                      "default": [],
+                      "description": "ExprTk program in absolute time t. Set x,y,z, qw,qx,qy,qz, linear v and angular w components and optional a,alpha components. Return zero"
+                    },
+                    "maxTranslationSpeed": {
+                      "type": "number",
+                      "default": 0.0,
+                      "description": "Upper bound on the world center speed over the entire motion"
+                    },
+                    "maxAngularSpeed": {
+                      "type": "number",
+                      "default": 0.0,
+                      "description": "Upper bound on the angular speed over the entire motion"
+                    }
+                  }
                 }
               }
             },
@@ -4238,6 +4545,28 @@
                           0.0
                         ],
                         "description": "Fixed reference rotation center at time zero"
+                      },
+                      "exprtk": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "description": "Prescribed analytical motion in world units, exclusive with constant velocities",
+                        "properties": {
+                          "exprs": {
+                            "type": "array",
+                            "default": [],
+                            "description": "ExprTk program in absolute time t. Set x,y,z, qw,qx,qy,qz, linear v and angular w components and optional a,alpha components. Return zero"
+                          },
+                          "maxTranslationSpeed": {
+                            "type": "number",
+                            "default": 0.0,
+                            "description": "Upper bound on the world center speed over the entire motion"
+                          },
+                          "maxAngularSpeed": {
+                            "type": "number",
+                            "default": 0.0,
+                            "description": "Upper bound on the angular speed over the entire motion"
+                          }
+                        }
                       }
                     }
                   }
@@ -4673,6 +5002,75 @@
                     }
                   }
                 },
+                "sizingExclusions": {
+                  "type": "array",
+                  "description": "Suppress regional refinement on fully contained boxes without changing solid or wall flags",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "default": "sphere",
+                        "description": "Analytical box, sphere/disk, or capped cylinder/2D axial section",
+                        "enum": [
+                          "box",
+                          "sphere",
+                          "cylinder"
+                        ]
+                      },
+                      "center": {
+                        "type": "array",
+                        "default": [
+                          0.0,
+                          0.0,
+                          0.0
+                        ],
+                        "description": "Solver-frame center"
+                      },
+                      "axes": {
+                        "type": "array",
+                        "default": [
+                          [
+                            1.0,
+                            0.0,
+                            0.0
+                          ],
+                          [
+                            0.0,
+                            1.0,
+                            0.0
+                          ],
+                          [
+                            0.0,
+                            0.0,
+                            1.0
+                          ]
+                        ],
+                        "description": "Orthonormal axes, indexed world component then local axis"
+                      },
+                      "halfExtents": {
+                        "type": "array",
+                        "default": [
+                          0.1,
+                          0.1,
+                          0.0
+                        ],
+                        "description": "Positive box half extents; inactive third component is zero in 2D"
+                      },
+                      "radius": {
+                        "type": "number",
+                        "default": 0.1,
+                        "description": "Sphere or cylinder radius"
+                      },
+                      "halfLength": {
+                        "type": "number",
+                        "default": 0.1,
+                        "description": "Cylinder axial half length"
+                      }
+                    }
+                  }
+                },
                 "solids": {
                   "type": "array",
                   "description": "Analytical closed solids",
@@ -5001,6 +5399,28 @@
                 0.0
               ],
               "description": "Fixed reference rotation center at time zero"
+            },
+            "exprtk": {
+              "type": "object",
+              "additionalProperties": false,
+              "description": "Prescribed analytical motion in world units, exclusive with constant velocities",
+              "properties": {
+                "exprs": {
+                  "type": "array",
+                  "default": [],
+                  "description": "ExprTk program in absolute time t. Set x,y,z, qw,qx,qy,qz, linear v and angular w components and optional a,alpha components. Return zero"
+                },
+                "maxTranslationSpeed": {
+                  "type": "number",
+                  "default": 0.0,
+                  "description": "Upper bound on the world center speed over the entire motion"
+                },
+                "maxAngularSpeed": {
+                  "type": "number",
+                  "default": 0.0,
+                  "description": "Upper bound on the angular speed over the entire motion"
+                }
+              }
             }
           }
         },
@@ -7805,6 +8225,28 @@
                           0.0
                         ],
                         "description": "Fixed reference rotation center at time zero"
+                      },
+                      "exprtk": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "description": "Prescribed analytical motion in world units, exclusive with constant velocities",
+                        "properties": {
+                          "exprs": {
+                            "type": "array",
+                            "default": [],
+                            "description": "ExprTk program in absolute time t. Set x,y,z, qw,qx,qy,qz, linear v and angular w components and optional a,alpha components. Return zero"
+                          },
+                          "maxTranslationSpeed": {
+                            "type": "number",
+                            "default": 0.0,
+                            "description": "Upper bound on the world center speed over the entire motion"
+                          },
+                          "maxAngularSpeed": {
+                            "type": "number",
+                            "default": 0.0,
+                            "description": "Upper bound on the angular speed over the entire motion"
+                          }
+                        }
                       }
                     }
                   },
@@ -7851,6 +8293,28 @@
                                 0.0
                               ],
                               "description": "Fixed reference rotation center at time zero"
+                            },
+                            "exprtk": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "description": "Prescribed analytical motion in world units, exclusive with constant velocities",
+                              "properties": {
+                                "exprs": {
+                                  "type": "array",
+                                  "default": [],
+                                  "description": "ExprTk program in absolute time t. Set x,y,z, qw,qx,qy,qz, linear v and angular w components and optional a,alpha components. Return zero"
+                                },
+                                "maxTranslationSpeed": {
+                                  "type": "number",
+                                  "default": 0.0,
+                                  "description": "Upper bound on the world center speed over the entire motion"
+                                },
+                                "maxAngularSpeed": {
+                                  "type": "number",
+                                  "default": 0.0,
+                                  "description": "Upper bound on the angular speed over the entire motion"
+                                }
+                              }
                             }
                           }
                         }
@@ -8286,6 +8750,75 @@
                           }
                         }
                       },
+                      "sizingExclusions": {
+                        "type": "array",
+                        "description": "Suppress regional refinement on fully contained boxes without changing solid or wall flags",
+                        "items": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "properties": {
+                            "kind": {
+                              "type": "string",
+                              "default": "sphere",
+                              "description": "Analytical box, sphere/disk, or capped cylinder/2D axial section",
+                              "enum": [
+                                "box",
+                                "sphere",
+                                "cylinder"
+                              ]
+                            },
+                            "center": {
+                              "type": "array",
+                              "default": [
+                                0.0,
+                                0.0,
+                                0.0
+                              ],
+                              "description": "Solver-frame center"
+                            },
+                            "axes": {
+                              "type": "array",
+                              "default": [
+                                [
+                                  1.0,
+                                  0.0,
+                                  0.0
+                                ],
+                                [
+                                  0.0,
+                                  1.0,
+                                  0.0
+                                ],
+                                [
+                                  0.0,
+                                  0.0,
+                                  1.0
+                                ]
+                              ],
+                              "description": "Orthonormal axes, indexed world component then local axis"
+                            },
+                            "halfExtents": {
+                              "type": "array",
+                              "default": [
+                                0.1,
+                                0.1,
+                                0.0
+                              ],
+                              "description": "Positive box half extents; inactive third component is zero in 2D"
+                            },
+                            "radius": {
+                              "type": "number",
+                              "default": 0.1,
+                              "description": "Sphere or cylinder radius"
+                            },
+                            "halfLength": {
+                              "type": "number",
+                              "default": 0.1,
+                              "description": "Cylinder axial half length"
+                            }
+                          }
+                        }
+                      },
                       "solids": {
                         "type": "array",
                         "description": "Analytical closed solids",
@@ -8614,6 +9147,28 @@
                       0.0
                     ],
                     "description": "Fixed reference rotation center at time zero"
+                  },
+                  "exprtk": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "description": "Prescribed analytical motion in world units, exclusive with constant velocities",
+                    "properties": {
+                      "exprs": {
+                        "type": "array",
+                        "default": [],
+                        "description": "ExprTk program in absolute time t. Set x,y,z, qw,qx,qy,qz, linear v and angular w components and optional a,alpha components. Return zero"
+                      },
+                      "maxTranslationSpeed": {
+                        "type": "number",
+                        "default": 0.0,
+                        "description": "Upper bound on the world center speed over the entire motion"
+                      },
+                      "maxAngularSpeed": {
+                        "type": "number",
+                        "default": 0.0,
+                        "description": "Upper bound on the angular speed over the entire motion"
+                      }
+                    }
                   }
                 }
               },
@@ -11127,6 +11682,11 @@
               "type": "number",
               "default": 0.9146,
               "description": "Positive H+theta*I intermediate-equation weight"
+            },
+            "confirmations": {
+              "type": "integer",
+              "default": 0,
+              "description": "Additional consecutive globally converged DITR rounds with refreshed traces, within the live nonlinear cap"
             },
             "iterations": {
               "oneOf": [

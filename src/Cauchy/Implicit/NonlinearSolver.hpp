@@ -19,6 +19,7 @@ namespace DNDS::Cauchy
     {
         int schemaVersion = 1;
         index attempt = 0, iteration = 0;
+        index consecutiveReady = 0;
         int stage = 0, coupledStage = -1;
         bool converged = false, terminal = false, capped = false, rejected = false;
         std::vector<real> residual, initialResidual, referenceResidual;

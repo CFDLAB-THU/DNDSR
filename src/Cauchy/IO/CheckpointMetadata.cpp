@@ -155,7 +155,11 @@ namespace DNDS::Cauchy::CheckpointMetadata
                 NormalizeRANS(settings["equation"]["rans"]);
             settings.erase("execution");
             settings.erase("implicit");
-            if (settings.contains("motion") && settings["motion"].value("angularVelocity", Vector3{}) == Vector3{} &&
+            if (settings.contains("motion") && settings["motion"].contains("exprtk") &&
+                settings["motion"]["exprtk"] == nlohmann::ordered_json(RigidExpressionSettings{}))
+                settings["motion"].erase("exprtk");
+            if (settings.contains("motion") && !settings["motion"].contains("exprtk") &&
+                settings["motion"].value("angularVelocity", Vector3{}) == Vector3{} &&
                 settings["motion"].value("translationVelocity", Vector3{}) == Vector3{})
                 settings.erase("motion"); // Old fixed-frame archives had no motion section.
             if (settings.contains("boundaries") && settings["boundaries"].is_object())

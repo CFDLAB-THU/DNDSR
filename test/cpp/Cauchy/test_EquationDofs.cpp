@@ -591,6 +591,18 @@ TEST_CASE("Constant-density physical accumulation omits only the algebraic press
                 check(1, include * w[0] + w[1] + w[2]);
                 Ops::Copy(result, middle);
                 check(1 + c[2] + c[3], include * (w[0] + c[2]) + w[1] + w[2] + c[3]);
+
+                // Accepted restart constructs a fresh stepper. In particular
+                // the endpoint must not inherit the middle continuity defect
+                // when the original equation enforced a stage constraint.
+                StateTimeStepper<C::EquationDofs, Ops> original(state, "ditr", {}, {.5, 1, DITRVariant::U2R2}, {}, history);
+                auto fresh = original.Fresh();
+                fresh->BeginStep(state, end, 0, .5, evaluate);
+                const auto group = fresh->PrepareGroup(end);
+                fresh->PrepareEquation(group, end, 0);
+                fresh->CompleteEquation(group, end, evaluate);
+                Ops::Copy(result, fresh->PrepareEquation(group, end, 1).resOther);
+                check(2 + w[0] + w[1], include * (w[0] + w[1]));
             }
         }
 }

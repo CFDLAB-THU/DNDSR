@@ -104,6 +104,7 @@ namespace DNDS::Geom::CartesianInput
         std::array<bool, 3> periodicAxes{false, false, false};
         std::array<int, 6> boundaryZones{2, 2, 2, 2, 2, 2};
         std::vector<CartesianSizeRegionSettings> sizeRegions;
+        std::vector<CartesianRegionSettings> sizingExclusions;
         std::vector<CartesianSolidRegionSettings> solids;
         CartesianWallSettings wall;
         real maximumHoleVolumeFraction = .95, minimumActiveVolumeFraction = .05;
@@ -127,6 +128,7 @@ namespace DNDS::Geom::CartesianInput
             DNDS_FIELD(periodicAxes, "Pair opposite root sides by translation, including refinement/coarsening balance and numerical neighbors; third axis must be false in 2D");
             DNDS_FIELD(boundaryZones, "Root physical zones, lower/upper per axis; periodic sides and last two entries in 2D are unused");
             config.field_array_of<CartesianSizeRegionSettings>(&T::sizeRegions, "sizeRegions", "Independent analytic refinement regions; no implicit solid geometry");
+            config.field_array_of<CartesianRegionSettings>(&T::sizingExclusions, "sizingExclusions", "Suppress regional refinement on fully contained boxes without changing solid or wall flags");
             config.field_array_of<CartesianSolidRegionSettings>(&T::solids, "solids", "Analytical closed solids");
             config.field_section(&T::wall, "wall", "Distributed bare-boundary CGNS ingress and optional wall sizing");
             DNDS_FIELD(maximumHoleVolumeFraction, "Reject broader certified holes than this root-volume fraction");

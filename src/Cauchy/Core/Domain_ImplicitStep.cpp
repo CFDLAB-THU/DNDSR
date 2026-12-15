@@ -149,7 +149,8 @@ namespace DNDS::Cauchy
             // Pressure is an algebraic constraint on the current fluid
             // support. A finite defect from a checked earlier support has
             // no physical history to transfer to this stage.
-            const auto history = settings.immersedWall.enabled ? ODE::RateHistory::DifferentialOnly : ODE::RateHistory::Full;
+            const bool stageConstraint = _problem.equation.IsACM() && (settings.immersedWall.enabled || settings.movingOverset);
+            const auto history = stageConstraint ? ODE::RateHistory::DifferentialOnly : ODE::RateHistory::Full;
             _state.timeStepper = std::make_unique<EquationTimeStepper>(_state.trial, _steady ? "bdf1" : time.method,
                                                                         local, ditr, QueuedEquationOperations(_execution.Context().ComputeStream()), history); });
         _execution.implicit = std::make_unique<NonlinearSolver>(

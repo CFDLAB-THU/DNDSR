@@ -225,7 +225,7 @@ namespace DNDS::Cauchy
     }
     void DITRTimeSettings::Validate() const
     {
-        DNDS_check_throw_info((variant == "U2R2" || variant == "U2R1") && std::isfinite(fraction) && fraction > 0 && fraction < real(2) / 3 &&
+        DNDS_check_throw_info(confirmations >= 0 && (variant == "U2R2" || variant == "U2R1") && std::isfinite(fraction) && fraction > 0 && fraction < real(2) / 3 &&
                                   std::isfinite(theta) && theta > 0 && (!iterations || *iterations > 0) && (!minIterations || *minIterations >= 0) &&
                                   (!iterations || !minIterations || *minIterations <= *iterations) &&
                                   (!relativeTolerance || (std::isfinite(*relativeTolerance) && *relativeTolerance >= 0)) &&

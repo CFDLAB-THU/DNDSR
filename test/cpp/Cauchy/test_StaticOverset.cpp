@@ -313,6 +313,8 @@ TEST_CASE("Tree overset fills optional settings before validating distance compe
     first.erase("nodalDistanceError");
     const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
     REQUIRE(config.TreeOverset());
+    for (const auto &domain : config.Domains())
+        CHECK_FALSE(domain.settings.movingOverset);
     CHECK(config.TreeOverset()->placement == "retain");
     CHECK(config.TreeOverset()->foreground.front().nodalDistanceError == 0);
     first["wallZones"] = C::Json::array();

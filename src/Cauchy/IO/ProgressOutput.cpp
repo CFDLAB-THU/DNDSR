@@ -239,7 +239,14 @@ namespace DNDS::Cauchy
                     column.name = "kinetic_energy";
             result.push_back({"continuity_rms", T::Real});
             result.push_back({"mean_pressure", T::Real});
+            for (const auto *name : {"continuity_rms_0", "continuity_rms_1", "continuity_max_0", "continuity_max_1",
+                                     "mapped_continuity_rms", "refreshed_continuity_rms"})
+                result.push_back({name, T::Real});
         }
+        for (const auto *name : {"stage_converged", "capped_stages", "rank_linear_solves", "overset_epoch",
+                                 "mesh_owned", "mesh_active", "mesh_fresh", "mesh_retired_pieces", "mesh_prolonged",
+                                 "mesh_restricted", "initial_repair_iterations"})
+            result.push_back({name, T::Integer});
         for (const auto &name : EquationComponentNames(schema))
             result.push_back({"res_" + name, T::Real});
         if (stateBounds)
@@ -387,6 +394,13 @@ namespace DNDS::Cauchy
     {
         row.Set("pseudo_cfl", progress.pseudoCFL);
         row.Set("residual_target_ratio", progress.residualTargetRatio);
+        if (_schema.family == "incompressibleACM")
+        {
+            row.Set("continuity_rms_0", progress.algebraicRateRMS[0]);
+            row.Set("continuity_max_0", progress.algebraicRateMaxima[0]);
+            row.Set("continuity_rms_1", progress.algebraicRateRMS[1]);
+            row.Set("continuity_max_1", progress.algebraicRateMaxima[1]);
+        }
         row.Set("linear_iterations", progress.linearIterations);
         row.Set("vr_sweeps", index(progress.reconstructionIterations));
         if (progress.reconstructionUpdateMeasured)
@@ -503,6 +517,9 @@ namespace DNDS::Cauchy
         progress.initialResidual = report.initialResidual;
         progress.referenceResidual = report.referenceResidual;
         progress.residualTargetRatio = report.residualTargetRatio;
+        progress.algebraicRateRMS = report.algebraicRateRMS;
+        progress.algebraicRateMaxima = report.algebraicRateMaxima;
+        row.Set("stage_converged", index(report.converged));
         progress.pseudoCFL = report.pseudoCFL;
         progress.linearIterations = report.linearIterations;
         progress.rhsLimited = report.rhsLimited;
@@ -561,6 +578,29 @@ namespace DNDS::Cauchy
             row.Set("pp_alpha_min", progress.positivity[3]);
             row.Set("characteristic_fallbacks", index(progress.positivity[4]));
             row.Set("implicit_stages", progress.implicitStages);
+            row.Set("capped_stages", progress.cappedStages);
+            if (progress.rankSolves)
+                row.Set("rank_linear_solves", *progress.rankSolves);
+            if (progress.motion)
+            {
+                const auto &m = *progress.motion;
+                row.Set("mesh_owned", m.owned);
+                row.Set("mesh_active", m.active);
+                row.Set("mesh_fresh", m.fresh);
+                row.Set("mesh_retired_pieces", m.retired);
+                row.Set("mesh_prolonged", m.refined);
+                row.Set("mesh_restricted", m.coarsened);
+                if (m.oversetEpoch)
+                {
+                    row.Set("overset_epoch", *m.oversetEpoch);
+                    if (_schema.family == "incompressibleACM")
+                    {
+                        row.Set("mapped_continuity_rms", m.initialRMS);
+                        row.Set("refreshed_continuity_rms", m.endpointRMS);
+                        row.Set("initial_repair_iterations", m.repairIterations);
+                    }
+                }
+            }
             row.Set("nonlinear_iterations", progress.nonlinearIterations);
             row.Set("linear_iterations", progress.linearIterations);
             row.Set("coupled_iterations", progress.coupledIterations);

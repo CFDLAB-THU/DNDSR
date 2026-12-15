@@ -875,6 +875,8 @@ namespace DNDS::Cauchy
         StatisticsSettings statistics;
         /// Simulation alone resolves the pressure datum of connected ACM domains.
         bool connectedPressure = false;
+        /// Resolved for every participating domain, including the fixed background.
+        bool movingOverset = false;
         bool checkpointFullMesh = false, restartCheckCoordinates = true, visualizationSharedMesh = true;
         bool visualizationIncludeHoles = false;
         index visualizationChunkSize = 0;
@@ -923,6 +925,7 @@ namespace DNDS::Cauchy
         /// Missing/null values inherit each domain's common implicit controls.
         std::optional<index> iterations, minIterations;
         std::optional<real> relativeTolerance, absoluteTolerance;
+        index confirmations = 0;
         void Validate() const;
         ImplicitSettings ResolveControls(const ImplicitSettings &common) const;
         DNDS_DECLARE_CONFIG(DITRTimeSettings)
@@ -930,6 +933,7 @@ namespace DNDS::Cauchy
             DNDS_FIELD(variant, "U2R2 or U2R1 interpolation; U2R1 is available for reaction-dominated stepping");
             DNDS_FIELD(fraction, "Intermediate time fraction; CPU positive-scale profile requires (0,2/3)");
             DNDS_FIELD(theta, "Positive H+theta*I intermediate-equation weight");
+            DNDS_FIELD(confirmations, "Additional consecutive globally converged DITR rounds with refreshed traces, within the live nonlinear cap");
             config.field_optional(&T::iterations, "iterations", "Deprecated maximum-corrections override; null inherits implicit.iterations");
             config.field_optional(&T::minIterations, "minIterations", "Deprecated minimum paired-corrections override; null inherits implicit.minIterations");
             config.field_optional(&T::relativeTolerance, "relativeTolerance", "Deprecated I+H relative-target override; null inherits implicit.relativeTolerance");
@@ -1180,9 +1184,13 @@ namespace DNDS::Cauchy
         Vector3 solidPoint{};
         real nodalDistanceError = 0;
         real motionRadius = 0, displacement = 0;
+        std::vector<CartesianSizeRegionSettings> sizeRegions;
+        std::vector<CartesianRegionSettings> sizingExclusions;
         DNDS_DECLARE_CONFIG(TreeForegroundSettings)
         {
             DNDS_FIELD(domain, "Unstructured body");
+            config.field_array_of<CartesianSizeRegionSettings>(&T::sizeRegions, "sizeRegions", "BG refinement regions in the FG reference frame, posed at each accepted assembly");
+            config.field_array_of<CartesianRegionSettings>(&T::sizingExclusions, "sizingExclusions", "Caller-certified interior regions in the FG reference frame. Suppress sizing only on fully contained boxes");
             DNDS_FIELD(motionRadius, "Radius about the reference center enclosing all FG and solid sites");
             DNDS_FIELD(displacement, "Fixed upper bound on rigid travel in one assembly interval");
             DNDS_FIELD(wallZones, "Closed wall enclosing the solid kernel point");

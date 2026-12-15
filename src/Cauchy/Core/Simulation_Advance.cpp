@@ -245,6 +245,7 @@ namespace DNDS::Cauchy
                 group.communication = _placement.ControlContext();
                 group.reductions = &_controlReductions;
                 group.policy = _updatePolicy;
+                group.ditrConfirmations = _config.Time().ditr.confirmations;
                 group.collectiveChecks = _nonlinearCollectiveChecks;
                 if (_stopAfterCorrection)
                     group.stopAfterCorrection = [&]

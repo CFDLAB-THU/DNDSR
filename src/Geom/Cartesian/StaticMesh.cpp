@@ -83,10 +83,7 @@ namespace DNDS::Geom::Cartesian
         void ConfigureSizing(const CartesianInput::CartesianMeshSettings &settings, SizeField<dim> &field,
                              SizeUpdateSettings &adaptation, std::vector<SolidBodyCertificate> &bodies)
         {
-            std::vector<SizeField<dim>> providers{Geom::Sizing::ConstantSize<dim>(settings.baseSize)};
-            for (const auto &input : settings.sizeRegions)
-                providers.push_back(Geom::Sizing::RegionSize<dim>(input.region.Build(dim), input.size, settings.baseSize));
-            field = Geom::Sizing::MinimumSizeField<dim>(std::move(providers), 1);
+            field = RegionalSizing<dim>(settings, 1);
             adaptation.minimumSide = settings.minimumSide > 0 ? settings.minimumSide : std::ldexp(settings.side, -settings.maximumLevel);
             adaptation.maximumLevel = unsigned(settings.maximumLevel);
             // Permit finite level-wise propagation of balancing repairs;
@@ -171,6 +168,33 @@ namespace DNDS::Geom::Cartesian
             };
         }
     }
+
+    template <int dim>
+    Sizing::SizeField<dim> RegionalSizing(const CartesianInput::CartesianMeshSettings &settings, uint64_t version)
+    {
+        std::vector<SizeField<dim>> providers{Sizing::ConstantSize<dim>(settings.baseSize, version)};
+        for (const auto &input : settings.sizeRegions)
+            providers.push_back(Sizing::RegionSize<dim>(input.region.Build(dim), input.size, settings.baseSize, version));
+        auto field = Sizing::MinimumSizeField<dim>(std::move(providers), version);
+        if (settings.sizingExclusions.empty())
+            return field;
+        std::vector<AnalyticRegion> exclusions;
+        for (const auto &region : settings.sizingExclusions)
+            exclusions.push_back(region.Build(dim));
+        return [field = std::move(field), exclusions = std::move(exclusions), background = settings.baseSize, version](const Box<dim> &box)
+        {
+            const auto query = WorldBox(box);
+            for (const auto &region : exclusions)
+                if (region.Classify(query) == RegionBoxRelation::Inside)
+                    return SizeEnvelope{background, background, version};
+            auto value = field(box);
+            value.upper = background;
+            return value;
+        };
+    }
+
+    template Sizing::SizeField<2> RegionalSizing<2>(const CartesianInput::CartesianMeshSettings &, uint64_t);
+    template Sizing::SizeField<3> RegionalSizing<3>(const CartesianInput::CartesianMeshSettings &, uint64_t);
 
     PreparedBoundaryQueries ReadCartesianWall(int dim, const CartesianInput::CartesianWallSettings &settings,
                                               const std::shared_ptr<Runtime::CommunicationContext> &context)

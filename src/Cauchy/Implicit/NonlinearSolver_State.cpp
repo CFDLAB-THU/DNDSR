@@ -8,6 +8,7 @@ namespace DNDS::Cauchy
         value = Json{{"schema_version", state.schemaVersion},
                      {"attempt", state.attempt},
                      {"iteration", state.iteration},
+                     {"consecutive_ready", state.consecutiveReady},
                      {"stage", state.stage},
                      {"coupled_stage", state.coupledStage},
                      {"converged", state.converged},
@@ -40,6 +41,9 @@ namespace DNDS::Cauchy
         state.schemaVersion = 1;
         state.attempt = value.at("attempt").get<index>();
         state.iteration = value.at("iteration").get<index>();
+        state.consecutiveReady = value.value("consecutive_ready", index(0));
+        DNDS_check_throw_info(state.consecutiveReady >= 0 && state.consecutiveReady - 1 <= state.iteration,
+                              "invalid nonlinear confirmation count");
         state.stage = value.at("stage").get<int>();
         state.coupledStage = value.at("coupled_stage").get<int>();
         state.converged = value.at("converged").get<bool>();
