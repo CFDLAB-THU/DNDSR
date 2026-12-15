@@ -160,6 +160,41 @@ TEST_CASE("Array mutation epochs cover aliases and canceled reservations without
     CHECK(array.MutationEpoch() == initial + 3);
 }
 
+TEST_CASE("Allocation names own transient site text and keep the first nonempty provenance")
+{
+    std::string file(100, 'f'), caller(80, 'c');
+    const R::AllocationSite saved{file.c_str(), caller.c_str(), 17};
+    file.front() = caller.front() = 'x';
+    const std::string function = DNDS_ALLOCATION_CALLER;
+    const int line = __LINE__ + 1;
+    const auto &macro = DNDS_ALLOCATION_SITE();
+    CHECK(macro.file == __FILE__);
+    CHECK(macro.function == function);
+    CHECK(macro.line == line);
+    R::Array<double> inactive(R::RowLayout::Dense(1, 1));
+    inactive.SetName("inactive", macro);
+    CHECK(inactive.Name() == "inactive");
+
+    struct Scope
+    {
+        Scope() { R::AllocationDiagnostics::Enable(); }
+        ~Scope() { R::AllocationDiagnostics::Enable(false); }
+    } scope;
+    R::Array<double> values(R::RowLayout::Dense(1, 1));
+    values.SetName("first", {nullptr, nullptr, 5});
+    values.SetName("first", saved);
+    values.SetName("alias", macro);
+    const auto snapshot = R::AllocationDiagnostics::Snapshot();
+    const auto it = std::find_if(snapshot.allocations.begin(), snapshot.allocations.end(),
+                                 [&](const auto &entry)
+                                 { return entry.identity == values.Identity(); });
+    REQUIRE(it != snapshot.allocations.end());
+    CHECK(it->file == std::string(100, 'f'));
+    CHECK(it->function == std::string(80, 'c'));
+    CHECK(it->line == 17);
+    CHECK(it->names == std::vector<std::string>{"first", "alias"});
+}
+
 TEST_CASE("Allocation diagnostics count shared capacity once and do not retain arrays")
 {
     struct DiagnosticsScope

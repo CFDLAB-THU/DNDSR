@@ -28,6 +28,8 @@ namespace DNDS::Runtime
         virtual ~StreamResource() = default;
         virtual Device GetDevice() const noexcept = 0;
         bool IsRetired() const noexcept { return _retired.load(std::memory_order_acquire); }
+        /// Observe placement and retirement together for ordered release.
+        bool IsActiveOn(Device device) const noexcept { return GetDevice() == device && !IsRetired(); }
         void Synchronize() const
         {
             if (!IsRetired())

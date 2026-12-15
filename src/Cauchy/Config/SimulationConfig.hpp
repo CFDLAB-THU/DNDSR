@@ -15,6 +15,7 @@
 #include "Cauchy/Config/CartesianMeshSettings.hpp"
 #include "Cauchy/Config/BodyForcingSettings.hpp"
 #include "Cauchy/Config/WallRaySearchSettings.hpp"
+#include <nlohmann/json.hpp>
 #include <map>
 #include <optional>
 

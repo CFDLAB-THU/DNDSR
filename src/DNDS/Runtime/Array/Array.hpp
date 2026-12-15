@@ -18,7 +18,7 @@ namespace DNDS::Runtime
             RowLayout rows;
             uint64_t DeviceOffsetIdentity() const { return deviceOffsets.Identity(); }
             uint64_t DeviceSizeIdentity() const { return deviceSizes.Identity(); }
-            void SetDiagnosticNames(const std::string &name, AllocationSite site) const
+            void SetDiagnosticNames(const std::string &name, const AllocationSite &site) const
             {
                 rows.Offsets().SetDiagnosticName(name + "/rowOffsets/host", site);
                 rows.Sizes().SetDiagnosticName(name + "/rowSizes/host", site);
@@ -121,7 +121,7 @@ namespace DNDS::Runtime
             std::lock_guard<std::mutex> lock(_shapeMutex);
             return _name;
         }
-        void SetName(std::string name, AllocationSite site = {}) const
+        void SetName(std::string name, const AllocationSite &site = AllocationSite::Empty()) const
         {
             std::lock_guard<std::mutex> lock(_shapeMutex);
             _name = std::move(name);
@@ -412,7 +412,7 @@ namespace DNDS::Runtime
         index RowSize(index row) const { return RequireStorage().RowSize(row); }
         Device GetDevice() const { return Storage().GetDevice(); }
         std::string Name() const { return RequireStorage().Name(); }
-        void SetName(std::string name, AllocationSite site = {}) const { RequireStorage().SetName(std::move(name), site); }
+        void SetName(std::string name, const AllocationSite &site = AllocationSite::Empty()) const { RequireStorage().SetName(std::move(name), site); }
         uint64_t Identity() const { return Storage().Identity(); }
         uint64_t Version() const { return Storage().Version(); }
         /// Submission-time content provenance; see Buffer::MutationEpoch.

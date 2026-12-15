@@ -89,7 +89,7 @@ namespace DNDS::Runtime
         const T &back() const { return (*this)[_size - 1]; }
         Device GetDevice() const { return _buffer.GetDevice(); }
         /// Diagnostic alias only; immutable metadata values/ownership do not change.
-        void SetDiagnosticName(const std::string &name, AllocationSite site = {}) const
+        void SetDiagnosticName(const std::string &name, const AllocationSite &site = AllocationSite::Empty()) const
         {
             if (_buffer.Identity())
                 _buffer.SetDiagnosticName(name, site);

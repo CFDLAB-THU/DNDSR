@@ -193,6 +193,7 @@ set(CPPS
     IO/DomainGeometryArchive.cpp
     IO/RestartGeometry.cpp
     IO/OutputMeasurement.cpp
+    IO/OutputMeasurementPlatform.cpp
     IO/BoundaryOutputPlan.cpp
     IO/PreparedVisualization.cpp
     IO/OutputQueue.cpp

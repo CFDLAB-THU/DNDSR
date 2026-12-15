@@ -50,6 +50,7 @@ Config/EnvValue.cpp
 Device/DeviceStorage.cpp
 Runtime/Storage/Buffer.cpp
 Runtime/Storage/AllocationDiagnostics.cpp
+Runtime/Storage/AllocationReport.cpp
 Runtime/Execution/EagerEngine.cpp
 Runtime/Execution/AccessTracking.cpp
 Runtime/Execution/CUDAExecution.cpp

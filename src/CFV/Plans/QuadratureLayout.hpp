@@ -210,7 +210,7 @@ namespace DNDS::CFV
             }
             return QuadratureLayout(Offsets().To(device, context));
         }
-        void SetName(const std::string &name, Runtime::AllocationSite site) const
+        void SetName(const std::string &name, const Runtime::AllocationSite &site) const
         {
             // Uniform has no Runtime allocation to label.
             if (!IsUniform())
