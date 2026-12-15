@@ -856,7 +856,8 @@ namespace DNDS::Cauchy
                                             index(d.foregroundLosses + d.backgroundLossPieces), index(d.prolongations), index(d.restrictions)};
                 MPI::AllreduceInPlace<MPI::Reduction::Sum>(counts, mpi.comm);
                 motion = MovingStepProgress{counts[0], counts[1], counts[2], counts[3], counts[4], counts[5], d.epoch,
-                                            d.initialRate.before, d.endpointContinuityRMS, d.initialRate.iterations};
+                                            d.initialRate.before, d.endpointContinuityRMS, d.initialRate.iterations,
+                                            d.repartitioned, d.migratedForegroundCells};
             }
             else if (record && config.Domains().front().settings.immersedWall.enabled)
             {

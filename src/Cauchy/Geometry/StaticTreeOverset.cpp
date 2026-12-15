@@ -339,6 +339,7 @@ namespace DNDS::Cauchy
                 diagnostics.assemblies = epoch.Counters().assemblies;
                 diagnostics.repartitioned = epoch.Decision().action == O::PartitionAction::Repartition;
                 diagnostics.migrated = epoch.Migration().Total();
+                diagnostics.migratedForegroundCells = epoch.Counters().migratedForegroundCells;
                 diagnostics.imbalanceBefore = epoch.BeforePlacement().imbalance;
                 diagnostics.imbalance = epoch.Placement().imbalance;
                 diagnostics.rhoBefore = epoch.BeforePlacement().rho;

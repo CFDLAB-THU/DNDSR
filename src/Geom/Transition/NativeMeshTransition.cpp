@@ -272,19 +272,15 @@ namespace DNDS::Geom
             Runtime::Array<T> output(payload.DestinationLayout());
             Runtime::TransferOptions options;
             options.mode = Runtime::TransferMode::Transient;
-            options.context = route.Context();
+            // Inherit the route context so Runtime agrees a free tag across
+            // ranks. The accepted mesh can still own persistent bindings while
+            // its replacement is being prepared, even for a synchronous move.
+            options.channel = "native-mesh-transition";
+            auto operation = payload.Bind(source, output, Runtime::TransferTransport::Direct, options).Begin();
             if (pending)
-            {
-                // The transition visits the same payload sequence on every
-                // rank. Distinct tags permit retained direct transfers to
-                // overlap the next payload's CPU remap without communicator
-                // duplication or a pack buffer. The operation owns all leases.
-                DNDS_check_throw_info(pending->size() < size_t(INT_MAX), "too many concurrent transition payloads");
-                options.tag = int(pending->size()) + 1;
-                pending->push_back(payload.Bind(source, output, Runtime::TransferTransport::Direct, options).Begin());
-            }
+                pending->push_back(std::move(operation));
             else
-                payload.Bind(source, output, Runtime::TransferTransport::Direct, options).Begin().Wait();
+                operation.Wait();
             return output;
         }
         void FinishMoves(std::vector<Runtime::TransferOperation> &pending)

@@ -144,6 +144,10 @@ TEST_CASE("One progress controller constructs iteration stage and step CSV rows"
         C::AcceptedStepProgress step;
         step.diagnostics[0] = 11;
         step.diagnostics[4] = .125;
+        auto &motion = step.motion.emplace();
+        motion.oversetEpoch = 2;
+        motion.repartitioned = true;
+        motion.migratedForegroundCells = 17;
         output.StepEnd({3, 7, 6, 5, 1, .3, .01, 2.2}, step, true, false);
         output.Flush();
         resume = output.HistoryPosition();
@@ -191,8 +195,13 @@ TEST_CASE("One progress controller constructs iteration stage and step CSV rows"
     CHECK(accepted.at("coupled_stage") == "-1");
     CHECK(accepted.at("iteration") == "-1");
     CHECK(accepted.at("status") == "2");
+    CHECK(accepted.at("overset_epoch") == "2");
+    CHECK(accepted.at("overset_repartitioned") == "1");
+    CHECK(accepted.at("overset_migrated_fg_cells") == "17");
     CHECK(std::stod(accepted.at("mass")) == doctest::Approx(11.0));
     const auto resumed = ReadRow(second, header);
+    CHECK(resumed.at("overset_repartitioned").empty());
+    CHECK(resumed.at("overset_migrated_fg_cells").empty());
     CHECK(resumed.at("step") == "4");
     CHECK(std::stod(resumed.at("mass")) == doctest::Approx(12.0));
     CHECK_FALSE(std::getline(second, line));

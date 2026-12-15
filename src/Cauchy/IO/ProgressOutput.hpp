@@ -112,6 +112,8 @@ namespace DNDS::Cauchy
         std::optional<uint64_t> oversetEpoch;
         real initialRMS = 0, endpointRMS = 0;
         index repairIterations = 0;
+        bool repartitioned = false;
+        uint64_t migratedForegroundCells = 0;
     };
 
     struct AcceptedStepProgress

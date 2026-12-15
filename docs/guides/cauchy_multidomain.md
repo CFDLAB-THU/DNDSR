@@ -261,6 +261,13 @@ For ACM with moving support, all participating domains enforce
 An accepted step at the iteration limit is still flagged as capped.
 Nonfinite states and invalid residuals remain fatal.
 
+On accepted history rows, `overset_repartitioned` records whether the
+published assembly repartitioned. `overset_migrated_fg_cells` counts the
+foreground cells whose owner changed, summed over all bodies and ranks.
+These values describe the assembly identified by `overset_epoch`. Count
+each epoch once across domains and physical steps. Epoch zero can include
+the initial partition. A later nonzero count verifies live migration.
+
 ### Programmatic motion and update requests
 
 For a general trajectory, attach a `PrescribedTrajectory` from

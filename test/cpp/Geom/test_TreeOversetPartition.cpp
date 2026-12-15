@@ -341,6 +341,47 @@ TEST_CASE("Unified curve proposal predicts actual native mesh and field redistri
     }
 }
 
+TEST_CASE("SFC redistribution preserves live foreground transfers on the shared mesh context")
+{
+    for (auto order : {D::SfcOrdering::Morton, D::SfcOrdering::Hilbert})
+    {
+        const auto context = R::CommunicationContext::Duplicate(world.comm);
+        auto fixture = Fixture(world, context);
+        const auto shared = fixture.mesh->PreparationCommunication();
+        REQUIRE(shared);
+        const auto tree = D::DistributedDyadicTree<2>::Uniform(context, 7, 4, order);
+        const auto snapshot = Capture(fixture);
+        const auto overlay = O::SpatialOverlay<2>::Build(tree, {}, snapshot.cells, {0}, 1);
+        const auto proposal = O::UnifiedPartition<2>::Prepare(O::Assembly<2>::Prepare(overlay, {{0}}));
+        const auto targets = O::NativeForegroundTargets(proposal, snapshot);
+
+        // The accepted solver can reuse its persistent bindings until the
+        // candidate mesh is published. Keep a real exchange alive across it.
+        const int donor = (world.rank + 1) % world.size;
+        R::RowTransferPlan route(shared, 1, 1, {{donor, 0, 0}});
+        R::Array<double> send(R::RowLayout::Dense(1, 1)), receive(R::RowLayout::Dense(1, 1));
+        R::PayloadPlan payload(route, send.Layout(), R::ElementSchema::Arithmetic<double>());
+        const auto binding = payload.Bind(send, receive, R::TransferTransport::Direct,
+                                          {R::TransferMode::Persistent, shared, 1});
+        const auto checkExchange = [&](int offset)
+        {
+            send.Write().View()(0, 0) = world.rank + offset;
+            binding.Begin().Wait();
+            CHECK(receive.Read().View()(0, 0) == donor + offset);
+        };
+        checkExchange(10);
+        // Other retired transfers need not release their leases in lockstep.
+        const auto held = world.rank == 0 ? shared->Reserve(2) : nullptr;
+        auto migrated = O::PrepareNativeMigration(context, 0, fixture.mesh, fixture.fields, targets);
+        CHECK(migrated.movedCells == proposal.Migration().foreground);
+        if (world.size > 1)
+            CHECK(migrated.movedCells > 0);
+        CheckFields(fixture);
+        CheckFields({migrated.mesh, migrated.fields});
+        checkExchange(20);
+    }
+}
+
 TEST_CASE("Native FG migration handles reversed subcommunicators and coherent rejection without source publication")
 {
     const bool member = world.size == 1 || world.rank < world.size - 1;

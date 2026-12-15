@@ -244,6 +244,7 @@ namespace DNDS::Cauchy
                 result.push_back({name, T::Real});
         }
         for (const auto *name : {"stage_converged", "capped_stages", "rank_linear_solves", "overset_epoch",
+                                 "overset_repartitioned", "overset_migrated_fg_cells",
                                  "mesh_owned", "mesh_active", "mesh_fresh", "mesh_retired_pieces", "mesh_prolonged",
                                  "mesh_restricted", "initial_repair_iterations"})
             result.push_back({name, T::Integer});
@@ -593,6 +594,8 @@ namespace DNDS::Cauchy
                 if (m.oversetEpoch)
                 {
                     row.Set("overset_epoch", *m.oversetEpoch);
+                    row.Set("overset_repartitioned", index(m.repartitioned));
+                    row.Set("overset_migrated_fg_cells", m.migratedForegroundCells);
                     if (_schema.family == "incompressibleACM")
                     {
                         row.Set("mapped_continuity_rms", m.initialRMS);
