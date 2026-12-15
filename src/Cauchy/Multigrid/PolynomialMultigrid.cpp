@@ -173,7 +173,7 @@ namespace DNDS::Cauchy
             std::vector<Transfer> transferDefinitions;
             std::vector<real> smootherCFL, smootherBaseCFL, smootherMaxCFL;
             real mass = 0, rhsScale = 1, time = 0;
-            real continuityRatio = 0;
+            real continuityRMS = 0;
             int stage = 0;
             Report *report = nullptr;
             // Opt-in local timings only: no barriers/reductions or clock calls
@@ -428,7 +428,7 @@ namespace DNDS::Cauchy
                 const real volume = sum[norms.size()];
                 DNDS_check_throw_info(volume > 0 && std::isfinite(volume), "invalid FAS global volume");
                 if (acm)
-                    continuityRatio = std::sqrt(sum.back() / volume) / settings.algebraicRateTolerance;
+                    continuityRMS = std::sqrt(sum.back() / volume);
                 for (index j = 0; j < index(norms.size()); ++j)
                 {
                     norms[j] = settings.normOrder == 1 ? sum[j] : std::sqrt(sum[j]);
@@ -518,7 +518,7 @@ namespace DNDS::Cauchy
                      },
                      {},
                      [this]
-                     { return continuityRatio; }});
+                     { return std::array<real, 2>{continuityRMS, 0}; }});
                 const auto result = SolveNonlinear(session);
                 if (profileEnabled && (!mpi.rank || profileAllRanks))
                 {
@@ -568,7 +568,7 @@ namespace DNDS::Cauchy
                                         std::cref(fineRate->rate), fineRate->publishedDerivative));
                      },
                      std::move(lifetime), [this]
-                     { return continuityRatio; }});
+                     { return std::array<real, 2>{continuityRMS, 0}; }});
             }
             void SetBoundaryInputs(const BoundaryInputs &input)
             {

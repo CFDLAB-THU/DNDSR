@@ -257,6 +257,8 @@ TEST_CASE("Nonlinear controller state has a versioned JSON round trip")
     source.residual = {1e-4, 2e-5};
     source.initialResidual = {1, 2};
     source.referenceResidual = {3, 4};
+    source.algebraicRateRMS = {.2, .02};
+    source.algebraicRateMaxima = {1, .1};
     source.convergenceComponents = {"rho", "rhoE"};
     source.pseudoCFL = 12.5;
     source.levelCorrections = {4, 2};
@@ -275,6 +277,15 @@ TEST_CASE("Nonlinear controller state has a versioned JSON round trip")
     CHECK(restored.residual == source.residual);
     CHECK(restored.initialResidual == source.initialResidual);
     CHECK(restored.referenceResidual == source.referenceResidual);
+    CHECK(restored.algebraicRateRMS == source.algebraicRateRMS);
+    CHECK(restored.algebraicRateMaxima == source.algebraicRateMaxima);
+    auto old = encoded;
+    old.erase("algebraic_rate_maxima");
+    old.erase("algebraic_rate_rms");
+    CHECK(C::NonlinearSolveState::FromJson(old).algebraicRateMaxima[0] == 0);
+    auto invalid = encoded;
+    invalid["algebraic_rate_maxima"][1] = .01;
+    CHECK_THROWS(C::NonlinearSolveState::FromJson(invalid));
     CHECK(restored.convergenceComponents == source.convergenceComponents);
     CHECK(restored.pseudoCFL == source.pseudoCFL);
     CHECK(restored.levelCorrections == source.levelCorrections);
@@ -483,6 +494,99 @@ TEST_CASE("Cauchy nonlinear progress reports completed iterations and zero-based
     CHECK(captured[2].observedIteration == 2);
     CHECK(captured[2].terminal);
 }
+TEST_CASE("Convergence conditions fold named component ratios in list order")
+{
+    C::EquationSettings equation;
+    equation.system = "incompressibleACM";
+    equation.eos = "none";
+    const auto schema = C::EquationSystem::Resolve(equation).Schema();
+    C::ImplicitSettings s;
+    s.absoluteTolerance = 0;
+    s.relativeTolerance = .1;
+    s.convergenceConditions = {
+        {"and", {"u", "v"}, {}, {}},
+        {"or", {"p"}, .01, {}},
+        {"and", {"w"}, 0., .025}};
+    s.Validate();
+    using Stop = C::BasicResidualConvergence<std::vector<double>>;
+    Stop stop(s, schema, std::vector<double>(4));
+    stop.Observe({1., 1., 1., 1.});
+    stop.Observe({.05, .05, .05, .1});
+    CHECK_FALSE(stop.Accepted()); // (true OR false) AND false
+    CHECK(stop.TargetRatio() == doctest::Approx(2.));
+    stop.Observe({.05, .2, .01, .005});
+    CHECK(stop.Accepted());
+    CHECK(stop.TargetRatio() == doctest::Approx(.5));
+    CHECK(stop.RelativeRatio() == doctest::Approx(.2));
+    stop.Observe({.05, .2, .01, .02});
+    CHECK_FALSE(stop.Accepted());
+    CHECK(stop.TargetRatio() == doctest::Approx(2.));
+    s.relativeTolerance = .25;
+    stop.Observe({.05, .2, .01, .02});
+    CHECK(stop.Accepted()); // inherited tolerances follow live changes
+    CHECK(stop.TargetRatio() == doctest::Approx(.8));
+    CHECK_THROWS(stop.Observe({0, 0, 0, std::numeric_limits<double>::quiet_NaN()}));
+    auto bad = s;
+    bad.convergenceConditions[0].combine = "or";
+    CHECK_THROWS(bad.Validate());
+    bad = s;
+    bad.convergenceConditions[1].combine = "xor";
+    CHECK_THROWS(bad.Validate());
+    bad = s;
+    bad.convergenceConditions[1].absoluteTolerance = -.1;
+    CHECK_THROWS(bad.Validate());
+    bad = s;
+    bad.convergenceConditions[0].components.clear();
+    CHECK_THROWS(bad.Validate());
+    bad = s;
+    bad.convergenceConditions[1].components = {"p", "p"};
+    CHECK_THROWS(bad.Validate());
+    bad.convergenceConditions[1].components = {"p", "flow.p"};
+    CHECK_THROWS(Stop(bad, schema, std::vector<double>(4)));
+}
+
+TEST_CASE("Ancillary continuity is relative to each stage and stays mandatory after an OR")
+{
+    C::ImplicitSettings s;
+    s.absoluteTolerance = s.algebraicRateTolerance = 0;
+    s.algebraicRateRelativeTolerance = .1;
+    s.convergenceConditions = {{"and", {"rho"}, .01, {}}, {"or", {"rhoE"}, .2, {}}};
+    s.iterations = 4;
+    s.Validate();
+    CHECK(s.AlgebraicRateRatio(3.) == 0);
+    CHECK(s.AlgebraicRateRatio(0., 0.) == 0);
+    CHECK(s.AlgebraicRateRatio(1., 0.) == std::numeric_limits<double>::max());
+    CHECK_THROWS(s.AlgebraicRateRatio(std::numeric_limits<double>::infinity()));
+    const auto schema = C::EquationSystem::Resolve(C::EquationSettings{}).Schema();
+    const C::NonlinearSolveSetup setup(s, schema, mpi.rank, "ditrSequential2Stage",
+                                       {2, C::NonlinearDetail::ResidualObservation::AfterUpdate, true});
+    int round = 0;
+    C::NonlinearProblem problem;
+    problem.evaluate = [] {};
+    problem.measure = [&](auto &r)
+    {
+        r.front() = 1.;
+        r.back() = round == 0 ? 1. : .1;
+    };
+    problem.reconstruction = []
+    { return std::make_pair(0, 0.); };
+    problem.advanceStage = [&](int stage, auto &, bool apply)
+    {
+        if (stage == 1 && apply)
+            ++round;
+    };
+    problem.algebraicRateRMS = [&]
+    {
+        return std::array<double, 2>{round ? .2 : 4., round == 0 ? .1 : (round == 1 ? .02 : .005)};
+    };
+    const auto result = C::SolveNonlinear(setup, 0, std::move(problem));
+    CHECK(result.converged);
+    CHECK(result.iterations == 2);
+    CHECK(result.algebraicRateMaxima[0] == 4.);
+    CHECK(result.algebraicRateMaxima[1] == .1);
+    CHECK(result.residualTargetRatio == doctest::Approx(.5));
+}
+
 TEST_CASE("Implicit convergence retains initial and running references without hiding unselected components")
 {
     CHECK(C::ImplicitSettings{}.residualReference == "stepRunningMaximum");

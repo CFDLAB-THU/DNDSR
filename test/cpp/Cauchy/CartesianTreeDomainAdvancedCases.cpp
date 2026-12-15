@@ -142,6 +142,10 @@ TEST_CASE("Cartesian Simulation ordinary factory and periodic stepping match ind
     for (bool acm : {false, true})
     {
         auto settings = Settings(acm);
+        // The cell-integrated linear norm can drop below 1e-12 before
+        // the pressure component reaches its volume-weighted target.
+        if (acm)
+            settings.implicit.linear.absoluteTolerance = 0;
         C::TimeSettings time;
         time.method = acm ? "bdf2" : "ssprk3";
         C::Simulation cartesian(Config(settings, time), mpi.comm);
@@ -156,8 +160,18 @@ TEST_CASE("Cartesian Simulation ordinary factory and periodic stepping match ind
         SameRows(initial, PhysicalRows(unstructured.GetDomain(0), 4));
         for (double dt : {.0001, .00015, .00012})
         {
-            REQUIRE(cartesian.Advance(dt).accepted);
-            REQUIRE(unstructured.Advance(dt).accepted);
+            for (auto *simulation : {&cartesian, &unstructured})
+            {
+                const auto step = simulation->Advance(dt);
+                REQUIRE_MESSAGE(step.accepted, step.reason);
+                if (acm)
+                {
+                    const auto &report = simulation->GetDomain(0).LastImplicitStages().back();
+                    REQUIRE(report.converged);
+                    CHECK(report.residual.at(3) <= std::max(settings.implicit.absoluteTolerance,
+                                                            settings.implicit.relativeTolerance * report.referenceResidual.at(3)));
+                }
+            }
             CHECK(cartesian.Time() == unstructured.Time());
             CHECK(cartesian.Step() == unstructured.Step());
             SameRows(PhysicalRows(cartesian.GetDomain(0), 4), PhysicalRows(unstructured.GetDomain(0), 4), 2e-9);

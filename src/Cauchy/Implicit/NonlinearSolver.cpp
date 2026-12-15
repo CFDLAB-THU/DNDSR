@@ -100,7 +100,7 @@ namespace DNDS::Cauchy
             const EquationDofs source;
             real mass = 0, rhsScale = 1, time = 0;
             std::function<std::vector<real>()> observeNorms;
-            real continuityRatio = 0;
+            real continuityRMS = 0;
             int stage = 0;
             Algebra::ComponentSelection selection;
             R::MetadataBuffer<uint8_t> activeComponents;
@@ -594,7 +594,7 @@ namespace DNDS::Cauchy
 
             RequireStageVolume(local[size_t(nv)], active->stage);
             if (local.size() == size_t(nv + 2))
-                active->continuityRatio = std::sqrt(local.back() / local[size_t(nv)]) / data.settings.algebraicRateTolerance;
+                active->continuityRMS = std::sqrt(local.back() / local[size_t(nv)]);
             for (index j = 0; j < nv; ++j)
                 norms[size_t(j)] = StageResidualNorm(local[size_t(j)], data.settings.normOrder, j, active->stage, active->state.Schema());
         };
@@ -678,7 +678,7 @@ namespace DNDS::Cauchy
                      advance(report); },
              {},
              [active]
-             { return active->continuityRatio; },
+             { return std::array<real, 2>{active->continuityRMS, 0}; },
              contribute});
     }
 
@@ -694,16 +694,56 @@ namespace DNDS::Cauchy
     {
         DNDS_check_throw_info(_data, "nonlinear session was moved");
         DNDS_check_throw_info(_data->linear, "CorrectOnce needs a domain-local solver");
+        if (control.profile)
+            *control.profile = {};
+        const auto profile = control.profile;
+        const NonlinearDetail::PhaseTimer total(profile, NonlinearProfile::Total);
+        NonlinearIterationReport report;
+        const auto rows = PrepareCorrectionRows(state, source, mass, rhsScale, time, stage, std::move(control),
+                                                cachedRate, cachedDerivative, report);
+        auto &data = *_data;
+        rows.assemble(*data.problem, {});
+        const auto linear = [&]
+        {
+            const NonlinearDetail::PhaseTimer timer(profile, NonlinearProfile::LinearSolve);
+            return data.linear->Solve(data.defect, {}, data.LinearScales(state), data.QueuedChecks());
+        }();
+        rows.apply(data.linear->Solution(), linear);
+        return report;
+    }
+
+    DomainLinearRows NonlinearSolver::PrepareRankCorrection(
+        EquationDofs &state, const EquationDofs &source, real mass, real rhsScale, real time, int stage,
+        NonlinearSolveControl control, const EquationDofs &rate, OptionalRef<const R::Array<real>> derivative,
+        NonlinearIterationReport &total, bool correcting)
+    {
+        DNDS_check_throw_info(_data && !_data->linear && control.updateComponents.empty(),
+                              "rank correction requires a simulation-owned full system");
+        if (!correcting)
+            return {_data->discrete, state, _data->defect, _data->auxiliary, _data->settings, rhsScale, {}, {}};
+        auto work = std::make_shared<NonlinearIterationReport>();
+        auto rows = PrepareCorrectionRows(state, source, mass, rhsScale, time, stage, std::move(control),
+                                          std::cref(rate), derivative, *work);
+        rows.apply = [apply = std::move(rows.apply), work, &total](const auto &increment, const auto &linear)
+        {
+            apply(increment, linear);
+            NonlinearDetail::AccumulateWork(total, *work);
+        };
+        return rows;
+    }
+
+    DomainLinearRows NonlinearSolver::PrepareCorrectionRows(
+        EquationDofs &state, const EquationDofs &source, real mass, real rhsScale, real time, int stage,
+        NonlinearSolveControl control, OptionalRef<const EquationDofs> cachedRate,
+        OptionalRef<const R::Array<real>> cachedDerivative, NonlinearIterationReport &report)
+    {
         control.correctionLimit = 1;
         auto session = _data->session.Acquire(_nestedSession.lock());
         if (_data->checks)
             _data->checks->Begin(control.iterationOrdinal, stage);
         auto &data = *_data;
         auto engine = data.stream.LockEngine();
-        if (control.profile)
-            *control.profile = {};
         const auto profile = control.profile;
-        const NonlinearDetail::PhaseTimer total(profile, NonlinearProfile::Total);
         const index nv = data.binding.snapshot.ComponentNumber();
         Algebra::ComponentSelection selection(nv);
         {
@@ -739,8 +779,7 @@ namespace DNDS::Cauchy
         }
         const auto activeComponents = R::MetadataBuffer<uint8_t>::Generate(nv, [&](index j)
                                                                            { return uint8_t(selection.Includes(j)); });
-        NonlinearIterationReport initial;
-        initial.residual.resize(size_t(nv));
+        report.residual.resize(size_t(nv));
         BindControllerState(control);
         const auto evaluate = [&]
         {
@@ -785,40 +824,6 @@ namespace DNDS::Cauchy
             data.Stage([&]
                        { data.operators.SubmitScaleRate(engine, data.stream, *cachedRate, data.spatial, true); });
         };
-        const auto reconstruction = [&]
-        { return ReconstructionStats(); };
-        const auto advance = [&](auto &report)
-        {
-                index rhsLimited = 0;
-                real rhsAlpha = 1;
-                {
-                    const NonlinearDetail::PhaseTimer timer(profile, NonlinearProfile::PseudoTimePP);
-                    // Aux is prepared before reconstruction/RHS. Never refresh
-                    // it here: RHS may consume or refine the prepared signals.
-                    const auto statistics = data.PreparePseudoTime(state, report.pseudoCFL);
-                    rhsLimited = statistics.limited; rhsAlpha = statistics.minimum;
-                }
-                {
-                    const NonlinearDetail::PhaseTimer timer(profile, NonlinearProfile::Jacobian);
-                    data.Stage([&] { data.discrete.PrepareJacobian(state, data.auxiliary, data.inversePseudoTime, *data.problem,
-                        {mass, rhsScale, data.settings.roeDissipation, selection.Indices(), data.settings.boundaryJacobian != "eulerScalar"}, time, data.workers,
-                        data.JacobianInput(cachedRate ? cachedDerivative : OptionalRef<const R::Array<real>>(data.CorrectionDerivative()))); });
-                }
-                {
-                    const NonlinearDetail::PhaseTimer timer(profile, NonlinearProfile::LinearSolve);
-                    const auto scales = data.LinearScales(state);
-                    report.lastLinear = data.linear->Solve(data.defect, {}, scales, data.QueuedChecks());
-                    report.linearIterations += report.lastLinear.iterations;
-                    DNDS_check_throw_info(report.lastLinear.usable, "equation implicit linear correction is unusable");
-                }
-                const NonlinearDetail::PhaseTimer timer(profile, NonlinearProfile::Correction);
-                const auto result = ApplyCorrectionImpl(state, data.linear->Solution(), data.settings.relaxation, selection.Indices(), time, control.queuedPublication || bool(data.checks));
-                if (data.positivity)
-                {
-                    report.rhsLimited += rhsLimited; report.minimumRHSAlpha = std::min(report.minimumRHSAlpha, rhsAlpha);
-                    report.incrementLimited += result.first; report.minimumIncrementAlpha = std::min(report.minimumIncrementAlpha, result.second);
-                } };
-        auto report = std::move(initial);
         report.pseudoCFL = control.initialPseudoCFL == 0 ? data.settings.pseudoCFL : control.initialPseudoCFL;
         {
             const NonlinearDetail::PhaseTimer timer(profile, NonlinearProfile::Residual);
@@ -830,38 +835,81 @@ namespace DNDS::Cauchy
         data.Stage([&]
                    { data.operators.SubmitDefect(engine, data.stream, state, data.spatial, source, data.defect,
                                                  mass, rhsScale, activeComponents.HostView(), data.settings.normOrder, false, {}, data.QueuedChecks())(); });
-        std::tie(report.reconstructionIterations, report.reconstructionRelativeUpdate) = reconstruction();
+        std::tie(report.reconstructionIterations, report.reconstructionRelativeUpdate) = ReconstructionStats();
         report.reconstructionUpdateMeasured = std::isfinite(report.reconstructionRelativeUpdate);
         if (!report.reconstructionUpdateMeasured)
             report.reconstructionRelativeUpdate = 0;
-        advance(report);
-        if (data.checks && !(control.queuedPublication && control.iterationOrdinal > 0))
-            data.checks->Observe();
-        report.iterations = 1;
-        auto &stateSnapshot = *data.nonlinearState;
-        stateSnapshot.stage = stage;
-        stateSnapshot.coupledStage = -1;
-        stateSnapshot.iteration = 1;
-        stateSnapshot.converged = false;
-        stateSnapshot.terminal = true;
-        stateSnapshot.capped = false;
-        stateSnapshot.rejected = false;
-        stateSnapshot.residual = report.residual;
-        stateSnapshot.initialResidual = report.initialResidual;
-        stateSnapshot.referenceResidual = report.referenceResidual;
-        stateSnapshot.residualTargetRatio = report.residualTargetRatio;
-        stateSnapshot.pseudoCFL = report.pseudoCFL;
-        stateSnapshot.linearIterations = report.linearIterations;
-        stateSnapshot.multigridCycles = report.multigridCycles;
-        stateSnapshot.levelCorrections = report.levelCorrections;
-        stateSnapshot.rhsLimited = report.rhsLimited;
-        stateSnapshot.incrementLimited = report.incrementLimited;
-        stateSnapshot.minimumRHSAlpha = report.minimumRHSAlpha;
-        stateSnapshot.minimumIncrementAlpha = report.minimumIncrementAlpha;
-        stateSnapshot.reconstructionIterations = report.reconstructionIterations;
-        stateSnapshot.reconstructionRelativeUpdate = report.reconstructionRelativeUpdate;
-        stateSnapshot.reconstructionUpdateMeasured = report.reconstructionUpdateMeasured;
-        return report;
+        // Retain the exclusion ticket through scatter. Both correction scopes
+        // consume the same cached rate, auxiliary values and method derivative.
+        const auto derivative = cachedRate ? cachedDerivative : OptionalRef<const R::Array<real>>(data.CorrectionDerivative());
+        const auto assemble = [owner = _data, session, &state, &report, profile, time, mass, rhsScale, selection, derivative](
+                                  LinearProblemContext &matrix, JacobianAssemblyMap mapping)
+        {
+            auto &data = *owner;
+            {
+                const NonlinearDetail::PhaseTimer timer(profile, NonlinearProfile::PseudoTimePP);
+                const auto statistics = data.PreparePseudoTime(state, report.pseudoCFL);
+                if (data.positivity)
+                {
+                    report.rhsLimited += statistics.limited;
+                    report.minimumRHSAlpha = std::min(report.minimumRHSAlpha, statistics.minimum);
+                }
+            }
+            const NonlinearDetail::PhaseTimer timer(profile, NonlinearProfile::Jacobian);
+            data.Stage([&]
+                       { data.discrete.PrepareJacobian(state, data.auxiliary, data.inversePseudoTime, matrix,
+                                                       {mass, rhsScale, data.settings.roeDissipation, selection.Indices(),
+                                                        data.settings.boundaryJacobian != "eulerScalar", mapping},
+                                                       time, data.workers, data.JacobianInput(derivative)); });
+        };
+        const auto apply = [owner = _data, session, &state, &report, profile, time, stage, selection,
+                            queued = control.queuedPublication, ordinal = control.iterationOrdinal](
+                               const EquationDofs &increment, const Linear::LinearIterationReport &linear)
+        {
+            auto &data = *owner;
+            report.lastLinear = linear;
+            report.linearIterations += linear.iterations;
+            DNDS_check_throw_info(linear.usable, "equation implicit linear correction is unusable");
+            {
+                const NonlinearDetail::PhaseTimer timer(profile, NonlinearProfile::Correction);
+                const auto result = NonlinearSolver(owner).ApplyCorrectionImpl(state, increment, data.settings.relaxation,
+                                                                               selection.Indices(), time, queued || bool(data.checks));
+                if (data.positivity)
+                {
+                    report.incrementLimited += result.first;
+                    report.minimumIncrementAlpha = std::min(report.minimumIncrementAlpha, result.second);
+                }
+            }
+            if (data.checks && !(queued && ordinal > 0))
+                data.checks->Observe();
+            report.iterations = 1;
+            auto &stateSnapshot = *data.nonlinearState;
+            stateSnapshot.stage = stage;
+            stateSnapshot.coupledStage = -1;
+            stateSnapshot.iteration = 1;
+            stateSnapshot.converged = false;
+            stateSnapshot.terminal = true;
+            stateSnapshot.capped = false;
+            stateSnapshot.rejected = false;
+            stateSnapshot.residual = report.residual;
+            stateSnapshot.initialResidual = report.initialResidual;
+            stateSnapshot.referenceResidual = report.referenceResidual;
+            stateSnapshot.algebraicRateRMS = report.algebraicRateRMS;
+            stateSnapshot.algebraicRateMaxima = report.algebraicRateMaxima;
+            stateSnapshot.residualTargetRatio = report.residualTargetRatio;
+            stateSnapshot.pseudoCFL = report.pseudoCFL;
+            stateSnapshot.linearIterations = report.linearIterations;
+            stateSnapshot.multigridCycles = report.multigridCycles;
+            stateSnapshot.levelCorrections = report.levelCorrections;
+            stateSnapshot.rhsLimited = report.rhsLimited;
+            stateSnapshot.incrementLimited = report.incrementLimited;
+            stateSnapshot.minimumRHSAlpha = report.minimumRHSAlpha;
+            stateSnapshot.minimumIncrementAlpha = report.minimumIncrementAlpha;
+            stateSnapshot.reconstructionIterations = report.reconstructionIterations;
+            stateSnapshot.reconstructionRelativeUpdate = report.reconstructionRelativeUpdate;
+            stateSnapshot.reconstructionUpdateMeasured = report.reconstructionUpdateMeasured;
+        };
+        return {data.discrete, state, data.defect, data.auxiliary, data.settings, rhsScale, assemble, apply};
     }
     std::pair<int, real> NonlinearSolver::ReconstructionStats() const
     {

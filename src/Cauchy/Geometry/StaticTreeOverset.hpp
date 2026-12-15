@@ -68,6 +68,7 @@ namespace DNDS::Cauchy
         /// Most recent attempted step and count within the current epoch.
         uint64_t endpointChecks = 0;
         real endpointContinuityRatio = 0;
+        real endpointContinuityRMS = 0;
         index seededRows = 0, limitedRows = 0;
         int reconstructionSweeps = 0;
         real seedRelativeUpdate = 0, reconstructionRelativeUpdate = 0, minimumTheta = 1;

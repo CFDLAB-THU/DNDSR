@@ -30,14 +30,26 @@ mean. Set `equation.acmPressureMean` to override the initialized mean in
 code units. Accepted and internal checkpoints carry the target. Older
 checkpoints derive it from the loaded accepted field. A pressure outlet
 or farfield zone present on the mesh supplies its own pressure reference.
-The default nonlinear convergence selection is momentum `u,v,w`.
-Continuity also has its own absolute volume-weighted RMS criterion in all
-implicit methods, including steady and BDF. Histories distinguish the normalized
-time-equation residual from `continuity_rms`, the volume-weighted RMS of the
-accepted state's spatial continuity residual. `mean_pressure` records the gauge.
-The default resolved ACM controls reject capped stages. Plain SSPRK3 cannot
-advance this singular physical system. The one-cycle vortex campaigns qualify
-individual implicit time methods separately.
+The resolved ACM configuration selects `u,v,w,p` by default with
+`implicit.absoluteTolerance=0`. Each component uses the common relative
+tolerance and its own reference. [Ordered conditions](CauchyImplicit.md#ordered-component-conditions)
+can set separate pressure and velocity tolerances. A finite admissible
+iterate at the cap advances with `converged=false` by default.
+Set `implicit.rejectUnconvergedStages=true` for strict rejection.
+Plain SSPRK3 cannot advance this singular physical system.
+
+All implicit ACM solves also monitor the spatial continuity equation.
+For a stage with cell rates `f_p`, its RMS is
+`sqrt(sum(V * f_p^2) / sum(V))` on the active equations. Its default
+target is 0.1 times the largest RMS observed at that stage in this attempt.
+The reference includes the first evaluation, resets on a new solve and
+survives exact internal restart. DITR uses independent intermediate and
+endpoint maxima. The nonlinear report exposes `algebraicRateRMS` and
+`algebraicRateMaxima` in that order. Single stages use only slot zero.
+The combined pressure defect can hide cancellations between stages.
+The separate spatial constraint prevents such cancellation from satisfying
+the continuity test. `continuity_rms` in the physical history measures the
+accepted state. `mean_pressure` records the gauge.
 
 For coupled domains the simulation identifies islands of active cells joined
 by ordinary faces, then adds directed donor-to-receiver edges from mapped
@@ -64,12 +76,16 @@ rejects conflicting targets. Means-only restart uses the new configured
 target or the loaded anchor mean. Rejection preserves the accepted packets.
 
 An analytical solenoidal velocity can still have a nonzero discrete continuity
-residual because the numerical flux includes pressure dissipation. Trapz and
-ESDIRK require the explicit initial stage and each subsequent stage to satisfy
-`implicit.algebraicRateTolerance` (default `1e-8` in inverse code time).
-DITR also tests the midpoint and endpoint spatial continuity separately.
-Its combined update residual can otherwise hide cancellation between them.
-A failed starting-state check leaves the accepted state and time unchanged.
+residual because the numerical flux includes pressure dissipation.
+The simulation input defaults to `implicit.algebraicRateTolerance=0` and
+`implicit.algebraicRateRelativeTolerance=0.1`. Before any stage observation,
+the explicit initial RHS or transferred state has no current stage reference.
+Its RMS is checked for finiteness and has no relative admission test.
+An explicit positive absolute limit keeps the independent startup and
+endpoint checks, including at a cap, and selects absolute-only continuity
+unless a relative limit is also supplied. With both, use the larger of
+the absolute limit and the relative target during iteration. A failed
+starting-state check leaves the accepted state and time unchanged.
 Subtracting a constant pressure changes the gauge and cannot remove a spatial
 continuity residual. BDF1 and BDF2 start directly with the implicit solve and
 check continuity there.

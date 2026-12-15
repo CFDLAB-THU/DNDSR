@@ -444,15 +444,19 @@ rate refreshes. The group agrees restored cursors once at entry and termination
 each round. These algorithmic agreements remain enabled independently of
 optional diagnostic checks.
 
-### Stationary multidomain correction
+### Multidomain correction
 
 Multidomain simulations require CPU execution on every domain. The root
-setting `linearCoupling` defaults to `perDomain`. Choose `rankLocal` for
-a common stationary ACM4 or perfect-gas flow5 equation with assembled block
-matrices, a single-stage implicit policy and common linear controls. Use
-`nonlinearIteration` packet refresh. Set the same iteration cap on every
-domain. A live change to that cap or the linear tolerances must update all
-domains together. Ownership stays fixed throughout the solve.
+setting `linearCoupling` defaults to `auto`. It selects `rankLocal` for a
+connected system with compatible ACM4 or perfect-gas flow5 equations, assembled
+block ILU, SGS or Jacobi, a supported implicit policy and common linear
+controls. Surface interfaces must refresh at `nonlinearIteration` cadence.
+TreeOverset refreshes at that cadence automatically. Single-domain, uncoupled
+and incompatible configurations resolve to `perDomain`. Read the concrete
+choice in the resolved root. Explicit `rankLocal` rejects incompatible inputs.
+Use explicit `perDomain` to reproduce independent corrections or to request
+mid-solve redistribution. Ownership stays fixed during a rank-local solve.
+Apply a live change to the iteration cap or linear tolerances on all domains.
 
 The single-stage policy observes all residuals before correcting. In
 `rankLocal` mode each domain writes its ordinary blocks directly through
@@ -461,6 +465,23 @@ diagonal and a donor block for each flux sample, accumulated into one slot
 per donor cell. The approximate Jacobian uses cell means and frozen face
 signals. The nonlinear flux still receives the reconstructed trace. Held
 rows supply their physical means and impose zero increments.
+
+DITR uses two sequential spatial corrections per nonlinear iteration. Each
+slot exchanges reconstructed physical states at its own time, prepares its
+method equation and cached rate, assembles the active rows across local
+domains and scatters a common correction before reevaluating the spatial
+rate. The endpoint equation consumes the updated intermediate rate. Round
+zero only evaluates the two rates. Both slots finish before convergence is
+tested. The physical residual, the two independent ACM continuity checks
+and any requested refreshed endpoint test retain their usual meanings.
+
+On a moving overset mesh each slot owns its donor addresses, rigid-frame
+linearization, matrix graph and increment halo. The graphs are built once
+per attempted stage group and reused across iterations. Stationary meshes
+reuse one graph for both slots. `RankLinearWork()` reports the shared count
+of owned active rows and sums storage, halo rows and work over distinct
+graphs. A custom DITR update policy must declare `supportsRankLinear` and
+call `NonlinearSolveGroup::AdvanceCoupledStage` in stage order to participate.
 
 ILU factors the local union of active rows. SGS holds remote increments
 fixed across both scans. Jacobi uses one simultaneous sweep per exchange.
@@ -627,11 +648,11 @@ transient with an outer residual stop is not this steady mode.
 
 `implicit.consoleInterval` enables rank-zero progress at selected nonlinear
 iterations; zero disables it. These norms are the uncompressed equation
-residual. Defaults use volume-integrated L2 and density-only convergence, tested
-against its running maximum within the current physical step attempt and the
-absolute floor. Explicit controls are `normOrder=1|2`,
+residual. Defaults use volume-integrated L2. Compressible flow selects
+density and retains an absolute floor. [ACM](CauchyACM.md) selects
+`u,v,w,p` and uses relative tests. Explicit controls are `normOrder=1|2`,
 `residualReference="stepRunningMaximum"|"runningMaximum"|"initial"` and the distinct
-component names in `residualComponents` (default `["rho"]`; `[]` selects every
+component names in `residualComponents` (`[]` selects every
 resolved equation). Use names from the equation schema, e.g. `["rho", "rhou"]`
 or `["rhoY:H2", "rhoY:H2O"]`. A `block.component` spelling such as `flow.rho`
 disambiguates names. Unknown, ambiguous and duplicate selections fail at setup;
@@ -650,6 +671,51 @@ residual. Single-stage methods and the coupled DITR solve use one reference for
 their single solve. Running maxima include the current evaluation.
 Single-level and finest p-FAS acceptance use the same small policy after the
 existing global norm reduction, with no additional collective.
+
+### Ordered component conditions
+
+An empty `implicit.convergenceConditions` uses `residualComponents` and the
+common tolerances. A nonempty sequence replaces that component test. For
+example, the following ACM settings make the pressure criterion less
+restrictive than the velocity criterion.
+
+```json
+{
+  "implicit": {
+    "absoluteTolerance": 0,
+    "relativeTolerance": 0.0025,
+    "convergenceConditions": [
+      {"components": ["u", "v", "w"]},
+      {"combine": "and", "components": ["p"], "relativeTolerance": 0.01}
+    ],
+    "algebraicRateRelativeTolerance": 0.1
+  }
+}
+```
+
+Each term names at least one component. Within the term all named components
+must satisfy `R[j] <= max(absoluteTolerance, relativeTolerance * reference[j])`.
+Missing or null tolerances inherit the current common controls, including
+steered values. An explicit zero suppresses that part of the threshold.
+When both parts vanish, only a zero residual passes. A component may recur in
+different terms. A term cannot contain duplicate names or aliases.
+
+The first term initializes the result. The connector defaults to `and`
+and belongs to the new term. A leading `or` is invalid. Evaluation is left
+to right, so `A or B and C` means `(A or B) and C`. The reported target
+ratio takes the maximum within each term, then the maximum for `and` or
+the minimum for `or`. The raw relative diagnostic still reports the
+worst current/reference ratio across the named components. It can exceed
+one term's tolerance while a different alternative passes.
+
+Component indices resolve once at setup. Each observation uses the same
+reduced norms on the host. All terms see the same reference history even
+when an earlier term passes. The separate ACM continuity test, minimum
+iteration count and any required reconstruction test still apply. A capped
+iterate remains marked unconverged when it fails any stopping condition.
+
+### Interpreting iteration histories
+
 Console physical-step, implicit-stage and nonlinear-iteration labels are
 one-based. The initial history row remains step zero as the pre-iteration
 state.
@@ -1643,8 +1709,8 @@ Round zero refreshes the physical RHS at the midpoint and endpoint stage times a
 `time.ditr.variant` selects `U2R2` (default) or `U2R1` for reaction-dominated
 stepping. Fraction and theta default to .55 and .9146. See [DITR](DITR.md) for
 its equations, state ownership and callback contracts. `LastCoupledTargetRatio`
-is the same selected-component residual-to-tolerance ratio as the single common
-nonlinear report, evaluated on I+H. A ratio at most one passes the residual
+combines the component result on I+H with any independent stage continuity
+ratios, taking their maximum. A ratio at most one passes the residual
 criterion; the reconstruction criterion may also be required. A cap accepted
 by the default policy retains `converged=false`.
 

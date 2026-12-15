@@ -256,6 +256,17 @@ namespace DNDS::Cauchy
                                   std::isfinite(increaseLimit) && increaseLimit >= 1,
                               "invalid Euler physical timestep positivity/growth controls");
     }
+    real ImplicitSettings::AlgebraicRateRatio(real rms, std::optional<real> reference) const
+    {
+        DNDS_check_throw_info(std::isfinite(rms) && rms >= 0 &&
+                                  (!reference || (std::isfinite(*reference) && *reference >= 0)),
+                              "invalid algebraic rate or reference");
+        if (!reference && !algebraicRateTolerance)
+            return 0; // No relative test before the first stage observation.
+        const real target = std::max(algebraicRateTolerance, algebraicRateRelativeTolerance * reference.value_or(0));
+        constexpr real limit = std::numeric_limits<real>::max();
+        return target > 0 ? std::min(rms / target, limit) : (rms == 0 ? real(0) : limit);
+    }
     void ImplicitSettings::Validate() const
     {
         ValidateComponents(5);
@@ -306,6 +317,17 @@ namespace DNDS::Cauchy
         }
         const auto nonnegative = [](real value)
         { return std::isfinite(value) && value >= 0; };
+        for (const auto &term : convergenceConditions)
+        {
+            DNDS_check_throw_info((term.combine == "and" || (term.combine == "or" && &term != &convergenceConditions.front())) &&
+                                      !term.components.empty() && (!term.relativeTolerance || nonnegative(*term.relativeTolerance)) &&
+                                      (!term.absoluteTolerance || nonnegative(*term.absoluteTolerance)),
+                                  "invalid residual condition, connector or tolerance");
+            std::set<std::string> names;
+            for (const auto &name : term.components)
+                DNDS_check_throw_info(!name.empty() && name != "auto" && names.insert(name).second,
+                                      "convergence conditions require distinct explicit component names");
+        }
         std::vector<int> updated;
         for (const auto component : multigrid.updateComponents)
         {
@@ -318,7 +340,8 @@ namespace DNDS::Cauchy
                                   !updatePolicy.empty() &&
                                   iterations > 0 && minIterations >= 0 && minIterations <= iterations && consoleInterval >= 0 &&
                                   nonnegative(relativeTolerance) && nonnegative(absoluteTolerance) &&
-                                  std::isfinite(algebraicRateTolerance) && algebraicRateTolerance > 0 &&
+                                  nonnegative(algebraicRateTolerance) && nonnegative(algebraicRateRelativeTolerance) &&
+                                  algebraicRateRelativeTolerance < 1 && (algebraicRateTolerance > 0 || algebraicRateRelativeTolerance > 0) &&
                                   std::isfinite(pseudoCFL) && pseudoCFL > 0 && std::isfinite(maxPseudoCFL) && maxPseudoCFL >= pseudoCFL &&
                                   std::isfinite(pseudoGrowth) && pseudoGrowth >= 1 && pseudoGrowthStart >= 0 &&
                                   std::isfinite(relaxation) && relaxation > 0 && relaxation <= 1 &&

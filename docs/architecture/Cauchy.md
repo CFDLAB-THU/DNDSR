@@ -253,7 +253,8 @@ using Geom distributed matching and CFV direct polynomial interpolation.
 The physical CPU multi-domain stage controller supports serial local domains
 on shared ranks and concurrent local solves on disjoint/reversed communicator
 groups. Nonmembers hold descriptors/routes and no dummy mesh/field. The [multidomain guide](../guides/cauchy_multidomain.md) covers CPU placement,
-static FG/BG volume coupling and the rank-local implicit option. For ordinary
+stationary and moving FG/BG volume coupling and the automatic choice of
+rank-local corrections for supported implicit interface systems. For ordinary
 surface coupling, root `interfaces` entries select donor/receiver names and boundary zones, routing
 (`coarseBoxes` or `allGatherBoundary`), coarse box count and maximum projection
 gap. A receiver zone has exactly one incoming connection and an `interface` BC;

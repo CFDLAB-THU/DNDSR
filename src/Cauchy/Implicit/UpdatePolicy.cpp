@@ -11,7 +11,7 @@ namespace DNDS::Cauchy
         {
             UpdatePolicyDescriptor _descriptor{
                 "singleStageImplicit", 1,
-                NonlinearDetail::ResidualObservation::BeforeUpdate, false};
+                NonlinearDetail::ResidualObservation::BeforeUpdate, false, 1, true};
 
         public:
             const UpdatePolicyDescriptor &Descriptor() const override
@@ -39,7 +39,7 @@ namespace DNDS::Cauchy
         {
             UpdatePolicyDescriptor _descriptor{
                 "ditrSequential2Stage", 2,
-                NonlinearDetail::ResidualObservation::AfterUpdate, true};
+                NonlinearDetail::ResidualObservation::AfterUpdate, true, 1, true};
 
         public:
             const UpdatePolicyDescriptor &Descriptor() const override
@@ -51,21 +51,9 @@ namespace DNDS::Cauchy
                 bool complete = false;
                 while (!complete)
                 {
-                    const index iteration = group.BeginIteration();
-                    group.RefreshInterfaces(0, iteration);
-                    // Round zero evaluates both stage rates at their own times before any correction.
-                    // Subsequent visits apply the correction followed by its spatial rate on the same lane.
-                    // Correction auxiliary/RHS operators import the packet
-                    // event themselves. Keep independent core preparation
-                    // ahead of that edge; no policy-wide pre-update wait.
-                    for (auto reference : group.domains)
-                        reference.get().AdvanceStage(0);
-                    group.FinishInterfaces();
-
-                    group.RefreshInterfaces(1, iteration);
-                    for (auto reference : group.domains)
-                        reference.get().AdvanceStage(1);
-                    group.FinishInterfaces();
+                    group.BeginIteration();
+                    group.AdvanceCoupledStage(0);
+                    group.AdvanceCoupledStage(1);
 
                     group.ObserveAll();
                     complete = group.FinishIteration();
@@ -175,11 +163,21 @@ namespace DNDS::Cauchy
         }
         descriptor.Validate(requirements);
         auto result = factory();
-        DNDS_check_throw_info(result &&
+        DNDS_check_throw_info(result && result->Descriptor().supportsRankLinear == descriptor.supportsRankLinear &&
                                   result->Descriptor().Metadata() ==
                                       descriptor.Metadata(),
                               "nonlinear update-policy factory returned another descriptor");
         return result;
+    }
+    bool UpdatePolicyRegistry::SupportsRankLinear(const std::string &name, bool ditr)
+    {
+        if (name == "auto")
+            return true;
+        auto &registry = Registry();
+        std::lock_guard<std::mutex> lock(registry.mutex);
+        const auto entry = registry.policies.find(name);
+        return entry != registry.policies.end() && entry->second.descriptor.supportsRankLinear &&
+               entry->second.descriptor.coupledStages == (ditr ? 2 : 1);
     }
     std::vector<std::string> UpdatePolicyRegistry::Names()
     {

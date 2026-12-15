@@ -36,7 +36,7 @@ namespace DNDS::Cauchy
                      {{"$schema", {{"type", "string"}, {"description", "JSON Schema reference for editors"}}},
                       {"schemaVersion", {{"type", "integer"}, {"enum", {1}}, {"default", 1}}},
                       {"treeOverset", TreeOversetSettings::schema("Static CPU volume coupling")},
-                      {"linearCoupling", {{"type", "string"}, {"enum", {"perDomain", "rankLocal"}}, {"default", "perDomain"}, {"description", "Implicit correction scope for stationary CPU domains"}}},
+                      {"linearCoupling", {{"type", "string"}, {"enum", {"auto", "perDomain", "rankLocal"}}, {"default", "auto"}, {"description", "Auto selects rankLocal for compatible implicit CPU interface systems, including DITR, and perDomain otherwise"}}},
                       {"profiles", {{"type", "object"}, {"additionalProperties", inputDomainSchema("Named settings patch")}}},
                       {"defaults", inputDomainSchema("Root domain-settings patch")},
                       {"domains", {{"type", "array"}, {"items", domain}, {"minItems", 1}}},

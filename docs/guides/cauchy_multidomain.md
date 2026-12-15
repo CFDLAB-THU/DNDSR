@@ -133,9 +133,12 @@ wall condition for fully exposed solid patches. The default BG receiver zone
 is 10001. Setup assigns interface conditions to receiver zones.
 
 Use the [implicit controls](../architecture/CauchyImplicit.md) for assembled
-ILU, SGS or Jacobi. The default `perDomain` solver keeps interface values
-frozen during each correction. `rankLocal` adds the directed receiver-to-donor
-matrix blocks. Observe per-domain linear work with `Domain::LocalLinearWork`
+ILU, SGS or Jacobi. The default `linearCoupling` value `auto` resolves to
+`rankLocal` for supported implicit interface systems. It adds directed
+receiver-to-donor matrix blocks. Check the resolved root for the selected
+scope. Use explicit `rankLocal` to reject an incompatible setup, or
+`perDomain` for independent linear solves. Both choices retain nonlinear
+interface refresh on TreeOverset. Observe per-domain linear work with `Domain::LocalLinearWork`
 and the combined solve once with `Simulation::RankLinearWork`. Both return
 local snapshots for the current solver instance. Matrix and ILU bytes count
 numeric tables, including both native ILU value buffers. Increment and frozen
@@ -202,9 +205,10 @@ Stage timing includes rejected work. Interface payload counters are global
 and restart with the new interface object.
 
 Use BDF1 as the baseline. Trapezoidal (`trapz`), `esdirk2`, `esdirk3`,
-`esdirk4` and `ditr` have separate time and initial-rate checks. Use
-`perDomain` for DITR, with both of its stage times. A one-slot
-`rankLocal` correction is unavailable there. Enable
+`esdirk4` and `ditr` have separate time and initial-rate checks. DITR
+uses one rank-local solve for the intermediate stage and another for the
+endpoint on each correction round. Moving overset donors and rotations
+are matched at both times. Enable
 `implicit.rejectUnconvergedStages` to make an iteration cap a failed step.
 Moving multistep methods, steady and explicit stepping, simultaneous
 surface groups, multigrid, RANS, GPU multidomain and fixed-support
@@ -228,13 +232,17 @@ The middle row has weights 5/12 and −1/12
 and the endpoint row has weights 3/4 and 1/4. The weight 8/9 cancels the
 lagged endpoint rate in the transformed middle pressure equation.
 Inexact corrections and interface coupling still affect the result.
-Cauchy evaluates the initial rate and enforces the usual startup check
-even when its integration weight vanishes.
+Cauchy evaluates the initial rate to seed both stage guesses even though
+the U2R1 interpolation and integration weights on it vanish at this fraction.
 
 ACM pressure has no physical time derivative. If an explicit initial rate
-is needed, the default `treeOverset.initialRate.mode = "check"` tests the
-discrete continuity RMS against `implicit.algebraicRateTolerance` before
-publishing the remap. `traceSweeps` (default 1) controls reconstructed
+is needed, Cauchy measures the discrete continuity RMS after remapping
+and before publishing the new mesh. Relative-only control has no current
+stage reference yet and records this value without a pressure repair.
+To require a static repair above a physical threshold, supply a positive
+`implicit.algebraicRateTolerance` and select a repair mode. The default
+`treeOverset.initialRate.mode = "check"` rejects an over-limit transfer.
+`traceSweeps` (default 1) controls reconstructed
 exchanges following the predictor. The optional `pressure`, `coupled`
 and `pressureThenCoupled` policies are bounded direct-gradient experiments.
 They hold velocity fixed first in the pressure solve or allow a scaled
@@ -248,9 +256,12 @@ The accepted endpoint uses freshly reconstructed interface values. Those
 can differ from the traces in the last nonlinear residual. To test the
 endpoint too, set `treeOverset.initialRate.checkEndpoint=true` for moving
 ACM. This adds one spatial evaluation after the configured trace sweeps
-and before committing the step. A domain above its own continuity budget
-rejects the trial collectively. Diagnostics report the maximum normalized
-error and number of attempted checks in this assembly. Increasing
+and before committing the step. The refreshed RMS uses the endpoint's
+observed reference without increasing it. A domain above its budget
+rejects the trial collectively unless the relative-only solve reached
+the allowed cap. An explicit absolute admission check remains in force.
+Diagnostics report maximum RMS, maximum normalized error and number
+of attempted checks in this assembly. Increasing
 `traceSweeps` can improve consistency. Verify the ratio for each case.
 If it stops improving, check convergence of the nonlinear solve itself.
 An extra trace exchange leaves the candidate means fixed. The final

@@ -25,6 +25,69 @@
           "default": "",
           "description": "Cartesian background domain"
         },
+        "initialRate": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "ACM explicit-start rate admission after remapping",
+          "properties": {
+            "mode": {
+              "type": "string",
+              "default": "check",
+              "description": "Check only or attempt a bounded ACM correction before publication",
+              "enum": [
+                "check",
+                "pressure",
+                "coupled",
+                "pressureThenCoupled"
+              ]
+            },
+            "traceSweeps": {
+              "type": "integer",
+              "default": 1,
+              "description": "Reconstructed trace exchanges after the predictor at an ACM accepted or explicit initial state"
+            },
+            "checkEndpoint": {
+              "type": "boolean",
+              "default": false,
+              "description": "Recheck moving ACM continuity with the refreshed physical endpoint packet before committing the step"
+            },
+            "outerIterations": {
+              "type": "integer",
+              "default": 3,
+              "description": "Maximum nonlinear continuity corrections per policy"
+            },
+            "krylovIterations": {
+              "type": "integer",
+              "default": 80,
+              "description": "Pressure GMRES cap per linearization"
+            },
+            "subspace": {
+              "type": "integer",
+              "default": 24,
+              "description": "Restart dimension of the pressure solve"
+            },
+            "velocityScale": {
+              "type": "number",
+              "default": 0.01,
+              "description": "Scale for a coupled correction from the change in momentum rate"
+            },
+            "maxVelocity": {
+              "type": "number",
+              "default": 0.02,
+              "description": "Maximum absolute velocity component change"
+            },
+            "maxPressure": {
+              "type": "number",
+              "default": 1.0,
+              "description": "Maximum pressure change in the admitted gauge"
+            },
+            "maxMomentumRate": {
+              "type": "number",
+              "default": 1.0,
+              "description": "Maximum change in a spatial momentum rate component"
+            }
+          }
+        },
         "foreground": {
           "type": "array",
           "description": "Ordered foreground domains",
@@ -35,7 +98,17 @@
               "domain": {
                 "type": "string",
                 "default": "",
-                "description": "Stationary unstructured body"
+                "description": "Unstructured body"
+              },
+              "motionRadius": {
+                "type": "number",
+                "default": 0.0,
+                "description": "Radius about the reference center enclosing all FG and solid sites"
+              },
+              "displacement": {
+                "type": "number",
+                "default": 0.0,
+                "description": "Fixed upper bound on rigid travel in one assembly interval"
               },
               "wallZones": {
                 "type": "array",
@@ -102,6 +175,43 @@
           "default": 0.0,
           "description": "Stationary BG collar width"
         },
+        "transferOrder": {
+          "type": "integer",
+          "default": 2,
+          "description": "Positive quadrature order for activation and prolongation"
+        },
+        "backgroundMinActiveIntervals": {
+          "type": "integer",
+          "default": 0,
+          "description": "Minimum active BG lifetime before optional deactivation. Zero disables the hold."
+        },
+        "motionInterval": {
+          "type": "number",
+          "default": 0.0,
+          "description": "Physical duration of a fixed overset assembly, zero for stationary meshes"
+        },
+        "suppressCompetition": {
+          "type": "boolean",
+          "default": false,
+          "description": "Retain optional BG fluid near competing policy B foregrounds"
+        },
+        "nextGapError": {
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Bound on the next distance difference error in mesh units, null assumes unknown"
+        },
+        "rejectRepeatedDeferral": {
+          "type": "boolean",
+          "default": true,
+          "description": "Reject a second consecutive deferral of the same foreground material cell"
+        },
         "clearance": {
           "type": "number",
           "default": 0.0,
@@ -122,11 +232,12 @@
     "linearCoupling": {
       "type": "string",
       "enum": [
+        "auto",
         "perDomain",
         "rankLocal"
       ],
-      "default": "perDomain",
-      "description": "Implicit correction scope for stationary CPU domains"
+      "default": "auto",
+      "description": "Auto selects rankLocal for compatible implicit CPU interface systems, including DITR, and perDomain otherwise"
     },
     "profiles": {
       "type": "object",
@@ -449,6 +560,111 @@
                     }
                   }
                 }
+              }
+            }
+          },
+          "immersedWall": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Immersed body on a stationary Cartesian mesh",
+            "properties": {
+              "enabled": {
+                "type": "boolean",
+                "default": false,
+                "description": "Center-based ghost extension for rigid walls on a CPU Cartesian domain"
+              },
+              "motion": {
+                "type": "object",
+                "additionalProperties": false,
+                "description": "Rigid body kinematics in stationary world axes",
+                "properties": {
+                  "angularVelocity": {
+                    "type": "array",
+                    "default": [
+                      0.0,
+                      0.0,
+                      0.0
+                    ],
+                    "description": "Constant angular velocity in mesh/world initial axes; 2D requires the z axis"
+                  },
+                  "translationVelocity": {
+                    "type": "array",
+                    "default": [
+                      0.0,
+                      0.0,
+                      0.0
+                    ],
+                    "description": "Constant ground-frame velocity of the reference center"
+                  },
+                  "center": {
+                    "type": "array",
+                    "default": [
+                      0.0,
+                      0.0,
+                      0.0
+                    ],
+                    "description": "Fixed reference rotation center at time zero"
+                  }
+                }
+              },
+              "bodies": {
+                "type": "array",
+                "description": "One motion per analytical body ID when multiple walls are present",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "body": {
+                      "type": "integer",
+                      "default": -1,
+                      "description": "Material ID from mesh.cartesian.solids"
+                    },
+                    "motion": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "description": "Rigid motion in world coordinates",
+                      "properties": {
+                        "angularVelocity": {
+                          "type": "array",
+                          "default": [
+                            0.0,
+                            0.0,
+                            0.0
+                          ],
+                          "description": "Constant angular velocity in mesh/world initial axes; 2D requires the z axis"
+                        },
+                        "translationVelocity": {
+                          "type": "array",
+                          "default": [
+                            0.0,
+                            0.0,
+                            0.0
+                          ],
+                          "description": "Constant ground-frame velocity of the reference center"
+                        },
+                        "center": {
+                          "type": "array",
+                          "default": [
+                            0.0,
+                            0.0,
+                            0.0
+                          ],
+                          "description": "Fixed reference rotation center at time zero"
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              "followBand": {
+                "type": "number",
+                "default": 0.0,
+                "description": "Exterior wall band in world units following analytic solids with wallResolution. Zero keeps a fixed tree"
+              },
+              "maximumTravelFraction": {
+                "type": "number",
+                "default": 0.5,
+                "description": "Maximum certified material travel per step in finest tree widths, in (0, 0.5]"
               }
             }
           },
@@ -2206,12 +2422,17 @@
               "absoluteTolerance": {
                 "type": "number",
                 "default": 1e-11,
-                "description": "Per-component absolute volume-integrated stage residual tolerance"
+                "description": "Absolute component residual tolerance. ACM defaults to zero."
               },
               "algebraicRateTolerance": {
                 "type": "number",
                 "default": 1e-08,
-                "description": "Absolute volume-weighted RMS tolerance on the spatial algebraic rate at each implicit solve (code units)"
+                "description": "Absolute spatial continuity RMS limit. ACM defaults to zero, including at the initial state."
+              },
+              "algebraicRateRelativeTolerance": {
+                "type": "number",
+                "default": 0.0,
+                "description": "Fraction of the running maximum of each stage's continuity RMS. ACM defaults to 0.1 unless an absolute limit is supplied."
               },
               "normOrder": {
                 "type": "integer",
@@ -2228,7 +2449,51 @@
                 "default": [
                   "auto"
                 ],
-                "description": "Named nonlinear convergence components. [auto] resolves to density for compressible flow or momentum for ACM. Empty selects all. ACM continuity is also checked independently"
+                "description": "Default convergence components. auto resolves to density for compressible flow or u,v,w,p for ACM. Empty selects all."
+              },
+              "convergenceConditions": {
+                "type": "array",
+                "description": "Ordered component tests replacing residualComponents when nonempty. Stage continuity and reconstruction are checked independently.",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "combine": {
+                      "type": "string",
+                      "default": "and",
+                      "description": "Connector to the preceding result in list order. Choose 'and' or 'or'. The first term uses 'and'."
+                    },
+                    "components": {
+                      "type": "array",
+                      "default": [],
+                      "description": "Nonempty list of distinct component names. All components in the term must pass."
+                    },
+                    "relativeTolerance": {
+                      "oneOf": [
+                        {
+                          "type": "number"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "default": null,
+                      "description": "Relative tolerance or null to inherit the implicit value"
+                    },
+                    "absoluteTolerance": {
+                      "oneOf": [
+                        {
+                          "type": "number"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "default": null,
+                      "description": "Absolute tolerance or null to inherit the implicit value"
+                    }
+                  }
+                }
               },
               "pseudoCFL": {
                 "type": "number",
@@ -3883,6 +4148,111 @@
                   }
                 }
               }
+            }
+          }
+        },
+        "immersedWall": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Immersed body on a stationary Cartesian mesh",
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "default": false,
+              "description": "Center-based ghost extension for rigid walls on a CPU Cartesian domain"
+            },
+            "motion": {
+              "type": "object",
+              "additionalProperties": false,
+              "description": "Rigid body kinematics in stationary world axes",
+              "properties": {
+                "angularVelocity": {
+                  "type": "array",
+                  "default": [
+                    0.0,
+                    0.0,
+                    0.0
+                  ],
+                  "description": "Constant angular velocity in mesh/world initial axes; 2D requires the z axis"
+                },
+                "translationVelocity": {
+                  "type": "array",
+                  "default": [
+                    0.0,
+                    0.0,
+                    0.0
+                  ],
+                  "description": "Constant ground-frame velocity of the reference center"
+                },
+                "center": {
+                  "type": "array",
+                  "default": [
+                    0.0,
+                    0.0,
+                    0.0
+                  ],
+                  "description": "Fixed reference rotation center at time zero"
+                }
+              }
+            },
+            "bodies": {
+              "type": "array",
+              "description": "One motion per analytical body ID when multiple walls are present",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "body": {
+                    "type": "integer",
+                    "default": -1,
+                    "description": "Material ID from mesh.cartesian.solids"
+                  },
+                  "motion": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "description": "Rigid motion in world coordinates",
+                    "properties": {
+                      "angularVelocity": {
+                        "type": "array",
+                        "default": [
+                          0.0,
+                          0.0,
+                          0.0
+                        ],
+                        "description": "Constant angular velocity in mesh/world initial axes; 2D requires the z axis"
+                      },
+                      "translationVelocity": {
+                        "type": "array",
+                        "default": [
+                          0.0,
+                          0.0,
+                          0.0
+                        ],
+                        "description": "Constant ground-frame velocity of the reference center"
+                      },
+                      "center": {
+                        "type": "array",
+                        "default": [
+                          0.0,
+                          0.0,
+                          0.0
+                        ],
+                        "description": "Fixed reference rotation center at time zero"
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "followBand": {
+              "type": "number",
+              "default": 0.0,
+              "description": "Exterior wall band in world units following analytic solids with wallResolution. Zero keeps a fixed tree"
+            },
+            "maximumTravelFraction": {
+              "type": "number",
+              "default": 0.5,
+              "description": "Maximum certified material travel per step in finest tree widths, in (0, 0.5]"
             }
           }
         },
@@ -5640,12 +6010,17 @@
             "absoluteTolerance": {
               "type": "number",
               "default": 1e-11,
-              "description": "Per-component absolute volume-integrated stage residual tolerance"
+              "description": "Absolute component residual tolerance. ACM defaults to zero."
             },
             "algebraicRateTolerance": {
               "type": "number",
               "default": 1e-08,
-              "description": "Absolute volume-weighted RMS tolerance on the spatial algebraic rate at each implicit solve (code units)"
+              "description": "Absolute spatial continuity RMS limit. ACM defaults to zero, including at the initial state."
+            },
+            "algebraicRateRelativeTolerance": {
+              "type": "number",
+              "default": 0.0,
+              "description": "Fraction of the running maximum of each stage's continuity RMS. ACM defaults to 0.1 unless an absolute limit is supplied."
             },
             "normOrder": {
               "type": "integer",
@@ -5662,7 +6037,51 @@
               "default": [
                 "auto"
               ],
-              "description": "Named nonlinear convergence components. [auto] resolves to density for compressible flow or momentum for ACM. Empty selects all. ACM continuity is also checked independently"
+              "description": "Default convergence components. auto resolves to density for compressible flow or u,v,w,p for ACM. Empty selects all."
+            },
+            "convergenceConditions": {
+              "type": "array",
+              "description": "Ordered component tests replacing residualComponents when nonempty. Stage continuity and reconstruction are checked independently.",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "combine": {
+                    "type": "string",
+                    "default": "and",
+                    "description": "Connector to the preceding result in list order. Choose 'and' or 'or'. The first term uses 'and'."
+                  },
+                  "components": {
+                    "type": "array",
+                    "default": [],
+                    "description": "Nonempty list of distinct component names. All components in the term must pass."
+                  },
+                  "relativeTolerance": {
+                    "oneOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null,
+                    "description": "Relative tolerance or null to inherit the implicit value"
+                  },
+                  "absoluteTolerance": {
+                    "oneOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null,
+                    "description": "Absolute tolerance or null to inherit the implicit value"
+                  }
+                }
+              }
             },
             "pseudoCFL": {
               "type": "number",
@@ -7342,6 +7761,111 @@
                         }
                       }
                     }
+                  }
+                }
+              },
+              "immersedWall": {
+                "type": "object",
+                "additionalProperties": false,
+                "description": "Immersed body on a stationary Cartesian mesh",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Center-based ghost extension for rigid walls on a CPU Cartesian domain"
+                  },
+                  "motion": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "description": "Rigid body kinematics in stationary world axes",
+                    "properties": {
+                      "angularVelocity": {
+                        "type": "array",
+                        "default": [
+                          0.0,
+                          0.0,
+                          0.0
+                        ],
+                        "description": "Constant angular velocity in mesh/world initial axes; 2D requires the z axis"
+                      },
+                      "translationVelocity": {
+                        "type": "array",
+                        "default": [
+                          0.0,
+                          0.0,
+                          0.0
+                        ],
+                        "description": "Constant ground-frame velocity of the reference center"
+                      },
+                      "center": {
+                        "type": "array",
+                        "default": [
+                          0.0,
+                          0.0,
+                          0.0
+                        ],
+                        "description": "Fixed reference rotation center at time zero"
+                      }
+                    }
+                  },
+                  "bodies": {
+                    "type": "array",
+                    "description": "One motion per analytical body ID when multiple walls are present",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "body": {
+                          "type": "integer",
+                          "default": -1,
+                          "description": "Material ID from mesh.cartesian.solids"
+                        },
+                        "motion": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "description": "Rigid motion in world coordinates",
+                          "properties": {
+                            "angularVelocity": {
+                              "type": "array",
+                              "default": [
+                                0.0,
+                                0.0,
+                                0.0
+                              ],
+                              "description": "Constant angular velocity in mesh/world initial axes; 2D requires the z axis"
+                            },
+                            "translationVelocity": {
+                              "type": "array",
+                              "default": [
+                                0.0,
+                                0.0,
+                                0.0
+                              ],
+                              "description": "Constant ground-frame velocity of the reference center"
+                            },
+                            "center": {
+                              "type": "array",
+                              "default": [
+                                0.0,
+                                0.0,
+                                0.0
+                              ],
+                              "description": "Fixed reference rotation center at time zero"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "followBand": {
+                    "type": "number",
+                    "default": 0.0,
+                    "description": "Exterior wall band in world units following analytic solids with wallResolution. Zero keeps a fixed tree"
+                  },
+                  "maximumTravelFraction": {
+                    "type": "number",
+                    "default": 0.5,
+                    "description": "Maximum certified material travel per step in finest tree widths, in (0, 0.5]"
                   }
                 }
               },
@@ -9099,12 +9623,17 @@
                   "absoluteTolerance": {
                     "type": "number",
                     "default": 1e-11,
-                    "description": "Per-component absolute volume-integrated stage residual tolerance"
+                    "description": "Absolute component residual tolerance. ACM defaults to zero."
                   },
                   "algebraicRateTolerance": {
                     "type": "number",
                     "default": 1e-08,
-                    "description": "Absolute volume-weighted RMS tolerance on the spatial algebraic rate at each implicit solve (code units)"
+                    "description": "Absolute spatial continuity RMS limit. ACM defaults to zero, including at the initial state."
+                  },
+                  "algebraicRateRelativeTolerance": {
+                    "type": "number",
+                    "default": 0.0,
+                    "description": "Fraction of the running maximum of each stage's continuity RMS. ACM defaults to 0.1 unless an absolute limit is supplied."
                   },
                   "normOrder": {
                     "type": "integer",
@@ -9121,7 +9650,51 @@
                     "default": [
                       "auto"
                     ],
-                    "description": "Named nonlinear convergence components. [auto] resolves to density for compressible flow or momentum for ACM. Empty selects all. ACM continuity is also checked independently"
+                    "description": "Default convergence components. auto resolves to density for compressible flow or u,v,w,p for ACM. Empty selects all."
+                  },
+                  "convergenceConditions": {
+                    "type": "array",
+                    "description": "Ordered component tests replacing residualComponents when nonempty. Stage continuity and reconstruction are checked independently.",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "combine": {
+                          "type": "string",
+                          "default": "and",
+                          "description": "Connector to the preceding result in list order. Choose 'and' or 'or'. The first term uses 'and'."
+                        },
+                        "components": {
+                          "type": "array",
+                          "default": [],
+                          "description": "Nonempty list of distinct component names. All components in the term must pass."
+                        },
+                        "relativeTolerance": {
+                          "oneOf": [
+                            {
+                              "type": "number"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null,
+                          "description": "Relative tolerance or null to inherit the implicit value"
+                        },
+                        "absoluteTolerance": {
+                          "oneOf": [
+                            {
+                              "type": "number"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "default": null,
+                          "description": "Absolute tolerance or null to inherit the implicit value"
+                        }
+                      }
+                    }
                   },
                   "pseudoCFL": {
                     "type": "number",

@@ -99,6 +99,7 @@ namespace DNDS::Cauchy
         std::function<void(const BoundaryInputs &)> bindBoundary;
         std::shared_ptr<FiniteVolume::ReconstructionState> state;
         std::function<void(const ImplicitSettings &)> updateSettings;
+        std::shared_ptr<NonlinearSolver> solver;
     };
 
     /// Shared packet-handle publication, retained by queued receiver bindings.

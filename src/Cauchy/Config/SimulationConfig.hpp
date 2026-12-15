@@ -669,6 +669,21 @@ namespace DNDS::Cauchy
             DNDS_FIELD(updateComponents, "Distinct logical equation indices updated by pMG; empty updates all. Other means remain frozen; finest convergence still uses residualComponents");
         }
     };
+    /// One term in an ordered residual test. Missing tolerances follow the
+    /// live implicit controls, including any per-stage overrides.
+    struct ResidualCondition
+    {
+        std::string combine = "and";
+        std::vector<std::string> components;
+        std::optional<real> relativeTolerance, absoluteTolerance;
+        DNDS_DECLARE_CONFIG(ResidualCondition)
+        {
+            DNDS_FIELD(combine, "Connector to the preceding result in list order. Choose 'and' or 'or'. The first term uses 'and'.");
+            DNDS_FIELD(components, "Nonempty list of distinct component names. All components in the term must pass.");
+            config.field_optional(&T::relativeTolerance, "relativeTolerance", "Relative tolerance or null to inherit the implicit value");
+            config.field_optional(&T::absoluteTolerance, "absoluteTolerance", "Absolute tolerance or null to inherit the implicit value");
+        }
+    };
     struct ImplicitSettings
     {
         std::string diagonal = "entries", jacobianAction = "assembled";
@@ -679,14 +694,18 @@ namespace DNDS::Cauchy
         index consoleInterval = 0;
         real relativeTolerance = 1e-8, absoluteTolerance = 1e-11;
         real algebraicRateTolerance = 1e-8;
+        real algebraicRateRelativeTolerance = 0;
         int normOrder = 2;
         std::string residualReference = "stepRunningMaximum";
         std::vector<std::string> residualComponents{"auto"};
+        std::vector<ResidualCondition> convergenceConditions;
+        /// A mapped or explicit initial rate has no stage reference yet.
+        real AlgebraicRateRatio(real rms, std::optional<real> reference = {}) const;
         std::vector<std::string> ResolveResidualComponents(bool acm) const
         {
             if (residualComponents != std::vector<std::string>{"auto"})
                 return residualComponents;
-            return acm ? std::vector<std::string>{"u", "v", "w"} : std::vector<std::string>{"rho"};
+            return acm ? std::vector<std::string>{"u", "v", "w", "p"} : std::vector<std::string>{"rho"};
         }
         real pseudoCFL = 10, maxPseudoCFL = 1e4, pseudoGrowth = 1.3, relaxation = 1, ransRelaxation = 1;
         index pseudoGrowthStart = 0;
@@ -720,11 +739,13 @@ namespace DNDS::Cauchy
             DNDS_FIELD(minIterations, "Minimum corrections before accepting a stage");
             DNDS_FIELD(consoleInterval, "Rank-zero nonlinear residual/VR progress interval; zero disables it");
             DNDS_FIELD(relativeTolerance, "Selected-component stage residual tolerance relative to its configured reference");
-            DNDS_FIELD(absoluteTolerance, "Per-component absolute volume-integrated stage residual tolerance");
-            DNDS_FIELD(algebraicRateTolerance, "Absolute volume-weighted RMS tolerance on the spatial algebraic rate at each implicit solve (code units)");
+            DNDS_FIELD(absoluteTolerance, "Absolute component residual tolerance. ACM defaults to zero.");
+            DNDS_FIELD(algebraicRateTolerance, "Absolute spatial continuity RMS limit. ACM defaults to zero, including at the initial state.");
+            DNDS_FIELD(algebraicRateRelativeTolerance, "Fraction of the running maximum of each stage's continuity RMS. ACM defaults to 0.1 unless an absolute limit is supplied.");
             DNDS_FIELD(normOrder, "Volume-integrated residual norm order: 1 or 2");
             DNDS_FIELD(residualReference, "Per-component reference: stepRunningMaximum (default) carries maxima across implicit stages of the current step attempt; runningMaximum resets at each stage; initial uses the first observation in each stage");
-            DNDS_FIELD(residualComponents, "Named nonlinear convergence components. [auto] resolves to density for compressible flow or momentum for ACM. Empty selects all. ACM continuity is also checked independently");
+            DNDS_FIELD(residualComponents, "Default convergence components. auto resolves to density for compressible flow or u,v,w,p for ACM. Empty selects all.");
+            config.field_array_of<ResidualCondition>(&T::convergenceConditions, "convergenceConditions", "Ordered component tests replacing residualComponents when nonempty. Stage continuity and reconstruction are checked independently.");
             DNDS_FIELD(pseudoCFL, "Initial local pseudo-time CFL for each stage");
             DNDS_FIELD(maxPseudoCFL, "Maximum pseudo-time CFL");
             DNDS_FIELD(pseudoGrowth, "CFL growth factor after each nonlinear correction");

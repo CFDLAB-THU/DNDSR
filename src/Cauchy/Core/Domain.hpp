@@ -63,6 +63,8 @@ namespace DNDS::Cauchy
         index _algebraicRateComponent = -1;
         std::array<real, 2> _coupledAlgebraicRateRMS{};
         real AlgebraicRateRMS(const EquationDofs &rate, int stage = -1) const;
+        real AlgebraicRateRatio(real rms, int stage) const;
+        bool AcceptsCappedRate() const;
         StepResult ValidateAlgebraicRate(const EquationDofs &rate, const char *point, int stage = -1) const;
         std::shared_ptr<ImmersedExecution> _immersed;
         void PrepareImmersedStage();
@@ -297,8 +299,8 @@ namespace DNDS::Cauchy
         /// Apply runtime-steered implicit controls for subsequent and active solves.
         void UpdateImplicitSettings(const ImplicitSettings &settings);
         index LastCoupledIterations() const { return _lastCoupledIterations; }
-        /// Shared nonlinear policy's selected-component ratio for I+H after
-        /// the two DITR updates. Identical to its single solve report's ratio;
+        /// Maximum of the selected I+H component ratios and the ACM stage
+        /// continuity ratios. Identical to the single solve report's ratio;
         /// <=1 passes the residual check. Zero for other time methods.
         real LastCoupledTargetRatio() const { return _lastCoupledTargetRatio; }
         index LastFaceFallbacks() const { return _lastFallbacks; }

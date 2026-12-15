@@ -45,6 +45,7 @@ namespace DNDS::Cauchy
         /// Execute one policy-named correction. Calls are ordered from zero.
         void AdvanceStage(int coupledStage);
         DomainLinearRows PrepareLinearRows();
+        DomainLinearRows PrepareCoupledRows(int coupledStage);
         /// Evaluate and globally reduce this domain's stopping residual.
         void SubmitObservation();
         void Observe();
@@ -111,6 +112,9 @@ namespace DNDS::Cauchy
         /// Queue each local domain before observing the first.
         void ObserveAll();
         void Correct();
+        /// Exchange at this slot's time, correct and publish rates on every
+        /// domain, then retire the packet. Round zero only evaluates rates.
+        void AdvanceCoupledStage(int coupledStage);
         /// Agree termination, then publish every domain's iteration state.
         bool AgreeTerminal() const;
         bool PublishIteration(bool terminal);

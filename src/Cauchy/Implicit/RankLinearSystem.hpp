@@ -24,12 +24,15 @@ namespace DNDS::Cauchy
     {
         struct Data;
         std::unique_ptr<Data> _data;
+        std::unique_ptr<Data> _endpoint;
 
     public:
         RankLinearSystem(const SimulationConfig &, const DomainPlacement &, std::vector<InterfaceDonorRow>, real stageTime = 0);
         ~RankLinearSystem();
+        /// A moving DITR endpoint can change both donor addresses and frames.
+        void SetEndpoint(const SimulationConfig &, std::vector<InterfaceDonorRow>, real time);
         void UpdateTolerances(const ImplicitLinearSettings &);
         LinearWork Work() const;
-        void Correct(const std::vector<DomainLinearRows> &);
+        void Correct(const std::vector<DomainLinearRows> &, int coupledStage = 0);
     };
 }

@@ -331,6 +331,103 @@ TEST_CASE("Directed rank assembly matches frozen flux differences and manual lag
         REQUIRE(simulation.Advance(.0001).accepted);
     }
 }
+TEST_CASE("ACM defaults select relative pressure, velocity and continuity and allow capped solves")
+{
+    auto input = MovingACMInput();
+    auto &settings = input["defaults"]["implicit"];
+    settings.erase("rejectUnconvergedStages");
+    const auto resolve = [&]()
+    { return C::SimulationConfig::ResolveCollective(input, mpi.comm).Domains().front().settings.implicit; };
+    const auto defaults = resolve();
+    CHECK(defaults.residualComponents == std::vector<std::string>{"u", "v", "w", "p"});
+    CHECK(defaults.absoluteTolerance == 0);
+    CHECK(defaults.algebraicRateTolerance == 0);
+    CHECK(defaults.algebraicRateRelativeTolerance == .1);
+    CHECK_FALSE(defaults.rejectUnconvergedStages);
+    settings["convergenceConditions"] = C::Json::array({{{"components", {"u", "v", "w"}}, {"relativeTolerance", .0025}},
+                                                        {{"combine", "and"}, {"components", {"p"}}, {"relativeTolerance", .05}}});
+    const auto separate = resolve();
+    REQUIRE(separate.convergenceConditions.size() == 2);
+    CHECK(separate.convergenceConditions[0].relativeTolerance == .0025);
+    CHECK(separate.convergenceConditions[1].relativeTolerance == .05);
+    CHECK_FALSE(separate.convergenceConditions[1].absoluteTolerance);
+    settings["absoluteTolerance"] = .001;
+    settings["algebraicRateTolerance"] = .002;
+    settings["rejectUnconvergedStages"] = true;
+    const auto legacy = resolve();
+    CHECK(legacy.rejectUnconvergedStages);
+    CHECK(legacy.absoluteTolerance == .001);
+    CHECK(legacy.algebraicRateTolerance == .002);
+    CHECK(legacy.algebraicRateRelativeTolerance == 0);
+    settings["algebraicRateRelativeTolerance"] = 1;
+    CHECK_THROWS(resolve());
+    settings["algebraicRateRelativeTolerance"] = 0;
+    settings["algebraicRateTolerance"] = 0;
+    CHECK_THROWS(resolve());
+}
+
+TEST_CASE("Automatic linear coupling preserves explicit choices and requires a compatible interface")
+{
+    auto input = MovingACMInput();
+    input["domains"][1]["overrides"].erase("motion");
+    for (auto method : {"bdf1", "ditr"})
+    {
+        CAPTURE(method);
+        input["time"]["method"] = method;
+        const auto resolve = [](const auto &c)
+        { return C::SimulationConfig::ResolveCollective(c, mpi.comm); };
+        CHECK(resolve(input).RankLocalLinear());
+        auto separate = input;
+        separate["linearCoupling"] = "perDomain";
+        CHECK_FALSE(resolve(separate).RankLocalLinear());
+        auto frozen = input;
+        for (auto &edge : frozen["interfaces"])
+            edge["refreshCadence"] = "stageFrozen";
+        CHECK_FALSE(resolve(frozen).RankLocalLinear());
+        frozen["linearCoupling"] = "rankLocal";
+        CHECK_THROWS(resolve(frozen));
+        auto incompatible = input;
+        incompatible["domains"][0]["overrides"]["implicit"]["linear"]["iterations"] = 1;
+        CHECK_FALSE(resolve(incompatible).RankLocalLinear());
+        incompatible["linearCoupling"] = "rankLocal";
+        CHECK_THROWS(resolve(incompatible));
+    }
+}
+
+TEST_CASE("DITR couples directed surface rows on colocated and disjoint ranks")
+{
+    const auto factory = [](I d, const auto &, const auto &comm)
+    { return CauchyTest::VortexPatch(comm, d == 1, 8, 20, CauchyTest::VortexPointDistribution::JitteredGrid, false); };
+    for (bool split : {false, true})
+    {
+        if (split && mpi.size == 1)
+            continue;
+        auto input = MovingACMInput();
+        input["domains"][1]["overrides"].erase("motion");
+        input["time"]["method"] = "ditr";
+        input["defaults"]["implicit"]["algebraicRateTolerance"] = 1.;
+        input["defaults"]["implicit"]["minIterations"] = 3;
+        for (I i = 0; i < 2; ++i)
+            input["domains"][i]["ranks"] = Domains(split)[i]["ranks"];
+        for (auto method : {"ilu", "sgs", "jacobi"})
+        {
+            CAPTURE(method);
+            CAPTURE(split);
+            input["defaults"]["implicit"]["linear"]["method"] = method;
+            auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+            REQUIRE(config.RankLocalLinear());
+            C::Simulation simulation(config, mpi.comm, factory);
+            REQUIRE(simulation.Advance(.0001).accepted);
+            const auto work = simulation.RankLinearWork();
+            CHECK(work.solves == 6);
+            CHECK(work.iterations == 18);
+            CHECK(work.meanBytes == work.solves * work.haloRows * 4 * sizeof(double));
+            if (split)
+                CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(work.meanBytes, mpi.comm) > 0);
+        }
+    }
+}
+
 TEST_CASE("Rank-local correction uses static interface rows on shared and disjoint groups")
 {
     const auto factory = [](I domain, const auto &, const auto &comm)

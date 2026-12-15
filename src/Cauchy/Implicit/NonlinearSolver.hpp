@@ -4,12 +4,14 @@
 #include "Cauchy/Discretization/FiniteVolume.hpp"
 #include "Cauchy/Implicit/LinearSolver.hpp"
 #include "DNDS/Runtime/Execution/SessionAccess.hpp"
+#include <array>
 
 namespace DNDS::Cauchy
 {
     class DomainExecutionContext;
     class NonlinearSolveSetup;
     class NonlinearSession;
+    struct DomainLinearRows;
     /// Live nonlinear setup state. This object contains only small,
     /// JSON-serializable values; field payloads and runtime resources belong to
     /// the checkpoint bundle and execution context respectively.
@@ -20,6 +22,8 @@ namespace DNDS::Cauchy
         int stage = 0, coupledStage = -1;
         bool converged = false, terminal = false, capped = false, rejected = false;
         std::vector<real> residual, initialResidual, referenceResidual;
+        /// DITR uses both slots. A single-stage solve uses slot zero.
+        std::array<real, 2> algebraicRateRMS{}, algebraicRateMaxima{};
         std::vector<std::string> convergenceComponents;
         real residualTargetRatio = 0, pseudoCFL = 0;
         index linearIterations = 0, multigridCycles = 0, rhsLimited = 0, incrementLimited = 0;
@@ -62,6 +66,7 @@ namespace DNDS::Cauchy
         std::pair<index, real> reconstructionPositivity{0, 1};
         /// Per-boundary integrated flux and tangential force at history cadence.
         std::vector<BoundaryFluxIntegral> boundaryFluxes;
+        std::array<real, 2> algebraicRateRMS{}, algebraicRateMaxima{};
     };
     /// Optional CPU profile. Values are local wall seconds, not
     /// reduced across ranks. Total encloses the disjoint named sections;
@@ -146,6 +151,7 @@ namespace DNDS::Cauchy
         Linear::LinearIterationReport lastLinear;
         std::vector<real> stateBounds;
         std::vector<BoundaryFluxIntegral> boundaryFluxes;
+        std::array<real, 2> algebraicRateRMS{}, algebraicRateMaxima{};
     };
     using NonlinearIterationReport = BasicNonlinearIterationReport<std::vector<real>>;
     /// CPU whole-equation stage adapter over the shared nonlinear iteration
@@ -170,6 +176,11 @@ namespace DNDS::Cauchy
         std::shared_ptr<Data> _data;
         std::weak_ptr<const Runtime::SessionAccess::Ticket> _nestedSession;
         explicit NonlinearSolver(std::shared_ptr<Data> data) : _data(std::move(data)) {}
+        DomainLinearRows PrepareCorrectionRows(EquationDofs &state, const EquationDofs &source,
+                                               real mass, real rhsScale, real time, int stage,
+                                               NonlinearSolveControl control, OptionalRef<const EquationDofs> cachedRate,
+                                               OptionalRef<const Runtime::Array<real>> sourceDerivative,
+                                               NonlinearIterationReport &work);
         std::pair<index, real> ApplyCorrectionImpl(EquationDofs &state, const EquationDofs &increment, real scale, const std::vector<index> &components, real time, bool queuedPublication = false);
         NonlinearSession Start(EquationDofs &state, const EquationDofs &source,
                                real mass, real rhsScale, real time, int stage,
@@ -224,6 +235,13 @@ namespace DNDS::Cauchy
                                              int stage = 0, NonlinearSolveControl control = {},
                                              OptionalRef<const EquationDofs> cachedRate = {},
                                              OptionalRef<const Runtime::Array<real>> sourceDerivative = {});
+        /// Borrow one method-owned stage through a rank-wide correction. Held
+        /// rows still supply interface means but receive a zero increment.
+        DomainLinearRows PrepareRankCorrection(EquationDofs &state, const EquationDofs &source,
+                                               real mass, real rhsScale, real time, int stage,
+                                               NonlinearSolveControl control, const EquationDofs &rate,
+                                               OptionalRef<const Runtime::Array<real>> sourceDerivative,
+                                               NonlinearIterationReport &total, bool correcting);
         /// Evaluate dU/dt with aux preparation before reconstruction/RHS and
         /// retain that publication for a subsequent cached CorrectOnce.
         /// Pointwise volume normalization writes owned values only. State/rate

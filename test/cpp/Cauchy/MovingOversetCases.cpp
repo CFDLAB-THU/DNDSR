@@ -119,6 +119,42 @@ namespace
     }
 }
 
+TEST_CASE("Moving DITR uses both rank-local donor graphs and rebuilds them on the next assembly")
+{
+    DNDS::MPIInfo mpi;
+    mpi.setWorld();
+    for (bool split : {false, true})
+    {
+        if (split && mpi.size == 1)
+            continue;
+        CAPTURE(split);
+        auto input = MovingInput(mpi.size, split, "ditr");
+        input.erase("linearCoupling");
+        input["defaults"]["implicit"]["minIterations"] = 3;
+        input["time"]["ditr"] = {{"variant", "U2R1"}, {"fraction", 1. / 3.}, {"theta", 8. / 9.}};
+        const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+        REQUIRE(config.RankLocalLinear());
+        CHECK(config.Root().at("linearCoupling") == "rankLocal");
+        C::Simulation simulation(config, mpi.comm, T::Geometry);
+        for (int step = 0; step < 2; ++step)
+        {
+            REQUIRE(simulation.Advance(.005).accepted);
+            const auto &assembly = simulation.GetOversetDiagnostics();
+            CHECK(assembly.epoch == uint64_t(step));
+            CHECK(assembly.stageGraphs == 2);
+            const auto work = simulation.RankLinearWork();
+            CHECK(work.rows == size_t(assembly.active));
+            CHECK(work.solves == 6);
+            CHECK(work.iterations == 12);
+            CHECK(work.matrixBytes >= 2 * work.rows * 25 * sizeof(double));
+            CHECK(work.meanBytes == 3 * work.haloRows * 5 * sizeof(double));
+            CHECK(work.incrementBytes == work.meanBytes);
+            for (auto domain : simulation.Placement().LocalDomains())
+                CHECK(simulation.GetDomain(domain).LocalLinearWork().solves == 0);
+        }
+    }
+}
+
 TEST_CASE("Moving BDF1 rebinds donors, rejects interval overruns and reassembles at accepted time")
 {
     DNDS::MPIInfo mpi;
@@ -430,6 +466,48 @@ TEST_CASE("Moving BDF1 can reject a refreshed endpoint without publishing trial 
     }
 }
 
+TEST_CASE("Relative ACM continuity allows a finite capped DITR step and preserves its diagnostics")
+{
+    DNDS::MPIInfo mpi;
+    mpi.setWorld();
+    auto input = FreePressureInput(mpi.size);
+    input["time"]["method"] = "ditr";
+    input["time"]["ditr"] = {{"fraction", 1. / 3.}, {"variant", "U2R1"}, {"theta", 8. / 9.}};
+    input.erase("linearCoupling");
+    auto &controls = input["defaults"]["implicit"];
+    controls.erase("rejectUnconvergedStages");
+    controls["iterations"] = 1;
+    controls["convergenceConditions"] = C::Json::array({{{"components", {"u", "v", "w"}}, {"relativeTolerance", .0025}},
+                                                        {{"combine", "and"}, {"components", {"p"}}, {"relativeTolerance", .0025}}});
+    input["treeOverset"]["initialRate"]["checkEndpoint"] = true;
+    bool accept = true;
+    SUBCASE("default") {}
+    SUBCASE("strict")
+    {
+        controls["rejectUnconvergedStages"] = true;
+        accept = false;
+    }
+    C::Simulation sim(C::SimulationConfig::ResolveCollective(input, mpi.comm), mpi.comm, T::Geometry);
+    const auto result = sim.Advance(.005);
+    CHECK(result.accepted == accept);
+    CHECK(sim.Step() == (accept ? 1 : 0));
+    CHECK(sim.GetOversetDiagnostics().endpointChecks == (accept ? 1 : 0));
+    if (accept)
+    {
+        CHECK(sim.GetOversetDiagnostics().endpointContinuityRMS > 0);
+        CHECK(sim.GetOversetDiagnostics().endpointContinuityRatio > 1);
+        for (auto d : sim.Placement().LocalDomains())
+        {
+            const auto &s = sim.GetDomain(d).LastImplicitStages().back();
+            CHECK(s.iterations == 1);
+            CHECK_FALSE(s.converged);
+            CHECK(s.residualTargetRatio > 1);
+            for (size_t j = 0; j < 2; ++j)
+                CHECK(s.algebraicRateMaxima[j] >= s.algebraicRateRMS[j]);
+        }
+    }
+}
+
 TEST_CASE("Moving compatible ACM flow passes the explicit-start gate without pressure repair")
 {
     DNDS::MPIInfo mpi;
@@ -441,9 +519,12 @@ TEST_CASE("Moving compatible ACM flow passes the explicit-start gate without pre
     }
     SUBCASE("U2R1 with the two-stage Radau IIA coefficients")
     {
-        input["linearCoupling"] = "perDomain";
+        SUBCASE("per domain") { input["linearCoupling"] = "perDomain"; }
+        SUBCASE("default rank correction") { input.erase("linearCoupling"); }
+        SUBCASE("explicit rank correction") { input["linearCoupling"] = "rankLocal"; }
         input["time"]["method"] = "ditr";
         input["time"]["ditr"] = {{"variant", "U2R1"}, {"fraction", 1. / 3.}, {"theta", 8. / 9.}};
+        input["defaults"]["implicit"]["minIterations"] = 2;
     }
     input["defaults"]["implicit"]["algebraicRateTolerance"] = 1.e-8;
     input["defaults"]["implicit"]["absoluteTolerance"] = 1.e-8;
@@ -459,6 +540,12 @@ TEST_CASE("Moving compatible ACM flow passes the explicit-start gate without pre
     REQUIRE(simulation.Advance(.005).accepted);
     REQUIRE(simulation.Advance(.001).accepted);
     const auto &report = simulation.GetOversetDiagnostics().initialRate;
+    if (input["time"]["method"] == "ditr")
+    {
+        const bool joint = input.value("linearCoupling", "auto") != "perDomain";
+        CHECK(simulation.GetOversetDiagnostics().stageGraphs == (joint ? 2 : 0));
+        CHECK(simulation.RankLinearWork().solves == (joint ? 4 : 0));
+    }
     CHECK(simulation.GetOversetDiagnostics().endpointChecks == 1);
     CHECK(simulation.GetOversetDiagnostics().endpointContinuityRatio <= 1);
     CHECK(report.evaluations == 1);

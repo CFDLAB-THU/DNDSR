@@ -6,6 +6,7 @@
 #include "Cauchy/Core/StepResult.hpp"
 #include "Cauchy/Implicit/NonlinearIteration.hpp"
 #include "Cauchy/Implicit/IterationChecks.hpp"
+#include "Cauchy/Implicit/RankLinearSystem.hpp"
 #include "DNDS/MPI/CollectiveStage.hpp"
 
 namespace DNDS::Cauchy
@@ -131,7 +132,8 @@ namespace DNDS::Cauchy
                           : std::function<void(const BoundaryInputs &)>{},
                 reconstruction,
                 [solver](const ImplicitSettings &updated)
-                { solver->UpdateImplicitSettings(updated); }};
+                { solver->UpdateImplicitSettings(updated); },
+                solver};
         };
         MPI::LocalStage(mpi, [&]
                         {
@@ -220,13 +222,28 @@ namespace DNDS::Cauchy
         DNDS_check_throw_info(sums[1] > 0 && std::isfinite(sums[1]), "invalid domain volume for algebraic rate check");
         return std::sqrt(sums[0] / sums[1]);
     }
+    real Domain::AlgebraicRateRatio(real rms, int stage) const
+    {
+        if (stage < 0 || _lastImplicit.empty())
+            return _implicitControls.AlgebraicRateRatio(rms);
+        // An independent endpoint refresh must reuse the observed reference.
+        const int slot = _timeSettings.method == "ditr" ? stage : 0;
+        return _implicitControls.AlgebraicRateRatio(rms, _lastImplicit.back().algebraicRateMaxima.at(slot));
+    }
+    bool Domain::AcceptsCappedRate() const
+    {
+        // An explicit absolute admission limit remains a separate safeguard.
+        return !_rejectUnconvergedStages && !_implicitControls.algebraicRateTolerance &&
+               !_lastImplicit.empty() && _lastImplicit.back().iterations >= _implicitControls.iterations;
+    }
     StepResult Domain::ValidateAlgebraicRate(const EquationDofs &rate, const char *point, int stage) const
     {
         const real rms = AlgebraicRateRMS(rate, stage);
-        if (rms <= _implicitControls.algebraicRateTolerance)
+        const auto ratio = AlgebraicRateRatio(rms, stage);
+        if (ratio <= 1 || (stage >= 0 && AcceptsCappedRate()))
             return {};
         return StepResult::Rejected(std::string("inconsistent discrete algebraic constraint at ") + point +
-                                    ": " + Json{{"rms", rms}, {"tolerance", _implicitControls.algebraicRateTolerance}}.dump());
+                                    ": " + Json{{"rms", rms}, {"ratio", ratio}}.dump());
     }
     void Domain::PreserveReconstructionGuess()
     {
@@ -314,6 +331,7 @@ namespace DNDS::Cauchy
         if (!resume)
         {
             ++_state.coupledNonlinear->attempt;
+            _coupledAlgebraicRateRMS = {};
             _state.coupledNonlinear->convergenceComponents = settings.residualComponents;
         }
         else
@@ -324,6 +342,52 @@ namespace DNDS::Cauchy
         using Observation = std::function<std::vector<real>()>;
         const auto pending = std::make_shared<std::array<Observation, 4>>();
         const auto endpointPublication = std::make_shared<std::function<void()>>();
+        const auto prepare = [this](int coupledStage)
+        {
+            SetTimeStage(coupledStage);
+            ActivateCoupledInterface(coupledStage);
+            auto equation = _state.timeStepper->PrepareEquation(*_state.stageGroup, _state.trial, coupledStage);
+            _state.progressTime = equation.coefficients.time;
+            return equation;
+        };
+        const auto control = [this](const NonlinearIterationReport &iteration)
+        {
+            NonlinearSolveControl correction{1, iteration.pseudoCFL};
+            correction.queuedPublication = true;
+            correction.iterationOrdinal = _state.coupledNonlinear->iteration + 1;
+            return correction;
+        };
+        const auto finish = [this, endpointPublication](int coupledStage, NonlinearIterationReport &iteration, bool applyCorrection)
+        {
+            const index ordinal = applyCorrection ? _state.coupledNonlinear->iteration + 1 : iteration.iterations;
+            std::vector<CFV::ImmersedValue> extension;
+            _state.timeStepper->CompleteEquation(
+                *_state.stageGroup, _state.trial,
+                [this, endpointPublication, &extension, ordinal](EquationDofs &state, EquationDofs &rate, real time,
+                                                                 int stage)
+                {
+                    if (stage == 0)
+                        _coupledMiddle->evaluate(state, rate, time, stage, ordinal);
+                    else
+                    {
+                        SetTimeStage(stage);
+                        DNDS_check_throw_info(!*endpointPublication, "unobserved DITR endpoint rate");
+                        *endpointPublication = _execution.implicit->SubmitCoupledRate(state, rate, time, _execution.StageDerivative(1), stage, ordinal);
+                    }
+                    if (_immersed && _immersed->stages.at(stage).extension)
+                    {
+                        if (*endpointPublication)
+                            std::exchange(*endpointPublication, {})();
+                        _execution.Synchronize();
+                        extension = _immersed->stages[stage].Extend(state.CoupledField().Owned(), &rate.CoupledField().Owned());
+                    }
+                });
+            // The interpolation equation also consumes endpoint means
+            // on rows that have retired by t_{n+1}. Publish these only
+            // after the evaluator has released its immutable input.
+            if (_immersed && coupledStage == 1)
+                _immersed->stages[1].WriteMeans(_state.trial.CoupledField().Owned(), extension);
+        };
         return NonlinearSession::Prepare(
             *_execution.nonlinearSetup, 0,
             {std::move(coupledControl), std::move(initial), _coupledReconstructionTolerance, [this, pending]
@@ -367,57 +431,42 @@ namespace DNDS::Cauchy
             const auto a = _coupledMiddle->reconstruction();
             const auto b = _execution.implicit->ReconstructionStats();
             return std::make_pair(std::max(a.first, b.first), std::max(a.second, b.second)); },
-             [this, endpointPublication](int coupledStage, auto &iteration, bool applyCorrection)
+             [this, prepare, control, finish](int coupledStage, auto &iteration, bool applyCorrection)
              {
-                SetTimeStage(coupledStage);
-                ActivateCoupledInterface(coupledStage);
-                const auto equation = _state.timeStepper->PrepareEquation(
-                    *_state.stageGroup, _state.trial, coupledStage);
-                const auto &c = equation.coefficients;
-                _state.progressTime = c.time;
-                const auto rate = _state.timeStepper->CachedRate(*_state.stageGroup);
-                DNDS_check_throw_info(rate, "DITR update requires its method rate");
-                NonlinearIterationReport work;
-                NonlinearSolveControl correction{1, iteration.pseudoCFL};
-                correction.queuedPublication = true;
-                    correction.iterationOrdinal = _state.coupledNonlinear->iteration + 1;
-                if (applyCorrection && coupledStage == 0)
-                    work = _coupledMiddle->correct(equation, *rate, iteration.pseudoCFL);
-                else if (applyCorrection)
-                    work = _execution.multigrid ? _execution.multigrid->ApplyCycle(equation.resOther, c.inverseDt, c.rhsScale, c.time,
-                                                               coupledStage, iteration.pseudoCFL, rate, _execution.StageDerivative(1))
-                                      : _execution.implicit->CorrectOnce(_state.trial, equation.resOther, c.inverseDt, c.rhsScale, c.time,
-                                                               coupledStage, correction, rate, _execution.StageDerivative(1));
-                NonlinearDetail::AccumulateWork(iteration, work);
-                std::vector<CFV::ImmersedValue> extension;
-                _state.timeStepper->CompleteEquation(
-                    *_state.stageGroup, _state.trial,
-                    [this, endpointPublication, &extension, ordinal = applyCorrection ? correction.iterationOrdinal : iteration.iterations](EquationDofs &state, EquationDofs &rate, real time,
-                           int stage)
-                    {
-                        if (stage == 0)
-                            _coupledMiddle->evaluate(state, rate, time, stage, ordinal);
-                        else
-                        {
-                            SetTimeStage(stage);
-                            DNDS_check_throw_info(!*endpointPublication, "unobserved DITR endpoint rate");
-                            *endpointPublication = _execution.implicit->SubmitCoupledRate(state, rate, time, _execution.StageDerivative(1), stage, ordinal);
-                        }
-                        if (_immersed && _immersed->stages.at(stage).extension)
-                        {
-                            if (*endpointPublication) std::exchange(*endpointPublication, {})();
-                            _execution.Synchronize();
-                            extension = _immersed->stages[stage].Extend(state.CoupledField().Owned(), &rate.CoupledField().Owned());
-                        }
-                    });
-                // The interpolation equation also consumes endpoint means
-                // on rows that have retired by t_{n+1}. Publish these only
-                // after the evaluator has released its immutable input.
-                if (_immersed && coupledStage == 1)
-                    _immersed->stages[1].WriteMeans(_state.trial.CoupledField().Owned(), extension); },
+                 const auto equation = prepare(coupledStage);
+                 if (applyCorrection)
+                 {
+                     const auto &c = equation.coefficients;
+                     const auto rate = _state.timeStepper->CachedRate(*_state.stageGroup);
+                     DNDS_check_throw_info(rate, "DITR update requires its method rate");
+                     NonlinearIterationReport work;
+                     if (coupledStage == 0)
+                         work = _coupledMiddle->correct(equation, *rate, iteration.pseudoCFL);
+                     else if (_execution.multigrid)
+                         work = _execution.multigrid->ApplyCycle(equation.resOther, c.inverseDt, c.rhsScale, c.time,
+                                                                 coupledStage, iteration.pseudoCFL, rate, _execution.StageDerivative(1));
+                     else
+                         work = _execution.implicit->CorrectOnce(equation.state, equation.resOther, c.inverseDt, c.rhsScale, c.time,
+                                                                 coupledStage, control(iteration), rate, _execution.StageDerivative(1));
+                     NonlinearDetail::AccumulateWork(iteration, work);
+                 }
+                 finish(coupledStage, iteration, applyCorrection);
+             },
              {},
-             _algebraicRateComponent < 0 ? std::function<real()>{} : [this]
-                 { return std::max(_coupledAlgebraicRateRMS[0], _coupledAlgebraicRateRMS[1]) /
-                          _implicitControls.algebraicRateTolerance; }});
+             _algebraicRateComponent < 0 ? std::function<std::array<real, 2>()>{} : [this]
+                 { return _coupledAlgebraicRateRMS; },
+             {},
+             [this, prepare, control](int coupledStage, auto &iteration, bool correcting)
+             {
+                 const auto equation = prepare(coupledStage);
+                 const auto &c = equation.coefficients;
+                 const auto rate = _state.timeStepper->CachedRate(*_state.stageGroup);
+                 DNDS_check_throw_info(rate, "DITR rank correction requires its method rate");
+                 auto &solver = coupledStage == 0 ? *_coupledMiddle->solver : *_execution.implicit;
+                 return solver.PrepareRankCorrection(equation.state, equation.resOther, c.inverseDt, c.rhsScale, c.time,
+                                                     coupledStage, control(iteration), *rate, _execution.StageDerivative(coupledStage),
+                                                     iteration, correcting);
+             },
+             finish});
     }
 }

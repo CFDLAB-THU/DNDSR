@@ -362,27 +362,49 @@ namespace DNDS::Cauchy
         : _data(std::make_unique<Data>(config, placement, std::move(rows), stageTime)) {}
     RankLinearSystem::~RankLinearSystem() = default;
 
+    void RankLinearSystem::SetEndpoint(const SimulationConfig &config, std::vector<InterfaceDonorRow> donors, real time)
+    {
+        _endpoint = std::make_unique<Data>(config, _data->placement, std::move(donors), time);
+        UpdateTolerances(_data->controls.linear);
+    }
+
     LinearWork RankLinearSystem::Work() const
     {
         auto result = _data->solver ? _data->solver->Work() : LinearWork{};
         result.meanBytes = _data->meanBytes;
+        if (_endpoint && _endpoint->solver)
+        {
+            const auto second = _endpoint->solver->Work();
+            result.haloRows += second.haloRows;
+            result.matrixBytes += second.matrixBytes;
+            result.iluBytes += second.iluBytes;
+            result.solves += second.solves;
+            result.iterations += second.iterations;
+            result.incrementBytes += second.incrementBytes;
+            result.meanBytes += _endpoint->meanBytes;
+        }
         return result;
     }
 
     void RankLinearSystem::UpdateTolerances(const ImplicitLinearSettings &settings)
     {
-        auto &linear = _data->controls.linear;
-        linear.iterations = settings.iterations;
-        linear.relativeTolerance = settings.relativeTolerance;
-        linear.absoluteTolerance = settings.absoluteTolerance;
-        if (_data->solver)
-            _data->solver->UpdateTolerances(settings.iterations, settings.relativeTolerance, settings.absoluteTolerance);
+        for (auto *data : {_data.get(), _endpoint.get()})
+            if (data)
+            {
+                auto &linear = data->controls.linear;
+                linear.iterations = settings.iterations;
+                linear.relativeTolerance = settings.relativeTolerance;
+                linear.absoluteTolerance = settings.absoluteTolerance;
+                if (data->solver)
+                    data->solver->UpdateTolerances(settings.iterations, settings.relativeTolerance, settings.absoluteTolerance);
+            }
     }
 
-    void RankLinearSystem::Correct(const std::vector<DomainLinearRows> &domains)
+    void RankLinearSystem::Correct(const std::vector<DomainLinearRows> &domains, int coupledStage)
     {
         const TimelineScope timeline("Cauchy/RankLinearCorrection");
-        auto &data = *_data;
+        DNDS_check_throw_info(coupledStage == 0 || coupledStage == 1, "invalid rank correction stage");
+        auto &data = coupledStage == 1 && _endpoint ? *_endpoint : *_data;
         const auto context = data.placement.ControlContext();
         context->Preflight(domains.size() == data.local.size(), "rank correction membership changed");
         if (!data.solver)

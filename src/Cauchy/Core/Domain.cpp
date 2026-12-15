@@ -43,7 +43,9 @@ namespace DNDS::Cauchy
                 index width = 0;
                 for (const auto &block : setup->equation.Schema().blocks) width += index(block.components.size());
                 settings.implicit.ValidateComponents(width);
-                setup->equation.Schema().ResolveComponents(settings.implicit.ResolveResidualComponents(setup->equation.IsACM())); });
+                setup->equation.Schema().ResolveComponents(settings.implicit.ResolveResidualComponents(setup->equation.IsACM()));
+                for (const auto &term : settings.implicit.convergenceConditions)
+                    setup->equation.Schema().ResolveComponents(term.components); });
             return std::move(*setup);
         }
         ResolvedPhysicalInputs ResolveInputs(const DomainSettings &settings, const PhysicsResources &setup, const MPIInfo &mpi)

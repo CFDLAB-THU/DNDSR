@@ -54,19 +54,25 @@ namespace DNDS::Cauchy
     {
         // The endpoint packet has just been reconstructed from scratch.
         // The last nonlinear stopping check used its own iterated traces.
-        real ratio = 0;
+        real maxima[3]{};
         for (auto d : _placement.LocalDomains())
         {
             auto &domain = *_domains[d];
             const auto rms = EvaluateOversetContinuity(domain, domain._state.residual, time);
-            ratio = std::max(ratio, rms / domain._implicitControls.algebraicRateTolerance);
+            const real ratio = domain.AlgebraicRateRatio(rms, 1);
+            maxima[0] = std::max(maxima[0], ratio);
+            maxima[1] = std::max(maxima[1], rms);
+            if (!domain.AcceptsCappedRate())
+                maxima[2] = std::max(maxima[2], ratio);
         }
-        _overset.endpointContinuityRatio = _controlReductions.Value<Runtime::Reduction::Max>(ratio);
+        _controlReductions.Reduce<Runtime::Reduction::Max>(SpanView<real>{maxima, 3});
+        _overset.endpointContinuityRatio = maxima[0];
+        _overset.endpointContinuityRMS = maxima[1];
         ++_overset.endpointChecks;
-        if (_overset.endpointContinuityRatio <= 1)
+        if (maxima[2] <= 1)
             return {};
         return StepResult::Rejected("inconsistent discrete algebraic constraint at refreshed endpoint: " +
-                                    Json{{"ratio", _overset.endpointContinuityRatio}}.dump());
+                                    Json{{"ratio", maxima[2]}}.dump());
     }
 
     void Simulation::CheckOversetInitialRate(std::vector<std::unique_ptr<Domain>> &domains,
@@ -113,7 +119,7 @@ namespace DNDS::Cauchy
                 auto &rate = *rates[d];
                 const real rms = EvaluateOversetContinuity(domain, rate, _time);
                 result.rms = std::max(result.rms, rms);
-                result.ratio = std::max(result.ratio, rms / domain._implicitControls.algebraicRateTolerance);
+                result.ratio = std::max(result.ratio, domain.AlgebraicRateRatio(rms, -1));
                 const auto read = rate.PhysicalField(0).Owned().Read();
                 for (index row : cells[d])
                 {

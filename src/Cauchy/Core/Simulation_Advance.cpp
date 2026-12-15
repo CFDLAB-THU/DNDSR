@@ -233,9 +233,12 @@ namespace DNDS::Cauchy
                 if (movingOverset && _rankLinear)
                 {
                     const real start = MPI_Wtime();
-                    _rankLinear = std::make_unique<RankLinearSystem>(_config, _placement, _interfaces->DonorRows(), description.times[0]);
+                    auto graph = std::make_unique<RankLinearSystem>(_config, _placement, _interfaces->DonorRows(0), description.times[0]);
+                    if (description.coupledStages == 2)
+                        graph->SetEndpoint(_config, _interfaces->DonorRows(1), description.times[1]);
+                    _rankLinear = std::move(graph);
                     _overset.stageGraphSeconds += MPI_Wtime() - start;
-                    ++_overset.stageGraphs;
+                    _overset.stageGraphs += description.coupledStages;
                 }
                 NonlinearSolveGroup group;
                 group.rankLinear = _rankLinear.get();

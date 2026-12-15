@@ -16,6 +16,7 @@ namespace DNDS::Cauchy
         {
             Idle,
             Updating,
+            AwaitRankCorrection,
             Observing,
             AwaitObservation,
             ReadyForUpdate,
@@ -75,6 +76,8 @@ namespace DNDS::Cauchy
                 report.residual = state.residual;
                 report.initialResidual = state.initialResidual;
                 report.referenceResidual = state.referenceResidual;
+                report.algebraicRateRMS = state.algebraicRateRMS;
+                report.algebraicRateMaxima = state.algebraicRateMaxima;
                 report.residualTargetRatio = state.residualTargetRatio;
                 report.pseudoCFL = state.pseudoCFL;
                 report.linearIterations = state.linearIterations;
@@ -130,6 +133,8 @@ namespace DNDS::Cauchy
             state.residual = report.residual;
             state.initialResidual = report.initialResidual;
             state.referenceResidual = report.referenceResidual;
+            state.algebraicRateRMS = report.algebraicRateRMS;
+            state.algebraicRateMaxima = report.algebraicRateMaxima;
             state.residualTargetRatio = report.residualTargetRatio;
             state.pseudoCFL = report.pseudoCFL;
             state.linearIterations = report.linearIterations;
@@ -187,13 +192,18 @@ namespace DNDS::Cauchy
     {
         DNDS_check_throw_info(_data &&
                                   (_data->phase == Data::Phase::Updating ||
+                                   _data->phase == Data::Phase::AwaitRankCorrection ||
                                    _data->phase == Data::Phase::ReadyForUpdate) &&
                                   coupledStage == _data->nextCoupledStage &&
                                   coupledStage < CoupledStageNumber(),
                               "nonlinear coupled-stage update is out of order");
         auto &data = *_data;
         const TimelineScope timeline("Cauchy/NonlinearUpdate", data.currentIteration);
-        data.problem.advanceStage(coupledStage, data.report, !data.held && (ObservationBeforeUpdate() || data.currentIteration > 0));
+        const bool correcting = !data.held && (ObservationBeforeUpdate() || data.currentIteration > 0);
+        if (data.phase == Data::Phase::AwaitRankCorrection)
+            data.problem.finishCoupledLinear(coupledStage, data.report, correcting);
+        else
+            data.problem.advanceStage(coupledStage, data.report, correcting);
         ++data.nextCoupledStage;
         if (data.nextCoupledStage == CoupledStageNumber())
             data.phase = ObservationBeforeUpdate() ? Data::Phase::AwaitFinish
@@ -212,6 +222,18 @@ namespace DNDS::Cauchy
         auto result = data.problem.prepareLinear(data.report, !data.localTerminal);
         data.phase = Data::Phase::AwaitFinish;
         return result;
+    }
+
+    DomainLinearRows NonlinearSession::PrepareCoupledRows(int coupledStage)
+    {
+        DNDS_check_throw_info(_data && !ObservationBeforeUpdate() && _data->phase == Data::Phase::Updating &&
+                                  _data->currentIteration > 0 && coupledStage == _data->nextCoupledStage &&
+                                  coupledStage < CoupledStageNumber() && _data->problem.prepareCoupledLinear &&
+                                  _data->problem.finishCoupledLinear,
+                              "rank correction requires a pending coupled stage");
+        auto rows = _data->problem.prepareCoupledLinear(coupledStage, _data->report, !_data->held);
+        _data->phase = Data::Phase::AwaitRankCorrection;
+        return rows;
     }
 
     void NonlinearSession::SubmitObservation()
@@ -253,7 +275,18 @@ namespace DNDS::Cauchy
                 data.report.initialResidual = data.convergence.Initial();
                 data.report.referenceResidual = data.convergence.Reference();
                 data.report.residualTargetRatio = data.convergence.TargetRatio();
-                const real constraintRatio = data.problem.constraintTargetRatio ? data.problem.constraintTargetRatio() : 0;
+                real constraintRatio = 0;
+                if (data.problem.algebraicRateRMS)
+                {
+                    data.report.algebraicRateRMS = data.problem.algebraicRateRMS();
+                    for (size_t slot = 0; slot < data.report.algebraicRateRMS.size(); ++slot)
+                    {
+                        const auto rms = data.report.algebraicRateRMS[slot];
+                        auto &reference = data.report.algebraicRateMaxima[slot];
+                        reference = std::max(reference, rms);
+                        constraintRatio = std::max(constraintRatio, data.settings.AlgebraicRateRatio(rms, reference));
+                    }
+                }
                 data.report.residualTargetRatio = std::max(data.report.residualTargetRatio, constraintRatio);
                 data.report.iterations = data.currentIteration;
                 data.localConverged =
@@ -319,7 +352,9 @@ namespace DNDS::Cauchy
             data.currentIteration,
             data.report.stateBounds,
             data.reconstructionPositivity,
-            data.report.boundaryFluxes};
+            data.report.boundaryFluxes,
+            data.report.algebraicRateRMS,
+            data.report.algebraicRateMaxima};
         if (data.problem.control.progress && reportedIteration > 0)
             data.problem.control.progress(progress);
         if (coordinatedTerminal)
@@ -505,6 +540,24 @@ namespace DNDS::Cauchy
         if (communication)
             terminal = (reductions ? *reductions : NumericalReductions(communication->Communicator())).Value<Runtime::Reduction::Min>(terminal);
         return terminal != 0;
+    }
+
+    void NonlinearSolveGroup::AdvanceCoupledStage(int coupledStage)
+    {
+        RefreshInterfaces(coupledStage, _iteration);
+        if (rankLinear && _iteration > 0)
+        {
+            // Gather even held domains. Their donors are still live and their
+            // identity rows prevent a correction from moving the frozen means.
+            std::vector<DomainLinearRows> rows;
+            rows.reserve(domains.size());
+            for (NonlinearSession &session : domains)
+                rows.push_back(session.PrepareCoupledRows(coupledStage));
+            rankLinear->Correct(rows, coupledStage);
+        } // Release workspace tickets before the new spatial rates are queued.
+        for (NonlinearSession &session : domains)
+            session.AdvanceStage(coupledStage);
+        FinishInterfaces();
     }
 
     bool NonlinearSolveGroup::PublishIteration(bool terminal)

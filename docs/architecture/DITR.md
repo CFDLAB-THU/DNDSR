@@ -62,10 +62,13 @@ still contributes to the midpoint and endpoint equations.
 ## Common control and current validation
 
 `DITRSequential2StagePolicy` observes after both corrections, once per iteration.
-LastCoupledTargetRatio is the same selected-component I+H ratio as the single
-nonlinear report. All component norms remain observable. Compressible flow defaults to density.
-ACM uses its configured velocity components and independently checks continuity
-at both stages. Reacting domains can select species by name. A finite admissible
+`LastCoupledTargetRatio` takes the maximum of the ordered component result
+on I+H and the two ACM stage continuity ratios when present. All component
+norms remain observable. Compressible flow defaults to density.
+ACM defaults to relative tests of velocity and pressure and checks spatial
+continuity against a separate running maximum at each stage. See
+[common convergence control](CauchyImplicit.md#ordered-component-conditions).
+Reacting domains can select species by name. A finite admissible
 capped iterate may be accepted by default, retaining converged=false; explicit
 implicit.rejectUnconvergedStages rejects it.
 
