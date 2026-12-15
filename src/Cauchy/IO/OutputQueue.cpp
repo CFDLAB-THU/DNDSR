@@ -1,5 +1,6 @@
 #include "Cauchy/IO/OutputMeasurement.hpp"
 #include "Cauchy/IO/OutputQueue.hpp"
+#include "Cauchy/IO/OutputQueueState.hpp"
 #include "DNDS/Core/Errors.hpp"
 #include <condition_variable>
 #include <deque>
@@ -11,17 +12,17 @@ namespace DNDS::Cauchy
     struct OutputQueue::Data
     {
         Failure terminal;
-        unsigned capacity;
+        OutputQueueState state;
         std::thread::id controller = std::this_thread::get_id();
         std::mutex mutex;
         std::condition_variable changed;
         std::deque<Action> pending;
         std::exception_ptr failure;
-        bool running = false, closing = false, preparing = false;
+        bool preparing = false;
         std::thread worker;
-        Data(Failure handler, unsigned limit) : terminal(std::move(handler)), capacity(limit)
+        Data(Failure handler, unsigned limit) : terminal(std::move(handler)), state{limit}
         {
-            DNDS_check_throw_info(terminal && capacity > 0, "output queue needs a terminal failure handler and positive capacity");
+            DNDS_check_throw_info(terminal && limit > 0, "output queue needs a terminal failure handler and positive capacity");
             worker = std::thread([this]
                                  { Run(); });
         }
@@ -37,12 +38,12 @@ namespace DNDS::Cauchy
                 {
                     std::unique_lock<std::mutex> lock(mutex);
                     changed.wait(lock, [&]
-                                 { return closing || !pending.empty(); });
+                                 { return state.closing || !pending.empty(); });
                     if (pending.empty())
                         return;
                     action = std::move(pending.front());
                     pending.pop_front();
-                    running = true;
+                    state.running = true;
                 }
                 try
                 {
@@ -59,8 +60,8 @@ namespace DNDS::Cauchy
                         std::lock_guard<std::mutex> lock(mutex);
                         failure = caught;
                         pending.clear();
-                        running = false;
-                        closing = true;
+                        state.running = false;
+                        state.closing = true;
                     }
                     changed.notify_all();
                     return;
@@ -68,7 +69,7 @@ namespace DNDS::Cauchy
                 action = {}; // Drop snapshot allocations before releasing capacity.
                 {
                     std::lock_guard<std::mutex> lock(mutex);
-                    running = false;
+                    state.running = false;
                 }
                 changed.notify_all();
             }
@@ -95,15 +96,15 @@ namespace DNDS::Cauchy
         DNDS_check_throw_info(prepare, "output queue has no snapshot producer");
         {
             std::unique_lock<std::mutex> lock(data.mutex);
-            if (!data.closing && data.pending.size() + unsigned(data.running) >= data.capacity)
+            if (data.state.MustWait(data.pending.size()))
             {
                 const OutputMeasurement wait("queue_full_wait");
                 data.changed.wait(lock, [&]
-                                  { return data.closing || data.pending.size() + unsigned(data.running) < data.capacity; });
+                                  { return !data.state.MustWait(data.pending.size()); });
             }
             if (data.failure)
                 std::rethrow_exception(data.failure);
-            DNDS_check_throw_info(!data.closing, "output queue is closed");
+            DNDS_check_throw_info(!data.state.closing, "output queue is closed");
         }
         struct PreparationScope
         {
@@ -121,7 +122,7 @@ namespace DNDS::Cauchy
             std::lock_guard<std::mutex> lock(data.mutex);
             if (data.failure)
                 std::rethrow_exception(data.failure);
-            DNDS_check_throw_info(!data.closing, "output queue closed during preparation");
+            DNDS_check_throw_info(!data.state.closing, "output queue closed during preparation");
             data.pending.push_back(std::move(action));
         }
         data.changed.notify_all();
@@ -134,7 +135,7 @@ namespace DNDS::Cauchy
         const OutputMeasurement drain("drain");
         std::unique_lock<std::mutex> lock(data.mutex);
         data.changed.wait(lock, [&]
-                          { return !data.running && data.pending.empty(); });
+                          { return data.state.Drained(data.pending.size()); });
         if (data.failure)
             std::rethrow_exception(data.failure);
     }
@@ -145,7 +146,7 @@ namespace DNDS::Cauchy
         DNDS_check_throw_info(!data.preparing, "output snapshot preparation cannot close its queue");
         {
             std::lock_guard<std::mutex> lock(data.mutex);
-            data.closing = true;
+            data.state.closing = true;
         }
         data.changed.notify_all();
         if (data.worker.joinable())

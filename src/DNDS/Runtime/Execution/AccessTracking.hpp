@@ -1,27 +1,52 @@
 #pragma once
 
 #include "DNDS/Runtime/Storage/Buffer.hpp"
+#include <algorithm>
 #include <functional>
 #include <map>
+#include <utility>
 #include <vector>
 
 namespace DNDS::Runtime
 {
     struct ScheduledBufferAccess
     {
-        uint64_t allocation;
+        uint64_t allocation = 0;
         std::weak_ptr<void> lifetime;
-        AccessMode mode;
+        AccessMode mode = AccessMode::Read;
         /// A declaration does not extend payload lifetime. The operation owns
         /// its operands; retaining a Buffer here could defeat ordered free.
         ScheduledBufferAccess(const Buffer &buffer, AccessMode intent)
             : allocation(buffer.Identity()), lifetime(buffer.AccessLifetime()), mode(intent) {}
+
+        using t_Declarations = std::map<uint64_t, std::pair<bool, std::weak_ptr<void>>>;
+        /// Fold aliases by whole allocation. A write through any alias wins.
+        void FoldInto(t_Declarations &declared) const
+        {
+            DNDS_check_throw_info(allocation && !lifetime.expired(), "checked access needs a live buffer");
+            DNDS_check_throw_info(mode == AccessMode::Read || mode == AccessMode::Write || mode == AccessMode::ReadWrite,
+                                  "invalid checked access intent");
+            auto &entry = declared[allocation];
+            entry.first |= mode != AccessMode::Read;
+            entry.second = lifetime;
+        }
     };
     /// Immutable known stream prefixes. Stable lane IDs are process-wide, so an
     /// explicitly imported event can convey dependencies across engine contexts.
     struct AccessOrder
     {
         std::map<uint64_t, uint64_t> prefixes;
+
+        bool Covers(uint64_t lane, uint64_t position) const;
+        /// Import only after the provider wait has succeeded.
+        void Merge(const AccessOrder &order)
+        {
+            for (const auto &prefix : order.prefixes)
+            {
+                auto &current = prefixes[prefix.first];
+                current = std::max(current, prefix.second);
+            }
+        }
     };
     /// Optional host-side scheduled-access proof. It never waits for numerical
     /// completion or inserts a missing dependency. All contexts participate in
@@ -37,7 +62,7 @@ namespace DNDS::Runtime
         class Submission
         {
             struct State;
-            std::shared_ptr<State> _state;
+            NullableOwner<State> _state;
             explicit Submission(std::shared_ptr<State> state) : _state(std::move(state)) {}
             friend class AccessTrackingContext;
 

@@ -7,6 +7,7 @@
 #include <clang/Tooling/Tooling.h>
 #include <clang/Analysis/Analyses/PostOrderCFGView.h>
 #include <algorithm>
+#include <iterator>
 #include <map>
 #include <set>
 
@@ -42,6 +43,7 @@ namespace RuntimeCheck
     {
         Var owner = nullptr;
         SourceLocation temporary, expired;
+        const Expr *publication = nullptr;
     };
 
     // A call denotes one submitted prefix element within an acyclic flow.
@@ -62,6 +64,8 @@ namespace RuntimeCheck
     struct State
     {
         std::map<Var, Borrow> views;
+        // Direct local handles to one fresh immutable metadata publication.
+        std::map<Var, const Expr *> publications;
         std::map<Var, Var> aliases;
         std::map<Var, SourceLocation> released, ended;
         std::map<Var, Identity> arrays;
@@ -89,23 +93,48 @@ namespace RuntimeCheck
                 {
                     if (auto it = views.find(v); it != views.end())
                         return it->second;
-                    // Metadata copies share ownership, without a mutable lease.
+                    if (auto it = publications.find(v); it != publications.end())
+                        return {nullptr, {}, {}, it->second};
                     return {kind == Kind::Lease ? v : nullptr, {}, {}};
                 }
                 if (e->isPRValue())
                 {
                     const auto *r = e->getType()->getAsCXXRecordDecl();
-                    // Opaque factories can return shallow aliases. Only a
-                    // fresh metadata publication is a known temporary owner.
-                    auto *call = dyn_cast<CallExpr>(e);
-                    auto name = call ? Name(call->getDirectCallee()) : llvm::StringRef{};
-                    if (kind == Kind::Lease ||
-                        (kind == Kind::Metadata && (isa<CXXConstructExpr>(e) || name == "Generate" || name == "CopyTo")) ||
+                    if (kind == Kind::Lease || FreshMetadata(e) ||
                         (projected && r && r->isInStdNamespace() && (Name(r) == "vector" || Name(r) == "array")))
                         return {nullptr, e->getExprLoc(), {}};
                 }
             }
             return {};
+        }
+
+        void DropMetadata(Var v, SourceLocation loc)
+        {
+            auto it = publications.find(v);
+            if (it == publications.end())
+                return;
+            const auto *id = it->second;
+            publications.erase(it);
+            if (llvm::any_of(publications, [id](const auto &p)
+                             { return p.second == id; }))
+                return;
+            for (auto &[key, view] : views)
+                if (view.publication == id)
+                    view.expired = loc;
+        }
+
+        // An opaque helper, retained read lease, field or captured handle can
+        // keep the allocation alive. Stop claiming knowledge of the last pin.
+        void ForgetMetadata(Var v)
+        {
+            auto it = publications.find(v);
+            if (it == publications.end())
+                return;
+            const auto *id = it->second;
+            for (auto p = publications.begin(); p != publications.end();)
+                p = p->second == id ? publications.erase(p) : std::next(p);
+            for (auto p = views.begin(); p != views.end();)
+                p = p->second.publication == id ? views.erase(p) : std::next(p);
         }
 
         // A move transfers the existing permission. A successful Wait, Fail,
@@ -180,6 +209,25 @@ namespace RuntimeCheck
             const auto *init = Peel(rhs);
             switch (Classify(type))
             {
+            case Kind::Metadata:
+            {
+                if (!v->hasLocalStorage() || type->isReferenceType())
+                    return;
+                auto from = publications.find(source);
+                DropMetadata(v, loc);
+                if (from != publications.end())
+                {
+                    publications[v] = from->second;
+                    const auto *arg = rhs->IgnoreParenImpCasts();
+                    if (const auto *ctor = dyn_cast<CXXConstructExpr>(arg))
+                        arg = ctor->getArg(0);
+                    if (arg->isXValue() && !arg->getType().isConstQualified())
+                        publications.erase(from);
+                }
+                else if (FreshMetadata(init))
+                    publications[v] = init;
+                return;
+            }
             case Kind::Lease:
                 if (!declaration)
                     EndLease(report, v, loc);
@@ -228,7 +276,7 @@ namespace RuntimeCheck
             const auto borrow = Origin(rhs);
             if (borrow.temporary.isValid())
                 report.Warn(loc, "temporary-borrow", "retained borrow outlives its temporary lease or backing storage", borrow.temporary);
-            if (borrow.owner || borrow.expired.isValid())
+            if (borrow.owner || borrow.publication || borrow.expired.isValid())
                 views[v] = borrow;
             else
                 views.erase(v);
@@ -277,6 +325,38 @@ namespace RuntimeCheck
         Reporter &report;
         State state;
         bool returnsBorrow;
+
+        // Inspect only direct uses of a tracked handle. Keep ordinary queries
+        // and local handle transfers. Losing a proof is safer than assuming
+        // the recipient of an unrecognized call cannot keep a copy.
+        bool KnownMetadataUse(const DeclRefExpr *ref) const
+        {
+            const Expr *expr = ref;
+            for (;;)
+            {
+                auto parents = report.context.getParents(*expr);
+                if (parents.size() != 1)
+                    return false;
+                if (auto *decl = parents[0].get<VarDecl>())
+                    return decl->hasLocalStorage() && !decl->isInitCapture() && Classify(decl->getType()) == Kind::Metadata;
+                auto *parent = parents[0].get<Expr>();
+                if (!parent)
+                    return false;
+                if (auto *member = dyn_cast<MemberExpr>(parent))
+                    return Name(member->getMemberDecl()) != "Read" && Name(member->getMemberDecl()) != "VisitAllocations";
+                if (auto *op = dyn_cast<CXXOperatorCallExpr>(parent))
+                {
+                    if (op->getOperator() == OO_Subscript || op->getOperator() == OO_EqualEqual)
+                        return true;
+                    auto dest = op->getOperator() == OO_Equal ? state.Local(op->getArg(0)) : nullptr;
+                    return dest && dest->hasLocalStorage() && !dest->getType()->isReferenceType() &&
+                           Classify(dest->getType()) == Kind::Metadata;
+                }
+                if (Peel(parent) != ref)
+                    return false;
+                expr = parent;
+            }
+        }
 
         void CheckHandle(Var v, SourceLocation loc)
         {
@@ -455,6 +535,9 @@ namespace RuntimeCheck
             {
                 const auto borrow = state.Origin(ret->getRetValue());
                 const auto owner = borrow.owner;
+                if (borrow.publication && !borrow.expired.isValid())
+                    report.Warn(ret->getReturnLoc(), "metadata-lifetime", "returned view outlives the local metadata publication",
+                                borrow.publication->getExprLoc());
                 if (borrow.temporary.isValid() ||
                     (owner && owner->hasLocalStorage() && !owner->getType()->isReferenceType()))
                     report.Warn(ret->getReturnLoc(), "return-borrow", "returned borrow outlives its local lease or backing storage",
@@ -466,7 +549,10 @@ namespace RuntimeCheck
                 Call(call);
             else if (auto *ref = dyn_cast<DeclRefExpr>(stmt))
             {
-                auto it = state.views.find(state.Local(ref));
+                auto local = state.Local(ref);
+                if (state.publications.count(local) && !KnownMetadataUse(ref))
+                    state.ForgetMetadata(local);
+                auto it = state.views.find(local);
                 if (it == state.views.end() || !it->second.expired.isValid())
                     return;
                 // Overwriting a stale descriptor does not consume its old value.
@@ -474,7 +560,10 @@ namespace RuntimeCheck
                     for (auto &parent : report.context.getParents(*ref))
                         if (auto *p = parent.get<Stmt>(); p && Assignment(p).first == ref)
                             return;
-                report.Warn(ref->getExprLoc(), "expired-borrow", "borrow used after its access ended", it->second.expired);
+                if (it->second.publication)
+                    report.Warn(ref->getExprLoc(), "metadata-lifetime", "borrow used after loss of the last local metadata owner", it->second.expired);
+                else
+                    report.Warn(ref->getExprLoc(), "expired-borrow", "borrow used after its access ended", it->second.expired);
             }
         }
 
@@ -503,7 +592,12 @@ namespace RuntimeCheck
                     {
                         auto v = dtor->getVarDecl();
                         const auto kind = Classify(v->getType());
-                        if (kind == Kind::Lease)
+                        if (kind == Kind::Metadata)
+                        {
+                            auto *trigger = dtor->getTriggerStmt();
+                            state.DropMetadata(v, trigger ? trigger->getEndLoc() : v->getLocation());
+                        }
+                        else if (kind == Kind::Lease)
                         {
                             auto *trigger = dtor->getTriggerStmt();
                             state.EndLease(report, v, trigger ? trigger->getEndLoc() : v->getLocation());

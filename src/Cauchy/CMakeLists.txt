@@ -35,6 +35,7 @@ set(CPPS
 
     Config/SimulationConfig.cpp
     Config/RestartConfiguration.cpp
+    Config/RestartPolicy.cpp
     Config/SimulationConfig_Validation.cpp
     Config/SimulationConfig_Schema.cpp
     Config/CUDAKernelDefaults.cpp
@@ -197,6 +198,7 @@ set(CPPS
     IO/BoundaryOutputPlan.cpp
     IO/PreparedVisualization.cpp
     IO/OutputQueue.cpp
+    IO/HistorySelection.cpp
     IO/AsyncOutput.cpp
     IO/CPU/OutputFieldsKernels.cpp
     IO/Simulation_Checkpoint.cpp

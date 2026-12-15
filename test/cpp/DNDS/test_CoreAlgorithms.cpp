@@ -9,6 +9,7 @@
 #include "DNDS/Core/Permutation.hpp"
 #include "DNDS/Core/Ranges.hpp"
 #include "DNDS/Core/RowRanges.hpp"
+#include "DNDS/Math/EigenString.hpp"
 #include "DNDS/Algebra/OperandChecks.hpp"
 #include "DNDS/Runtime/Array/Array.hpp"
 
@@ -174,7 +175,26 @@ TEST_CASE("Format::ParseFloatSpec parses alignment, sign, width, precision, and 
     CHECK(s2.ToFormatString(false) == "{:.4g}");
 
     const std::string bad = "z}";
-    CHECK_THROWS(DNDS::Format::ParseFloatSpec(bad.begin(), bad.end(), s2, true));
+    CHECK_THROWS_WITH_AS(DNDS::Format::ParseFloatSpec(bad.begin(), bad.end(), s2, true),
+                         doctest::Contains("invalid float format spec character 'z'"), std::runtime_error);
+    const std::string lenient = "^+z11.3F}";
+    CHECK(DNDS::Format::ParseFloatSpec(lenient.begin(), lenient.end(), s2, false) == lenient.end() - 1);
+    CHECK(s2.ToFormatString() == "{:^+11.3F}");
+    CHECK(s2.ToFormatString(false) == "{:11.3F}");
+    s2.width = -1;
+    CHECK(s2.ToFormatString() == "{:^+.3F}");
+    for (const std::string value : {"2147483648", ".99999999999999"})
+        CHECK_THROWS_AS(DNDS::Format::ParseFloatSpec(value.begin(), value.end(), s2), std::runtime_error);
+}
+
+TEST_CASE("Eigen text owns the formatted result of the live expression")
+{
+    Eigen::Vector2d values(1.25, 2.5);
+    auto text = DNDS::to_string(values.head<1>(), 3, true);
+    values.setZero();
+    CHECK(text == "1.250e+00");
+    CHECK(DNDS::to_string(values, 0) == "0\n0");
+    CHECK(DNDS::to_string(Eigen::MatrixXd(0, 0)).empty());
 }
 
 TEST_CASE("RequirePairwiseDisjoint catches aliased outputs and output-vs-input overlap")

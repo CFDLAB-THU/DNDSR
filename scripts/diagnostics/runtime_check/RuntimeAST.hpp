@@ -105,6 +105,20 @@ namespace RuntimeCheck
         return ref ? dyn_cast<VarDecl>(ref->getDecl()) : nullptr;
     }
 
+    // Only these constructors publish a fresh allocation. A by-value factory
+    // can instead return a shallow copy whose storage is pinned elsewhere.
+    inline bool FreshMetadata(const Expr *expr)
+    {
+        if (!expr || !expr->isPRValue() || Classify(expr->getType()) != Kind::Metadata)
+            return false;
+        if (auto *ctor = dyn_cast<CXXConstructExpr>(expr))
+            return !ctor->getConstructor()->isDefaultConstructor() && !ctor->getConstructor()->isCopyOrMoveConstructor();
+        auto *call = dyn_cast<CallExpr>(expr);
+        auto *method = call ? dyn_cast_or_null<CXXMethodDecl>(call->getDirectCallee()) : nullptr;
+        return method && Name(method->getParent()) == "MetadataBuffer" && InRuntime(method->getParent()->getDeclContext()) &&
+               (Name(method) == "Generate" || Name(method) == "CopyTo");
+    }
+
     inline llvm::StringRef RuntimeCall(const CallExpr *call)
     {
         const auto *decl = call->getDirectCallee();

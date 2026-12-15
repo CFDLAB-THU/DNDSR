@@ -44,6 +44,7 @@ set(CPPS
 MPI/MPI.cpp
 Core/Defines.cpp
 Core/Errors.cpp
+Core/FormatSpec.cpp
 IO/CsvRecords.cpp
 Config/EnvReader.cpp
 Config/EnvValue.cpp

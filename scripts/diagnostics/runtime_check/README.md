@@ -45,6 +45,7 @@ rejects unexpected findings elsewhere in the fixture.
 | `return-borrow` | Returning the borrow outlives a local lease or temporary backing store. Let the caller hold the lease. |
 | `expired-borrow` | A saved borrow is used after the lease ends, including during replacement or scope exit. |
 | `expired-lease` | Code requests another view from a moved or ended access. |
+| `metadata-lifetime` | A returned borrow outlives a local immutable metadata publication, or a saved borrow is used after the last known local handle dies. Retain a copy of the owner through the final use. |
 | `released-array` | `ReleaseOn` consumed this handle. Independent Array copies retain their own handles. |
 | `eager-borrow` | A queued lambda captures a bare borrow and the lease expires before an observed completion. Prefer a declared operand. |
 | `eager-escape` | A callback publishes an operand view or pointer to a global or reference capture. Copy the values if they must survive retirement. |
@@ -75,6 +76,13 @@ prefix, including transitive dependencies. `WaitFor` orders stream work.
 the corresponding engine. A standalone `WaitFor` gives the host no license
 to end a captured lease. A directly constructed zero-worker CPU engine
 executes ready work inline. A foreign dependency can suspend that work.
+
+Metadata ownership is tracked separately from lease completion. Constructing
+a `MetadataBuffer` from a vector, `Generate` and `CopyTo` create publications.
+Local shallow copies share a publication and a move transfers the handle.
+On escape to an opaque call, capture, field or retained read, the checker
+stops inferring when the last owner dies. It cannot establish the lifetime
+of storage obtained from an arbitrary factory.
 
 ## Limits
 

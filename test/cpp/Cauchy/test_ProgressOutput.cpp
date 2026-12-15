@@ -4,6 +4,7 @@
 #include "Cauchy/IO/ProgressOutput.hpp"
 #include "Cauchy/IO/OutputPlan.hpp"
 #include "Cauchy/IO/OutputQueue.hpp"
+#include "Cauchy/IO/OutputQueueState.hpp"
 
 #include <chrono>
 #include <filesystem>
@@ -48,6 +49,36 @@ TEST_CASE("Output queue snapshots precede later mutations and writes stay ordere
     CHECK_FALSE(wrongThread.load());
     CHECK(observed == std::vector<int>{1, 2, 3, 4, 5});
     queue.Close();
+}
+
+TEST_CASE("Output queue counts active writers and recovers from rejected preparation")
+{
+    using Queue = DNDS::Cauchy::OutputQueue;
+    DNDS::Cauchy::OutputQueueState state{2};
+    CHECK_FALSE(state.MustWait(1));
+    CHECK(state.MustWait(2));
+    state.running = true;
+    CHECK(state.MustWait(1));
+    CHECK_FALSE(state.Drained(0));
+    state.closing = true;
+    CHECK_FALSE(state.MustWait(1));
+
+    Queue queue([](std::exception_ptr) {}, 1);
+    CHECK_THROWS(queue.Enqueue([&]() -> Queue::Action
+                               { queue.Drain(); return {}; }));
+    CHECK_THROWS(queue.Enqueue([&]() -> Queue::Action
+                               { queue.Close(); return {}; }));
+    CHECK_THROWS(queue.Enqueue([]() -> Queue::Action
+                               { throw std::runtime_error("failed capture"); }));
+    bool written = false;
+    queue.Enqueue([&]() -> Queue::Action
+                  { return [&]
+                    { written = true; }; });
+    queue.Close();
+    CHECK(written);
+    queue.Close();
+    CHECK_THROWS(queue.Enqueue([]() -> Queue::Action
+                               { return [] {}; }));
 }
 
 TEST_CASE("Output queue records a terminal writer failure without running later work")

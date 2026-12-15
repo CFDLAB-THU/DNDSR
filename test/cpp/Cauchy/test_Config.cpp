@@ -180,6 +180,26 @@ TEST_CASE("The WBAP boundary selector resolves kinds and sparse zone overrides")
     CHECK_THROWS_WITH(C::SimulationConfig::Resolve(config, 1), doctest::Contains("stationary walls"));
 }
 
+TEST_CASE("Restart rules respect token boundaries, escaping and protected subtrees")
+{
+    using Policy = C::RestartConfigPolicy;
+    const std::map<std::string, Policy> rules{
+        {"/output", Policy::FromCheckpoint},
+        {"/output/a~1b~0", Policy::CheckConsistency},
+        {"/output/control", Policy::FromCheckpoint}};
+    std::set<std::string> used;
+    const auto policy = [&](const std::string &path)
+    { return C::ResolveRestartPolicy(path, Policy::FromConfig, rules, used); };
+    CHECK_FALSE(policy("/output/control/port").has_value());
+    CHECK_FALSE(policy("/output/prefix").has_value());
+    CHECK(used.empty());
+    CHECK(policy("/output/a~1b~0/child") == Policy::CheckConsistency);
+    CHECK(used == std::set<std::string>{"/output", "/output/a~1b~0"});
+    CHECK(policy("/output/a~1b~0more") == Policy::FromCheckpoint);
+    CHECK(policy("/output/controlFlag") == Policy::FromCheckpoint);
+    CHECK(policy("/outputs") == Policy::FromConfig);
+}
+
 TEST_CASE("Restart policies select normalized controls before setup")
 {
     C::Json input{{"defaults", {{"boundaries", {{"20", {{"kind", "slipWall"}}}}}}}};

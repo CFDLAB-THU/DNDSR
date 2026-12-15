@@ -16,6 +16,89 @@ using Engine = R::EagerEngine;
 void Consume(double);
 constexpr auto Work = [](R::ExecutionContext, auto) {};
 
+using Publication = R::MetadataBuffer<double>;
+void SaveCopy(const Publication &);
+
+const double *ReturnLocalMetadata(const Values &values)
+{
+    Publication owner(values);
+    auto copy = owner;
+    auto projected = copy.HostView();
+    return projected.data(); // expect metadata-lifetime
+}
+
+Span ReturnGeneratedMetadata()
+{
+    auto owner = Publication::Generate(2, [](auto)
+                                       { return 1.; });
+    return owner.HostView(); // expect metadata-lifetime
+}
+
+const double &ReturnCopiedMetadata(const Publication &original)
+{
+    auto local = original.CopyTo(R::Device::Host(), R::ExecutionContext::Host());
+    return local.back(); // expect metadata-lifetime
+}
+
+void LastMetadataPin(const Values &values)
+{
+    const double *escaped = nullptr;
+    {
+        Publication local(values);
+        escaped = local.begin();
+    }
+    Consume(*escaped); // expect metadata-lifetime
+    Publication first(values);
+    auto pin = first;
+    auto view = first.HostView();
+    auto moved = std::move(first);
+    pin = Publication{};
+    Consume(view[0]);
+    pin = std::move(moved);
+    Consume(view[0]);
+    pin = Publication(values);
+    Consume(view[0]); // expect metadata-lifetime
+    const auto &item = pin[0];
+    auto scalar = pin[0];
+    auto p = pin.data();
+    pin = Publication{};
+    p = nullptr;
+    Consume(scalar);
+    Consume(item); // expect metadata-lifetime
+}
+
+Span KeepMetadata(const Publication &input)
+{
+    auto local = input;
+    return local.HostView();
+}
+
+void IndirectMetadataOwners(const Values &values)
+{
+    Publication a(values);
+    const auto *p = a.data();
+    auto lease = a.Read();
+    a = Publication{};
+    Consume(*p);
+    Publication b(values);
+    auto copy = b.HostView();
+    SaveCopy(b);
+    b = Publication{};
+    Consume(copy[0]);
+    Publication c(values);
+    auto keep = [c]
+    { return c.size(); };
+    auto view = c.HostView();
+    c = Publication{};
+    Consume(view[0]);
+    Publication d(values);
+    auto q = d.data();
+    auto renamed = [pin = d]
+    { return pin.size(); };
+    d = Publication{};
+    Consume(*q);
+}
+
 void Backing(const Array &a, const Values &values)
 {
     auto iter = a.Read().View()[0].begin();                           // expect temporary-borrow

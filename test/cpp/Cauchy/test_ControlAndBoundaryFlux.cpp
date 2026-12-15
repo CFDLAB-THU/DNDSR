@@ -665,6 +665,46 @@ TEST_CASE("Per-boundary flux and tangential force CSV matches Euler sign, MPI in
     RemoveDir(dir);
 }
 
+TEST_CASE("CSV HTTP history cursors cross index blocks before filtering")
+{
+    const auto dir = UniqueTempDir("csv-paging");
+    if (mpi.rank == 0)
+    {
+        const auto path = dir + "/history.csv";
+        {
+            std::ofstream out(path);
+            out << "iteration,status\n";
+            for (int i = 0; i < 258; ++i)
+                out << i << ',' << i % 3 << '\n';
+        }
+        C::HistoryQuery query;
+        const auto first = query.Query(path, {{"limit", "255"}});
+        REQUIRE(first.at("returnedRows") == 255);
+        const auto generation = first.at("generation").get<std::string>();
+        auto cursor = first.at("nextCursor").get<std::string>();
+        for (int i = 255; i <= 257; ++i)
+        {
+            auto page = query.Query(path, {{"limit", "1"}, {"cursor", cursor}});
+            CHECK(page.at("indices") == C::Json::array({i}));
+            CHECK(page.at("rows").at(0).at("iteration") == i);
+            CHECK(page.at("hasMore") == (i != 257));
+            cursor = page.at("nextCursor").get<std::string>();
+        }
+        const auto filtered = query.Query(path, {{"kind", "stage"}, {"start", "256"}, {"end", "256"}, {"limit", "10000"}});
+        CHECK(filtered.at("indices") == C::Json::array({256}));
+        CHECK(filtered.at("nextCursor") == cursor);
+        CHECK(query.Query(path, {{"cursor", cursor}}).at("rows").empty());
+        CHECK(query.Query(path, {{"cursor", generation + ":259"}}).at("reset").get<bool>());
+        CHECK_THROWS_AS(query.Query(path, {{"cursor", "1:18446744073709551616"}}), std::out_of_range);
+        for (const auto &bad : {"", "0", "10001", "+2"})
+            CHECK_THROWS_AS(query.Query(path, {{"limit", bad}}), std::invalid_argument);
+        for (const auto &bad : {"1", "1:", ":1", "1:2:3"})
+            CHECK_THROWS_AS(query.Query(path, {{"cursor", bad}}), std::invalid_argument);
+        CHECK_THROWS_AS(query.Query(path, {{"start", "2"}, {"end", "1"}}), std::invalid_argument);
+    }
+    RemoveDir(dir);
+}
+
 TEST_CASE("CSV HTTP history pages track append, partial tails and resets")
 {
     const auto dir = UniqueTempDir("csv-query");

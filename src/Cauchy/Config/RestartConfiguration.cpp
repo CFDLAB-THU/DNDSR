@@ -83,20 +83,9 @@ namespace DNDS::Cauchy
         std::function<void(Json &, const Json &, const std::string &)> apply;
         apply = [&](Json &now, const Json &previous, const std::string &path)
         {
-            if (Config::JsonPointer::Under(path, "/output/prefix") || Config::JsonPointer::Under(path, "/output/control"))
+            const auto policy = ResolveRestartPolicy(path, selection.defaultPolicy, selection.policies, used);
+            if (!policy)
                 return;
-            auto policy = selection.defaultPolicy;
-            size_t longest = 0;
-            for (const auto &[parent, choice] : selection.policies)
-                if (Config::JsonPointer::Under(path, parent))
-                {
-                    used.insert(parent);
-                    if (parent.size() > longest)
-                    {
-                        longest = parent.size();
-                        policy = choice;
-                    }
-                }
             if (now.is_object() && previous.is_object())
             {
                 std::set<std::string> keys;
