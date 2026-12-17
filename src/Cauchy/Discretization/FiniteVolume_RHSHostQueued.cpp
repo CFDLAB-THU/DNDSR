@@ -80,7 +80,7 @@ namespace DNDS::Cauchy
         R::EagerEngine &engine, const R::ExecutionStream &stream, const EquationDofs &state, EquationDofs &output,
         CFV::ReconstructionRegion region, real time, std::shared_ptr<PointEvaluator> evaluator,
         OptionalRef<const AuxiliaryValues> auxiliary, OptionalRef<R::Array<real>> faceOutput,
-        OptionalRef<const R::Array<real>> incoming)
+        OptionalRef<const R::Array<real>> incoming, const R::Array<real> *incomingShield)
     {
         DNDS_check_throw_info(engine.Owns(stream) && stream.Context().device == owner->metrics.Device() &&
                                   state.Device() == owner->metrics.Device() && std::isfinite(time),
@@ -124,7 +124,7 @@ namespace DNDS::Cauchy
             std::optional<WriteEquation> lowResult;
             std::vector<PairSlots> gradients, viscousGradients;
             PairSlots primitive, waveJump, pressureMinimum, derived;
-            index viscosity = -1;
+            index viscosity = -1, shield = -1;
             std::optional<DerivedFields> derivedOwned, derivedGhost;
             std::array<int, 5> derivedColumns{0, 1, 2, -1, -1};
             index derivedWidth = 3;
@@ -256,6 +256,8 @@ namespace DNDS::Cauchy
         }
         if (incoming)
             pin->incoming = addRead(*incoming);
+        if (incomingShield)
+            pin->shield = addRead(*incomingShield);
         if (pin->fixed)
         {
             if (faceOutput || captureBoundaryFlux || hostWallColumns)
@@ -372,6 +374,7 @@ namespace DNDS::Cauchy
                 request.primitiveGradientValues = pin->primitive.View(inputs);
                 if (pin->viscosity >= 0) request.centerViscosity = CellCenterViscosityView::From(inputs[pin->viscosity], pin->owner->settings.numerics.ransCellCenterViscosity);
                 if (pin->incoming >= 0) request.incoming = inputs[pin->incoming];
+                if (pin->shield >= 0) request.interfaceShield = inputs[pin->shield];
                 request.faceValues = outputs[pin->faces];
                 if (pin->lowFaces >= 0) request.lowFaceValues = outputs[pin->lowFaces];
                 const auto wall = outputs[pin->wallFlux];

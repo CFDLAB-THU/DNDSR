@@ -23,5 +23,7 @@ namespace DNDS::Cauchy
         real maximumGap = 0;
         /// Global logical sampled-value payload sent across ranks.
         index remoteValueBytes = 0;
+        /// Inadmissible volume samples replaced by their whole donor mean.
+        index meanFallbacks = 0;
     };
 }

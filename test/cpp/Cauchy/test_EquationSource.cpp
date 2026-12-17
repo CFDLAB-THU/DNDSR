@@ -8,6 +8,7 @@
 #include "Cauchy/Physics/ThermalAdmissibility.hpp"
 #include "Cauchy/State/RANSState.hpp"
 #include "Cauchy/Implicit/LinearSolver.hpp"
+#include "Cauchy/Implicit/InterfaceLinearization.hpp"
 #include "Cauchy/Boundary/BoundarySystem.hpp"
 #include "Cauchy/Boundary/BoundaryPointOperator.hpp"
 #include "Cauchy/Input/StateInput.hpp"
@@ -653,6 +654,46 @@ TEST_CASE("Mixture physical ALE flux derivatives include composition energy and 
         CHECK((actual - expected).lpNorm<Eigen::Infinity>() < 2e-6 * std::max(1., expected.lpNorm<Eigen::Infinity>()));
     }
 }
+TEST_CASE("Rotated mixture interface differentiates energy, turbulence and every independent species")
+{
+    Fixture fixture;
+    auto evaluator = fixture.equation.MakePointEvaluator(fixture.workers.Acquire(), {false, false, true});
+    DNDS::Geom::tGPoint rotation;
+    rotation << .8, -.6, 0, .6, .8, 0, 0, 0, 1;
+    const C::InterfaceLinearization face{{.6, 0, .8}, .29, {.12, -.04, .07}, rotation};
+    constexpr double scale = .7, radius = 1.54;
+    const auto initial = fixture.Point(2);
+    std::vector<double> donor(initial.data(), initial.data() + initial.size());
+    donor.insert(donor.begin() + 5, {.02, .12});
+    const int width = int(donor.size());
+    Eigen::MatrixXd block(width, width);
+    face.CompressibleDonor(evaluator, fixture.species - 1, donor, scale, radius, block);
+    const auto sample = [&](auto q)
+    {
+        C::FlowState flow{q[0], .8 * q[1] - .6 * q[2], .6 * q[1] + .8 * q[2], q[3], q[4]};
+        const auto point = evaluator.Evaluate(flow, {q.data() + 7, fixture.species - 1});
+        const auto flux = C::Riemann::PhysicalFlux({flow, point.thermo.pressure}, face.normal, face.grid);
+        const double speed = .6 * (flow[1] / flow[0] - .12) + .8 * (flow[3] / flow[0] - .07);
+        Eigen::VectorXd result(width);
+        for (int i = 0; i < width; ++i)
+        {
+            const auto value = i < 5 ? flow[i] : q[i];
+            result[i] = .5 * scale * face.measure * ((i < 5 ? flux[i] : value * speed) - radius * value);
+        }
+        return result;
+    };
+    for (int j = 0; j < width; ++j)
+    {
+        CAPTURE(j);
+        const double h = 2e-6 * std::max(std::abs(donor[j]), 1e-3);
+        auto lo = donor, hi = donor;
+        lo[j] -= h;
+        hi[j] += h;
+        const Eigen::VectorXd actual = (sample(hi) - sample(lo)) / (2 * h);
+        CHECK((actual - block.col(j)).lpNorm<Eigen::Infinity>() < 2e-6 * std::max(1., actual.lpNorm<Eigen::Infinity>()));
+    }
+}
+
 TEST_CASE("Owned chemical sources honor separate layouts, stale temperature guesses and ghost independence")
 {
     Fixture fixture;

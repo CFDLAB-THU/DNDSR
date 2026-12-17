@@ -146,6 +146,40 @@ mean bytes count logical incoming halo values. The collective
 `GetInterfaceDiagnostics` reports cumulative remote sample bytes separately.
 These counts exclude MPI protocol overhead.
 
+### Equation fields and interface reconstruction
+
+All members use the same physical equation, material, species order and
+reference units. CPU domains can use different AoS/SoA layouts and group
+their fields as `coupled` or `equationBlocks`. During reassembly the solver
+checks a complete logical row. A rigid transform rotates momentum for gas
+and velocity for ACM. Pressure, energy, turbulence and species are scalars.
+
+Use the same CPU reconstruction and limiter combinations as on an individual
+unstructured domain. In particular, ACM uses unlimited modal VR or the
+admitted direct P1 controls. Perfect gas supports degree 2 and 3 LVR with
+v1, v2 or v3 and a P1 reference limiter. Cantera mixtures use Rusanov and
+the ordinary non-LVR limiters. For reacting mixtures specify the mechanism
+and scales and select coupled chemistry or Strang splitting. Enable
+positivity controls when a species can approach zero.
+
+An overset sample may fall outside the points tested by the cell limiter.
+For RANS, mixtures or positivity-controlled donors the sender checks the
+reconstructed logical row. If it is inadmissible, every field at that point
+comes from the same donor mean. The receiver still validates the packet.
+`GetInterfaceDiagnostics().meanFallbacks` counts replacements across ranks
+since this interface object was created. This is separate from a Riemann
+flux fallback or a whole reassembly retry.
+
+ACM supports SA, Wilcox and SST. Compressible RANS also supports realizable
+k-epsilon. On reassembly the Cartesian wall-distance search incorporates
+posed no-slip facets from the fitted grids. Those background distances stay
+fixed over the interval. Choose the interval with wall travel in mind.
+When DES dissipation is selected, enable it on both sides. The receiver uses
+the donor cell's shielding value at the same query as the flow packet.
+The first predictor uses the shielded RANS limit until gradients exist.
+DITR stores each stage's donor and receiver addresses separately, including
+the rows used for admissibility and auxiliary fields.
+
 ### Prescribed rigid motion with fitted walls
 
 Set `treeOverset.motionInterval` to a positive physical duration. Each FG
@@ -298,7 +332,7 @@ endpoint on each correction round. Moving overset donors and rotations
 are matched at both times. Enable
 `implicit.rejectUnconvergedStages` to make an iteration cap a failed step.
 Moving multistep methods, steady and explicit stepping, simultaneous
-surface groups, multigrid, RANS, GPU multidomain and fixed-support
+surface groups, multigrid, GPU multidomain and fixed-support
 statistics are outside this path.
 
 For moving fitted ACM with DITR, setup retains a conservative coefficient

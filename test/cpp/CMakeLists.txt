@@ -287,6 +287,7 @@ dnds_add_mpi_test(cauchy_wall_distance "Cauchy/test_WallDistanceSamples.cpp" "ca
 dnds_add_mpi_test(cauchy_rans_fv "Cauchy/test_RANSFiniteVolume.cpp" "cauchy;physics;cfv;geom;dnds")
 dnds_add_mpi_test(cauchy_static_overset "Cauchy/test_StaticOverset.cpp" "cauchy;cfv;geom;dnds")
 target_sources(dnds_test_cauchy_static_overset PRIVATE Cauchy/MovingOversetCases.cpp)
+dnds_add_mpi_test(cauchy_overset_physics "Cauchy/test_OversetPhysics.cpp" "cauchy;cfv;geom;dnds")
 dnds_add_mpi_test(cauchy_multidomain "Cauchy/test_Multidomain.cpp" "cauchy;cfv;geom;dnds")
 dnds_add_mpi_test(cauchy_migration "Cauchy/test_Migration.cpp" "cauchy;cfv;geom;dnds")
 # Fixture-only exact predicates use CGAL's header-only Boost backend. Disable
@@ -327,7 +328,7 @@ dnds_add_mpi_test(cauchy_finite_volume_physics "Cauchy/test_FiniteVolumePhysics.
 target_compile_definitions(dnds_test_cauchy_finite_volume_physics PRIVATE DNDS_TEST_SOURCE_ROOT="${PROJECT_SOURCE_DIR}")
 if(DNDS_USE_CANTERA)
     foreach(NP ${DNDS_TEST_NP_LIST})
-        set_property(TEST dnds_cauchy_finite_volume_physics_np${NP} APPEND PROPERTY ENVIRONMENT
+        set_property(TEST dnds_cauchy_finite_volume_physics_np${NP} dnds_cauchy_overset_physics_np${NP} APPEND PROPERTY ENVIRONMENT
             "DNDS_MECH_PATH=${DNDS_CANTERA_DATA_DIR}" "CANTERA_DATA=${DNDS_CANTERA_DATA_DIR}")
     endforeach()
 endif()
@@ -424,7 +425,7 @@ add_dependencies(cauchy_unit_tests dnds_test_cauchy_checkpoint dnds_test_cauchy_
 add_dependencies(cauchy_unit_tests dnds_test_cauchy_physical_timestep)
 add_dependencies(cauchy_unit_tests dnds_test_cauchy_rigid_motion)
 add_dependencies(cauchy_unit_tests dnds_test_cauchy_boundary_inputs)
-add_dependencies(cauchy_unit_tests dnds_test_cauchy_multidomain dnds_test_cauchy_static_overset)
+add_dependencies(cauchy_unit_tests dnds_test_cauchy_multidomain dnds_test_cauchy_static_overset dnds_test_cauchy_overset_physics)
 add_dependencies(cauchy_unit_tests dnds_test_cauchy_migration)
 add_dependencies(cauchy_unit_tests dnds_test_cauchy_viscous_flux)
 add_dependencies(cauchy_unit_tests dnds_test_cauchy_auxiliary_preparation)

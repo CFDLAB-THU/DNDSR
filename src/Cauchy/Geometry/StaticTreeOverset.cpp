@@ -4,6 +4,7 @@
 #include "Cauchy/Core/DomainPlacement.hpp"
 #include "Geom/TreeOverset/OversetFaceGeometryPlan.hpp"
 #include "Geom/Quadratures/Quadrature.hpp"
+#include "DNDS/Runtime/Communication/SparseBatchExchange.hpp"
 #include "Geom/Unstructured/UnstructuredMesh.hpp"
 #include <algorithm>
 
@@ -318,6 +319,92 @@ namespace DNDS::Cauchy
                 return Connect(placement, *current, time, plan, lanes);
             }
 
+            // The BG has no fitted physical faces of its own. Publish each
+            // no-slip facet once to a BG member. The standard distributed
+            // Cartesian distance search owns the spatial queries and halos.
+            using Patches = std::vector<std::array<real, 9>>;
+            std::shared_ptr<const Patches> FittedWalls(const SimulationConfig &config, const DomainPlacement &placement,
+                                                       const Active &active, real time) const
+            {
+                const auto &background = config.Domains()[ids.back()];
+                if (background.settings.equation.rans.model == "none")
+                    return {};
+                const auto &members = placement.Group(ids.back()).ranks;
+                const auto &control = placement.ControlContext();
+                Patches local;
+                const auto &epoch = active.AssemblyEpoch();
+                control->LocalStage([&]
+                                    {
+                    for (size_t b = 0; b + 1 < ids.size(); ++b)
+                    {
+                        const auto &mesh = epoch.Foreground()[b].mesh;
+                        if (!mesh)
+                            continue;
+                        const auto &settings = config.Domains()[ids[b]].settings;
+                        const auto pose = RigidMotion(settings.motion, dim).At(time).pose;
+                        const auto read = mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux());
+                        const auto view = read.HostView();
+                        const auto count = mesh->Entities(Geom::EntityKind::Cell).NumOwned();
+                        for (index i = 0; i < count; ++i)
+                            for (const auto face : view.CellFaces(i))
+                            {
+                                const auto zone = view.GetFaceZone(face);
+                                if (!Geom::FaceIDIsExternalBC(zone))
+                                    continue;
+                                const auto found = settings.boundaries.find(std::to_string(zone));
+                                if (found == settings.boundaries.end() || found->second.kind != "noSlipWall")
+                                    continue;
+                                Geom::tSmallCoords points;
+                                view.GetCoordsOnFace(face, points);
+                                DNDS_check_throw_info(dim == 2 ? points.cols() == 2 : (points.cols() == 3 || points.cols() == 4),
+                                                      "invalid fitted RANS wall facet");
+                                for (index j = 0; j < points.cols(); ++j)
+                                    points.col(j) = pose.Apply(points.col(j));
+                                const auto append = [&](Geom::tPoint a, Geom::tPoint b, Geom::tPoint c)
+                                {
+                                    std::array<real, 9> patch;
+                                    std::copy_n(a.data(), 3, patch.data());
+                                    std::copy_n(b.data(), 3, patch.data() + 3);
+                                    std::copy_n(c.data(), 3, patch.data() + 6);
+                                    local.push_back(patch);
+                                };
+                                if constexpr (dim == 2)
+                                    append(points.col(0), points.col(1), Geom::tPoint::Zero());
+                                else if (points.cols() == 3)
+                                    append(points.col(0), points.col(1), points.col(2));
+                                else
+                                {
+                                    const Geom::tPoint center = points.rowwise().mean();
+                                    for (int j = 0; j < 4; ++j)
+                                        append(points.col(j), points.col((j + 1) % 4), center);
+                                }
+                            }
+                    } });
+                // Preserve locality under common SFC placement. A disjoint
+                // configuration scatters the additional patches across BG ranks.
+                if (members.size() == size_t(placement.Size()))
+                    return std::make_shared<Patches>(std::move(local));
+                std::vector<std::vector<index>> targets(placement.Size());
+                R::Array<real> coordinates(R::RowLayout::Dense(local.size(), 3 * dim));
+                {
+                    auto write = coordinates.Write();
+                    for (index row = 0; row < index(local.size()); ++row)
+                    {
+                        targets[members[(row + placement.Rank()) % members.size()]].push_back(row);
+                        for (int j = 0; j < 3 * dim; ++j)
+                            write.View()(row, j) = local[row][j];
+                    }
+                }
+                const auto batch = R::SparseBatchExchange::Build(control, index(local.size()), std::move(targets));
+                const auto received = batch.Exchange(coordinates);
+                const auto read = received.Read();
+                auto result = std::make_shared<Patches>(received.RowCount());
+                for (index row = 0; row < received.RowCount(); ++row)
+                    for (int j = 0; j < 3 * dim; ++j)
+                        (*result)[row][j] = read.View()(row, j);
+                return result;
+            }
+
             std::vector<VolumeConnection> Project(const SimulationConfig &config, const DomainPlacement &placement,
                                                   Sources &sources, OversetDiagnostics &diagnostics,
                                                   Frame &frame, bool adapted, real acceptedTime) const
@@ -430,6 +517,7 @@ namespace DNDS::Cauchy
                                         DNDS_check_throw_info(std::find(zones.begin(), zones.end(), mesh.GetFaceZone(face)) == zones.end(),
                                                               "moving overset exposed a fitted wall without an immersed boundary model");
                         } });
+                const auto fittedWalls = FittedWalls(config, placement, active, acceptedTime);
                 frame.layout.emplace(std::move(layout));
                 std::unordered_map<index, int> bgZones;
                 ssp<Plan> plan;
@@ -472,7 +560,7 @@ namespace DNDS::Cauchy
                     const auto read = mesh.AcquireRead();
                     auto projection = O::ActiveCellFaces::Prepare(domainContext, bg->space.Cells(), read.HostView().Incidence(),
                         std::move(mask), {}, mesh.Publication(), active.Publication(), [active] { active.Validate(); }, policy);
-                    sources[background] = PreparedDomainGeometry(bg->space, bg->solid).WithActivity(std::move(projection), group.interfaceZone,epoch.Masks().BackgroundAge()); }, "background active topology failed on a domain member");
+                    sources[background] = PreparedDomainGeometry(bg->space, bg->solid, {}, fittedWalls).WithActivity(std::move(projection), group.interfaceZone,epoch.Masks().BackgroundAge()); }, "background active topology failed on a domain member");
 
                 auto result = Connect(placement, frame, acceptedTime, plan, lanes);
                 for (auto id : ids)

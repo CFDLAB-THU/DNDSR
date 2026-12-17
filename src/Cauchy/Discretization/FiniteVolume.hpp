@@ -1100,6 +1100,8 @@ namespace DNDS::Cauchy
         std::optional<EquationDofs> _coefficients;
         std::vector<CFV::FVField> _gradients;
         std::vector<uint64_t> _meanVersions, _reconstructionVersions;
+        std::optional<Runtime::Array<real>> _turbulence;
+        uint64_t _turbulenceVersion = 0;
         Kind _kind = Kind::Constant;
         InterfaceDonorPublication(std::shared_ptr<const FiniteVolume::Data> owner,
                                   EquationDofs means)

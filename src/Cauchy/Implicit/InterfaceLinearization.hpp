@@ -26,5 +26,10 @@ namespace DNDS::Cauchy
         Blocks<N> Evaluate(const FiniteVolume &fv, const std::array<real, N> &left,
                            std::array<real, N> right, real scale, real convection, real diffusion,
                            bool roeDissipation) const;
+
+        /// Frozen compressible donor derivative in schema order, including
+        /// mixture pressure derivatives and all transported scalar rows.
+        void CompressibleDonor(PointEvaluator &evaluator, int independent, const std::vector<real> &donor,
+                               real scale, real radius, Eigen::MatrixXd &block) const;
     };
 }

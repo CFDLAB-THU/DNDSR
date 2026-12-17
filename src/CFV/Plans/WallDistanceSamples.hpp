@@ -74,6 +74,9 @@ namespace DNDS::CFV
         bool retainFirstLayer = false;
         bool replaceFirstLayerSamples = false;
         bool centerQuadratureSamples = false;
+        /// Optional rank-local physical wall segments (2D) or triangles (3D)
+        /// in Cartesian world coordinates. These contribute distance only.
+        std::shared_ptr<const std::vector<std::array<real, 9>>> externalPatches;
     };
 
     /// Optional cache of a Geom-owned nodal wall-distance field. This does

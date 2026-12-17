@@ -90,7 +90,8 @@ namespace DNDS::Cauchy
         {
             work->BeginNumericalStatus(engine, stream, true);
             constexpr auto all = CFV::ReconstructionRegion::All;
-            held->flux = work->SubmitRHS(engine, stream, state, residual, all, time, {}, auxiliary, {}, incoming);
+            held->flux = work->SubmitRHS(engine, stream, state, residual, all, time, {}, auxiliary, {}, incoming,
+                                         work->incoming ? work->incoming->InterfaceShield(_data->stencil.quadratureBoundaryValues) : nullptr);
             work->SubmitVolumeSource(engine, stream, state, residual, time, all, {},
                                      work->lowOrderResidual ? OptionalRef<EquationDofs>(*work->lowOrderResidual) : OptionalRef<EquationDofs>{}, sourceDerivative, held->flux);
             work->StagePreparedStatus(engine, stream);

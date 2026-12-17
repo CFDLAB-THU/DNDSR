@@ -269,6 +269,13 @@ namespace DNDS::Cauchy
                             "boundary face centers", Device()),
             _data->equation.PropertyKey(), std::move(admissibility));
         input._layout = _data->boundaryLayout;
+        if (_data->fluxPolicy.UsesDESDissipation() && HasInterfaces())
+        {
+            DNDS_check_throw_info(Device() == R::Device::Host(), "interface DES shields require host execution");
+            input._shields.emplace(BoundaryInputs::Shields{
+                R::Array<real>(R::RowLayout::Dense(input._layout->quadratureRows, 1)),
+                R::Array<real>(R::RowLayout::Dense(input._layout->faces.RowCount(), 1))});
+        }
         BeginBoundaryUpdate(input, stream);
         return input;
     }
@@ -281,6 +288,8 @@ namespace DNDS::Cauchy
             EquationDofOperations::NewVector(input._faceCenters),
             input._property, input._admissibility);
         frozen._layout = input._layout;
+        if (input._shields)
+            frozen._shields.emplace(BoundaryInputs::Shields{input._shields->quadrature.Clone(), input._shields->centers.Clone()});
         frozen._consumerLayout = _data->boundaryLayout;
         frozen._publication = std::make_shared<BoundaryInputs::PublicationSlot>();
         EquationDofOperations::Copy(engine, lane, frozen._quadrature, input._quadrature);
@@ -337,6 +346,13 @@ namespace DNDS::Cauchy
                 engine.Synchronize();
             return;
         }
+        if (input._shields)
+            for (auto *array : {&input._shields->quadrature, &input._shields->centers})
+            {
+                auto write = array->Write();
+                for (index i = 0; i < array->RowCount(); ++i)
+                    write.View()(i, 0) = std::numeric_limits<real>::quiet_NaN();
+            }
         for (auto *values : {&input._quadrature, &input._faceCenters})
         {
             auto write = values->WriteOwned();
@@ -425,6 +441,23 @@ namespace DNDS::Cauchy
         }
         BoundaryInputs::Publication publication{time, epoch};
         publication.sources = std::move(sources);
+        if (input._shields)
+        {
+            const auto q = input._shields->quadrature.Read(), c = input._shields->centers.Read();
+            const auto faces = input._layout->faces.Read();
+            const auto valid = [](real x)
+            { return x >= 0 && x <= 1; };
+            for (index i = 0; i < input._layout->faces.RowCount(); ++i)
+            {
+                const auto range = faces.View()(i, 0);
+                if (!range.interface)
+                    continue;
+                DNDS_check_throw_info(valid(c.View()(i, 0)), "invalid interface center DES shield");
+                for (index j = 0; j < range.quadratureCount; ++j)
+                    DNDS_check_throw_info(valid(q.View()(range.quadratureBegin + j, 0)), "invalid interface quadrature DES shield");
+            }
+            publication.shieldVersions = {input._shields->quadrature.Version(), input._shields->centers.Version()};
+        }
         Snapshot(input._quadrature, publication.versions, publication.shapes);
         Snapshot(input._faceCenters, publication.faceVersions,
                  publication.faceShapes);
@@ -445,6 +478,8 @@ namespace DNDS::Cauchy
         // read access; this function checks provenance, never readiness.
         const auto publication = input.Published();
         DNDS_check_throw_info(publication && publication->time == time &&
+                                  (!input._shields || (input._shields->quadrature.Version() == publication->shieldVersions[0] &&
+                                                       input._shields->centers.Version() == publication->shieldVersions[1])) &&
                                   Current(input._quadrature, publication->versions,
                                           publication->shapes) &&
                                   Current(input._faceCenters,

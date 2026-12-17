@@ -16,6 +16,7 @@ namespace DNDS::Cauchy
         real residualScale;
         std::function<void(LinearProblemContext &, JacobianAssemblyMap)> assemble;
         std::function<void(const EquationDofs &, const Linear::LinearIterationReport &)> apply;
+        std::optional<Physics::Chemistry::ChemicalWorkerPool> workers = {};
     };
 
     /// Static row permutation, interface incidence and persistent increment halo.

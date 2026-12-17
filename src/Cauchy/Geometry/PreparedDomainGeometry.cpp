@@ -63,7 +63,7 @@ namespace DNDS::Cauchy
 
     bool PreparedDomainGeometry::SameDomain(const PreparedDomainGeometry &other) const
     {
-        if (!IsCurrent() || !other.IsCurrent() || _active != other._active || _source.index() != other._source.index())
+        if (!IsCurrent() || !other.IsCurrent() || _active != other._active || _wallPatches != other._wallPatches || _source.index() != other._source.index())
             return false;
         return std::visit([&](const auto &source)
                           {

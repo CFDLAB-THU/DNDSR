@@ -18,10 +18,14 @@ namespace DNDS::Cauchy::FiniteVolumeDetail
         real dissipationCoefficient = 1;
         Riemann::DissipationMode dissipationMode = Riemann::DissipationMode::FullUpwind;
         DNDS_DEVICE_CALLABLE bool UsesDESDissipation() const noexcept { return dissipationMode == Riemann::DissipationMode::DES; }
-        DNDS_DEVICE_CALLABLE real DissipationAtFace(const CellCenterViscosityView &values, index cell, index other) const
+        DNDS_DEVICE_CALLABLE real DissipationAtFace(const CellCenterViscosityView &values, index cell, index other, real donorShield = -1) const
         {
-            return UsesDESDissipation() ? dissipationCoefficient + (1 - dissipationCoefficient) * values.ShieldAtFace(cell, other)
-                                        : dissipationCoefficient;
+            if (!UsesDESDissipation())
+                return dissipationCoefficient;
+            real shield = values.ShieldAtFace(cell, other);
+            if (other == UnInitIndex && donorShield >= 0)
+                shield = .5 * (shield + donorShield);
+            return dissipationCoefficient + (1 - dissipationCoefficient) * shield;
         }
         DNDS_DEVICE_CALLABLE bool NeedsPressureBounds(bool useStencil) const noexcept
         {

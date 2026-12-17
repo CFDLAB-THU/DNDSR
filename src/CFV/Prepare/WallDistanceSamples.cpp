@@ -64,6 +64,8 @@ namespace DNDS::CFV
                 DNDS_check_throw_info(options.integrationOrder >= 1 && options.integrationOrder <= Geom::Elem::INT_ORDER_MAX &&
                     std::isfinite(options.minimumDistance) && options.minimumDistance >= 0,
                     "invalid Cartesian wall sampling options");
+                if (options.externalPatches)
+                    patches = *options.externalPatches;
                 for (index cell = 0; cell < mesh.ownedCells; ++cell)
                     for (index slot = 0; slot < topology.FaceCount(cell); ++slot)
                     {

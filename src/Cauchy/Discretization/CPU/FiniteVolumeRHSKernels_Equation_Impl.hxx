@@ -542,7 +542,16 @@ namespace DNDS::Cauchy::CPU
                                         : equation.PrepareFluxState(meanRight);
                 }
                 auto fluxSettings = baseFluxSettings;
-                fluxSettings.dissipationScale = fluxPolicy.DissipationAtFace(request.centerViscosity, sample.cell, sample.other);
+                real donorShield = -1;
+                if (!internal && boundaryKind == BoundaryKind::Interface && fluxPolicy.UsesDESDissipation())
+                {
+                    if (!request.interfaceShield.data || sample.boundaryPoint < 0 || sample.boundaryPoint >= request.interfaceShield.RowCount())
+                        return NumericalStatus{NumericalError::InvalidInput}.At(iCell, sample.point);
+                    donorShield = request.interfaceShield(sample.boundaryPoint, 0);
+                    if (!(donorShield >= 0 && donorShield <= 1))
+                        return NumericalStatus{NumericalError::InvalidState}.At(iCell, sample.point);
+                }
+                fluxSettings.dissipationScale = fluxPolicy.DissipationAtFace(request.centerViscosity, sample.cell, sample.other, donorShield);
                 if (useWaveJump)
                 {
                     real jump = request.waveJump(iCell, 0);

@@ -116,10 +116,6 @@ namespace DNDS::Cauchy
                 equation.HasRANS() ? std::string_view(equation.RANS().Settings().model) : "none",
                 equation.HasRANS() ? equation.RANS().Settings().desScale : veryLargeReal);
             settings.numerics.riemann.ValidatePressureBlend(!equation.IsACM(), !equation.HasMixture());
-            if (settings.numerics.riemann.dissipationMode == Riemann::DissipationMode::DES)
-                for (const auto &[zone, condition] : settings.boundaries)
-                    DNDS_check_throw_info(condition.kind != "interface",
-                        "DES dissipation requires the remote cell shield across a coupled-domain interface");
             settings.numerics.ValidatePositivity();
             DNDS_check_throw_info(settings.execution.redistributionSetup != CFV::DerivedDataPolicy::Unknown,
                                   "unknown redistribution setup policy");

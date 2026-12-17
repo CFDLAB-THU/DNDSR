@@ -291,6 +291,7 @@ namespace DNDS::Cauchy
         /// whose RHS cannot be evaluated from one face pair alone. Ordinary
         /// fluxes avoid this allocation and their existing fused path.
         std::optional<AuxiliaryValues> rhsAuxiliary;
+        std::optional<R::Array<real>> rhsTurbulence;
         R::MetadataBuffer<index> logicalFirst, vectorStarts;
         R::MetadataBuffer<index> logicalField, logicalComponent;
         index flowFirst = -1, speciesFirst = -1, ransFirst = -1;
@@ -539,7 +540,8 @@ namespace DNDS::Cauchy
             CFV::ReconstructionRegion, real time, std::shared_ptr<PointEvaluator> evaluator = {},
             OptionalRef<const AuxiliaryValues> auxiliary = {},
             OptionalRef<R::Array<real>> faceOutput = {},
-            OptionalRef<const R::Array<real>> incoming = {});
+            OptionalRef<const R::Array<real>> incoming = {},
+            const R::Array<real> *incomingShield = nullptr);
         /// Publish one CPU region's diagnostics after successful execution.
         /// Empty CUDA records are harmless; CheckDeviceFluxStatus is the
         /// device segment's numerical-failure observation boundary.

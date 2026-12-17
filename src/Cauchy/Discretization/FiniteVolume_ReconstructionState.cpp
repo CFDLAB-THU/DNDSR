@@ -222,6 +222,7 @@ namespace DNDS::Cauchy
                                       size_t(_means.PhysicalFieldNumber()),
                               "invalid interface donor publication");
         _means.RequireSchema(_owner->equation.Schema());
+        DNDS_check_throw_info(!_turbulence || _turbulenceVersion == _turbulence->Version(), "stale interface DES shield");
         for (index iField = 0; iField < _means.PhysicalFieldNumber(); ++iField)
         {
             _owner->metrics.ValidateField(
@@ -285,6 +286,13 @@ namespace DNDS::Cauchy
                               "foreign interface reconstruction state");
         reconstruction.binding.Check(state);
         InterfaceDonorPublication result(_data, state.NumericAlias());
+        if (prepared && _data->fluxPolicy.UsesDESDissipation() && HasInterfaces())
+        {
+            DNDS_check_throw_info(work.rhsTurbulence && work.rhsTurbulence->Layout().Width() == 2,
+                                  "prepared DES publication requires a cell shield");
+            result._turbulence = work.rhsTurbulence;
+            result._turbulenceVersion = result._turbulence->Version();
+        }
         for (index iField = 0; iField < state.PhysicalFieldNumber(); ++iField)
             result._meanVersions.push_back(
                 state.PhysicalField(iField).Owned().Version());

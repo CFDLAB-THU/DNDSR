@@ -71,7 +71,7 @@ namespace DNDS::Cauchy::CPU
         std::optional<RHSScalarView> preparedMean;
         RHSFieldView waveJump, pressureMinimum, primitiveGradientValues;
         CellCenterViscosityView centerViscosity;
-        RHSScalarView incoming;
+        RHSScalarView incoming, interfaceShield;
         RHSOutputView faceValues, lowFaceValues;
         Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::FixedRows<3>> wallFlux;
         bool captureBoundaryFlux = false, genericFluxOracle = false;

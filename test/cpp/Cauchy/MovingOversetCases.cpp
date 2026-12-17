@@ -11,14 +11,9 @@ namespace
     namespace C = DNDS::Cauchy;
     namespace T = StaticOversetTest;
 
-    C::Json ImplicitOverset(int ranks, bool split, const std::string &reconstruction)
-    {
-        auto input = T::Input(ranks, split, !split, reconstruction);
-        input["time"]["method"] = "bdf1";
-        input["linearCoupling"] = "rankLocal";
-        input["defaults"]["implicit"] = {{"iterations", 3}, {"diagonal", "block"}, {"jacobianAction", "assembled"}, {"rejectUnconvergedStages", false}, {"linear", {{"method", "ilu"}, {"stopping", "fixedCount"}, {"iterations", 2}}}};
-        return input;
-    }
+    using T::FreePressureInput;
+    using T::ImplicitOverset;
+    using T::MovingInput;
 }
 
 TEST_CASE("Stationary overset transfers at the accepted clock and rebuilds the common implicit system")
@@ -96,27 +91,6 @@ TEST_CASE("Stationary VR remap preserves a compatible seed and reconstructs on c
     request.reconstruct = false;
     simulation.UpdateTreeOverset(request);
     REQUIRE(simulation.Advance(.0001).accepted);
-}
-
-namespace
-{
-    C::Json MovingInput(int ranks, bool split, std::string method = "bdf1")
-    {
-        auto input = ImplicitOverset(ranks, split, "gradient");
-        input["time"]["method"] = method;
-        auto &group = input["treeOverset"];
-        group["motionInterval"] = .005;
-        for (int b = 0; b < 2; ++b)
-        {
-            group["foreground"][b]["motionRadius"] = 2.01;
-            group["foreground"][b]["displacement"] = .009;
-            auto &motion = input["domains"][b + 1]["overrides"]["motion"];
-            motion["center"] = {b ? 1.65 : -1.65, 0., 0.};
-            motion["translationVelocity"] = {b ? .05 : -.05, 0., 0.};
-            motion["angularVelocity"] = {0., 0., b ? -.4 : .4};
-        }
-        return input;
-    }
 }
 
 TEST_CASE("Moving DITR uses both rank-local donor graphs and rebuilds them on the next assembly")
@@ -280,16 +254,6 @@ namespace
         return sum;
     }
 
-    C::Json FreePressureInput(int ranks)
-    {
-        auto input = MovingInput(ranks, false);
-        auto &defaults = input["defaults"];
-        defaults.erase("initialPrimitive");
-        defaults["equation"] = {{"system", "incompressibleACM"}, {"eos", "none"}, {"referenceScales", {{"rho0", 1}, {"U0", 1}, {"L0", 1}, {"T0", 300}}}};
-        defaults["initialState"] = {{"type", "primUP"}, {"state", {.05, 0., 0., -2.}}};
-        defaults["numerics"]["viscousGradient"] = "polynomial";
-        return input;
-    }
 }
 
 TEST_CASE("Moving free pressure keeps its implicit datum at AMR and on the new donor graph")

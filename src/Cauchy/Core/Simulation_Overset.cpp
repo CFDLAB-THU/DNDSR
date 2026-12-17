@@ -5,6 +5,7 @@
 #include "Cauchy/Implicit/RankLinearSystem.hpp"
 #include "CFV/Plans/DistributedInterfaceSamplingPlan.hpp"
 #include "DNDS/MPI/CollectiveStage.hpp"
+#include <numeric>
 
 namespace DNDS::Cauchy
 {
@@ -24,11 +25,10 @@ namespace DNDS::Cauchy
         };
 
         Array Sample(const Geom::DistributedDonorPointRoute &route, const Domain *domain,
-                     const std::optional<AcceptedDonor> &donor, index field, index width)
+                     const std::optional<AcceptedDonor> &donor, const std::vector<index> &widths)
         {
             std::optional<CFV::FiniteVolumePlan> metrics;
             std::optional<CFV::VariationalReconstructionPlan> reconstruction;
-            std::optional<CFV::DonorInputs> inputs;
             route.Context()->LocalStage([&]
                                         {
                 if (domain)
@@ -38,37 +38,88 @@ namespace DNDS::Cauchy
                     if (const auto polynomial = fv.PolynomialReconstruction())
                         reconstruction = *polynomial;
                     donor->publication->Validate();
-                    inputs.emplace(donor->publication->SamplingInputs(field));
                 } });
             const CFV::DistributedInterfaceSamplingPlan plan(std::move(metrics), std::move(reconstruction), route);
-            auto work = plan.BuildWorkspace(width);
-            Array samples(Runtime::RowLayout::Dense(route.Size(), width));
-            plan.EvaluateCoupled(inputs, work, samples);
+            Array samples(Runtime::RowLayout::Dense(route.Size(), std::accumulate(widths.begin(), widths.end(), index(0))));
+            index first = 0;
+            for (index f = 0; f < index(widths.size()); ++f)
+            {
+                std::optional<CFV::DonorInputs> inputs;
+                route.Context()->LocalStage([&]
+                                            { if (domain) inputs.emplace(donor->publication->SamplingInputs(f)); });
+                auto work = plan.BuildWorkspace(widths[f]);
+                if (widths.size() == 1)
+                    plan.EvaluateCoupled(inputs, work, samples);
+                else
+                {
+                    Array part(Runtime::RowLayout::Dense(route.Size(), widths[f]));
+                    plan.EvaluateCoupled(inputs, work, part);
+                    const auto read = part.Read();
+                    auto write = samples.Write();
+                    for (index row = 0; row < route.Size(); ++row)
+                        for (index j = 0; j < widths[f]; ++j)
+                            write.View()(row, first + j) = read.View()(row, j);
+                }
+                first += widths[f];
+            }
             return samples;
         }
 
-        std::vector<index> FieldWidths(const Domains &domains, const DomainPlacement &placement)
+        // Check and transfer whole logical states, including all independent
+        // species and turbulence variables. No partial field is admissible alone.
+        Array Means(const EquationDofs &state)
         {
-            const auto root = placement.Group(0).ranks.front();
-            index count = placement.Rank() == root ? domains.front()->Dofs().PhysicalFieldNumber() : 0;
-            MPI_Bcast(&count, 1, MPI_INT64_T, root, placement.Control());
-            std::vector<index> widths(count);
-            if (placement.Rank() == root)
-                for (index f = 0; f < count; ++f)
-                    widths[f] = index(domains.front()->Dofs().PhysicalField(f).Width());
-            MPI_Bcast(widths.data(), int(count), MPI_INT64_T, root, placement.Control());
-            MPI::LocalStage(MPIInfo(placement.Control()), [&]
-                            {
-                for (const auto &domain : domains)
-                    if (domain)
+            if (state.PhysicalFieldNumber() == 1)
+                return state.PhysicalField(0).Owned();
+            const auto read = state.ReadOwned();
+            const auto layout = read.ComponentLayout();
+            const auto values = layout.View();
+            Array result(Runtime::RowLayout::Dense(state.Space().OwnedRows(), state.ComponentNumber()));
+            auto write = result.Write();
+            const auto out = write.View();
+            for (index row = 0; row < result.RowCount(); ++row)
+                for (index j = 0; j < state.ComponentNumber(); ++j)
+                    out(row, j) = values(row, j);
+            return result;
+        }
+
+        std::vector<std::vector<index>> FieldWidths(const Domains &domains, const DomainPlacement &placement)
+        {
+            std::vector<std::vector<index>> result(domains.size());
+            for (index i = 0; i < index(domains.size()); ++i)
+            {
+                auto &widths = result[i];
+                const auto root = placement.Group(i).ranks.front();
+                index count = placement.Rank() == root ? domains[i]->Dofs().PhysicalFieldNumber() : 0;
+                MPI_Bcast(&count, 1, MPI_INT64_T, root, placement.Control());
+                widths.resize(count);
+                if (placement.Rank() == root)
+                    for (index f = 0; f < count; ++f)
+                        widths[f] = index(domains[i]->Dofs().PhysicalField(f).Width());
+                MPI_Bcast(widths.data(), int(count), MPI_INT64_T, root, placement.Control());
+            }
+            placement.ControlContext()->LocalStage([&]
+                                                   {
+                const auto total = std::accumulate(result.front().begin(), result.front().end(), index(0));
+                for (auto i : placement.LocalDomains())
+                {
+                    const auto &state = domains[i]->Dofs();
+                    const auto &widths = result[i];
+                    DNDS_check_throw_info(state.PhysicalFieldNumber() == index(widths.size()) && state.ComponentNumber() == total,
+                                          "inconsistent overset transfer schema");
+                    // Domain construction uses either one field or one per block, in schema order.
+                    index first = 0;
+                    for (index b = 0; b < state.BlockNumber(); ++b)
                     {
-                        const auto &state = domain->Dofs();
-                        DNDS_check_throw_info(state.PhysicalFieldNumber() == count, "inconsistent overset physical field count");
-                        for (index f = 0; f < count; ++f)
-                            DNDS_check_throw_info(index(state.PhysicalField(f).Width()) == widths[f],
-                                                  "inconsistent overset physical field width");
-                    } });
-            return widths;
+                        const auto location = state.LocateBlock(b);
+                        const auto field = location.physicalField;
+                        DNDS_check_throw_info(index(state.PhysicalField(field).Width()) == widths.at(field) &&
+                                                  std::accumulate(widths.begin(), widths.begin() + field, location.firstComponent) == first,
+                                              "overset transfer requires schema-ordered fields");
+                        first += location.componentNumber;
+                    }
+                } });
+            return result;
         }
     }
 
@@ -117,8 +168,7 @@ namespace DNDS::Cauchy
                                                                    bool(request.size), bool(request.partition), request.localRowSeed, request.verifyInitialRate});
         const auto widths = FieldWidths(_domains, _placement);
         const bool acm = _config.Domains().front().settings.equation.system == "incompressibleACM";
-        DNDS_check_throw_info(widths.size() == 1 && widths[0] == (acm ? 4 : 5),
-                              "overset reassembly requires one laminar physical flow field");
+        const auto width = std::accumulate(widths.front().begin(), widths.front().end(), index(0));
         const auto &group = *_config.TreeOverset();
         const auto &bg = std::find_if(_config.Domains().begin(), _config.Domains().end(),
                                       [&](const auto &d)
@@ -172,16 +222,17 @@ namespace DNDS::Cauchy
                           diagnostics.domainSeconds = moved - start;
                           const auto apply = [&](const auto &plan, bool reconstruct)
                           {
-                              for (index f = 0; f < index(widths.size()); ++f)
                               {
                                   std::vector<std::optional<Array>> values(ids.size());
-                                  for (size_t d = 0; d < ids.size(); ++d)
-                                      if (const auto &old = _domains[ids[d]])
-                                          values[d] = old->Dofs().PhysicalField(f).Owned();
+                                  _placement.ControlContext()->LocalStage([&]
+                                                                          {
+                                      for (size_t d = 0; d < ids.size(); ++d)
+                                          if (const auto &old = _domains[ids[d]])
+                                              values[d] = Means(old->Dofs()); });
                                   typename std::decay_t<decltype(plan)>::Evaluator evaluate;
                                   if (reconstruct)
                                       evaluate = [&](size_t d, const auto &route)
-                                      { return Sample(route, _domains[ids[d]].get(), donors[ids[d]], f, widths[f]); };
+                                      { return Sample(route, _domains[ids[d]].get(), donors[ids[d]], widths[ids[d]]); };
                                   typename std::decay_t<decltype(plan)>::Transform transform;
                                   if (_config.TreeOverset()->motionInterval)
                                   {
@@ -198,7 +249,7 @@ namespace DNDS::Cauchy
                                           std::copy(local.begin(), local.end(), v);
                                       };
                                   }
-                                  const auto result = plan.TryApply(values, widths[f], evaluate, transform,
+                                  const auto result = plan.TryApply(values, width, evaluate, transform,
                                                                     [&](size_t receiver, const real *row)
                                                                     {
                                                                         const auto &target = *replacement[ids[receiver]];
@@ -213,16 +264,18 @@ namespace DNDS::Cauchy
                         for (size_t d = 0; d < ids.size(); ++d)
                             if (auto &next = replacement[ids[d]])
                             {
-                                auto &field = next->Dofs().PhysicalField(f);
+                                auto &state = next->Dofs();
                                 const auto &active = plan.Active(d);
-                                DNDS_check_throw_info(field.Owned().RowCount() == index(active.size()) &&
-                                                      index(field.Width()) == widths[f], "replacement mean field schema mismatch");
+                                DNDS_check_throw_info(state.Space().OwnedRows() == index(active.size()) &&
+                                                      state.ComponentNumber() == width, "replacement mean field schema mismatch");
                                 const auto read = result->at(d).Read();
-                                auto write = field.Owned().Write();
+                                auto write = state.WriteOwned();
+                                const auto layout = write.ComponentLayout();
+                                const auto out = layout.View();
                                 for (index row = 0; row < index(active.size()); ++row)
                                     if (active[row])
-                                        for (index col = 0; col < widths[f]; ++col)
-                                            write.View()(row, col) = read.View()(row, col);
+                                        for (index col = 0; col < width; ++col)
+                                            out(row, col) = read.View()(row, col);
                             } });
                               }
                               int valid = 1;
@@ -296,7 +349,7 @@ namespace DNDS::Cauchy
                             MPI_Bcast(&width, 1, MPI_INT64_T, root, control);
                             return width ? std::optional<Array>(plan.CopyCompatible(d, array, width)) : std::nullopt;
                         };
-                        for (index f = 0; f < index(widths.size()); ++f)
+                        for (index f = 0; f < index(widths[i].size()); ++f)
                         {
                             const auto values = copy(guess ? std::optional<Array>(guess->PhysicalField(f).Owned()) : std::nullopt);
                             if (warm)

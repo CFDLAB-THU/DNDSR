@@ -34,10 +34,22 @@ namespace DNDS::Cauchy
                                   "equation initialization row space/worker profile differs");
             auto fractions = _data->equation.IndependentMassFractions(massFractions);
             for (auto &value : fractions) value *= primitive[0];
-            auto evaluator = _data->equation.MakePointEvaluator(workers ? workers->Acquire() : Physics::Chemistry::ChemicalWorkerPool::Lease{}, {});
-            const auto value = _data->motion.At(0).LocalState(evaluator.FromPrimitive(primitive, {fractions.data(), int(fractions.size())}, temperature));
+            const auto value = [&]
+            {
+                auto evaluator = _data->equation.MakePointEvaluator(workers ? workers->Acquire() : Physics::Chemistry::ChemicalWorkerPool::Lease{}, {});
+                return _data->motion.At(0).LocalState(evaluator.FromPrimitive(primitive, {fractions.data(), int(fractions.size())}, temperature));
+            }();
             if (Metrics().IsCartesian())
-                DNDS_check_throw_info(PrepareAdmissibility(workers).View().Admissible(value), "Cartesian initialization baseline is inadmissible");
+            {
+                // Release the EOS worker before preparing bounds. The policy
+                // reads all logical components, including turbulence and Ns-1.
+                std::vector<real> row(value.begin(), value.end());
+                if (_data->equation.HasRANS())
+                    row.insert(row.end(), rans.begin(), rans.begin() + _data->equation.RANS().ComponentNumber());
+                row.insert(row.end(), fractions.begin(), fractions.end());
+                DNDS_check_throw_info(index(row.size()) == state.ComponentNumber() && PrepareAdmissibility(workers).View().Admissible(row),
+                                      "Cartesian initialization baseline is inadmissible");
+            }
             // Resolve/validate EOS input before obtaining any state writer.
             auto output = state.WriteOwned();
             const auto flow = output.Block("flow");

@@ -809,7 +809,8 @@ namespace DNDS::Cauchy
         const auto submitSpatialRows = [&](CFV::ReconstructionRegion region)
         {
             rhsSubmissions.push_back(work.SubmitRHS(engine, stream, state, *residual,
-                                                    region, time, {}, OptionalRef<const AuxiliaryValues>(auxiliary), {}, incoming));
+                                                    region, time, {}, OptionalRef<const AuxiliaryValues>(auxiliary), {}, incoming,
+                                                    boundary ? boundary->InterfaceShield(_data->stencil.quadratureBoundaryValues) : nullptr));
             const auto record = rhsSubmissions.back();
             if (checks)
             {
@@ -880,6 +881,8 @@ namespace DNDS::Cauchy
                 work.PublishSpatialObservation(*residual);
             work.boundaryMomentumCurrent = bool(residual);
             work.boundaryFacialFluxCurrent = bool(residual) && work.captureBoundaryFlux;
+            if (_data->fluxPolicy.UsesDESDissipation() && HasInterfaces())
+                work.rhsTurbulence = auxiliary->cellTurbulentViscosity;
             work.rhsState.emplace(state, boundary, time);
             if (reconstruction.coefficients)
             {

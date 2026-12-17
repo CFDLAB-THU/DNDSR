@@ -2,6 +2,7 @@
 #include "Cauchy/Interface/CPU/InterfacePacketKernels.hpp"
 #include "Cauchy/Interface/CPU/InterfaceSamplingKernels.hpp"
 #include "Cauchy/Interface/InterfacePacketOperator.hpp"
+#include "Cauchy/Physics/ThermalAdmissibility.hpp"
 #include "CFV/Plans/DistributedInterfaceSamplingPlan.hpp"
 #include "DNDS/MPI/CollectiveStage.hpp"
 #include "DNDS/Runtime/Execution/EagerArrayBatch.hpp"
@@ -165,6 +166,11 @@ namespace DNDS::Cauchy
                 std::optional<std::pair<Geom::RigidPose, Geom::RigidPose>> poses;
                 std::optional<CFV::DistributedInterfaceSamplingPlan> sampling;
                 std::vector<DonorField> fields;
+                std::optional<DonorField> shield;
+                // SetVolumeRoutes can replace the connection for the other
+                // DITR stage. Pin both address lists with this stage's sampler.
+                R::Array<index> donorCells;
+                R::Array<InterfacePacketRow> receiverRows;
                 std::optional<InterfacePacketOperator> packet;
                 std::optional<StateEpoch> epoch;
                 uint64_t mapGeneration = 0;
@@ -230,8 +236,66 @@ namespace DNDS::Cauchy
         {
             return receiverChecks.at(size_t(receiver)) ? *checkedValues : *uncheckedValues;
         }
+        void CheckVolumeSamples(const Connection &connection, Connection::StageRoute &route, const EquationDofs &source,
+                                const std::shared_ptr<const AdmissibilityPolicy> &bounds)
+        {
+            auto &lane = Lane(connection.receiver);
+            std::vector<R::ArrayOperand<real, false, R::UniformTableRows>> means;
+            std::vector<R::ArrayOperand<real, true, R::UniformTableRows>> samples;
+            const auto &cells = route.donorCells;
+            std::vector<EquationBlockLocation> blocks;
+            for (index i = 0; i < source.BlockNumber(); ++i)
+                blocks.push_back(source.LocateBlock(i));
+            for (index i = 0; i < source.PhysicalFieldNumber(); ++i)
+            {
+                means.push_back(R::ReadAs<R::UniformTableRows>(source.PhysicalField(i).Owned()));
+                auto &sample = route.fields.at(i).workspace->donorValues;
+                DNDS_check_throw_info(cells.RowCount() == sample.RowCount(),
+                                      "stage donor row count mismatch, cells=" + std::to_string(cells.RowCount()) +
+                                          " samples=" + std::to_string(sample.RowCount()));
+                samples.push_back(R::ReadWriteAs<R::UniformTableRows>(sample));
+            }
+            R::SubmitArrayBatch(lane.engine, lane.compute, [bounds, blocks = std::move(blocks), width = source.ComponentNumber(), counter = &meanFallbacks](R::ExecutionContext, auto inputs, auto outputs, auto cells)
+                                {
+                    const auto policy = bounds->View();
+                    std::vector<real> row(width);
+                    index count = 0;
+                    for (index i = 0; i < cells.RowCount(); ++i)
+                    {
+                        index k = 0;
+                        for (const auto &b : blocks)
+                            for (index j = 0; j < b.componentNumber; ++j)
+                                row[k++] = outputs[b.physicalField](i, b.firstComponent + j);
+                        if (policy.Admissible(row))
+                            continue;
+                        ++count;
+                        for (index f = 0; f < inputs.size(); ++f)
+                            for (index j = 0; j < inputs[f].Width(); ++j)
+                                outputs[f](i, j) = inputs[f](cells(i, 0), j);
+                    }
+                    counter->fetch_add(count, std::memory_order_relaxed); }, std::move(means), std::move(samples), std::make_tuple(R::ReadAs<R::FixedRows<1>>(cells)));
+        }
+
+        static void SampleShield(ValueLane &lane, Connection::StageRoute &route, const R::Array<real> *turbulenceField)
+        {
+            auto &out = route.shield->workspace->donorValues;
+            if (turbulenceField)
+                R::SubmitArrays(lane.engine, lane.compute, [](R::ExecutionContext, auto cells, auto turbulence, auto values)
+                                {
+                        for (index i = 0; i < values.RowCount(); ++i)
+                            values(i, 0) = turbulence(cells(i, 0), 1); }, R::ReadAs<R::FixedRows<1>>(route.donorCells), R::ReadAs<R::UniformTableRows>(*turbulenceField), R::WriteAs<R::FixedRows<1>>(out));
+            else
+                // Bootstrap packets precede the first mean-gradient pass.
+                // Use the fully shielded RANS limit for that predictor.
+                R::SubmitArrays(lane.engine, lane.compute, [](R::ExecutionContext, auto values)
+                                { for (index i = 0; i < values.RowCount(); ++i) values(i, 0) = 1; }, R::WriteAs<R::FixedRows<1>>(out));
+        }
+
         std::vector<std::optional<FiniteVolume>> discrete;
         std::vector<std::optional<Physics::Chemistry::ChemicalWorkerPool>> workers;
+        std::vector<std::shared_ptr<const AdmissibilityPolicy>> donorBounds;
+        std::atomic<index> meanFallbacks{0};
+        std::vector<bool> usesShield;
         std::vector<RigidMotion> motion;
         std::vector<std::optional<BoundaryInputs>> incoming;
         std::vector<std::optional<BoundaryInputs>> staging;
@@ -318,6 +382,7 @@ namespace DNDS::Cauchy
                 data.workers.resize(localDomains.size());
             DNDS_check_throw_info(data.workers.size() == localDomains.size(),
                                   "interface chemistry-worker descriptor count differs");
+            data.donorBounds.resize(localDomains.size());
             data.incoming.resize(localDomains.size());
             data.staging.resize(localDomains.size());
             data.accepted.resize(localDomains.size());
@@ -334,11 +399,19 @@ namespace DNDS::Cauchy
                 }
             data.checkedValues = std::make_unique<Data::ValueLane>(true, localDevice.value_or(R::Device::Host()), hostThreads);
             data.uncheckedValues = std::make_unique<Data::ValueLane>(false, localDevice.value_or(R::Device::Host()), hostThreads);
-            for(const auto &domain:config.Domains()) data.motion.emplace_back(domain.settings.motion,domain.settings.mesh.dimension);
+            for (const auto &domain : config.Domains())
+            {
+                data.motion.emplace_back(domain.settings.motion, domain.settings.mesh.dimension);
+                data.usesShield.push_back(domain.settings.numerics.riemann.dissipationMode == Riemann::DissipationMode::DES);
+            }
             for(index iDomain=0;iDomain<index(localDomains.size());++iDomain)
                 if(localDomains[iDomain])
                 {
                     data.discrete[iDomain]=*localDomains[iDomain];
+                    const auto &fv = *localDomains[iDomain];
+                    if (config.TreeOverset() && fv.Device() == R::Device::Host() &&
+                        (fv.Equation().HasRANS() || fv.Equation().HasMixture() || fv.Settings().numerics.positivity))
+                        data.donorBounds[iDomain] = std::make_shared<AdmissibilityPolicy>(fv.PrepareAdmissibility(data.workers[iDomain]));
                     if(localDomains[iDomain]->HasInterfaces())
                     {
                         data.incoming[iDomain]=localDomains[iDomain]->BuildBoundaryInputs(data.workers[iDomain], data.Lane(iDomain).compute);
@@ -577,12 +650,13 @@ namespace DNDS::Cauchy
         for (const auto &connection : _data->connections)
             result.queryPoints += connection.receiverRows.RowCount();
         result.changedDonors = _data->changedDonors;
-        index counts[3]{result.queryPoints, result.changedDonors, _data->remoteValueBytes};
+        index counts[4]{result.queryPoints, result.changedDonors, _data->remoteValueBytes, _data->meanFallbacks.load()};
         MPI::AllreduceInPlace<MPI::Reduction::Sum>(
             MPI::ContiguousView<index>{counts, std::size(counts)}, _data->mpi.comm);
         result.queryPoints = counts[0];
         result.changedDonors = counts[1];
         result.remoteValueBytes = counts[2];
+        result.meanFallbacks = counts[3];
         result.maximumGap = _data->maximumGap;
         result.maximumGap = MPI::AllreduceValue<MPI::Reduction::Max>(
             result.maximumGap, _data->mpi.comm);
@@ -903,6 +977,9 @@ namespace DNDS::Cauchy
                     ++data.mapBuilds;
                     ++route.mapGeneration; });
                 route.fields.clear();
+                route.shield.reset();
+                route.donorCells = map.DonorQueryCells();
+                route.receiverRows = connection.receiverRows;
                 route.sampling.reset();
                 route.sampling.emplace(std::move(metrics),
                                        std::move(reconstruction),
@@ -935,14 +1012,14 @@ namespace DNDS::Cauchy
                         field.workspace =
                             route.sampling->BuildWorkspace(width);
                         field.values = R::Array<real>(R::RowLayout::Dense(
-                            connection.receiverRows.RowCount(), width), route.sampling->Device());
+                            route.receiverRows.RowCount(), width), route.sampling->Device());
                     }
                     if (receiver)
                     {
                         const auto &packet = *data.staging[connection.receiver];
                         std::vector<R::MetadataBuffer<index>> componentMaps;
                         for (const auto &field : route.fields) componentMaps.push_back(field.logicalComponents);
-                        route.packet.emplace(connection.receiverRows, std::move(componentMaps), connection.vectorStarts,
+                        route.packet.emplace(route.receiverRows, std::move(componentMaps), connection.vectorStarts,
                             packet.QuadratureValues().ComponentNumber(),
                             packet.QuadratureValues().CoupledField().Owned().RowCount(),
                             packet.FaceCenterValues().CoupledField().Owned().RowCount(),
@@ -960,6 +1037,16 @@ namespace DNDS::Cauchy
                             std::to_string(epoch.coupledStage) + "-field-" +
                             std::to_string(iField));
                 }
+                if (data.usesShield[connection.receiver])
+                {
+                    DNDS_check_throw_info(data.usesShield[connection.donor], "DES interface needs a donor with DES shielding enabled");
+                    auto &shield = route.shield.emplace();
+                    shield.workspace = route.sampling->BuildWorkspace(1);
+                    shield.values = R::Array<real>(R::RowLayout::Dense(route.receiverRows.RowCount(), 1));
+                    shield.result = route.sampling->BindResult(
+                        *shield.workspace, shield.values, R::TransferMode::Persistent,
+                        "cauchy-des-shield-" + std::to_string(connection.protocol) + "-slot-" + std::to_string(epoch.coupledStage));
+                }
                 route.poses = std::make_pair(donorPose, receiverPose);
             }
             route.epoch = epoch;
@@ -974,7 +1061,25 @@ namespace DNDS::Cauchy
                     route.sampling->EvaluateDonors(
                         data.Lane(connection.receiver).engine, data.Lane(connection.receiver).compute, input,
                         *route.fields[size_t(iField)].workspace);
+                }
+                // Overset queries need not coincide with positivity quadrature
+                // points. Validate the assembled equation row in donor axes
+                // before sending it, with one decision for all physical fields.
+                const auto &bounds = data.donorBounds[connection.donor];
+                if (publication && connection.volume && bounds && publication->_kind != InterfaceDonorPublication::Kind::Constant)
+                {
+                    data.CheckVolumeSamples(connection, route, publication->_means, bounds);
                 } });
+            if (route.shield)
+            {
+                // A shield is a cell diagnostic. Sample its donor mean using
+                // the identical route, never extrapolate it as a flow DOF.
+                auto &lane = data.Lane(connection.receiver);
+                Data::SampleShield(lane, route, publication && publication->_turbulence ? &*publication->_turbulence : nullptr);
+                transfers.emplace_back(connection.receiver, route.shield->result->SubmitAfter(
+                                                                lane.engine, lane.communication, lane.compute.Record()));
+                data.remoteValueBytes += route.remoteRows * sizeof(real);
+            }
             data.remoteValueBytes += route.remoteRows * connection.donorDescriptor.at(0) * sizeof(real);
             for (auto &field : route.fields)
             {
@@ -1031,6 +1136,17 @@ namespace DNDS::Cauchy
                 auto &lane = data.Lane(connection.receiver);
                 DNDS_check_throw_info(route.packet, "interface receiver has no prepared packet operator");
                 route.packet->Submit(lane.engine, lane.compute, inputs, quadrature, faces, rotation);
+                if (route.shield)
+                {
+                    DNDS_check_throw_info(packet._shields, "missing interface shield destinations");
+                    R::SubmitArrays(lane.engine, lane.compute, [](R::ExecutionContext, auto rows, auto values, auto q, auto f)
+                                    {
+                        for (index i = 0; i < rows.RowCount(); ++i)
+                        {
+                            const auto target = rows(i, 0);
+                            (target.faceCenter ? f : q)(target.row, 0) = values(i, 0);
+                        } }, R::ReadAs<R::FixedRows<1>>(route.receiverRows), R::ReadAs<R::FixedRows<1>>(route.shield->values), R::ReadWriteAs<R::FixedRows<1>>(packet._shields->quadrature), R::ReadWriteAs<R::FixedRows<1>>(packet._shields->centers));
+                }
                 DNDS_check_throw_info(
                     route.mapGeneration > 0 && !route.fields.empty() &&
                         route.fields.front().workspace &&
@@ -1121,11 +1237,22 @@ namespace DNDS::Cauchy
             DNDS_check_throw_info(state.completion.Ready(),
                                   "interface refresh publication preceded its completion event");
         auto &data = *state.data;
-        for (index iDomain = 0; iDomain < index(data.discrete.size()); ++iDomain)
-            if (data.staging[iDomain])
-                data.discrete[iDomain]->PublishBoundaryInputs(
-                    *data.staging[iDomain], state.time, state.epoch,
-                    std::move(state.sources[size_t(iDomain)]), data.Lane(iDomain).compute);
+        try
+        {
+            for (index iDomain = 0; iDomain < index(data.discrete.size()); ++iDomain)
+                if (data.staging[iDomain])
+                    data.discrete[iDomain]->PublishBoundaryInputs(
+                        *data.staging[iDomain], state.time, state.epoch,
+                        std::move(state.sources[size_t(iDomain)]), data.Lane(iDomain).compute);
+        }
+        catch (...)
+        {
+            // All transfers are retired. Keep the last valid publication
+            // and report the original numerical error to the controller.
+            state.finished = true;
+            state.operation.Release();
+            throw;
+        }
         data.incoming.swap(data.staging);
         data.useAccepted = false;
         state.published = data.incoming;

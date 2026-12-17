@@ -2,6 +2,7 @@
 #include "Cauchy/Implicit/InterfaceLinearization.hpp"
 #include "Cauchy/Implicit/NonlinearIteration.hpp"
 #include "Cauchy/State/EquationDofAlgebra.hpp"
+#include "Cauchy/Physics/PointProperties.hpp"
 #include "DNDS/Runtime/Communication/SparseBatchExchange.hpp"
 #include "DNDS/Diagnostics/Timeline.hpp"
 #include <map>
@@ -88,7 +89,8 @@ namespace DNDS::Cauchy
         std::vector<InterfaceDonorRow> donors;
         std::vector<RigidFrame> frames;
         ImplicitSettings controls;
-        index width, owned = 0;
+        bool acm, extendedGas;
+        index width = 0, owned = 0;
         std::shared_ptr<LinearProblemContext> problem;
         std::optional<Field> rhs, means;
         std::optional<R::TransferBinding> meanHalo;
@@ -98,7 +100,9 @@ namespace DNDS::Cauchy
         Data(const SimulationConfig &config, const DomainPlacement &domains, std::vector<InterfaceDonorRow> input, real time)
             : placement(domains), local(domains.LocalDomains()), maps(domains.DomainNumber()),
               donors(std::move(input)), controls(config.Domains().front().settings.implicit),
-              width(config.Domains().front().settings.equation.system == "incompressibleACM" ? 4 : 5)
+              acm(config.Domains().front().settings.equation.system == "incompressibleACM"),
+              extendedGas(!acm && (config.Domains().front().settings.equation.rans.model != "none" ||
+                                   config.Domains().front().settings.equation.eos == "idealGasMixture"))
         {
             for (const auto &domain : config.Domains())
                 frames.push_back(RigidMotion(domain.settings.motion, domain.settings.mesh.dimension).At(time));
@@ -107,6 +111,11 @@ namespace DNDS::Cauchy
         void Prepare(const std::vector<DomainLinearRows> &domains)
         {
             const auto context = placement.ControlContext();
+            // Mixture width is known only after the mechanism is loaded.
+            // Nonmembers contribute zero, including empty simulation ranks.
+            width = MPI::AllreduceValue<MPI::Reduction::Max>(
+                domains.empty() ? index(0) : domains.front().state.ComponentNumber(), placement.Control());
+            DNDS_check_throw_info(acm ? width >= 4 && width <= 6 : width >= 5, "invalid coupled equation width");
             std::vector<Address> ghosts;
             std::vector<std::vector<index>> columns;
             std::vector<index> core;
@@ -336,6 +345,42 @@ namespace DNDS::Cauchy
             }
         }
 
+        void AddExtendedGasInterfaces(const std::vector<DomainLinearRows> &domains)
+        {
+            const auto localRead = means->Owned().Read(), ghostRead = means->Ghost().Read();
+            const auto values = localRead.View<R::UniformTableRows>(), ghost = ghostRead.View<R::UniformTableRows>();
+            auto diagWrite = problem->Diagonal().Write();
+            auto offWrite = problem->OffDiagonal().Write();
+            const auto diagonal = diagWrite.View<R::UniformTableRows>();
+            const auto off = offWrite.View();
+            std::vector<real> donor(width);
+            Eigen::MatrixXd block(width, width);
+            for (size_t k = 0; k < domains.size(); ++k)
+            {
+                const auto &map = maps[local[k]];
+                const auto &input = domains[k];
+                if (!input.apply || map.samples.empty())
+                    continue;
+                const auto &equation = input.fv.Equation();
+                const auto independent = equation.HasMixture() ? int(equation.Mixture().SpeciesNumber()) - 1 : 0;
+                auto evaluator = equation.MakePointEvaluator(
+                    input.workers ? input.workers->Acquire() : Physics::Chemistry::ChemicalWorkerPool::Lease{}, {false, false, true});
+                const auto read = input.auxiliary.faceSpectralRadius->Read();
+                const auto radius = read.View<R::UniformTableRows>();
+                for (const auto &s : map.samples)
+                {
+                    for (index j = 0; j < width; ++j)
+                        donor[j] = s.column < owned ? values(s.column, j) : ghost(s.column - owned, j);
+                    const auto lambda = radius(s.auxiliary, 0) + radius(s.auxiliary, 1);
+                    s.geometry.CompressibleDonor(evaluator, independent, donor, input.residualScale, lambda, block);
+                    const real factor = .5 * input.residualScale * s.geometry.measure * lambda;
+                    for (index j = 0; j < width; ++j)
+                        diagonal(s.row, (width + 1) * j) += factor;
+                    off(s.row, s.slot) += block;
+                }
+            }
+        }
+
         void Scatter(const std::vector<DomainLinearRows> &domains)
         {
             const auto read = solver->Solution().Owned().Read();
@@ -419,7 +464,11 @@ namespace DNDS::Cauchy
         data.meanBytes += data.problem->Space().GhostRows() * data.problem->Components() * sizeof(real);
         context->LocalStage([&]
                             {
-            if (data.width == 4)
+            if (data.extendedGas)
+                data.AddExtendedGasInterfaces(domains);
+            else if (data.width == 6)
+                data.AddInterfaces<6>(domains);
+            else if (data.width == 4)
                 data.AddInterfaces<4>(domains);
             else
                 data.AddInterfaces<5>(domains); });

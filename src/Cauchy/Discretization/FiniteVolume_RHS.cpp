@@ -263,6 +263,13 @@ namespace DNDS::Cauchy
         request.pressureMinimum = pressureMinimum;
         request.primitiveGradientValues = primitiveGradientValues;
         request.incoming = incoming;
+        std::optional<R::Array<real>::ReadLease> shield;
+        if (this->incoming)
+            if (const auto *buffer = this->incoming->InterfaceShield(owner->stencil.quadratureBoundaryValues))
+            {
+                shield.emplace(buffer->Read());
+                request.interfaceShield = shield->View<R::UniformTableRows>();
+            }
         request.faceValues = faceValues;
         request.lowFaceValues = lowFaceValues;
         request.wallFlux = wallFlux;

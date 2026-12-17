@@ -315,6 +315,8 @@ TEST_CASE("Hybrid RANS dissipation prepares the cell shield and averages it symm
     policy.dissipationCoefficient = .2;
     CHECK(policy.DissipationAtFace(table, 0, 1) == doctest::Approx(.6));
     CHECK(policy.DissipationAtFace(table, 1, 0) == doctest::Approx(.6));
+    CHECK(policy.DissipationAtFace(table, 0, DNDS::UnInitIndex, 1) == doctest::Approx(.6));
+    CHECK(policy.DissipationAtFace(table, 1, DNDS::UnInitIndex, 0) == doctest::Approx(.6));
     CHECK(policy.DissipationAtFace(table, 0, DNDS::UnInitIndex) == .2);
     CHECK(policy.DissipationAtFace(table, 1, DNDS::UnInitIndex) == 1.);
     C::Riemann::FluxSettings face;

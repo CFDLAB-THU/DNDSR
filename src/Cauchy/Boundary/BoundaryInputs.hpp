@@ -81,6 +81,14 @@ namespace DNDS::Cauchy
     {
     private:
         friend class FiniteVolume;
+        friend class InterfaceCoupling;
+        // Dimensionless auxiliary values are kept out of the equation schema.
+        // Packet owners alone may update these arrays before publication.
+        struct Shields
+        {
+            Runtime::Array<real> quadrature, centers;
+        };
+        std::optional<Shields> _shields;
         EquationDofs _quadrature;
         EquationDofs _faceCenters;
         EquationPropertyKey _property;
@@ -99,6 +107,7 @@ namespace DNDS::Cauchy
             StateEpoch epoch;
             std::vector<uint64_t> versions, shapes, faceVersions, faceShapes;
             std::vector<BoundaryInterfaceSource> sources;
+            std::array<uint64_t, 2> shieldVersions{};
         };
         struct PublicationSlot
         {
@@ -119,6 +128,10 @@ namespace DNDS::Cauchy
               _property(std::move(property)), _admissibility(std::move(admissibility)) {}
 
     public:
+        const Runtime::Array<real> *InterfaceShield(bool quadrature) const
+        {
+            return _shields ? (quadrature ? &_shields->quadrature : &_shields->centers) : nullptr;
+        }
         bool IsPublished() const { return bool(Published()); }
         /// O(1) identity of a completed publication, preserved by packet alias.
         /// This does not test live payload versions: ValidateBoundaryInputs

@@ -448,7 +448,7 @@ optional diagnostic checks.
 
 Multidomain simulations require CPU execution on every domain. The root
 setting `linearCoupling` defaults to `auto`. It selects `rankLocal` for a
-connected system with compatible ACM4 or perfect-gas flow5 equations, assembled
+connected system with a common equation and schema, assembled
 block ILU, SGS or Jacobi, a supported implicit policy and common linear
 controls. Surface interfaces must refresh at `nonlinearIteration` cadence.
 TreeOverset refreshes at that cadence automatically. Single-domain, uncoupled
@@ -465,6 +465,15 @@ diagonal and a donor block for each flux sample, accumulated into one slot
 per donor cell. The approximate Jacobian uses cell means and frozen face
 signals. The nonlinear flux still receives the reconstructed trace. Held
 rows supply their physical means and impose zero increments.
+
+The block width includes the turbulence variables and independent species.
+ACM differentiates its numerical flux across the complete state. Compressible
+RANS and mixture blocks use the equation's pressure derivatives and include
+the velocity dependence of transported scalar fluxes. The acoustic and
+viscous radii stay frozen. The donor momentum or velocity columns are
+mapped back to donor axes. Chemistry stays in the ordinary domain source
+and diagonal operators. A chemical reactor half-step uses the same activity
+mask as transport.
 
 DITR uses two sequential spatial corrections per nonlinear iteration. Each
 slot exchanges reconstructed physical states at its own time, prepares its

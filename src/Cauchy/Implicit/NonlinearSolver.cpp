@@ -657,7 +657,7 @@ namespace DNDS::Cauchy
         {
             auto &data = *active->owner;
             DNDS_check_throw_info(active->selection.All(), "rank-local linearization requires all equation components");
-            DomainLinearRows rows{data.discrete, active->state, data.defect, data.auxiliary, data.settings, active->rhsScale, {}, {}};
+            DomainLinearRows rows{data.discrete, active->state, data.defect, data.auxiliary, data.settings, active->rhsScale, {}, {}, data.workers};
             if (correcting)
             {
                 rows.assemble = [prepare, &report](auto &matrix, JacobianAssemblyMap mapping)
@@ -720,7 +720,7 @@ namespace DNDS::Cauchy
         DNDS_check_throw_info(_data && !_data->linear && control.updateComponents.empty(),
                               "rank correction requires a simulation-owned full system");
         if (!correcting)
-            return {_data->discrete, state, _data->defect, _data->auxiliary, _data->settings, rhsScale, {}, {}};
+            return {_data->discrete, state, _data->defect, _data->auxiliary, _data->settings, rhsScale, {}, {}, _data->workers};
         auto work = std::make_shared<NonlinearIterationReport>();
         auto rows = PrepareCorrectionRows(state, source, mass, rhsScale, time, stage, std::move(control),
                                           std::cref(rate), derivative, *work);
@@ -909,7 +909,7 @@ namespace DNDS::Cauchy
             stateSnapshot.reconstructionRelativeUpdate = report.reconstructionRelativeUpdate;
             stateSnapshot.reconstructionUpdateMeasured = report.reconstructionUpdateMeasured;
         };
-        return {data.discrete, state, data.defect, data.auxiliary, data.settings, rhsScale, assemble, apply};
+        return {data.discrete, state, data.defect, data.auxiliary, data.settings, rhsScale, assemble, apply, data.workers};
     }
     std::pair<int, real> NonlinearSolver::ReconstructionStats() const
     {

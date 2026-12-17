@@ -36,9 +36,8 @@ namespace DNDS::Cauchy
                     return "rankLocal requires assembled block ILU, SGS or Jacobi with remote values frozen per sweep";
                 if (!UpdatePolicyRegistry::SupportsRankLinear(impl.updatePolicy, time.method == "ditr"))
                     return "rankLocal requires a compatible nonlinear update policy";
-                if ((!movingTree && (s.motion.angularVelocity != Vector3{} || s.motion.translationVelocity != Vector3{})) ||
-                    s.equation.rans.model != "none" || (s.equation.system != "incompressibleACM" && s.equation.eos != "perfectGas"))
-                    return "rankLocal requires ACM or perfect gas with supported motion";
+                if (!movingTree && (s.motion.angularVelocity != Vector3{} || s.motion.translationVelocity != Vector3{}))
+                    return "rankLocal requires supported motion";
                 for (auto key : {"linear", "sgs", "ilu", "iterations"})
                     if (resolved["implicit"][key] != first["implicit"][key])
                         return "rankLocal linear controls or iteration limits differ on " + domains[i].placement.name;
@@ -597,10 +596,8 @@ namespace DNDS::Cauchy
                 equation.erase("acmPressureMean");
                 DNDS_check_throw_info(equation == reference && settings.mesh.dimension == background.settings.mesh.dimension &&
                                           ((d != bg && moving) || (!settings.motion.trajectory && settings.motion.angularVelocity == Vector3{} && settings.motion.translationVelocity == Vector3{})) &&
-                                          !settings.implicit.multigrid.levels && !settings.bodyForcing.enabled &&
-                                          settings.equation.rans.model == "none" &&
-                                          (settings.equation.system == "incompressibleACM" || settings.equation.eos == "perfectGas"),
-                                      "treeOverset requires fixed BG, admissible FG motion and laminar ACM or perfect gas with common units and dimension");
+                                          !settings.implicit.multigrid.levels && !settings.bodyForcing.enabled,
+                                      "treeOverset requires fixed BG, admissible FG motion and a common equation, units and dimension");
                 DNDS_check_throw_info(!joint || domain.placement.ranks == background.placement.ranks,
                                       "weightedSFC requires identical ordered rank groups");
                 for (int zone : zones)

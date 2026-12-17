@@ -94,8 +94,8 @@ namespace DNDS::Cauchy
                 auto &domain=*domains[d];
                 DNDS_check_throw_info(domain._execution.implicit &&
                                       domain._problem.equation.Schema().AccumulationKind()==PhysicalAccumulationKind::ConstantDensityVelocityPressure &&
-                                      domain.Dofs().ComponentNumber()==4 && domain.Dofs().PhysicalFieldNumber()==1,
-                                      "overset consistency requires implicit laminar ACM");
+                                      domain.Dofs().LocateBlock("flow").componentNumber==4,
+                                      "overset consistency requires implicit ACM");
                 auto geometry=domain.Discretization().Metrics().AcquireRead();
                 geometry.VisitCells([&](const auto &view)
                 {
