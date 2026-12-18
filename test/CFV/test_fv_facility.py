@@ -362,7 +362,10 @@ def test_stride_aware_reconstruction_uses_shared_runtime_physical_fields(format)
 
 @pytest.mark.mpi
 @pytest.mark.parametrize("backend", ["mpi", "nccl"])
-@pytest.mark.parametrize("kernel_name", ["FP64", "FP64V2", "FP64MatrixShared", "FP64Pipelined", "FloatFloatPipelined", "FP64TensorCoreAsync"])
+@pytest.mark.parametrize("kernel_name", [
+    "FP64", "FP64V2", "FP64V2SIMT", "FP64V2MMA",
+    "FP64MatrixShared", "FP64Pipelined", "FloatFloatPipelined", "FP64TensorCoreAsync",
+])
 def test_device_reconstruction_publication_layouts_and_python_shared_buffers(backend, kernel_name):
     if backend == "nccl" and not R.NCCLTransferProvider.available():
         pytest.skip("build with NCCL")
@@ -380,9 +383,11 @@ def test_device_reconstruction_publication_layouts_and_python_shared_buffers(bac
         return
     resident = plan.Place(device, context)
     kernel = getattr(CFV.ReconstructionDeviceKernel, kernel_name)
-    if not resident.SupportsKernel(kernel):
-        pytest.skip(
-            "requested FP64 tensor-core kernel unavailable on this device/build")
+    supported = resident.SupportsKernel(kernel)
+    if kernel_name in ("FP64", "FP64V2", "FP64V2SIMT"):
+        assert supported, f"required FP64 sweep unavailable for the P2 fixture: {kernel_name}"
+    elif not supported:
+        pytest.skip(f"{kernel_name} unavailable for this reconstruction plan, device or build")
     options = R.TransferOptions()
     if backend == "nccl":
         mpi = DNDS.MPIInfo()

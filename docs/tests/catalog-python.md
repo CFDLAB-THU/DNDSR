@@ -38,6 +38,10 @@ Each row is a collected pytest case or parameterization. The columns show its mi
 | 1 | 1, 2 | `test_device_reconstruction_publication_layouts_and_python_shared_buffers[FP64TensorCoreAsync-nccl]` |
 | 1 | 1, 2 | `test_device_reconstruction_publication_layouts_and_python_shared_buffers[FP64V2-mpi]` |
 | 1 | 1, 2 | `test_device_reconstruction_publication_layouts_and_python_shared_buffers[FP64V2-nccl]` |
+| 1 | 1, 2 | `test_device_reconstruction_publication_layouts_and_python_shared_buffers[FP64V2MMA-mpi]` |
+| 1 | 1, 2 | `test_device_reconstruction_publication_layouts_and_python_shared_buffers[FP64V2MMA-nccl]` |
+| 1 | 1, 2 | `test_device_reconstruction_publication_layouts_and_python_shared_buffers[FP64V2SIMT-mpi]` |
+| 1 | 1, 2 | `test_device_reconstruction_publication_layouts_and_python_shared_buffers[FP64V2SIMT-nccl]` |
 | 1 | 1, 2 | `test_device_reconstruction_publication_layouts_and_python_shared_buffers[FloatFloatPipelined-mpi]` |
 | 1 | 1, 2 | `test_device_reconstruction_publication_layouts_and_python_shared_buffers[FloatFloatPipelined-nccl]` |
 | 1 | 1, 2 | `test_distributed_interface_owner_sampling_and_query_order` |
