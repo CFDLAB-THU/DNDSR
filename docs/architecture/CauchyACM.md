@@ -70,7 +70,7 @@ scalars and packet epochs. DITR projects its two slots separately where
 supported. Referenced components retain their physical pressure.
 
 Coordinated checkpoints store persistent component keys, physical reference
-flags and free targets. Static overset checkpoints also validate activity
+flags and free targets. Overset checkpoints also validate activity
 and receiver roles before publication. Exact restart restores the datum and
 rejects conflicting targets. Means-only restart uses the new configured
 target or the loaded anchor mean. Rejection preserves the accepted packets.

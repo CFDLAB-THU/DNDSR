@@ -1,9 +1,11 @@
 # Cauchy multidomain configuration and restart
 
-Each domain owns one prepared `UnstructuredMesh`, equation state, FV/CFV plans
-and local solver. `Simulation` owns domain placement, the coordinated clock
-and directed interface connections. Physical time settings are shared; initial
-conditions, boundaries, numerics and implicit controls belong to each domain.
+Each domain owns prepared unstructured or Cartesian geometry, equation state
+and numerical operators. `Simulation` owns placement, the shared clock,
+directed interface connections and any rank-local coupled linear system.
+Initial conditions, boundaries, numerics and implicit controls belong to each
+domain. See [mesh and coupling modes](../architecture/Cauchy.md#mesh-and-coupling-modes)
+for the lifecycle of each geometry.
 
 ## Configuration shape
 
@@ -48,8 +50,12 @@ exactly on ranks outside that domain. Mesh communicators must have the same
 membership and order as the configured domain group. Keep every control rank
 in the same `Simulation` collective call sequence.
 
-Interfaces are directed point-interpolation connections; use two entries for a
-two-way connection. The donor and receiver zone numbers need not be equal.
+Surface interfaces are directed point-interpolation connections. Use two
+entries for a two-way connection. The donor and receiver zone numbers need
+not be equal. All entries must select the same `refreshCadence`. The default
+`stageFrozen` retains the stage packets. Set `nonlinearIteration` on every
+connection to resample during each implicit round and permit a rank-local
+correction on compatible stationary patches.
 Connected domains must agree on the equation, material properties and code-unit
 scales. ACM resolves pressure references on the active-cell graph. A pressure
 outlet or pressure-fixing farfield must reach every island in its connected
@@ -70,8 +76,10 @@ near a moving interface. The moving-disk SA/SST qualification covers wall-free t
 
 Multidomain execution requires CPU kernels on every domain. Supply the
 simulation communicator and give each domain its ordered subset of ranks.
-Use the root `treeOverset` object in place of surface `interfaces` for one
-Cartesian BG and stationary P1 unstructured FGs. For example, these settings
+Use the root `treeOverset` object for one Cartesian BG and one or more P1
+unstructured FGs. A zero `motionInterval` (the default) selects stationary
+assembly. A positive interval enables [prescribed fitted motion](#prescribed-rigid-motion-with-fitted-walls).
+The following stationary settings
 refer to two domain names and the FG's physical wall and outer boundary zones.
 
 ```json
@@ -91,11 +99,18 @@ refer to two domain names and the FG's physical wall and outer boundary zones.
 ```
 
 Use `retain` for independent, partially shared or disjoint rank lists. Joint
-`weightedSFC` requires identical ordered groups. It uses the BG ordering,
+`weightedSFC` requires identical ordered groups covering the entire supplied
+simulation communicator. It uses the BG ordering,
 active weights and configured load and locality thresholds. `forceCuts`
 applies the proposed initial cuts unconditionally. The final owner map,
 holes and entity indices stay fixed until reassembly. A moving interval
 updates point locations and donor addresses at each requested physical stage.
+
+The default FG policy B uses the repaired shared distance interpolation.
+Policy A makes staircase decisions and is limited to stationary assembly.
+`backgroundMinActiveIntervals` defaults to zero. A positive value delays
+optional BG deactivation. Loss of a hole certificate activates a BG cell
+immediately. See the [geometric rules](../architecture/TreeOverset.md).
 
 At an idle accepted boundary, every control rank can call
 `Simulation::UpdateTreeOverset` with an `OversetUpdateRequest` from
@@ -285,10 +300,13 @@ function. Existing explicit API updates remain caller-controlled.
 The ordinary C++ application owns the time loop, HTTP steering,
 per-domain history, checkpointing and visualization for all these modes.
 Change the nonlinear limit on every rank-coupled domain in a single
-patch to `/domains/i/settings/implicit/iterations`. Avoid the deprecated
-`time.ditr.iterations` override. Use an accepted-step boundary when a
-change must first take effect at the next physical step. IBM defers
-steering to the boundary where the candidate mask and state commit.
+patch to `/domains/i/settings/implicit/iterations`. For DITR, leave
+`time.ditr.iterations`, `minIterations`, `relativeTolerance` and
+`absoluteTolerance` unset for the corresponding domain controls to be
+steerable. A patch to a shadowed field is rejected. Other patches preserve
+the method overrides. Live linear controls follow the rank-local graph
+through donor rematching and reassembly. IBM defers steering to the
+boundary where the candidate mask and state commit.
 
 For ACM with moving support, all participating domains enforce
 [continuity at the current stage](../architecture/DITR.md#moving-acm-constraints).
@@ -326,8 +344,8 @@ Stage timing includes rejected work. Interface payload counters are global
 and restart with the new interface object.
 
 Use BDF1 as the baseline. Trapezoidal (`trapz`), `esdirk2`, `esdirk3`,
-`esdirk4` and `ditr` have separate time and initial-rate checks. DITR
-uses one rank-local solve for the intermediate stage and another for the
+`esdirk4` and `ditr` have separate time and initial-rate checks. With
+`rankLocal`, DITR uses one solve for the intermediate stage and another for the
 endpoint on each correction round. Moving overset donors and rotations
 are matched at both times. Enable
 `implicit.rejectUnconvergedStages` to make an iteration cap a failed step.

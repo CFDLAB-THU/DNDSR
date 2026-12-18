@@ -54,7 +54,7 @@ observes the first one. The pressure datum shared across connected ACM
 domains is projected after all corrections and observations for that iteration,
 before iteration checkpoint publication. DITR submits the stopping residual and each active continuity
 norm before reading any of them. The endpoint rate can remain queued across
-residual assembly. The midpoint and endpoint share FV scratch, so midpoint
+residual assembly. The intermediate stage and endpoint share FV scratch, so the first
 publication precedes its reuse. A discarded publication retires its prefix
 before releasing its arrays and session leases.
 
@@ -373,7 +373,7 @@ own times and tests the combined stopping residual before any correction.
 That choice is now prepared through `UpdatePolicyRegistry`, not selected by an
 outer orchestration branch. `singleStageImplicit` invokes exactly one update
 with before-update residual observation. `ditrSequential2Stage` invokes the
-method-owned midpoint and endpoint updates in that order, then observes DITR's
+method-owned intermediate and endpoint updates in that order, then observes DITR's
 combined stopping residual. A descriptor records the stage-group size,
 observation point and whether the method supplies its stopping residual.
 Resolution rejects a policy whose descriptor contradicts the time method.
@@ -396,8 +396,8 @@ Production one-domain and multi-domain stepping share `Simulation::Advance`.
 returns the common ticket for a one-unknown DIRK/BDF group or DITR's two-unknown
 group. Simulation prepares domain sessions and dispatches once through
 `SolveNonlinearGroup`. The resolved policy owns the iteration loop and the order
-of domain sweeps. DITR packets and frozen route caches are distinct for midpoint
-and endpoint. Asynchronous refresh publications retain actual packet/receiver
+of domain sweeps. Each DITR slot has its own packets and frozen route caches.
+Asynchronous refresh publications retain actual packet/receiver
 owners, not raw `Domain*` or interface-facade pointers. Standalone
 `Domain::PrepareStep` also uses this group protocol. Completion of every nested
 per-evaluation refresh and queued overlap remains in the active source audit;
@@ -435,7 +435,7 @@ and serialized against the bound state/workspace/engine.
 The nonlinear solve has one dispatch entry: `SolveNonlinearGroup`. Each policy
 implements its own `Solve` loop; no shared controller loop wraps it. The
 one-stage policy refreshes interfaces, then observes/corrects each domain. DITR
-refreshes midpoint interfaces and updates all midpoints, then refreshes endpoint
+refreshes intermediate-stage interfaces and updates those states, then refreshes endpoint
 interfaces and updates all endpoints, then observes the combined defects.
 `NonlinearSession` shares convergence/reference, CFL, cap, progress/checkpoint
 and resume bookkeeping. A locally converged/capped domain remains in interface

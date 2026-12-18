@@ -1020,10 +1020,10 @@ Cartesian primitive boundary targets use the shared typed boundary operator
 and arithmetic face geometry. A physical solid boundary may have its active
 cell in either raw parent slot; the numerical stencil supplies that cell and
 the corresponding outward normal. No per-cell Cartesian metric arrays are
-introduced by boundary or derived-property preparation. Cartesian volume
-sources, RANS wall-distance production and the remaining Domain admission
-gates are separate capabilities; these library interfaces do not imply their
-availability.
+introduced by boundary or derived-property preparation. The selected
+equation and mesh mode determine which source and wall-distance operators
+are available. For [fitted RANS](../guides/cauchy_multidomain.md#equation-fields-and-interface-reconstruction)
+the Cartesian wall search includes posed FG no-slip facets at assembly.
 
 Focused MPI tests cover all three layouts, tile crossings, empty owners,
 direct halo overlap, exact field/segment oracles, rejected bindings and failed
@@ -1111,8 +1111,11 @@ the transaction. Hole coefficients may contain arbitrary held payloads, which
 are copied without numerical interpretation. New warm and finalized fields
 start at zero; an explicitly supplied finalized field may hold different hole
 bytes from the warm field. Active-only commits and positivity preserve their
-destination hole bytes rather than importing temporary sweep rows. This is a
-library reconstruction contract, not admission of Cartesian checkpoint I/O.
+destination hole bytes. Cartesian checkpoint loading also validates the
+geometry and activity publication. For a fitted restart, [prepare the saved
+assembly](../guides/cauchy_multidomain.md#solution-restart-shape) before
+restoring fields. An [immersed restart](CartesianImmersedWall.md#output-and-restart)
+uses the accepted tree and wall mask.
 A held debug/Python reader on a later domain rejects the coordinated restore
 before any domain's means, history, warm guess or accepted version changes.
 Accepted allocations and `Domain` objects remain the same, preserving aliases.

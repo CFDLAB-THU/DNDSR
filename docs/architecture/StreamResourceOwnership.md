@@ -78,4 +78,6 @@ The SYCL DOF algebra implements fill, copy, scale, AXPY, linear combination
 and local component or dot reductions for float and double fields. Reductions
 sum in row order. USM allocation and zero initialization take place during
 setup. Select the device images at configure time with
-`DNDS_SYCL_KERNEL_FLAGS`, using matching targets for the SYCL migration test.
+`DNDS_SYCL_KERNEL_FLAGS` and set `DNDS_SYCL_TEST_FLAGS` to the same target
+and backend flags for the migration probe. A CUDA image in just the probe
+cannot supply missing images for the linked Runtime arithmetic kernels.

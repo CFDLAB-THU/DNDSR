@@ -30,7 +30,9 @@ setup-time device/shape selection and explicit reproducibility overrides.
 The [experimental FV and VR matrix storage guide](architecture/FVMatrixStorage.md)
 describes independent layouts, raw VR sweeps, and allocation controls.
 
-Cauchy development starts at the [solver contracts and ledger](architecture/Cauchy.md).
+Cauchy development starts at the [solver contracts](architecture/Cauchy.md).
+The [mesh and coupling modes](architecture/Cauchy.md#mesh-and-coupling-modes)
+describe who owns motion, active rows, interface exchange and transfer at an accepted step.
 The [HTTP monitoring guide](guides/cauchy_monitor.md) covers remote history queries, the Python companion and hub refresh controls.
 The [execution diagrams](architecture/CauchyIteration.md) trace a step through
 the nonlinear policies, spatial evaluation and mean update. The

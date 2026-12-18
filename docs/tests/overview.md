@@ -45,6 +45,26 @@ source venv/bin/activate
 DNDS_BUILD_DIR="$PWD/build" PYTHONPATH=python:build/test/cpp python -m pytest test/ --with-mpi -v
 ```
 
+## Moving mesh regressions
+
+Run `ctest --test-dir build -L '^moving-mesh$' --output-on-failure` after
+building the full native suite. This label selects existing registrations
+at every configured MPI size. It adds no duplicate invocations.
+
+| Contract | Main test families |
+|---|---|
+| Surface mapping, posed walls, tree balance, hole certificates and placement | Geom surface point map, Cartesian solid and prepared wall, tree overset assembly and partition |
+| Remapping and dependent ghost values | CFV cell-average transfer and immersed extension |
+| Shared clock, pressure datum, DITR slots, linear corrections, steering and restart | Cauchy rigid motion, interface iteration, multidomain and control/boundary flux |
+| Reassembly, SFC migration, donor movement and physical field transfer | Cauchy static overset (also runs `MovingOversetCases.cpp`) and overset physics |
+| Stage-dependent masks, fresh centers and adaptive wall following | Cauchy immersed wall |
+| CLI through accepted output | Two-rank frontend runs the adaptive immersed pair and a moving ExprTk patch with DITR and weighted SFC. It checks fresh cells, refinement, motion epochs, coupled corrections and uncapped steps. |
+
+The two-rank fitted and immersed regressions also run at level 0. See
+[mesh and coupling modes](../architecture/Cauchy.md#mesh-and-coupling-modes)
+for supported combinations. These short regressions check discrete contracts.
+They do not establish long-time accuracy or convergence.
+
 ## Aggregate CMake Targets
 
 | Target | Contents |
@@ -111,7 +131,7 @@ bash scripts/run_ci_tests.sh 0 build venv/bin/python
 | 1 | Routine per-module correctness, Cauchy Python operators, same-rank Euler restart, failure handling and standalone tooling. Selected four-rank runs exercise empty owners or changes in writer/reader membership. |
 | 2 | Larger meshes and numerical reference suites, complete method/backend qualification, additional MPI sizes, cross-partition Euler restart and optional Python interoperability. |
 
-The hosted CPU configuration (OpenMP and Cantera enabled) selects **69 native CTest invocations and 8 Python cases** at level 0. The eight Python cases run once each across the serial and two-rank lanes. CUDA with NCCL adds six native invocations. The two-rank Euler evaluator runs its small-mesh checks at level 0 and its four NACA0012/32³ checks at level 2. The 3D CFV constant/halo contract runs at level 0 and the full convergence fixture at level 2.
+The hosted CPU configuration (OpenMP and Cantera enabled) selects **71 native CTest invocations and 8 Python cases** at level 0. The eight Python cases run once each across the serial and two-rank lanes. CUDA with NCCL adds six native invocations. The two-rank Euler evaluator runs its small-mesh checks at level 0 and its four NACA0012/32³ checks at level 2. The 3D CFV constant/halo contract runs at level 0 and the full convergence fixture at level 2.
 
 Targets `ci_tests_level0`, `ci_tests_level1` and `ci_tests_level2` can be built in the same configured tree. Each includes the lower tiers and its Python dependencies. For C++ or Python dependencies alone use `ci_cpp_levelN` or `ci_python_levelN`. Level 0 builds the four core extensions, the Cauchy binding and the native test bridge. The Euler executable enters at level 1 for Python restart tests. Shared production dependencies still compile whenever a selected executable needs them.
 
@@ -119,7 +139,14 @@ Targets `ci_tests_level0`, `ci_tests_level1` and `ci_tests_level2` can be built 
 
 With the matching bindings installed and the source Python and build bridge directories on `PYTHONPATH`, use `python -m pytest test/ --with-mpi --dnds-test-level=1` for cumulative selection. Add `-m level1` for the exact level. CI also specifies `--dnds-ci-lane=serial` or `mpi` under the corresponding launcher. CTest's `pytest_levelN` entries run exact tiers in a single process. For the distributed lanes use the CI runner above.
 
-Regenerate both lists with the active Python environment and bridge on `PYTHONPATH` using `python scripts/test_catalog.py <test-build> [other-test-build ...]`. Supply CUDA and SYCL configurations to include both hardware catalogs.
+Regenerate both lists with the active Python environment and bridge on `PYTHONPATH` using `python scripts/test_catalog.py <test-build> [other-test-build ...]`. Supply CUDA and SYCL configurations to include both hardware catalogs. Use the CUDA bindings for the complete Python device parameterizations.
+
+Hosted CPU qualification (level 2) schedules independent native tests with
+up to four CTest slots by default. `CTEST_PARALLEL_LEVEL` overrides this
+budget. MPI registrations request one slot per rank, so an eight-rank
+test runs alone on a four-slot runner. Within a CUDA build, device tests
+share the `dnds_gpu` resource lock to avoid concurrent use of the same
+local GPU set. Python lanes follow the native pass.
 
 MPI-aware tests are registered at multiple process counts.  The CTest
 name encodes the count:

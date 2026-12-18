@@ -124,8 +124,8 @@ motion. Research runs, scripts and media live in the independent plan repo.
 accepts XY `Tri3`/planar convex `Quad4` in 2D, positive `Tet4` and certified
 original `Hex8`/`Prism6`/`Pyramid5` in 3D. Mapped volumes require the explicit
 [whole-map and boundary budgets](P1VolumeCoverage.md); unresolved preparation
-rejects coherently. Geometric facial donors are supported; PDE integration is
-separate work.
+rejects coherently. Cauchy consumes the geometric donor routes through the
+[shared multidomain controller](Cauchy.md#mesh-and-coupling-modes).
 `TreeOversetManager` prepares and commits stationary CPU epochs;
 `MotionInterval` admits continuous rigid paths over a fixed assembly.
 P2 geometry is refused.
@@ -669,9 +669,11 @@ objects. Ties use domain, persistent cell ID and current owner/row order.
 Retained routes are keyed by assembly, exact time location and layout. Multiple
 time plans can coexist; a changed mask, pose/time or ownership cannot validate
 against an older binding. Solid-only sample classification does not implement
-cut-wall BCs. These facilities publish geometric stencils and native field
-associations; the current delivery is a Geom-only dry run, without an FV/CFV/
-Cauchy numerical operator.
+cut-wall BCs. Geom publishes stencils and native field associations. CFV
+samples the donor reconstruction and Cauchy publishes receiver-frame packets.
+See [equation fields and interface reconstruction](../guides/cauchy_multidomain.md#equation-fields-and-interface-reconstruction)
+for admissibility, fallback and the two DITR slots. Geometry-only clients
+can still exercise the same routes without a numerical operator.
 
 Optional read-only phase observers on `Assembly` and the epoch manager expose
 moderation, gap, selection, hole certification, motion and placement boundaries.

@@ -19,6 +19,7 @@ flowchart TD
     Sim --> Placement["DomainPlacement and control reductions"]
     Sim --> Policy["UpdatePolicy"]
     Sim --> Iface["Optional InterfaceCoupling and ConnectedPressureGauge"]
+    Sim --> Rank["Optional RankLinearSystem<br/>active rows of all local domains"]
     Sim --> Dom["Domain on each participating rank"]
     Dom --> Problem["DomainProblem"]
     Dom --> State["DomainState"]
@@ -32,6 +33,7 @@ flowchart TD
     Sim -.->|creates for group| Sessions["NonlinearSolveGroup and local NonlinearSessions"]
     Policy -.->|drives| Sessions
     Sessions -.->|numerical callbacks| NL
+    Sessions -.->|prepared rows for rankLocal| Rank
     IO -.->|observes and requests output| Sim
 ```
 
@@ -41,8 +43,9 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    Start["ResolveCollective → ResolveRestartConfiguration if restarting<br/>Construct Simulation → ReadCheckpoint if requested"] --> Step["CLI selects dt and calls BeginAttempt"]
-    Step --> S["Simulation::Advance → Domain::BeginStep"]
+    Start["ResolveCollective → ResolveRestartConfiguration if restarting<br/>Construct Simulation → ReadCheckpoint if requested"] --> Budget["PreparePhysicalInterval<br/>reassemble fitted meshes at an expired interval"]
+    Budget --> Step["CLI selects a bounded dt and calls BeginAttempt"]
+    Step --> S["Simulation::Advance<br/>prepare optional immersed trial, then Domain::BeginStep"]
     S --> G["Domain::PrepareGroup<br/>Agree on group shape and stage times"]
     G --> If["For coupled domains: prepare predictor and refined interface packets per slot"]
     If --> T{"Time group"}
@@ -55,13 +58,13 @@ flowchart TD
     End -->|more groups| G
     End -->|last group| C["Refresh accepted interface traces if needed<br/>Reserve every candidate, then CommitCandidate"]
     C --> Out["OutputCoordinator::CompleteAcceptedStep"]
-    Out -->|more work| Step
+    Out -->|more work| Budget
 ```
 
 On a recoverable rejection the solver discards the trial, and the CLI retries
 with half the physical step within the configured retry limit. Steady solves
 advance the correction history while keeping physical time fixed.
-[CLI](../../app/Cauchy/cauchy.cpp) · [Stage coordination](../../src/Cauchy/Core/Simulation_Advance.cpp) · [Domain stage factories](../../src/Cauchy/Core/Domain.cpp).
+[CLI](../../app/Cauchy/cauchy.cpp) · [Fitted intervals](../../src/Cauchy/Core/Simulation_Overset.cpp) · [Immersed trials](../../src/Cauchy/Core/Simulation_Immersed.cpp) · [Stage coordination](../../src/Cauchy/Core/Simulation_Advance.cpp) · [Domain stage factories](../../src/Cauchy/Core/Domain.cpp).
 
 ## Single-stage nonlinear update
 
@@ -78,14 +81,15 @@ flowchart TD
     Measure --> Agree["group.FinishInterfaces → AgreeTerminal"]
     Agree --> Q{"All domains terminal?"}
     Q -->|yes| Pub["group.PublishIteration"]
-    Q -->|no| Active["AdvanceStage for each nonterminal local domain"]
+    Q -->|no| Active["group.Correct"]
     Active --> Choice{"Correction provider"}
     Choice -->|ordinary| Tau["PreparePseudoTime<br/>spectral pseudo-step and configured RHS positivity"]
     Tau --> J["FiniteVolume::PrepareJacobian<br/>flux and source linearization plus time diagonal"]
     J --> L["DofLinearSolver::Solve on the mean-system defect"]
     L --> U["ApplyCorrectionImpl → NonlinearOperators::ApplyCorrection<br/>relax and limit increment, validate and publish trial means"]
     Choice -->|polynomial multigrid| MG["ApplyCycle: finest/coarse nonlinear corrections"]
-    U & MG --> Pub
+    Choice -->|rankLocal| R["Collect domain rows, apply RankLinearSystem::Correct<br/>and scatter increments to local domains"]
+    U & MG & R --> Pub
     Pub -->|continue| A
     Pub -->|terminal or interrupted| Exit["Return group result to Simulation"]
 ```
@@ -103,19 +107,21 @@ the correction-boundary stop request and each session's iteration publication.
 
 ```mermaid
 flowchart TD
-    A["DITRSequential2StagePolicy::Solve → BeginIteration"] --> M["RefreshInterfaces for midpoint"]
-    M --> M0["AdvanceStage 0 for every local domain<br/>prepare midpoint equation, optionally correct, complete its rate"]
-    M0 --> E["FinishInterfaces → RefreshInterfaces for endpoint"]
-    E --> E1["AdvanceStage 1 for every local domain<br/>prepare endpoint equation, optionally correct, complete its rate"]
-    E1 --> O["FinishInterfaces → ObserveAll<br/>measure the method's coupled stopping residual"]
-    O --> P["FinishIteration → AgreeTerminal → PublishIteration"]
+    A["DITRSequential2StagePolicy::Solve → BeginIteration"] --> M["AdvanceCoupledStage 0<br/>refresh intermediate traces, optionally correct, finish the rate and exchange"]
+    M --> E["AdvanceCoupledStage 1<br/>refresh endpoint traces, optionally correct, finish the rate and exchange"]
+    E --> O["ObserveAll<br/>measure the method's coupled stopping residual"]
+    O --> P["FinishDITRIteration<br/>agree on termination and any confirmations, then publish"]
     P -->|continue| A
     P -->|finished| X["Return to stage controller"]
 ```
 
-Round zero evaluates the two rates at their individual stage times. Subsequent
-active corrections use `CorrectOnce` or `ApplyCycle` with the method's cached
-rate. The endpoint consumes the midpoint visit from this iteration. With
+The first slot uses `t + time.ditr.fraction * dt` and the second uses
+`t + dt`. Round zero evaluates both rates at those times. Subsequent
+per-domain corrections use `CorrectOnce` or `ApplyCycle` with the method's
+cached rate. [Rank-local correction](CauchyImplicit.md#multidomain-correction)
+collects both updating and held domains for each slot. Identity rows keep
+held means fixed while their donors remain available. The endpoint consumes
+the intermediate rate from this iteration. With
 `stageFrozen` coupling both stage packets remain fixed. With
 `nonlinearIteration` the policy posts a separate refresh for each slot.
 [DITR callbacks](../../src/Cauchy/Core/Domain_ImplicitStep.cpp) · [Policy ordering](../../src/Cauchy/Implicit/UpdatePolicy.cpp).
@@ -168,5 +174,5 @@ flowchart TD
 
 The controller supplies one donor refresh per configured round. Nested calls
 on the finest level acquire the published dependency. DITR keeps separate
-midpoint and endpoint packets. Each domain still owns its local mean and
+intermediate and endpoint packets. Each domain still owns its local mean and
 coefficient halo exchanges. [Refresh and receiver binding](../../src/Cauchy/Core/Simulation_Advance.cpp) · [FV consumers](../../src/Cauchy/Discretization/FiniteVolume_Evaluation.cpp).

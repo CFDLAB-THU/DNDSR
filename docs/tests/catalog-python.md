@@ -28,24 +28,26 @@ Each row is a collected pytest case or parameterization. The columns show its mi
 | Level | MPI ranks | Case |
 |---|---|---|
 | 0 | 2 | `test_reconstruction_shared_buffers_explicit_halo_and_point_sampling[True]` |
-| 1 | 1 | `test_device_reconstruction_publication_layouts_and_python_shared_buffers[FP64-mpi]` |
-| 1 | 1 | `test_device_reconstruction_publication_layouts_and_python_shared_buffers[FP64-nccl]` |
-| 1 | 1 | `test_device_reconstruction_publication_layouts_and_python_shared_buffers[FP64MatrixShared-mpi]` |
-| 1 | 1 | `test_device_reconstruction_publication_layouts_and_python_shared_buffers[FP64MatrixShared-nccl]` |
-| 1 | 1 | `test_device_reconstruction_publication_layouts_and_python_shared_buffers[FP64Pipelined-mpi]` |
-| 1 | 1 | `test_device_reconstruction_publication_layouts_and_python_shared_buffers[FP64Pipelined-nccl]` |
-| 1 | 1 | `test_device_reconstruction_publication_layouts_and_python_shared_buffers[FP64TensorCoreAsync-mpi]` |
-| 1 | 1 | `test_device_reconstruction_publication_layouts_and_python_shared_buffers[FP64TensorCoreAsync-nccl]` |
-| 1 | 1 | `test_device_reconstruction_publication_layouts_and_python_shared_buffers[FloatFloatPipelined-mpi]` |
-| 1 | 1 | `test_device_reconstruction_publication_layouts_and_python_shared_buffers[FloatFloatPipelined-nccl]` |
-| 1 | 1 | `test_distributed_interface_owner_sampling_and_query_order` |
-| 1 | 1 | `test_metric_options_match_keyword_adapter` |
-| 1 | 1 | `test_prepared_capabilities_preserve_sweep_and_freeze_operation_contract` |
+| 1 | 1, 2 | `test_device_reconstruction_publication_layouts_and_python_shared_buffers[FP64-mpi]` |
+| 1 | 1, 2 | `test_device_reconstruction_publication_layouts_and_python_shared_buffers[FP64-nccl]` |
+| 1 | 1, 2 | `test_device_reconstruction_publication_layouts_and_python_shared_buffers[FP64MatrixShared-mpi]` |
+| 1 | 1, 2 | `test_device_reconstruction_publication_layouts_and_python_shared_buffers[FP64MatrixShared-nccl]` |
+| 1 | 1, 2 | `test_device_reconstruction_publication_layouts_and_python_shared_buffers[FP64Pipelined-mpi]` |
+| 1 | 1, 2 | `test_device_reconstruction_publication_layouts_and_python_shared_buffers[FP64Pipelined-nccl]` |
+| 1 | 1, 2 | `test_device_reconstruction_publication_layouts_and_python_shared_buffers[FP64TensorCoreAsync-mpi]` |
+| 1 | 1, 2 | `test_device_reconstruction_publication_layouts_and_python_shared_buffers[FP64TensorCoreAsync-nccl]` |
+| 1 | 1, 2 | `test_device_reconstruction_publication_layouts_and_python_shared_buffers[FP64V2-mpi]` |
+| 1 | 1, 2 | `test_device_reconstruction_publication_layouts_and_python_shared_buffers[FP64V2-nccl]` |
+| 1 | 1, 2 | `test_device_reconstruction_publication_layouts_and_python_shared_buffers[FloatFloatPipelined-mpi]` |
+| 1 | 1, 2 | `test_device_reconstruction_publication_layouts_and_python_shared_buffers[FloatFloatPipelined-nccl]` |
+| 1 | 1, 2 | `test_distributed_interface_owner_sampling_and_query_order` |
+| 1 | 1, 2 | `test_metric_options_match_keyword_adapter` |
+| 1 | 1, 2 | `test_prepared_capabilities_preserve_sweep_and_freeze_operation_contract` |
 | 1 | 1, 2 | `test_reconstruction_shared_buffers_explicit_halo_and_point_sampling[False]` |
-| 1 | 1 | `test_standalone_fv_gradients_and_vr_conversion` |
-| 1 | 1 | `test_stride_aware_reconstruction_uses_shared_runtime_physical_fields[col]` |
-| 1 | 1 | `test_stride_aware_reconstruction_uses_shared_runtime_physical_fields[tiled]` |
-| 1 | 1 | `test_two_domains_interface_sampling_and_transform_publication` |
+| 1 | 1, 2 | `test_standalone_fv_gradients_and_vr_conversion` |
+| 1 | 1, 2 | `test_stride_aware_reconstruction_uses_shared_runtime_physical_fields[col]` |
+| 1 | 1, 2 | `test_stride_aware_reconstruction_uses_shared_runtime_physical_fields[tiled]` |
+| 1 | 1, 2 | `test_two_domains_interface_sampling_and_transform_publication` |
 
 ## [test/CFV/test_vr_correctness.py](../../test/CFV/test_vr_correctness.py)
 
@@ -71,34 +73,44 @@ Each row is a collected pytest case or parameterization. The columns show its mi
 
 | Level | MPI ranks | Case |
 |---|---|---|
-| 1 | 1 | `test_configured_implicit_method_and_retained_shared_state[bdf2-1]` |
-| 1 | 1 | `test_configured_implicit_method_and_retained_shared_state[ditr-1]` |
-| 1 | 1 | `test_configured_implicit_method_and_retained_shared_state[esdirk4-5]` |
-| 1 | 1 | `test_configured_mixture_fields_implicit_step_and_native_worker_refresh[KOmegaSST]` |
-| 1 | 1 | `test_configured_mixture_fields_implicit_step_and_native_worker_refresh[SA]` |
-| 1 | 1 | `test_configured_mixture_fields_implicit_step_and_native_worker_refresh[none]` |
-| 1 | 1 | `test_configured_rans_fields_wall_setup_implicit_restart_and_output[KOmegaSST]` |
-| 1 | 1 | `test_configured_rans_fields_wall_setup_implicit_restart_and_output[SA]` |
-| 1 | 1 | `test_coordinated_simulation_python_owners_and_reversed_subgroups[False]` |
-| 1 | 1 | `test_coordinated_simulation_python_owners_and_reversed_subgroups[True]` |
-| 1 | 1 | `test_explicit_derived_refresh_shared_storage_and_freshness` |
-| 1 | 1 | `test_explicit_numerical_rejection_returns_a_status` |
-| 1 | 1 | `test_native_lvr_config_and_warm_restart_through_shared_python_arrays[v2-soa]` |
-| 1 | 1 | `test_native_lvr_config_and_warm_restart_through_shared_python_arrays[v3-aosoa32]` |
-| 1 | 1 | `test_physical_step_selection_retains_state_and_restores_growth_history[bdf2]` |
-| 1 | 1 | `test_physical_step_selection_retains_state_and_restores_growth_history[ssprk3]` |
-| 1 | 1 | `test_python_coupled_iteration_matches_native_step_and_restart[cpu]` |
-| 1 | 1 | `test_python_coupled_iteration_matches_native_step_and_restart[cuda]` |
-| 1 | 1 | `test_queued_device_matrix_action_and_jacobi_fixed_point` |
-| 1 | 1 | `test_rank_local_invalid_config_is_collectively_rejected` |
-| 1 | 1 | `test_registered_python_policy_matches_native_connected_domains[bdf1-False-pythonSingleStageImplicit]` |
-| 1 | 1 | `test_registered_python_policy_matches_native_connected_domains[ditr-True-pythonDITRSequential2Stage]` |
-| 1 | 1 | `test_shared_state_real_residual_ssprk3_and_restart[aos-Roe-0]` |
-| 1 | 1 | `test_shared_state_real_residual_ssprk3_and_restart[aosoa32-HLLEP-2]` |
-| 1 | 1 | `test_shared_state_real_residual_ssprk3_and_restart[soa-AUSMPlusUp-2]` |
-| 1 | 1 | `test_spatial_expression_uses_physical_state_units_and_conservative_output` |
-| 1 | 1 | `test_steady_bdf1_override_keeps_the_physical_clock_frozen` |
-| 1 | 1 | `test_tagged_physical_inputs_match_code_unit_frontend` |
+| 1 | 1, 2 | `test_configured_implicit_method_and_retained_shared_state[bdf2-1]` |
+| 1 | 1, 2 | `test_configured_implicit_method_and_retained_shared_state[ditr-1]` |
+| 1 | 1, 2 | `test_configured_implicit_method_and_retained_shared_state[esdirk4-5]` |
+| 1 | 1, 2 | `test_configured_mixture_fields_implicit_step_and_native_worker_refresh[KOmegaSST]` |
+| 1 | 1, 2 | `test_configured_mixture_fields_implicit_step_and_native_worker_refresh[SA]` |
+| 1 | 1, 2 | `test_configured_mixture_fields_implicit_step_and_native_worker_refresh[none]` |
+| 1 | 1, 2 | `test_configured_rans_fields_wall_setup_implicit_restart_and_output[KOmegaSST]` |
+| 1 | 1, 2 | `test_configured_rans_fields_wall_setup_implicit_restart_and_output[SA]` |
+| 1 | 1, 2 | `test_coordinated_simulation_python_owners_and_reversed_subgroups[False]` |
+| 1 | 1, 2 | `test_coordinated_simulation_python_owners_and_reversed_subgroups[True]` |
+| 1 | 1, 2 | `test_explicit_derived_refresh_shared_storage_and_freshness` |
+| 1 | 1, 2 | `test_explicit_numerical_rejection_returns_a_status` |
+| 1 | 1, 2 | `test_native_lvr_config_and_warm_restart_through_shared_python_arrays[v2-soa]` |
+| 1 | 1, 2 | `test_native_lvr_config_and_warm_restart_through_shared_python_arrays[v3-aosoa32]` |
+| 1 | 1, 2 | `test_physical_step_selection_retains_state_and_restores_growth_history[bdf2]` |
+| 1 | 1, 2 | `test_physical_step_selection_retains_state_and_restores_growth_history[ssprk3]` |
+| 1 | 1, 2 | `test_python_coupled_iteration_matches_native_step_and_restart[cpu]` |
+| 1 | 1, 2 | `test_python_coupled_iteration_matches_native_step_and_restart[cuda]` |
+| 1 | 1, 2 | `test_queued_device_matrix_action_and_jacobi_fixed_point` |
+| 1 | 1, 2 | `test_rank_local_invalid_config_is_collectively_rejected` |
+| 1 | 1, 2 | `test_registered_python_policy_matches_native_connected_domains[bdf1-False-pythonSingleStageImplicit]` |
+| 1 | 1, 2 | `test_registered_python_policy_matches_native_connected_domains[ditr-True-pythonDITRSequential2Stage]` |
+| 1 | 1, 2 | `test_shared_state_real_residual_ssprk3_and_restart[aos-Roe-0]` |
+| 1 | 1, 2 | `test_shared_state_real_residual_ssprk3_and_restart[aosoa32-HLLEP-2]` |
+| 1 | 1, 2 | `test_shared_state_real_residual_ssprk3_and_restart[soa-AUSMPlusUp-2]` |
+| 1 | 1, 2 | `test_spatial_expression_uses_physical_state_units_and_conservative_output` |
+| 1 | 1, 2 | `test_steady_bdf1_override_keeps_the_physical_clock_frozen` |
+| 1 | 1, 2 | `test_tagged_physical_inputs_match_code_unit_frontend` |
+
+## [test/Cauchy/test_monitor_hub.py](../../test/Cauchy/test_monitor_hub.py)
+
+| Level | MPI ranks | Case |
+|---|---|---|
+| 1 | 1 | `test_frontend_has_zero_cdn_and_serves_local_assets` |
+| 1 | 1 | `test_hub_live_cauchy_steering_and_graceful_stop_e2e` |
+| 1 | 1 | `test_hub_offline_bookkeeping_history_boundaries_and_auth` |
+| 1 | 1 | `test_hub_port_auto_discovery_skips_busy_port` |
+| 1 | 1 | `test_hub_snapshot_forwards_memory_and_legacy_defaults` |
 
 ## [test/Cauchy/test_operators.py](../../test/Cauchy/test_operators.py)
 
@@ -123,6 +135,7 @@ Each row is a collected pytest case or parameterization. The columns show its mi
 | 1 | 1 | `test_ArrayEigenVector` |
 | 1 | 1 | `test_ParArrayPair` |
 | 1 | 1 | `test_adj` |
+| 1 | 1 | `test_all_reduce_buffer_validation_and_memoryview_writability` |
 | 1 | 1 | `test_all_reduce_scalar` |
 | 1 | 1 | `test_arrayRU` |
 | 1 | 1 | `test_array_trans` |
@@ -131,23 +144,23 @@ Each row is a collected pytest case or parameterization. The columns show its mi
 
 | Level | MPI ranks | Case |
 |---|---|---|
-| 1 | 1 | `test_cuda_global_reductions_wait_for_local_device_results_before_mpi` |
-| 1 | 1 | `test_eager_algebra_cross_stream_results_retain_native_operands[device0]` |
-| 1 | 1 | `test_eager_algebra_cross_stream_results_retain_native_operands[device1]` |
-| 1 | 1 | `test_field_import_rejects_wrong_dtype_variable_layout_and_space` |
-| 1 | 1 | `test_global_reductions_count_uneven_owned_rows_and_reject_other_spaces_collectively` |
-| 1 | 1 | `test_native_owned_operations_share_python_values_and_leave_ghosts[114-dtype0]` |
-| 1 | 1 | `test_native_owned_operations_share_python_values_and_leave_ghosts[114-dtype1]` |
-| 1 | 1 | `test_native_owned_operations_share_python_values_and_leave_ghosts[5-dtype0]` |
-| 1 | 1 | `test_native_owned_operations_share_python_values_and_leave_ghosts[5-dtype1]` |
-| 1 | 1 | `test_native_owned_operations_share_python_values_and_leave_ghosts[6-dtype0]` |
-| 1 | 1 | `test_native_owned_operations_share_python_values_and_leave_ghosts[6-dtype1]` |
-| 1 | 1 | `test_native_owned_operations_share_python_values_and_leave_ghosts[7-dtype0]` |
-| 1 | 1 | `test_native_owned_operations_share_python_values_and_leave_ghosts[7-dtype1]` |
-| 1 | 1 | `test_physical_tables_share_native_fields_and_async_mixed_layout_algebra[dtype0-device0]` |
-| 1 | 1 | `test_physical_tables_share_native_fields_and_async_mixed_layout_algebra[dtype0-device1]` |
-| 1 | 1 | `test_physical_tables_share_native_fields_and_async_mixed_layout_algebra[dtype1-device0]` |
-| 1 | 1 | `test_physical_tables_share_native_fields_and_async_mixed_layout_algebra[dtype1-device1]` |
+| 1 | 1, 2 | `test_cuda_global_reductions_wait_for_local_device_results_before_mpi` |
+| 1 | 1, 2 | `test_eager_algebra_cross_stream_results_retain_native_operands[device0]` |
+| 1 | 1, 2 | `test_eager_algebra_cross_stream_results_retain_native_operands[device1]` |
+| 1 | 1, 2 | `test_field_import_rejects_wrong_dtype_variable_layout_and_space` |
+| 1 | 1, 2 | `test_global_reductions_count_uneven_owned_rows_and_reject_other_spaces_collectively` |
+| 1 | 1, 2 | `test_native_owned_operations_share_python_values_and_leave_ghosts[114-dtype0]` |
+| 1 | 1, 2 | `test_native_owned_operations_share_python_values_and_leave_ghosts[114-dtype1]` |
+| 1 | 1, 2 | `test_native_owned_operations_share_python_values_and_leave_ghosts[5-dtype0]` |
+| 1 | 1, 2 | `test_native_owned_operations_share_python_values_and_leave_ghosts[5-dtype1]` |
+| 1 | 1, 2 | `test_native_owned_operations_share_python_values_and_leave_ghosts[6-dtype0]` |
+| 1 | 1, 2 | `test_native_owned_operations_share_python_values_and_leave_ghosts[6-dtype1]` |
+| 1 | 1, 2 | `test_native_owned_operations_share_python_values_and_leave_ghosts[7-dtype0]` |
+| 1 | 1, 2 | `test_native_owned_operations_share_python_values_and_leave_ghosts[7-dtype1]` |
+| 1 | 1, 2 | `test_physical_tables_share_native_fields_and_async_mixed_layout_algebra[dtype0-device0]` |
+| 1 | 1, 2 | `test_physical_tables_share_native_fields_and_async_mixed_layout_algebra[dtype0-device1]` |
+| 1 | 1, 2 | `test_physical_tables_share_native_fields_and_async_mixed_layout_algebra[dtype1-device0]` |
+| 1 | 1, 2 | `test_physical_tables_share_native_fields_and_async_mixed_layout_algebra[dtype1-device1]` |
 
 ## [test/DNDS/test_runtime_array.py](../../test/DNDS/test_runtime_array.py)
 
@@ -467,20 +480,20 @@ Each row is a collected pytest case or parameterization. The columns show its mi
 
 | Level | MPI ranks | Case |
 |---|---|---|
-| 1 | 1 | `test_explicit_setup_audits_and_checkpoint` |
-| 1 | 1 | `test_independent_boundaries_supplied_ids_and_pod_metadata` |
-| 1 | 1 | `test_native_archive_json_roundtrip_and_escaped_rows` |
-| 1 | 1 | `test_native_builder_participates_on_empty_ranks` |
-| 1 | 1 | `test_one_rank_conversion_failure_is_collective_and_retry_succeeds[coordinate_csr_width]` |
-| 1 | 1 | `test_one_rank_conversion_failure_is_collective_and_retry_succeeds[coordinate_width]` |
-| 1 | 1 | `test_one_rank_conversion_failure_is_collective_and_retry_succeeds[index_dtype]` |
-| 1 | 1 | `test_one_rank_conversion_failure_is_collective_and_retry_succeeds[non_array]` |
-| 1 | 1 | `test_one_rank_conversion_failure_is_collective_and_retry_succeeds[opaque_metadata]` |
-| 1 | 1 | `test_remote_node_star_and_owned_global_csr[False]` |
-| 1 | 1 | `test_remote_node_star_and_owned_global_csr[True]` |
-| 1 | 1 | `test_shared_input_buffers_and_escaped_rows_retain_protection` |
-| 1 | 1 | `test_uniform_csr_and_padded_companions_share_original_values[False]` |
-| 1 | 1 | `test_uniform_csr_and_padded_companions_share_original_values[True]` |
+| 1 | 1, 2 | `test_explicit_setup_audits_and_checkpoint` |
+| 1 | 1, 2 | `test_independent_boundaries_supplied_ids_and_pod_metadata` |
+| 1 | 1, 2 | `test_native_archive_json_roundtrip_and_escaped_rows` |
+| 1 | 1, 2 | `test_native_builder_participates_on_empty_ranks` |
+| 1 | 1, 2 | `test_one_rank_conversion_failure_is_collective_and_retry_succeeds[coordinate_csr_width]` |
+| 1 | 1, 2 | `test_one_rank_conversion_failure_is_collective_and_retry_succeeds[coordinate_width]` |
+| 1 | 1, 2 | `test_one_rank_conversion_failure_is_collective_and_retry_succeeds[index_dtype]` |
+| 1 | 1, 2 | `test_one_rank_conversion_failure_is_collective_and_retry_succeeds[non_array]` |
+| 1 | 1, 2 | `test_one_rank_conversion_failure_is_collective_and_retry_succeeds[opaque_metadata]` |
+| 1 | 1, 2 | `test_remote_node_star_and_owned_global_csr[False]` |
+| 1 | 1, 2 | `test_remote_node_star_and_owned_global_csr[True]` |
+| 1 | 1, 2 | `test_shared_input_buffers_and_escaped_rows_retain_protection` |
+| 1 | 1, 2 | `test_uniform_csr_and_padded_companions_share_original_values[False]` |
+| 1 | 1, 2 | `test_uniform_csr_and_padded_companions_share_original_values[True]` |
 
 ## [test/Geom/test_native_mesh_cgns.py](../../test/Geom/test_native_mesh_cgns.py)
 
@@ -503,18 +516,18 @@ Each row is a collected pytest case or parameterization. The columns show its mi
 | Level | MPI ranks | Case |
 |---|---|---|
 | 0 | 2 | `test_default_native_archive_file_faults_reject_collectively_and_retry` |
-| 1 | 1 | `test_default_native_preparation_preserves_mesh_and_serial_adapter_contract` |
-| 1 | 1 | `test_h5_subset_writer_world_reader_changed_size_and_two_layer_closure` |
-| 1 | 1 | `test_native_bisection_and_default_frames_preserve_geometry` |
-| 1 | 1 | `test_native_helpers_names_prepare_extract_and_restart` |
-| 1 | 1 | `test_native_helpers_reject_mixed_authority_before_dispatch` |
-| 1 | 1 | `test_native_helpers_reject_unsupported_options` |
-| 1 | 1 | `test_native_partition_prepare_matches_cfv_metrics_and_preserves_source` |
-| 1 | 1 | `test_native_periodic_helper_import_and_cfv_geometry` |
-| 1 | 1 | `test_native_preparation_wrong_reader_rejects_on_all_ranks_and_retries` |
-| 1 | 1 | `test_native_reader_decodes_legacy_primary_archive_without_legacy_state` |
-| 1 | 1 | `test_native_weighted_recursive_reader_and_cfv_metrics` |
-| 1 | 1 | `test_retired_mesh_backend_rejects_before_file_io` |
+| 1 | 1, 2 | `test_default_native_preparation_preserves_mesh_and_serial_adapter_contract` |
+| 1 | 1, 2 | `test_h5_subset_writer_world_reader_changed_size_and_two_layer_closure` |
+| 1 | 1, 2 | `test_native_bisection_and_default_frames_preserve_geometry` |
+| 1 | 1, 2 | `test_native_helpers_names_prepare_extract_and_restart` |
+| 1 | 1, 2 | `test_native_helpers_reject_mixed_authority_before_dispatch` |
+| 1 | 1, 2 | `test_native_helpers_reject_unsupported_options` |
+| 1 | 1, 2 | `test_native_partition_prepare_matches_cfv_metrics_and_preserves_source` |
+| 1 | 1, 2 | `test_native_periodic_helper_import_and_cfv_geometry` |
+| 1 | 1, 2 | `test_native_preparation_wrong_reader_rejects_on_all_ranks_and_retries` |
+| 1 | 1, 2 | `test_native_reader_decodes_legacy_primary_archive_without_legacy_state` |
+| 1 | 1, 2 | `test_native_weighted_recursive_reader_and_cfv_metrics` |
+| 1 | 1, 2 | `test_retired_mesh_backend_rejects_before_file_io` |
 
 ## [test/Geom/test_native_mesh_periodic_import.py](../../test/Geom/test_native_mesh_periodic_import.py)
 
@@ -591,8 +604,17 @@ CTest runs these unittest methods in `harness_tooling` at level 1.
 
 - `AllocationExplorerTest.test_identity_aliases_and_totals`
 - `AllocationExplorerTest.test_snapshots_keep_process_identity_separate`
+- `AllocationExplorerTest.test_amgx_accounting_does_not_change_the_runtime_total`
 - `AllocationExplorerTest.test_safe_fragment_and_standalone_boundary`
 - `AllocationExplorerTest.test_gzip_archive_cli_roundtrip`
+
+### [test_cauchy_history_http.py](../../scripts/tests/test_cauchy_history_http.py)
+
+- `HistoryTests.test_partial_append_rotation_filter_and_reset`
+- `HistoryTests.test_sparse_pages_and_bad_queries`
+- `HistoryTests.test_remote_hub_never_reads_csv_and_recovers`
+- `HistoryTests.test_hub_names_generic_run_prefix_from_case_directory`
+- `HistoryTests.test_sidebar_status_and_active_history_cursors`
 
 ### [test_compare_frozen_euler.py](../../scripts/tests/test_compare_frozen_euler.py)
 
@@ -607,6 +629,8 @@ CTest runs these unittest methods in `harness_tooling` at level 1.
 
 - `RHSCodeGenerationTests.test_catalog_and_unchanged_output`
 - `RHSCodeGenerationTests.test_cpu_catalog_distinguishes_physics_form_and_width`
+- `RHSCodeGenerationTests.test_filtered_registries_only_reference_selected_leaves`
+- `RHSCodeGenerationTests.test_cmake_feature_selection`
 - `RHSCodeGenerationTests.test_cmake_tracks_inputs_and_recovers_every_output`
 
 ### [test_harness.py](../../scripts/tests/test_harness.py)
@@ -629,6 +653,11 @@ CTest runs these unittest methods in `harness_tooling` at level 1.
 - `HarnessTests.test_schema_two_cannot_preserve_generator_discovery`
 - `HarnessTests.test_packaging_respects_parallel_environment`
 - `HarnessTests.test_shared_skill_aliases_resolve_to_single_source`
+
+### [test_partial_package_import.py](../../scripts/tests/test_partial_package_import.py)
+
+- `PartialPackageImportTest.test_missing_solver_does_not_block_geometry`
+- `PartialPackageImportTest.test_explicit_solver_access_keeps_existing_spellings`
 
 ### [test_test_targets.py](../../scripts/tests/test_test_targets.py)
 

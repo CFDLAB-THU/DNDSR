@@ -6,12 +6,13 @@ facades select typed Cartesian operators below those controllers; they do not
 construct a substitute unstructured solver mesh. The underlying tree and
 solid publication remain accessible through `PreparedDomainGeometry`.
 
-The supported lifecycle is a stationary single domain, with either ACM or
-compressible equations. The Cartesian domain always has an activity
-publication, including the all-active case. Unstructured domains retain their
-existing all-active contract. Coupled tree/unstructured interfaces, production
-mesh motion and solution projection through refinement/coarsening are separate
-extensions.
+This page describes a stationary single domain with ACM or compressible
+equations. Every Cartesian domain has an activity publication, including
+the all-active case. In [TreeOverset](../guides/cauchy_multidomain.md#treeoverset-on-the-cpu)
+the Cartesian background and the unstructured foregrounds both carry hole
+masks. That mode performs adaptation, transfer and reassembly together at
+an accepted time. Ordinary ownership redistribution below preserves the
+leaf set.
 
 For prescribed moving walls on a fixed or adaptive CPU tree, use the
 [immersed-wall contract](CartesianImmersedWall.md). It classifies leaf

@@ -378,7 +378,7 @@ field, including ranks with no modeled wall faces. Older files that omitted
 this field can only recover the accepted means. BDF2 reuses the saved
 accepted history. BDF and DIRK rebuild their equation sources from the method
 coefficients and saved fields. DIRK saves earlier stage rates and the current
-rate when the terminal observation has published it. DITR retains its midpoint,
+rate when the terminal observation has published it. DITR retains its intermediate state,
 three rates and method parameters. Its next iteration rebuilds the residual
 scratch. The reader also accepts schema 2 archives with their full payload.
 Exact resume requires matching mathematical method parameters.
@@ -454,13 +454,16 @@ reinterpret those buffers; use `--restart-mode meansOnly` for an intentional
 model or reconstruction change. Dynamic checkpoint state (stage progress,
 running residual references, etc.) is distinct from configuration selection.
 
-Exact internal output is rejected for SSPRK3 and, currently, for multi-domain
-simulations. A domain callback cannot publish a truthful simulation-wide exact
-snapshot while another colocated or dislocated domain is at a different
-nonlinear boundary. Multi-domain exact restart therefore requires a future
-simulation-level coordinated quiescent boundary; Cauchy fails configuration
-instead of emitting a partial archive. Internal visualization remains
-available independently for every implicit domain.
+SSPRK3 has no internal nonlinear boundary. Multidomain simulations allow
+per-domain internal visualization but require an accepted step for checkpoints.
+Other local or remote domains can be at a different iteration when a domain
+callback runs. For [fitted overset restart](../guides/cauchy_multidomain.md#solution-restart-shape)
+keep the simulation manifest and its geometry and solution parts together.
+
+[Moving immersed walls](CartesianImmersedWall.md#output-and-restart) require
+an accepted step for both checkpoints and visualization. Trial masks and
+the candidate tree are provisional. Startup and live steering enforce the
+same restriction. Internal history and console diagnostics remain available.
 
 An internal observer is a domain-quiescent callback, not a simulation-wide
 barrier. It flushes and broadcasts only that domain's CSV cursor on the domain

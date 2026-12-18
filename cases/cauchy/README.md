@@ -1,5 +1,11 @@
 # Native Cauchy cases
 
+For a moving Cartesian example, run the [adaptive immersed pair](cartesian/acm_immersed_pair.json)
+with the ordinary Cauchy executable. See the [immersed-wall guide](../../docs/architecture/CartesianImmersedWall.md)
+for the body motion table, center masks and restart requirements. The
+[multidomain guide](../../docs/guides/cauchy_multidomain.md) gives the fitted
+TreeOverset alternative. Both use the same physical step controller.
+
 The [SUBOFF AFF8-01 and AFF8-02 case guide](acm/suboff/README.md) lists mesh and freestream assumptions, the P1 startup and P2/Q3 continuation inputs, and the exact means-only restart sequence.
 
 Run from the source root with `build/app/cauchy.exe cases/cauchy/<case>.json`.

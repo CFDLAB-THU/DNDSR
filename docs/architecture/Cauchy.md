@@ -1,19 +1,52 @@
-# Cauchy solver: module contracts and implementation ledger
+# Cauchy solver contracts
 
 For the current extended-physics capability summary, use
 [Cauchy equation state](CauchyState.md), [shared Physics](Physics.md) and
-[the PP policy](CauchyPositivity.md). The dated checkpoints below retain their
-historical scope and validation limits. Physical correctness and usable solver
-capabilities take priority over broad UT matrices or strict performance tuning.
+[the PP policy](CauchyPositivity.md).
 
 The simulation and its registered update policy coordinate domain-local spatial,
 linear and time operators. CPU profiles include compressible mixtures and ACM.
 CUDA supports the combined-AoS perfect-gas and ACM profiles in the
-[kernel dispatch catalog](CauchyDispatch.md). Pressure-referenced reciprocal
-ACM interfaces have moving-domain coverage. Closed-component gauge projection
-and cross-domain moving-wall distances have separate qualification requirements.
+[kernel dispatch catalog](CauchyDispatch.md). See [ACM](CauchyACM.md) for
+pressure references on directed connections and closed components.
 The [equation-state and implicit implementation history](https://github.com/harryzhou2000/DNDSR/blob/cfab6865f30aa8ec21a31cbbdeada70e12d9d15b/docs/dev/cauchy_state_implicit_history.md)
 records earlier CPU-only milestones and case limitations.
+
+## Mesh and coupling modes
+
+The application drives one `Simulation`. A rank constructs a `Domain` for
+each local membership. Its prepared geometry exposes either an unstructured
+mesh or a Cartesian tree. FV and reconstruction select typed operations there.
+The same update policy schedules the local domains and coordinates acceptance.
+
+| Mode | Geometry and state during a step | Execution |
+|---|---|---|
+| Single unstructured or [static Cartesian](CartesianDomain.md) | Fixed topology. A Cartesian solid mask can disable rows. Static forcing uses a relaxation source. | CPU or supported single-domain CUDA profile |
+| Directed surface interfaces | Rigid poses change the projection between boundary patches. Each domain retains its cell set. | CPU, ordered rank subsets |
+| [TreeOverset](TreeOverset.md) | An unstructured foreground (FG) and a Cartesian background (BG) exchange volume samples at receiver faces. Each FG has its own BG connections. Hole masks and ownership stay fixed for the interval. | CPU, independent subsets or joint weighted SFC |
+| [Immersed wall](CartesianImmersedWall.md) | One Cartesian tree per trial. Fluid centers carry independent equations. Solid-side ghost values depend on the wall velocity and fluid extension. Roles can change between stage times. | One CPU domain, laminar Newtonian ACM, unlimited direct Green–Gauss P1 |
+
+**Moving fitted walls.** At an accepted time `PreparePhysicalInterval()`
+returns the available motion budget. When it expires, the simulation
+reassembles at the current pose before the next trial. Adaptation, ownership
+transfer, newly active rows, interface plans, pressure components and linear
+graphs must all be ready before publication. A failed remap leaves the old
+epoch intact. Reacquire domain references and geometry views after replacement.
+Within the interval, stage times select poses, donor addresses and frame
+transforms. A rejected step can retry on that assembly. Point sampling and
+cross-domain activation carry no conservation guarantee.
+
+**Moving immersed walls.** Each trial prepares one candidate tree and
+samples the wall at the method's stage times. History for a newly fluid
+center comes from the constrained old-pose extension. Rejection discards
+the trial. Only the accepted tree and masks can be checkpointed or visualized.
+The method uses whole Cartesian faces. It does not compute cut volumes.
+
+Both moving modes use BDF1, trapezoidal, ESDIRK2/3/4 or DITR. They exclude
+steady stepping, multistep history, SSPRK3, fixed-support statistics and
+simultaneous IBM and fitted coupling. The [configuration and restart guide](../guides/cauchy_multidomain.md)
+gives the placement, motion and transfer controls. The [test guide](../tests/overview.md#moving-mesh-regressions)
+maps the cross-module regressions to these contracts.
 
 ## Production execution order
 
@@ -36,7 +69,7 @@ flowchart TD
     Done -->|No| Correct["Set pseudo-time and RHS positivity bound<br/>Prepare Jacobian and solve for mean increment"]
     Correct --> Update["Limit increment if enabled<br/>Update trial means and publish iteration"]
     Update --> Observe
-    Kind -->|Coupled DITR| DITR["Visit midpoint, then endpoint<br/>Observe coupled defect and iterate"]
+    Kind -->|Coupled DITR| DITR["Visit intermediate stage, then endpoint<br/>Observe coupled defect and iterate"]
     Done -->|Yes| Group["Finish time group"]
     Explicit --> Group
     DITR --> Group
@@ -124,14 +157,17 @@ The resolved `UpdatePolicy` owns its complete nonlinear loop. `NonlinearSession`
 holds one domain's convergence/CFL/report state and numerical callbacks;
 `NonlinearSolveGroup` supplies interface and publication helpers but never a
 second iteration loop. One-stage policies refresh traces and visit all domains;
-the DITR policy refreshes and visits all midpoint states before doing the same
+the DITR policy refreshes and visits all intermediate states before doing the same
 for endpoint states. Colocated and dislocated placements use this same order.
 Ranks with no local domain still participate in control-communicator ordering.
 Optional iteration-check collectives are selected from the full simulation
 configuration, not from rank-local domain membership.
 
-Each domain's residual norms, CFL/PP reductions, linear solves and halo
-operations use its subset communicator. Dislocated ranks instantiate only the
+Each domain's residual norms, CFL/PP reductions and native halos use its
+subset communicator. The [implicit policy](CauchyImplicit.md#multidomain-correction)
+can solve per domain or combine all local active rows into one rank-local
+system. Local donor blocks couple domains directly. Remote increments are
+exchanged between sweeps. Dislocated ranks instantiate only the
 domains they occupy; other domain slots are empty. All control ranks retain the
 small configuration/placement metadata. The simulation communicator handles
 cross-domain interfaces, stage/iteration agreement and joint termination;
@@ -139,14 +175,13 @@ it does not combine domain residual norms into one stopping criterion.
 
 Serialized BDF/DIRK stages and coupled DITR groups use the same candidate
 reservation/commit transaction. For DITR with interfaces, the controller first
-prepares independent midpoint and endpoint boundary packets. Each packet owns
+prepares independent intermediate and endpoint boundary packets. Each packet owns
 its sampled equation rows and publication metadata, so preparing the endpoint
-cannot invalidate the midpoint through the interface coordinator's reusable
-incoming allocation. Stage-frozen mode retains those packets. The active
-per-evaluation-refresh work adds separate midpoint/endpoint route caches and
-retained asynchronous value publications; interface-independent overlap and all
-nested spatial-evaluation sites are still undergoing the Plan 60 source audit.
-Interstage compute overlap is a future policy, not an acceptance claim here.
+cannot invalidate the intermediate state through the interface coordinator's reusable
+incoming allocation. Stage-frozen mode retains those packets. Nonlinear
+refresh uses separate intermediate and endpoint routes. A moving fitted system
+also builds a correction graph for each slot. At acceptance and restart,
+DITR reconstructs traces at the accepted pose before the next initial rate.
 
 `Cauchy/Core/DomainPlacement` owns immutable simulation/domain communicator
 namespaces. Descriptor construction is collective and checked for exact agreement.
@@ -155,8 +190,9 @@ declared order, including noncontiguous/reversed groups. Domain iterators use th
 domain communicator, and simulation acceptance uses control boundaries. Release
 the final placement/context owner on an MPI-permitted thread before finalization.
 
-`Motion/RigidMotion` prepares immutable stage-time poses and kinematics for
-prescribed constant angular/translation velocity. Geometry, quadrature and VR
+`Motion/RigidMotion` prepares immutable stage-time poses and kinematics from
+constant rigid velocities or supported prescribed trajectories. Fitted
+geometry, quadrature and VR
 bases stay in reference coordinates. Stored velocity is absolute fluid velocity
 expressed in the moving Cartesian axes; total energy retains absolute kinetic
 energy. The ALE face flux receives the local grid velocity explicitly, including
@@ -258,8 +294,8 @@ rank-local corrections for supported implicit interface systems. For ordinary
 surface coupling, root `interfaces` entries select donor/receiver names and boundary zones, routing
 (`coarseBoxes` or `allGatherBoundary`), coarse box count and maximum projection
 gap. A receiver zone has exactly one incoming connection and an `interface` BC;
-two-way connections use two directed entries. The initial flow5 profile requires
-the same gas/energy convention on each side.
+two-way connections use two directed entries. Connected domains must share
+the physical model and reference scales.
 Individual ranks may have no selected boundary/query rows. Each directed
 connection must have a globally nonempty donor patch and receiver quadrature;
 unused or misspelled zone IDs reject instead of producing a silent no-op.
@@ -270,9 +306,11 @@ flowchart TD
   B --> C[Geom posed matching and CFV polynomial sampling]
   C --> D[Publish receiver-frame traces]
   D --> E[Prepare current VR and limiter polynomials]
-  E --> F[Resample and freeze stage traces]
+  E --> F[Resample and publish stage traces]
   F --> G[Explicit update or per-domain or rank-local implicit correction]
-  G --> H[Complete every time stage]
+  G -->|Another round with nonlinear refresh| E
+  G -->|Another round with frozen packets| G
+  G --> H[Complete the stage group]
   H --> I{Final stage?}
   I -->|no| A
   I -->|yes| J[Refresh accepted-time traces]
@@ -285,9 +323,10 @@ Returned absolute momentum is rotated from donor to receiver axes; density and
 absolute total energy are unchanged. Intrinsic mesh geometry/VR caches stay in
 their reference frame. A new stage-time pose rebuilds correspondence/sampling;
 the predictor/refined rounds at that time reuse stable scratch and persistent
-native result bindings. This implementation freezes the refined trace during
-the local stage solve. Per-nonlinear-iteration refresh and a global coupled
-implicit solve require further coordination; neither is implied here.
+native result bindings. Surface connections share a single `refreshCadence`.
+The default `stageFrozen` holds these values for the stage solve.
+`nonlinearIteration` refreshes them each nonlinear round. TreeOverset always
+uses nonlinear refresh. Linear coupling is selected separately.
 
 Accepted and trial boundary packets use separate allocations. Repeated trial
 rounds reuse scratch; commit swaps packet handles, and discard restores the
@@ -341,7 +380,8 @@ split simulation ownership. Configured ideal-mixture Domains also expose shared
 flow/species fields, full residual reports, implicit stepping and explicit-worker
 derived refresh. The supported RANS/mixture profiles and explicit missing
 profiles are listed in [CauchyState.md](CauchyState.md). Short physical checks
-do not establish broad RANS acceptance, and Cauchy CUDA remains deferred.
+do not establish broad RANS acceptance. CUDA coverage depends on the
+equation, layout and operator in [the dispatch catalog](CauchyDispatch.md).
 
 Runtime arrays, transfers, streams/events and native CFV reconstruction,
 gradient, limiter and sampling APIs are exposed separately. CFV has All/Core/
@@ -397,8 +437,8 @@ of physical block separation. The coupled matrix/vector adapter maps logical
 component ordering across blocks without a persistent flattened state. The
 configured ideal-mixture Domain now uses full-state FV/implicit stages and
 publication with separate flow/species arrays. Native checkpoint/output
-preserve every block; the remaining extended flux/limiter/interface profiles
-remain guarded until their adapters are connected.
+preserve every block. See [interface reconstruction](../guides/cauchy_multidomain.md#equation-fields-and-interface-reconstruction)
+for the admitted mixture fluxes, limiter choices and complete-row fallback.
 RANS and incompressible physical models are not supplied by the bundle container.
 
 Checkpoint writing calls native `Runtime::WriteArray` on the owned field;
@@ -671,10 +711,8 @@ Release residual views before the next evaluation. Do not rebind domain-owned
 fields, alias residual output to an input, or use escaped raw pointers. Keep MPI
 contexts and solver objects alive until operations finish and destroy them before
 MPI finalization on an MPI-permitted thread. This is coordinated error handling,
-not process-failure recovery. GPU flow kernels, real-gas adapters, broader
-species/RANS qualification, deforming ALE and stronger nonlinear-iteration
-interface coupling remain later capability packages and fail explicitly when
-requested now.
+not process-failure recovery. Mesh motion is rigid. Deforming ALE and
+GPU multidomain solves remain outside this contract.
 
 See [checked execution](CheckedExecution.md) for the shared optional submission
 checker, alias/free fan-in, checked/unchecked policy boundaries and portable MPI.
