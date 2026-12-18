@@ -6,7 +6,8 @@ namespace DNDS::Cauchy::CPU
     void PrepareOutputFields(EquationLayoutView<const real> layout, int species,
                              Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::TableRows> output,
                              Runtime::ArrayView<NumericalStatus, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> status,
-                             SpanView<OutputFieldsWorker> workers) noexcept
+                             SpanView<OutputFieldsWorker> workers,
+                             Runtime::ArrayView<const uint8_t> active) noexcept
     {
         DNDS_assert(!workers.empty());
         DispatchCPUEquationLayouts([&](auto values)
@@ -19,7 +20,7 @@ namespace DNDS::Cauchy::CPU
                     for (index j = 0; j < components; ++j)
                     {
                         output(iRow, j) = values(iRow, j);
-                        if (!std::isfinite(output(iRow, j))) result = NumericalStatus{NumericalError::InvalidState, int(j)}.At(iRow);
+                        if ((!active.RowCount() || active(iRow, 0)) && !std::isfinite(output(iRow, j))) result = NumericalStatus{NumericalError::InvalidState, int(j)}.At(iRow);
                     }
                     status(iRow, 0) = result;
                 });
@@ -33,6 +34,13 @@ namespace DNDS::Cauchy::CPU
                 const index end = begin + rows / workers.size() + (iWorker < rows % workers.size());
                 for (index iRow = begin; iRow < end; ++iRow)
                 {
+                    if (active.RowCount() && !active(iRow, 0))
+                    {
+                        for (index j = 0; j < components; ++j) output(iRow, j) = values(iRow, j);
+                        for (index j = components; j < output.Width(); ++j) output(iRow, j) = 0;
+                        status(iRow, 0) = {};
+                        continue;
+                    }
                     FlowState flow{};
                     for (int j = 0; j < 5; ++j) flow[j] = values(iRow, values.flowFirst + j);
                     for (int j = 0; j < rhoY.nSpecies; ++j) rhoY[j] = values(iRow, values.offsets[values.species] + j);

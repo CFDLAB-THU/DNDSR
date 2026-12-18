@@ -7,6 +7,43 @@
 
 namespace C = DNDS::Cauchy;
 
+TEST_CASE("Rigid ExprTk programs sample absolute time reproducibly with a speed certificate")
+{
+    C::RigidMotionSettings settings;
+    settings.center = {2., -1., 0.};
+    settings.exprtk.maxTranslationSpeed = 1;
+    settings.exprtk.maxAngularSpeed = .2;
+    settings.exprtk.exprs = {"x := x0 + sin(t); vx := cos(t); ax := -sin(t);",
+                             "qw := cos(0.1*t); qz := sin(0.1*t); wz := 0.2; 0;"};
+    settings.BindExpression(2);
+    const auto motion = C::RigidMotion(settings, 2);
+    const auto middle = motion.Sample(.5);
+    CHECK(middle.center[0] == doctest::Approx(2 + std::sin(.5)));
+    CHECK(middle.center[1] == -1);
+    CHECK(middle.velocity[0] == doctest::Approx(std::cos(.5)));
+    REQUIRE(middle.acceleration);
+    CHECK(middle.acceleration->at(0) == doctest::Approx(-std::sin(.5)));
+    CHECK(motion.TravelUpper(0., 1., 2.) == doctest::Approx(1.4));
+    CHECK(middle.orientation == motion.Sample(.5).orientation);
+    CHECK(motion.Sample(0).center == settings.center);
+    const auto encoded = nlohmann::ordered_json(settings);
+    auto restored = encoded.get<C::RigidMotionSettings>();
+    restored.BindExpression(2);
+    CHECK(restored.trajectory->revision == settings.trajectory->revision);
+    auto invalid = encoded.get<C::RigidMotionSettings>();
+    invalid.exprtk.maxTranslationSpeed = .5;
+    CHECK_THROWS(invalid.BindExpression(2));
+    invalid = encoded.get<C::RigidMotionSettings>();
+    invalid.translationVelocity[0] = 1;
+    CHECK_THROWS(invalid.BindExpression(2));
+    invalid = encoded.get<C::RigidMotionSettings>();
+    invalid.exprtk.exprs = {"qw := 2; 0;"};
+    CHECK_THROWS(invalid.BindExpression(2));
+    invalid = encoded.get<C::RigidMotionSettings>();
+    invalid.exprtk.exprs = {"z := 1; 0;"};
+    CHECK_THROWS(invalid.BindExpression(2));
+}
+
 TEST_CASE("Rigid frames preserve absolute energy and provide consistent mesh velocity and rotation derivatives")
 {
     C::RigidMotionSettings settings;

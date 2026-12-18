@@ -17,6 +17,7 @@
 
 namespace DNDS::Cauchy
 {
+    class PreparedDomainGeometry;
     /// Long-lived physical/discretization definition of one domain. Mutable
     /// solution history and backend scratch deliberately do not live here.
     struct DomainProblem
@@ -29,6 +30,11 @@ namespace DNDS::Cauchy
         DomainProblem(std::string name, ssp<Geom::UnstructuredMesh> mesh,
                       const DomainSettings &settings, const TimeSettings &time,
                       EquationSystem equation, Diagnostics::SetupProgress progress = {});
+        DomainProblem(std::string name, PreparedDomainGeometry geometry,
+                      const DomainSettings &settings, const TimeSettings &time,
+                      EquationSystem equation, Diagnostics::SetupProgress progress = {});
+        DomainProblem(std::string domainName, EquationSystem physics, FiniteVolume spatial)
+            : name(std::move(domainName)), equation(std::move(physics)), finiteVolume(std::move(spatial)) {}
     };
 
     /// Restart-relevant mutable numerical state. Every member either appears
@@ -41,17 +47,21 @@ namespace DNDS::Cauchy
         /// Domain-owned pressure target shared with the stage and pMG solvers.
         /// Only checkpoint publication can change its value after setup.
         std::shared_ptr<real> pressureGauge;
+        /// Owned rows [anchor domain, persistent anchor cell, physical, target bits].
+        /// Replaced atomically on restart. Negative domain marks a hole.
+        std::optional<Runtime::Array<index>> pressureComponents;
         std::shared_ptr<FiniteVolume::ReconstructionState> reconstruction;
         std::optional<EquationDofs> reconstructionBackup;
         std::optional<Runtime::Array<real>> limitedVRBackup;
         std::unique_ptr<EquationTimeStepper> timeStepper;
         std::shared_ptr<NonlinearSolveState> coupledNonlinear = std::make_shared<NonlinearSolveState>();
-        bool restoreReconstruction = false;
+        bool restoreReconstruction = false, exactReconstructionRollback = false;
         StateEpoch epoch, trialEpoch;
         uint64_t nextTrial = 0;
         real time = 0, trialTime = 0, trialDt = 0, lastAcceptedDt = 0,
              progressTime = 0;
         bool trialReady = false, internalResume = false;
+        bool separateInitial = false; ///< Initial time-method input may differ from accepted means.
         std::optional<EquationTimeStepper::StageGroup> stageGroup;
         int coordinatedStage = 0;
         bool coordinatedPrepared = false;
@@ -60,6 +70,8 @@ namespace DNDS::Cauchy
                     const std::optional<Physics::Chemistry::ChemicalWorkerPool> &workers,
                     const std::vector<real> &initialConservative,
                     Diagnostics::SetupProgress progress = {});
+        DomainState(EquationDofs acceptedState, EquationDofs trialState, EquationDofs residualState, EquationDofs initialState)
+            : accepted(std::move(acceptedState)), trial(std::move(trialState)), residual(std::move(residualState)), initial(std::move(initialState)) {}
     };
 
     /// Small host-side description of the currently prepared mathematical
@@ -78,7 +90,7 @@ namespace DNDS::Cauchy
     /// by Domain/time-method storage; these callables are synchronous borrows.
     struct DomainCoupledStageOperator
     {
-        EquationTimeStepper::Evaluate evaluate;
+        std::function<void(EquationDofs &, EquationDofs &, real, int stage, index iteration)> evaluate;
         std::function<NonlinearIterationReport(
             const ODE::CoupledStageEquation<EquationDofs> &,
             const EquationDofs &, real)>
@@ -86,6 +98,8 @@ namespace DNDS::Cauchy
         std::function<std::pair<int, real>()> reconstruction;
         std::function<void(const BoundaryInputs &)> bindBoundary;
         std::shared_ptr<FiniteVolume::ReconstructionState> state;
+        std::function<void(const ImplicitSettings &)> updateSettings;
+        std::shared_ptr<NonlinearSolver> solver;
     };
 
     /// Shared packet-handle publication, retained by queued receiver bindings.
@@ -105,13 +119,7 @@ namespace DNDS::Cauchy
     /// Managed operation records retain buffers required during that drain.
     struct DomainExecution
     {
-        /// Created once on participating ranks, before binding streamed reductions.
-        std::shared_ptr<Runtime::CommunicationContext> reductionContext;
-        std::shared_ptr<FiniteVolume::Workspace> workspace,
-            observationWorkspace;
-        std::shared_ptr<FiniteVolume::ReconstructionState>
-            observationReconstruction;
-        std::optional<EquationDofs> observationInput, observationState;
+        std::shared_ptr<FiniteVolume::Workspace> workspace;
         std::unique_ptr<NonlinearSolver> implicit;
         std::unique_ptr<PolynomialMultigrid> multigrid;
         /// Lazy backend reductions/explicit arithmetic; unused blend and CFL
@@ -150,7 +158,7 @@ namespace DNDS::Cauchy
         DomainExecution(DomainProblem &problem, DomainState &state,
                         const ExecutionSettings &settings,
                         std::optional<Physics::Chemistry::ChemicalWorkerPool> workers,
-                        Diagnostics::SetupProgress progress = {});
+                        Diagnostics::SetupProgress progress = {}, bool alreadyPlaced = false);
 
         Runtime::EagerEngine &Engine() const { return context.Engine(); }
         DomainExecutionContext &Context() { return context; }

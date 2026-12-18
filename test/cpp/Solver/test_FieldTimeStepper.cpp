@@ -129,7 +129,28 @@ TEST_CASE("DITR transformed algebraic rate equations have independent midpoint a
         const auto norm = [](const Eigen::Matrix2d &m)
         { return m.cwiseAbs().rowwise().sum().maxCoeff(); };
         CHECK(c.AlgebraicReciprocalCondition(theta) == doctest::Approx(1 / (norm(matrix) * norm(matrix.inverse()))));
+        const DNDS::real middleError = -matrix(0, 1) / matrix(0, 0);
+        const DNDS::real endpointError = -matrix(1, 0) * middleError / matrix(1, 1);
+        CHECK(c.AlgebraicSweepFactor(theta) == doctest::Approx(endpointError));
+        CHECK((std::abs(endpointError) > 1) == (variant == O::DITRVariant::U2R1));
+        CHECK(std::abs(c.AlgebraicSweepFactor(1.25)) < 1);
     }
+}
+TEST_CASE("U2R1 at one third recovers the two-stage Radau IIA rows")
+{
+    constexpr double theta = 8. / 9.;
+    const O::DITRCoefficients c(1. / 3., O::DITRVariant::U2R1);
+    const auto &w = c.integration;
+    const auto &h = c.interpolation;
+    CHECK(std::abs(w[0]) < 1.e-15);
+    CHECK(w[1] == doctest::Approx(.75));
+    CHECK(w[2] == doctest::Approx(.25));
+    // Eliminate the endpoint state in H using the integration equation.
+    CHECK(h[0] + h[1] == doctest::Approx(1.));
+    CHECK(std::abs(h[2] + h[1] * w[0]) < 1.e-15);
+    CHECK(h[1] * w[1] == doctest::Approx(5. / 12.));
+    CHECK(h[3] + h[1] * w[2] == doctest::Approx(-1. / 12.));
+    CHECK(std::abs(c.AlgebraicSweepFactor(theta)) < 1.e-15);
 }
 TEST_CASE("Public DITR method preserves Euler one-correction sequence and I plus H stopping")
 {
@@ -194,10 +215,12 @@ TEST_CASE("Public DITR method preserves Euler one-correction sequence and I plus
                 }
                 method.CompleteCoupledStage(endpoint, evaluate);
             }
-            method.AssembleStoppingResidual(endpoint, stop);
+            method.AssembleStoppingResidual(endpoint, stop, iteration ? &defect : nullptr);
             const double h = 5 * (c[0] + c[1] * end - middle) + c[2] * f0 + c[3] * fe;
             const double i = 5 * (1 - end) + w0 * f0 + w1 * fm + w2 * fe;
-            CHECK(Value(stop) == doctest::Approx(i + h));
+            CHECK(Value(stop) == doctest::Approx(iteration ? i : i + h));
+            if (iteration)
+                CHECK(Value(defect) == doctest::Approx(h + .9146 * i));
             CHECK(Value(endpoint) == doctest::Approx(end));
             CHECK(Value(initial) == 1);
         }

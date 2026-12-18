@@ -11,7 +11,8 @@ namespace DNDS::Cauchy
     struct BoundaryTraceGeometry
     {
         /// Global CFV quadrature row, or -1 for a face-center value.
-        index cell = 0, face = 0, point = 0, condition = 0, interfaceRow = 0;
+        index cell = 0, face = 0, point = 0, interfaceRow = 0;
+        std::int32_t zoneSlot = 0;
         int side = 0;
         Vector3 normal{}, location{};
         /// Physical quadrature weight, including the axisymmetric metric.
@@ -21,8 +22,9 @@ namespace DNDS::Cauchy
 
     /// Materialize one requested location. Centers are independently evaluated
     /// and use the center packet row, never the first quadrature packet row.
+    template <class Stencil>
     DNDS_DEVICE_CALLABLE inline BoundaryTraceGeometry BoundaryTracePoint(
-        const FiniteVolumeStencilView &stencil, const BoundaryFaceRange &range,
+        const Stencil &stencil, const BoundaryFaceRange &range,
         index iBoundaryFace, index iLocalPoint, bool centers)
     {
         const index iPoint = stencil.metric.FaceQuadratureBegin(range.face) + iLocalPoint;
@@ -32,9 +34,9 @@ namespace DNDS::Cauchy
         result.cell = sample.cell;
         result.face = range.face;
         result.point = centers ? -1 : iPoint;
-        result.condition = sample.condition;
+        result.zoneSlot = sample.zoneSlot;
         result.interfaceRow = centers ? iBoundaryFace : range.quadratureBegin + iLocalPoint;
-        result.side = 0;
+        result.side = sample.side;
         result.normal = sample.normal;
         result.location = sample.ownPoint;
         result.weight = centers ? stencil.metric.GetFaceArea(range.face) : stencil.metric.GetFaceWeight(iPoint);

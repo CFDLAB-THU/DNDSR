@@ -178,6 +178,9 @@ namespace DNDS::Cauchy
         /// Names/order, widths, device and DofSpace must match; per-field physical
         /// layouts may differ. Shares metadata/handles, never flattens/copies data.
         EquationDofs RebindFields(Algebra::DofBundle fields) const;
+        /// Preserve physical field/component mapping across a new row space.
+        /// The caller transfers payloads and refills halos before publication.
+        EquationDofs RebindPartition(Algebra::DofBundle fields) const;
         EquationDofs Clone() const;
         /// Shallow payload/schema alias retaining numeric row identity only.
         /// Use for worker-owned staged scopes; the controller must retain its

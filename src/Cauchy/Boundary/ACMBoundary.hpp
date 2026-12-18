@@ -14,6 +14,7 @@ namespace DNDS::Cauchy::ACM
         std::array<real, 6> acmState{};
         std::array<real, 3> velocity{};
         bool wallMovesWithMesh = true;
+        WallFunctionKind wallFunction = WallFunctionKind::Resolved;
     };
     /// Generate the ACM Riemann exterior in the current local axes. Slip and
     /// Dirichlet data are reflected across the trace. Farfield imports only
@@ -67,6 +68,12 @@ namespace DNDS::Cauchy::ACM
             return false;
         }
         return true;
+    }
+    /// Farfield already supplies the incoming-characteristic trace. The reflected
+    /// Dirichlet states and receiver-frame interface data give a midpoint trace.
+    DNDS_DEVICE_CALLABLE inline real PenaltyFaceValue(BoundaryKind kind, real inside, real exterior) noexcept
+    {
+        return kind == BoundaryKind::Farfield ? exterior : .5 * (inside + exterior);
     }
     /// Inertial inlet/farfield velocities are expressed in the current local axes.
     /// A wall speed specified in mesh axes is relative to the rigid wall motion.

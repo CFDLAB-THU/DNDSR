@@ -20,7 +20,8 @@ namespace DNDS::Cauchy::CPU
         }
     }
 
-    static NumericalStatus FillBoundaryTraceRows(const BoundaryTraceRequest &request,
+    template <class Stencil>
+    static NumericalStatus FillBoundaryTraceRows(const BoundaryTraceRequestT<Stencil> &request,
                                                  SpanView<const BoundaryCondition> conditions,
                                                  const BoundaryPointOperator &boundary,
                                                  PointEvaluator &evaluator, BoundaryTraceScratch &worker,
@@ -42,13 +43,13 @@ namespace DNDS::Cauchy::CPU
             {
                 const index iPoint = request.centers ? iBoundaryFace : range.quadratureBegin + iLocalPoint;
                 const auto sample = BoundaryTracePoint(request.stencil, range, iBoundaryFace, iLocalPoint, request.centers);
-                const auto &condition = conditions[sample.condition];
+                const auto &condition = conditions[sample.zoneSlot];
                 Gather(request.means, sample.cell, cellMean);
                 point = cellMean;
                 if (request.polynomial)
                 {
-                    const auto basis = CFV::CPU::EvaluateFaceBasis(
-                        request.basis, sample.face, sample.side, sample.point,
+                    const auto basis = EvaluateStencilFaceBasis(
+                        request.stencil, request.basis, sample.face, sample.side, sample.point,
                         0, scratch);
                     for (index iBlock = 0; iBlock < request.means.size(); ++iBlock)
                     {
@@ -116,14 +117,16 @@ namespace DNDS::Cauchy::CPU
         return {};
     }
 
-    NumericalStatus FillBoundaryTraces(const BoundaryTraceRequest &request, SpanView<const BoundaryCondition> conditions,
+    template <class Stencil>
+    NumericalStatus FillBoundaryTraces(const BoundaryTraceRequestT<Stencil> &request, SpanView<const BoundaryCondition> conditions,
                                        const BoundaryPointOperator &boundary, PointEvaluator &evaluator) noexcept
     {
         BoundaryTraceScratch scratch(request.componentNumber);
         return FillBoundaryTraceRows(request, conditions, boundary, evaluator, scratch, 0,
                                      request.faces.RowCount());
     }
-    NumericalStatus FillBoundaryTraces(const BoundaryTraceRequest &request, SpanView<const BoundaryCondition> conditions,
+    template <class Stencil>
+    NumericalStatus FillBoundaryTraces(const BoundaryTraceRequestT<Stencil> &request, SpanView<const BoundaryCondition> conditions,
                                        const BoundaryPointOperator &boundary, SpanView<BoundaryTraceWorkerScratch> workers) noexcept
     {
         if (workers.empty())
@@ -160,13 +163,19 @@ namespace DNDS::Cauchy::CPU
                 destination(iPoint, j) = source(sourceRows(iPoint, 0), j); });
     }
 
-    NumericalStatus FillPrimitiveBoundary(const PrimitiveBoundaryRequest &request,
+    template <class Stencil>
+    NumericalStatus FillPrimitiveBoundary(const PrimitiveBoundaryRequestT<Stencil> &request,
                                           SpanView<const BoundaryCondition> conditions) noexcept
     {
         return OMP::ForRowsStatus(0, request.output.RowCount(), [&](index iPoint) -> NumericalStatus
                                   {
             const auto sample = BoundaryTracePoint(request.stencil, request.faces(iPoint, 0), iPoint, 0, true);
-            const auto &condition = conditions[sample.condition];
+            if (!request.stencil.IsActive(sample.cell))
+            {
+                for (int j = 0; j < 5; ++j) request.output(iPoint, j) = 0;
+                return {};
+            }
+            const auto &condition = conditions[sample.zoneSlot];
             FlowState inside{};
             index first = 0;
             for (const auto &block : request.means)
@@ -221,7 +230,8 @@ namespace DNDS::Cauchy::CPU
             }
             return {}; });
     }
-    Vector3 AccumulateBoundaryForce(FiniteVolumeStencilView stencil,
+    template <class Stencil>
+    Vector3 AccumulateBoundaryForce(Stencil stencil,
                                     Runtime::ArrayView<const BoundaryFaceRange, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> ranges,
                                     Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::FixedRows<3>> values,
                                     SpanView<const int> zones, SpanView<Vector3> workerSums)
@@ -232,7 +242,7 @@ namespace DNDS::Cauchy::CPU
             for (index iBoundary = first; iBoundary < end; ++iBoundary)
             {
                 const auto range = ranges(iBoundary, 0);
-                const int zone = stencil.topology.GetFaceZone(range.face);
+                const int zone = stencil.FaceZone(range.face);
                 if (std::find(zones.begin(), zones.end(), zone) == zones.end())
                     continue;
                 const index begin = stencil.quadratureBoundaryValues ? range.quadratureBegin : iBoundary;
@@ -258,4 +268,18 @@ namespace DNDS::Cauchy::CPU
                 force[d] += workerSums[iWorker][d];
         return force;
     }
+    template NumericalStatus FillPrimitiveBoundary(const PrimitiveBoundaryRequestT<FiniteVolumeStencilView> &, SpanView<const BoundaryCondition>) noexcept;
+    template NumericalStatus FillPrimitiveBoundary(const PrimitiveBoundaryRequestT<CartesianFiniteVolumeStencilView<2>> &, SpanView<const BoundaryCondition>) noexcept;
+    template NumericalStatus FillPrimitiveBoundary(const PrimitiveBoundaryRequestT<CartesianFiniteVolumeStencilView<3>> &, SpanView<const BoundaryCondition>) noexcept;
+    template NumericalStatus FillBoundaryTraces(const BoundaryTraceRequestT<FiniteVolumeStencilView> &, SpanView<const BoundaryCondition>, const BoundaryPointOperator &, PointEvaluator &) noexcept;
+    template NumericalStatus FillBoundaryTraces(const BoundaryTraceRequestT<FiniteVolumeStencilView> &, SpanView<const BoundaryCondition>, const BoundaryPointOperator &, SpanView<BoundaryTraceWorkerScratch>) noexcept;
+    template NumericalStatus FillBoundaryTraces(const BoundaryTraceRequestT<CartesianFiniteVolumeStencilView<2>> &, SpanView<const BoundaryCondition>, const BoundaryPointOperator &, PointEvaluator &) noexcept;
+    template NumericalStatus FillBoundaryTraces(const BoundaryTraceRequestT<CartesianFiniteVolumeStencilView<2>> &, SpanView<const BoundaryCondition>, const BoundaryPointOperator &, SpanView<BoundaryTraceWorkerScratch>) noexcept;
+    template NumericalStatus FillBoundaryTraces(const BoundaryTraceRequestT<CartesianFiniteVolumeStencilView<3>> &, SpanView<const BoundaryCondition>, const BoundaryPointOperator &, PointEvaluator &) noexcept;
+    template NumericalStatus FillBoundaryTraces(const BoundaryTraceRequestT<CartesianFiniteVolumeStencilView<3>> &, SpanView<const BoundaryCondition>, const BoundaryPointOperator &, SpanView<BoundaryTraceWorkerScratch>) noexcept;
+
+    template Vector3 AccumulateBoundaryForce(FiniteVolumeStencilView, Runtime::ArrayView<const BoundaryFaceRange, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>, Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::FixedRows<3>>, SpanView<const int>, SpanView<Vector3>);
+    template Vector3 AccumulateBoundaryForce(CartesianFiniteVolumeStencilView<2>, Runtime::ArrayView<const BoundaryFaceRange, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>, Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::FixedRows<3>>, SpanView<const int>, SpanView<Vector3>);
+    template Vector3 AccumulateBoundaryForce(CartesianFiniteVolumeStencilView<3>, Runtime::ArrayView<const BoundaryFaceRange, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>, Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::FixedRows<3>>, SpanView<const int>, SpanView<Vector3>);
+
 }

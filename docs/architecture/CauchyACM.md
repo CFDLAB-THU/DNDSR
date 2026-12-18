@@ -30,56 +30,68 @@ mean. Set `equation.acmPressureMean` to override the initialized mean in
 code units. Accepted and internal checkpoints carry the target. Older
 checkpoints derive it from the loaded accepted field. A pressure outlet
 or farfield zone present on the mesh supplies its own pressure reference.
-The default nonlinear convergence selection is momentum `u,v,w`.
-Continuity also has its own absolute volume-weighted RMS criterion in all
-implicit methods, including steady and BDF. Histories distinguish the normalized
-time-equation residual from `continuity_rms`, the volume-weighted RMS of the
-accepted state's spatial continuity residual. `mean_pressure` records the gauge.
-The default resolved ACM controls reject capped stages. Plain SSPRK3 cannot
-advance this singular physical system. The one-cycle vortex campaigns qualify
-individual implicit time methods separately.
+The resolved ACM configuration selects `u,v,w,p` by default with
+`implicit.absoluteTolerance=0`. Each component uses the common relative
+tolerance and its own reference. [Ordered conditions](CauchyImplicit.md#ordered-component-conditions)
+can set separate pressure and velocity tolerances. A finite admissible
+iterate at the cap advances with `converged=false` by default.
+Set `implicit.rejectUnconvergedStages=true` for strict rejection.
+Plain SSPRK3 cannot advance this singular physical system.
 
-For reciprocal domain interfaces, an actual pressure outlet or farfield on any
-member supplies the datum for that connected component. The receiver consumes
-the interpolated pressure during its local solve. Applying a local mean shift
-at the receiver would erase physical pressure differences. All local solves, including coarse levels, use their receiver pressure.
-Startup checks the active mesh zones across the simulation communicator before
-publishing packets. When the component has a physical reference, it skips
-numerical anchoring entirely.
+All implicit ACM solves also monitor the spatial continuity equation.
+For a stage with cell rates `f_p`, its RMS is
+`sqrt(sum(V * f_p^2) / sum(V))` on the active equations. Its default
+target is 0.1 times the largest RMS observed at that stage in this attempt.
+The reference includes the first evaluation, resets on a new solve and
+survives exact internal restart. DITR uses independent intermediate and
+endpoint maxima. The nonlinear report exposes `algebraicRateRMS` and
+`algebraicRateMaxima` in that order. Single stages use only slot zero.
+The combined pressure defect can hide cancellations between stages.
+The separate spatial constraint prevents such cancellation from satisfying
+the continuity test. `continuity_rms` in the physical history measures the
+accepted state. `mean_pressure` records the gauge.
 
-For a closed reciprocal component with one pressure null mode, the first
-domain in configuration order owns the datum. Its target is
-`equation.acmPressureMean` in code units, or its volume-weighted initial
-pressure when omitted. After each coordinated nonlinear stage update, the
-anchor ranks measure their stage pressure on their domain communicator. The
-anchor root broadcasts the difference between target and mean. Each member
-adds this same offset to its stage pressure and both sections of its receiver
-packet. This preserves pressure jumps, velocity, turbulence scalars and
-the donor epoch of a stage-frozen packet. DITR projects its midpoint and
-endpoint separately. The anchor's named checkpoint stores the target for
-resume. A means-only restart uses the current configured target or the anchor's
-loaded mean before exchanging donor values. One-way ACM connections require a
-separate gauge policy. This component rule assumes each domain has a single
-connected fluid region.
+For coupled domains the simulation identifies islands of active cells joined
+by ordinary faces, then adds directed donor-to-receiver edges from mapped
+samples. Each weak component with a physical pressure reference must be
+reachable from its actual pressure outlets or pressure-fixing farfield faces.
+Each free component must be strongly connected. Setup rejects unresolved
+one-way dependencies. The graph spans all participating ranks and can
+represent several islands in the same domain.
+
+Each closed component uses active volume in its Cartesian background, or the
+first participating domain in configuration order for a surface component.
+The target is its anchor's `equation.acmPressureMean` or the initial weighted
+mean there. This convention avoids double-counting overlapping volume.
+After each coordinated nonlinear update the simulation shifts all participating
+stage pressures and copies both sections of their receiver packets with that
+same shift. The operation preserves velocity, pressure jumps, turbulence
+scalars and packet epochs. DITR projects its two slots separately where
+supported. Referenced components retain their physical pressure.
+
+Coordinated checkpoints store persistent component keys, physical reference
+flags and free targets. Overset checkpoints also validate activity
+and receiver roles before publication. Exact restart restores the datum and
+rejects conflicting targets. Means-only restart uses the new configured
+target or the loaded anchor mean. Rejection preserves the accepted packets.
 
 An analytical solenoidal velocity can still have a nonzero discrete continuity
-residual because the numerical flux includes pressure dissipation. Trapz and
-ESDIRK require the explicit initial stage and each subsequent stage to satisfy
-`implicit.algebraicRateTolerance` (default `1e-8` in inverse code time).
-DITR also tests the midpoint and endpoint spatial continuity separately.
-Its combined update residual can otherwise hide cancellation between them.
-A failed starting-state check leaves the accepted state and time unchanged.
+residual because the numerical flux includes pressure dissipation.
+The simulation input defaults to `implicit.algebraicRateTolerance=0` and
+`implicit.algebraicRateRelativeTolerance=0.1`. Before any stage observation,
+the explicit initial RHS or transferred state has no current stage reference.
+Its RMS is checked for finiteness and has no relative admission test.
+An explicit positive absolute limit keeps the independent startup and
+endpoint checks, including at a cap, and selects absolute-only continuity
+unless a relative limit is also supplied. With both, use the larger of
+the absolute limit and the relative target during iteration. A failed
+starting-state check leaves the accepted state and time unchanged.
 Subtracting a constant pressure changes the gauge and cannot remove a spatial
 continuity residual. BDF1 and BDF2 start directly with the implicit solve and
 check continuity there.
 
-For the supplied 20×20 periodic vortex, the separate
-`cauchy_experiment_acm_vortex_projection` target prepares discretely
-consistent time-zero means. Run it from the mesh checkout with the case JSON
-and a fresh checkpoint filename. It holds the analytical pressure fixed,
-corrects the horizontal velocity, and verifies the resulting rate with the
-same finite-volume operator used by the solver. Supply this checkpoint with
-`--restart` to use identical initial data across integrators. A time-zero
+To compare integrators from identical discretely divergence-free initial data,
+supply a pre-projected time-zero checkpoint via `--restart`. A time-zero
 snapshot containing only means carries no active nonlinear iteration. An
 internal checkpoint still requires its original method and update policy.
 
@@ -222,6 +234,10 @@ reconstruction, set `numerics.reconstruction = "gradient"` and
 `numerics.limiter = "Barth"` to limit the gradients used in the RHS. The
 limiter bounds each velocity, pressure and turbulence component by cell
 means. It rotates only the velocity triplet for periodic neighbor reads.
+On CUDA, combined 4/5/6-component fields fuse the raw-gradient producer and
+Barth clipping. The raw gradients remain published for SST auxiliary and
+unlimited viscous consumers, and the existing halo schedule is unchanged.
+No additional persistent gradient scratch is allocated by this fusion.
 Positivity limiting is disabled for ACM. CUDA requires combined AoS and the resident Jacobi
 or supported Krylov path. Both CUDA face mappings have generated polynomial
 specializations for flow4, SA and two-equation profiles, in 2D and 3D for
@@ -233,9 +249,9 @@ retains its mesh- and rule-dependent face packages across RHS evaluations.
 An order-one `numerics.cfv.intOrder` sets one-point VR/RHS quadrature while
 retaining integrated cell and face metrics.
 
-See the periodic [vortex](../../cases/cauchy/acm_translating_vortex_20.json)
-and the [SA](../../cases/cauchy/acm_plate_sa.json) and
-[SST](../../cases/cauchy/acm_plate_sst.json) plate inputs for complete configurations.
+See the periodic [vortex](../../cases/cauchy/acm/acm_translating_vortex_20.json)
+and the [SA](../../cases/cauchy/acm/acm_plate_sa.json) and
+[SST](../../cases/cauchy/acm/acm_plate_sst.json) plate inputs for complete configurations.
 
 BDF1/2, trapezoidal and ESDIRK2/3/4 have completed three-timestep
 translation studies on this mesh. DITR-U2R2 with its default fraction

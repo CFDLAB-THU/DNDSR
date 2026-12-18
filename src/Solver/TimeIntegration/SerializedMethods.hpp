@@ -2,6 +2,7 @@
 
 #include "Solver/TimeIntegration/BDFCoefficients.hpp"
 #include "Solver/TimeIntegration/DIRKTableau.hpp"
+#include "Solver/TimeIntegration/TimeEquation.hpp"
 #include <type_traits>
 
 namespace DNDS::ODE
@@ -19,26 +20,12 @@ namespace DNDS::ODE
         real _previousDt = 0;
         bool _history = false;
 
-        // Backends may attach allocation names without changing the field
-        // interface. The history storage slots can exchange roles on commit.
-        template <class Ops>
-        static auto NewStorage(const State &prototype, const char *name, int)
-            -> decltype(Ops::NewVector(prototype, name))
-        {
-            return Ops::NewVector(prototype, name);
-        }
-        template <class Ops>
-        static State NewStorage(const State &prototype, const char *, long)
-        {
-            return Ops::NewVector(prototype);
-        }
-
     public:
         BDFMethod(const State &prototype, int order, Operations operations = {})
             : _operations(std::move(operations)), _order(order),
-              _initial(NewStorage<Operations>(prototype, "BDF/stateSlot0", 0)),
-              _previous(NewStorage<Operations>(prototype, "BDF/stateSlot1", 0)),
-              _source(NewStorage<Operations>(prototype, "BDF/resOther", 0))
+              _initial(Detail::NewTimeStorage<Operations>(prototype, "BDF/stateSlot0", 0)),
+              _previous(Detail::NewTimeStorage<Operations>(prototype, "BDF/stateSlot1", 0)),
+              _source(Detail::NewTimeStorage<Operations>(prototype, "BDF/resOther", 0))
         {
             DNDS_check_throw_info(order == 1 || order == 2, "unsupported BDF order");
         }
@@ -47,6 +34,10 @@ namespace DNDS::ODE
         TimeEquationCoefficients Prepare(State &trial, real time, real dt, bool steady)
         {
             _operations.Copy(trial, _initial);
+            return PrepareSource(time, dt, steady);
+        }
+        TimeEquationCoefficients PrepareSource(real time, real dt, bool steady)
+        {
             const BDFCoefficients coefficients(_order, time, dt, _history ? _previousDt : 0, steady);
             coefficients.template AssembleResOther<Operations>(_source, _initial, &_previous, _operations);
             return coefficients.equation;
@@ -85,16 +76,31 @@ namespace DNDS::ODE
             _previousDt = dt;
             _history = true;
         }
-        void RestoreActive(const State &initial, const State &previous, const State &source,
-                           bool history, real previousDt)
+        void RestoreActive(const State &initial, const State *previous, real previousDt)
         {
-            DNDS_check_throw_info(!history || (std::isfinite(previousDt) && previousDt > 0),
+            DNDS_check_throw_info(!previous || (std::isfinite(previousDt) && previousDt > 0),
                                   "invalid active BDF history");
             _operations.Copy(_initial, initial);
-            _operations.Copy(_previous, previous);
-            _operations.Copy(_source, source);
-            _history = history;
-            _previousDt = history ? previousDt : 0;
+            if (previous)
+                _operations.Copy(_previous, *previous);
+            _history = previous != nullptr;
+            _previousDt = previous ? previousDt : 0;
+        }
+        /// Direct owner-to-owner transfer at a quiescent iteration boundary.
+        /// copy remaps owned rows into preallocated destination storage.
+        template <class Copy>
+        void TransferFrom(const BDFMethod &source, bool active, Copy &&copy)
+        {
+            DNDS_check_throw_info(_order == source._order, "BDF migration changed method order");
+            if (active)
+            {
+                copy(_initial, source._initial);
+                copy(_source, source._source);
+            }
+            if (source._history)
+                copy(_previous, source._previous);
+            _history = source._history;
+            _previousDt = source._previousDt;
         }
     };
 
@@ -106,16 +112,19 @@ namespace DNDS::ODE
     {
         Operations _operations;
         DIRKTableau _tableau;
+        RateHistory _history;
         State _initial, _source;
         std::vector<State> _rates;
 
     public:
-        DIRKMethod(const State &prototype, const std::string &method, Operations operations = {})
-            : _operations(std::move(operations)), _tableau(method), _initial(Operations::NewVector(prototype)), _source(Operations::NewVector(prototype))
+        DIRKMethod(const State &prototype, const std::string &method, Operations operations = {}, RateHistory history = RateHistory::Full)
+            : _operations(std::move(operations)), _tableau(method), _history(history),
+              _initial(Detail::NewTimeStorage<Operations>(prototype, "DIRK/initial", 0)),
+              _source(Detail::NewTimeStorage<Operations>(prototype, "DIRK/resOther", 0))
         {
             _rates.reserve(_tableau.a.size());
             for (index stage = 0; stage < index(_tableau.a.size()); ++stage)
-                _rates.push_back(Operations::NewVector(prototype));
+                _rates.push_back(Detail::NewTimeStorage<Operations>(prototype, ("DIRK/rate" + std::to_string(stage)).c_str(), 0));
         }
         int StageNumber() const { return int(_tableau.a.size()); }
         bool Implicit(int stage) const { return _tableau.a.at(stage).at(stage) != 0; }
@@ -127,29 +136,47 @@ namespace DNDS::ODE
         void Begin(const State &initial) { _operations.Copy(_initial, initial); }
         TimeEquationCoefficients Prepare(State &trial, int stage, real time, real dt)
         {
+            const auto equation = PrepareSource(stage, time, dt);
+            _operations.Copy(trial, _initial);
+            return equation;
+        }
+        TimeEquationCoefficients PrepareSource(int stage, real time, real dt)
+        {
             DNDS_check_throw_info(std::isfinite(time) && std::isfinite(dt) && dt > 0 &&
                                       std::isfinite(1 / dt) && std::isfinite(time + dt) && time + dt > time,
                                   "invalid DIRK timestep");
             const bool implicit = Implicit(stage); // Validate stage before writing.
-            _operations.Copy(trial, _initial);
             const real inverseDt = 1 / dt;
             if (implicit)
             {
                 _operations.PhysicalCopyScale(_source, inverseDt, _initial);
                 for (int previous = 0; previous < stage; ++previous)
                     if (_tableau.a[stage][previous] != 0)
-                        _operations.Axpy(_source, _tableau.a[stage][previous], _rates[previous]);
+                        Detail::AddHistoryRate(_history, _operations, _source, _tableau.a[stage][previous], _rates[previous]);
             }
             return {implicit ? inverseDt : 0, _tableau.a[stage][stage], StageTime(stage, time, dt)};
         }
-        void RestoreActive(const State &initial, const State &source,
+        void RestoreActive(const State &initial,
                            const std::vector<std::reference_wrapper<const State>> &rates)
         {
-            DNDS_check_throw_info(rates.size() == _rates.size(), "DIRK checkpoint rate count differs");
+            DNDS_check_throw_info(rates.size() <= _rates.size(), "DIRK checkpoint rate count differs");
             _operations.Copy(_initial, initial);
-            _operations.Copy(_source, source);
-            for (index stage = 0; stage < index(_rates.size()); ++stage)
+            for (index stage = 0; stage < index(rates.size()); ++stage)
                 _operations.Copy(_rates[size_t(stage)], rates[size_t(stage)].get());
+        }
+        template <class Copy>
+        void TransferFrom(const DIRKMethod &source, bool active, int completedRates, Copy &&copy)
+        {
+            DNDS_check_throw_info(_rates.size() == source._rates.size() && completedRates >= 0 &&
+                                      completedRates <= int(_rates.size()),
+                                  "DIRK migration changed stage layout");
+            if (active)
+            {
+                copy(_initial, source._initial);
+                copy(_source, source._source);
+                for (int stage = 0; stage < completedRates; ++stage)
+                    copy(_rates[stage], source._rates[stage]);
+            }
         }
     };
 }

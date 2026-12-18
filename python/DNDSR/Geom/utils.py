@@ -37,7 +37,8 @@ class MeshReadResult:
     """Result of :func:`read_mesh`; native input retains a serial output adapter."""
 
     mesh: Geom.UnstructuredMesh
-    reader: Geom.UnstructuredMeshSerialRW | None  # Native input uses an output-only adapter.
+    # Native input uses an output-only adapter.
+    reader: Geom.UnstructuredMeshSerialRW | None
     name_to_id: Geom.AutoAppendName2ID | None  # None for H5 modes
 
 
@@ -68,7 +69,8 @@ _DEFAULT_PARTITION_OPTIONS: dict = {
 def default_serializer_factory() -> DNDS.Serializer.SerializerFactory:
     """Create an H5 SerializerFactory with sensible defaults."""
     fac = DNDS.Serializer.SerializerFactory()
-    fac.from_dict(
+    settings = fac.to_dict()
+    settings.update(
         {
             "type": "H5",
             "hdfDeflateLevel": 0,
@@ -79,6 +81,7 @@ def default_serializer_factory() -> DNDS.Serializer.SerializerFactory:
             "jsonUseCodecOnUInt8": True,
         }
     )
+    fac.from_dict(settings)
     return fac
 
 
@@ -173,46 +176,59 @@ def read_mesh(
     allowed = np.zeros((), dtype=np.int32)
     DNDS.MPI.Allreduce(enabled, allowed, "MPI_MIN", mpi)
     if not int(allowed):
-        raise ValueError("native=False is retired; use Runtime mesh inputs or the one-way archive decoder")
+        raise ValueError(
+            "native=False is retired; use Runtime mesh inputs or the one-way archive decoder")
     if elevation not in ("", "O2") or not 0 <= bisect <= 4 or (elevation == "O2" and bisect):
-        raise ValueError("Use elevation='' or 'O2', bisect=0..4, without combining O2 and bisection")
+        raise ValueError(
+            "Use elevation='' or 'O2', bisect=0..4, without combining O2 and bisection")
     mode = read_mode or _detect_read_mode(mesh_file)
     if mode == "cgns":
         if partition_options is None:
             partition_options = dict(_DEFAULT_PARTITION_OPTIONS)
         if periodic_geometry is None:
-            periodic_geometry = {"translation1": [1, 0, 0], "rotationCenter1": [0, 0, 0], "eulerAngles3": [0, 0, 0]}
+            periodic_geometry = {"translation1": [1, 0, 0], "rotationCenter1": [
+                0, 0, 0], "eulerAngles3": [0, 0, 0]}
         if serializer_factory is not None:
-            raise ValueError("serializer_factory applies to native H5 archives only")
+            raise ValueError(
+                "serializer_factory applies to native H5 archives only")
         mesh, names = Geom.read_native_cgns_with_names(
             mpi, mesh_file, dim, cell_layers=cell_layers, complete_node_star=complete_node_star,
             periodic_geometry=periodic_geometry, periodic_tolerance=periodic_tolerance,
             reader_owned=True)
     elif mode == "h5":
         if periodic_geometry is not None or periodic_tolerance != 1e-9:
-            raise ValueError("Native archive retains its saved periodic geometry; overrides are unsupported")
+            raise ValueError(
+                "Native archive retains its saved periodic geometry; overrides are unsupported")
         if complete_node_star:
-            raise ValueError("Native archive preserves its saved node-star requirement; complete_node_star cannot override it")
+            raise ValueError(
+                "Native archive preserves its saved node-star requirement; complete_node_star cannot override it")
         factory = serializer_factory or default_serializer_factory()
-        base = mesh_file[:-len(".dnds.h5")] if mesh_file.endswith(".dnds.h5") else mesh_file
+        base = mesh_file[:-len(".dnds.h5")
+                         ] if mesh_file.endswith(".dnds.h5") else mesh_file
         mesh = Geom.read_native_archive_file(mpi, factory, base, ghost_layers=cell_layers,
                                              partition_options=partition_options)
-        partition_options = None  # Already applied by the collective file helper.
+        # Already applied by the collective file helper.
+        partition_options = None
         if mesh.getDim() != dim:
-            raise ValueError("Native archive dimension differs from requested dim")
+            raise ValueError(
+                "Native archive dimension differs from requested dim")
         names = None
     else:
         raise ValueError(f"Unknown read_mode: {mode!r}")
     if partition_options is not None:
         allowed = {*_DEFAULT_PARTITION_OPTIONS, "edgeWeightMethod"}
         if set(partition_options) - allowed:
-            raise ValueError(f"Unknown native partition options: {set(partition_options) - allowed}")
-        mesh = Geom.partition_native_mesh(mesh, **partition_options, ghost_layers=cell_layers)
+            raise ValueError(
+                f"Unknown native partition options: {set(partition_options) - allowed}")
+        mesh = Geom.partition_native_mesh(
+            mesh, **partition_options, ghost_layers=cell_layers)
     if elevation == "O2" and not mesh.IsO2():
-        mesh = Geom.elevate_native_mesh(mesh, cell_layers, complete_node_star, preserve_original_ids=True)
+        mesh = Geom.elevate_native_mesh(
+            mesh, cell_layers, complete_node_star, preserve_original_ids=True)
     for _ in range(bisect):
         if not mesh.IsO2():
-            mesh = Geom.elevate_native_mesh(mesh, cell_layers, complete_node_star, preserve_original_ids=True)
+            mesh = Geom.elevate_native_mesh(
+                mesh, cell_layers, complete_node_star, preserve_original_ids=True)
         mesh = Geom.bisect_native_mesh(mesh, cell_layers, complete_node_star)
     return MeshReadResult(mesh, Geom.UnstructuredMeshSerialRW(mesh, 0), names)
 
@@ -247,10 +263,12 @@ def prepare_mesh(
     any_mismatch = np.zeros((), dtype=np.int32)
     DNDS.MPI.Allreduce(mismatch, any_mismatch, "MPI_MAX", mesh.getMPI())
     if int(any_mismatch):
-        raise ValueError("Preparation output adapter must belong to the same mesh on every rank")
+        raise ValueError(
+            "Preparation output adapter must belong to the same mesh on every rank")
     Geom.prepare_native_mesh_setup(mesh, reorder_parts, reorder_inner_parts,
                                    ghost_layers, in_place=True)
-    _apply_coord_transforms(mesh, coord_scale, coord_rot_z_deg, rectify_near_plane, rectify_threshold)
+    _apply_coord_transforms(
+        mesh, coord_scale, coord_rot_z_deg, rectify_near_plane, rectify_threshold)
     if wall_dist_options is not None and wall_dist_predicate is None:
         raise ValueError("wall_dist_options requires wall_dist_predicate")
     if wall_dist_predicate is not None:
@@ -304,11 +322,14 @@ def prepare_native_mesh(
     if partition_options is not None:
         allowed = {*_DEFAULT_PARTITION_OPTIONS, "edgeWeightMethod"}
         if set(partition_options) - allowed:
-            raise ValueError(f"Unknown native partition options: {set(partition_options) - allowed}")
-        prepared = Geom.partition_native_mesh(prepared, **partition_options, ghost_layers=ghost_layers)
+            raise ValueError(
+                f"Unknown native partition options: {set(partition_options) - allowed}")
+        prepared = Geom.partition_native_mesh(
+            prepared, **partition_options, ghost_layers=ghost_layers)
     prepared = Geom.prepare_native_mesh_setup(prepared, reorder_parts or 0,
                                               reorder_inner_parts, ghost_layers, edges)
-    _apply_coord_transforms(prepared, coord_scale, coord_rot_z_deg, rectify_near_plane, rectify_threshold)
+    _apply_coord_transforms(
+        prepared, coord_scale, coord_rot_z_deg, rectify_near_plane, rectify_threshold)
     if wall_dist_predicate is not None:
         options = Geom.UnstructuredMesh.WallDistOptions()
         if isinstance(wall_dist_options, Mapping):
@@ -445,14 +466,14 @@ def serialize_mesh(
         serializer_factory = default_serializer_factory()
     if output_path.endswith(".dnds.h5"):
         output_path = output_path[:-len(".dnds.h5")]
-    out_mod, _ = serializer_factory.ModifyFilePath(output_path, mpi, "part_%d", False)
+    out_mod, _ = serializer_factory.ModifyFilePath(
+        output_path, mpi, "part_%d", False)
     serializer = serializer_factory.BuildSerializer(mpi)
     serializer.OpenFile(out_mod, False)
     try:
         mesh.write_native_archive(serializer, "meshPart")
     finally:
         serializer.CloseFile()
-
 
 
 # ---------------------------------------------------------------------------

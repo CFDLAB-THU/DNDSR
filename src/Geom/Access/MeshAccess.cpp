@@ -231,16 +231,22 @@ namespace DNDS::Geom
     {
         // Keep the mesh/version lease until all device uses have finished, not
         // merely until launch returns. Worker CPU users retain this owner.
-        Wait();
+        try
+        {
+            Wait();
+        }
+        catch (...)
+        {
+        }
     }
-    UnstructuredMeshView MeshReadAccess::HostView() const
+    UnstructuredMeshView MeshReadAccess::HostView() const DNDS_LIFETIME_BOUND
     {
         DNDS_check_throw_info(_active && !_completed, "mesh read access was moved or sealed");
         DNDS_check_throw_info(_context.device == Runtime::Device::Host(), "HostView requires host acquisition");
         _stamp.Validate();
         return UnstructuredMeshView(_storage);
     }
-    UnstructuredMeshView MeshReadAccess::DeviceView() const
+    UnstructuredMeshView MeshReadAccess::DeviceView() const DNDS_LIFETIME_BOUND
     {
         DNDS_check_throw_info(_active && !_completed, "mesh read access was moved or sealed");
         DNDS_check_throw_info(_context.device.IsValid() && _context.device != Runtime::Device::Host(), "DeviceView requires a device acquisition");

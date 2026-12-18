@@ -6,6 +6,7 @@
 #include "DNDS/Legacy/Array.hpp"
 #include "Geom/Unstructured/UnstructuredMesh.hpp"
 #include "Geom/Compat/LegacyFieldBridge.hpp"
+#include "Geom/Access/MeshFacade.hpp"
 #include "MeshViewKernel.hpp"
 #include <memory>
 #include <optional>
@@ -522,6 +523,10 @@ TEST_CASE("Native facade construction rejects mismatched shapes and owned closur
         auto read = mesh->AcquireRead(G::MeshReadRequirements::CellFlux());
         CHECK(read.HostView().CellIsFaceBack(0, 0, 0));
         CHECK_FALSE(read.HostView().CellIsFaceBack(0, 0, 2));
+        const auto common = G::MeshFacadeView(read.HostView());
+        CHECK(common.IsBack(0, 0));
+        CHECK_FALSE(common.IsBack(0, 2));
+        CHECK(common.Neighbor(0, 2) == 0);
     }
     SUBCASE("out of range node references reject publication")
     {
@@ -564,6 +569,7 @@ TEST_CASE("Native snapshot validates reciprocal owned faces and partial outer gh
         CHECK(read.HostView().NumFaceGhost() == 1);
         CHECK(read.HostView().FaceCells(3)[0] == -4);
         CHECK(read.HostView().FaceCells(3)[1] == -5);
+        CHECK_THROWS(G::MeshFacadeView(read.HostView()).FaceCells(3));
         CHECK(read.HostView().NodeCells(0)[0] == -4);
         CHECK(read.HostView().FaceCells(0)[1] == DNDS::UnInitIndex);
     }
@@ -572,6 +578,26 @@ TEST_CASE("Native snapshot validates reciprocal owned faces and partial outer gh
     CHECK_THROWS(G::NativeMeshSnapshot::FromNative(outer, allFaces));
     outer.relations[size_t(G::MeshRelation::CellFaces)]->owned.Write().View()(0, 0) = 3;
     CHECK_THROWS(G::NativeMeshSnapshot::FromNative(outer, AllFacadeRequirements()));
+}
+
+TEST_CASE("Common mesh access requires face incidence and checks physical row ranges")
+{
+    auto mesh = NativeFacadeFixture::Make(FacadeMPI()).Publish(FacadeMPI());
+    const auto primary = mesh->AcquireRead(G::MeshReadRequirements::Primary());
+    CHECK_THROWS(G::MeshFacadeView{primary.HostView()});
+    const auto read = G::MeshFacade(mesh).AcquireRead(G::MeshReadRequirements::Primary());
+    const auto view = read.HostView();
+    REQUIRE(view.NumOwned() > 0);
+    REQUIRE_FALSE(view.CellFaces(0).empty());
+    CHECK_THROWS(view.CellFaces(-1));
+    CHECK_THROWS(view.Zone(-1));
+    CHECK_THROWS(view.Zone(view.NumFaces()));
+    CHECK_THROWS(view.CellType(-1));
+    CHECK_THROWS(view.CellType(view.NumLocal()));
+    CHECK_THROWS(view.FaceType(-1));
+    CHECK_THROWS(view.FaceType(view.NumFaces()));
+    CHECK_THROWS(view.FaceAt(0, -1));
+    CHECK_THROWS(view.Neighbor(0, DNDS::rowsize(view.CellFaces(0).size())));
 }
 
 TEST_CASE("Native publication retains aliased storage and releases it with the final scope")

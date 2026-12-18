@@ -12,6 +12,11 @@ namespace DNDS::Runtime
     class EagerEngine;
     class ExecutionStream;
 }
+namespace DNDS::CFV
+{
+    class FiniteVolumePlan;
+    class FiniteVolumeRead;
+}
 
 namespace DNDS::Cauchy
 {
@@ -68,6 +73,14 @@ namespace DNDS::Cauchy
 
     public:
         DerivedFields(Algebra::DofSpace space, DerivedRequest request, bool ghost = false);
+        /// CPU cache bound to one immutable numerical geometry/activity
+        /// publication. Inactive rows publish zero without evaluating physics.
+        /// CUDA auxiliary operators use their resident thermodynamic packet;
+        /// this optional cache retains its CPU-only execution contract.
+        DerivedFields(CFV::FiniteVolumePlan metrics, DerivedRequest request, bool ghost = false);
+        /// Reject attaching an all-active legacy cache to a Cartesian domain,
+        /// or a bound cache to a different geometry/mask/placement.
+        void ValidateFor(const CFV::FiniteVolumePlan &metrics) const;
         bool Enabled() const;
         bool GhostPart() const;
         index RowNumber() const;
@@ -90,6 +103,7 @@ namespace DNDS::Cauchy
             std::shared_ptr<const Data> _data;
             Runtime::Array<real>::ReadLease _read;
             std::optional<EquationDofs::ReadScope> _source;
+            std::shared_ptr<CFV::FiniteVolumeRead> _geometry;
             bool _guessOnly;
             ReadScope(std::shared_ptr<const Data> data, bool guessOnly);
 

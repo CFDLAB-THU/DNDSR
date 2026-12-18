@@ -3,12 +3,14 @@
 #include "Geom/Unstructured/UnstructuredMesh.hpp"
 #include "Geom/Transition/MeshTransition.hpp"
 #include "Geom/IO/NativeMeshOutput.hpp"
+#include "Geom/IO/PosedMeshOutput.hpp"
 #include "Geom/IO/NativeMeshCGNS.hpp"
 #include "Geom/Connectivity/NativeMeshTopology.hpp"
 #include "Geom/Compat/NativeMeshLegacyArchive.hpp"
 #include "MeshFacadeOverlapFixture.hpp"
 #include "NativePeriodicFixtures.hpp"
 #include "DNDS/Serializer/SerializerJSON.hpp"
+#include "DNDS/Serializer/HDF5Compression.hpp"
 #include <hdf5.h>
 #include <filesystem>
 #include <future>
@@ -53,6 +55,18 @@ static std::vector<double> ReadCurrentOutputDataset(hid_t file, const char *name
     auto space = H5Dget_space(dataset);
     auto size = H5Sget_simple_extent_npoints(space);
     DNDS_check_throw_info(size >= 0, "current output dataset shape invalid");
+    const auto creation = H5Dget_create_plist(dataset);
+    if (H5Pget_layout(creation) == H5D_CHUNKED)
+    {
+        std::array<hsize_t, 2> extent{}, chunks{};
+        const int dimensions = H5Sget_simple_extent_ndims(space);
+        REQUIRE(dimensions >= 1);
+        REQUIRE(dimensions <= 2);
+        REQUIRE(H5Sget_simple_extent_dims(space, extent.data(), nullptr) == dimensions);
+        REQUIRE(H5Pget_chunk(creation, dimensions, chunks.data()) == dimensions);
+        CHECK(chunks[0] <= std::max<hsize_t>(1, extent[0]));
+    }
+    H5Pclose(creation);
     std::vector<double> result(static_cast<size_t>(size));
     double dummy = 0;
     auto error = H5Dread(dataset, H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL, H5P_DEFAULT,
@@ -109,6 +123,16 @@ TEST_CASE("Current periodic VTKHDF maps point callbacks from detached numbering 
                     .string();
     MPI_Comm outputComm = MPI_COMM_NULL;
     MPI_Comm_dup(mpi.comm, &outputComm);
+    SUBCASE("contiguous uncompressed by default")
+    {
+        CHECK(mesh->hdf5OutSetting.chunkSize == 0);
+        CHECK(mesh->hdf5OutSetting.deflateLevel == 0);
+    }
+    SUBCASE("64k compressed")
+    {
+        mesh->hdf5OutSetting.chunkSize = 65536;
+        mesh->hdf5OutSetting.deflateLevel = 4;
+    }
     mesh->PrintParallelVTKHDFDataArray(base, "", 0, 0, 1, 1, {}, {}, {}, {}, [](int)
                                        { return "entity_global"; }, [&](int, DNDS::index row)
                                        { return ids.at(size_t(row)); }, [](int)
@@ -122,6 +146,13 @@ TEST_CASE("Current periodic VTKHDF maps point callbacks from detached numbering 
     {
         auto file = H5Fopen((base + ".vtkhdf").c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
         REQUIRE(file >= 0);
+        const auto sample = H5Dopen2(file, "/VTKHDF/PointData/entity_global", H5P_DEFAULT);
+        REQUIRE(sample >= 0);
+        const auto properties = H5Dget_create_plist(sample);
+        CHECK(H5Pget_layout(properties) == (mesh->hdf5OutSetting.chunkSize ? H5D_CHUNKED : H5D_CONTIGUOUS));
+        CHECK(H5Pget_nfilters(properties) == (mesh->hdf5OutSetting.deflateLevel ? 1 : 0));
+        H5Pclose(properties);
+        H5Dclose(sample);
         auto points = ReadCurrentOutputDataset(file, "/VTKHDF/Points");
         auto outputIds = ReadCurrentOutputDataset(file, "/VTKHDF/PointData/entity_global");
         auto outputCoordinates = ReadCurrentOutputDataset(file, "/VTKHDF/PointData/source_coord");
@@ -186,8 +217,20 @@ TEST_CASE("Native VTKHDF owns output buffers without legacy mesh conversion")
 {
     MPIInfo mpi;
     mpi.setWorld();
+    bool bitshuffle = false;
+    SUBCASE("unfiltered") {}
+    SUBCASE("Bitshuffle LZ4")
+    {
+        int available = Serializer::HDF5Compression::CanEncode(Serializer::HDF5Compression::bitshuffleFilter);
+        MPI_Allreduce(MPI_IN_PLACE, &available, 1, MPI_INT, MPI_MIN, mpi.comm);
+        if (!available)
+            return;
+        bitshuffle = true;
+    }
     auto fixture = OverlapTest::BuildNativeFixture(mpi);
     auto mesh = fixture.mesh;
+    if (bitshuffle)
+        mesh->SetHDF5OutSetting(32, 0, false, true, true);
     auto stamp = mesh->versions.Stamp();
     auto source = mesh->CurrentNativeState();
     auto read = mesh->AcquireRead(source->Requirements());
@@ -228,6 +271,20 @@ TEST_CASE("Native VTKHDF owns output buffers without legacy mesh conversion")
     {
         auto file = H5Fopen((base + ".vtkhdf").c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
         REQUIRE(file >= 0);
+        if (bitshuffle)
+        {
+            const auto dataset = H5Dopen2(file, "/VTKHDF/Points", H5P_DEFAULT);
+            REQUIRE(dataset >= 0);
+            const auto properties = H5Dget_create_plist(dataset);
+            unsigned int flags = 0, options[5]{};
+            size_t nOptions = 5;
+            CHECK(H5Pget_filter_by_id2(properties, Serializer::HDF5Compression::bitshuffleFilter,
+                                       &flags, &nOptions, options, 0, nullptr, nullptr) >= 0);
+            CHECK(nOptions == 5);
+            CHECK(options[4] == 2);
+            H5Pclose(properties);
+            H5Dclose(dataset);
+        }
         auto cellIds = ReadCurrentOutputDataset(file, "/VTKHDF/CellData/cell_id");
         auto nodeIds = ReadCurrentOutputDataset(file, "/VTKHDF/PointData/node_id");
         auto connectivity = ReadCurrentOutputDataset(file, "/VTKHDF/Connectivity");
@@ -593,6 +650,101 @@ TEST_CASE("Output rejects unpublished authority before file creation and permits
     CHECK_THROWS(reader.PrintSerialPartPltBinaryDataArray("/unused/unpublished", 0, 0, {}, {}, {}, {}, 0, 1));
     CHECK(stamp.Valid());
     CHECK_NOTHROW(NativeMeshOutput::Build(*source->CurrentNativeState(), mpi));
+}
+
+TEST_CASE("Posed output shares reference geometry and remaps migrated fields by identity")
+{
+    const MPIInfo mpi(MPI_COMM_WORLD);
+    auto fixture = OverlapTest::BuildNativeFixture(mpi, true, 4);
+    auto reference = fixture.mesh;
+    auto output = PosedMeshOutput::Capture(*reference);
+    int token = mpi.rank == 0 ? int(getpid()) : 0;
+    MPI_Bcast(&token, 1, MPI_INT, 0, mpi.comm);
+    auto directory = std::filesystem::temp_directory_path() / ("dnds-posed-" + std::to_string(token));
+    if (mpi.rank == 0)
+        std::filesystem::create_directories(directory);
+    MPI_Barrier(mpi.comm);
+    auto serializer = make_ssp<Serializer::SerializerH5>(mpi);
+    serializer->OpenFile((directory / "reference.h5").string(), false);
+    reference->WriteNativeArchive(serializer, "mesh");
+    serializer->CloseFile();
+    for (int step = 0; step < 2; ++step)
+    {
+        if (step)
+            OverlapTest::RedistributeCurrent(fixture);
+        auto &mesh = *fixture.mesh;
+        auto holes = Runtime::BuildArrayRows<uint8_t>(size_t(mesh.NumCell()), [](size_t)
+                                                      { return 1; }, [&](size_t i, auto row)
+                                                      { row[0] = mesh.OriginalEntityId(EntityKind::Cell, DNDS::index(i)) % 3 == 0; }, 1);
+        auto cells = Runtime::BuildArrayRows<real>(size_t(mesh.NumCell()), [](size_t)
+                                                   { return 2; }, [&](size_t i, auto row)
+                                                   { row[0] = mesh.OriginalEntityId(EntityKind::Cell, DNDS::index(i)); row[1] = step; }, 2);
+        auto nodes = Runtime::BuildArrayRows<real>(size_t(mesh.Entities(EntityKind::Node).NumOwned()), [](size_t)
+                                                   { return 1; }, [&](size_t i, auto row)
+                                                   { row[0] = mesh.OriginalEntityId(EntityKind::Node, DNDS::index(i)); }, 1);
+        ElementsGeometry::RigidCayleyPath path;
+        path.translation = tPoint{.25, -.5, 0};
+        const auto pose = ElementsGeometry::RigidPose::At(path, double(step));
+        auto frame = output.Prepare(mesh, pose, holes, {{"identity_step", cells}}, {{"node_identity", nodes}});
+        const auto read = frame.CellArrays().at(0).second.Read();
+        const auto mask = frame.Holes().Read();
+        const auto pointIds = frame.PointArrays().at(0).second.Read();
+        for (DNDS::index i = 0; i < reference->Entities(EntityKind::Node).NumOwned(); ++i)
+            CHECK(pointIds.View()(i, 0) == reference->OriginalEntityId(EntityKind::Node, i));
+        for (DNDS::index i = 0; i < reference->NumCell(); ++i)
+        {
+            const auto id = reference->OriginalEntityId(EntityKind::Cell, i);
+            CHECK(read.View()(i, 0) == id);
+            CHECK(read.View()(i, 1) == step);
+            CHECK(mask.View()(i, 0) == (id % 3 == 0));
+        }
+        const auto base = (directory / ("frame-" + std::to_string(step))).string();
+        serializer->OpenFile(base + ".h5", false);
+        frame.WriteArchive(serializer, "frame", "reference.h5#mesh", step);
+        serializer->CloseFile();
+        serializer->OpenFile(base + ".h5", true);
+        serializer->GoToPath("frame");
+        auto loaded = Runtime::ReadArray<uint8_t>(serializer, "holes", mpi);
+        CHECK(loaded.RowCount() == frame.Holes().RowCount());
+        const auto flags = loaded.Read();
+        for (DNDS::index i = 0; i < loaded.RowCount(); ++i)
+            CHECK(flags.View()(i, 0) == mask.View()(i, 0));
+        serializer->CloseFile();
+        frame.WriteVTKHDF(base, "", step, step == 0);
+    }
+    MPI_Barrier(mpi.comm);
+    if (mpi.rank == 0)
+    {
+        int pointFiles = 0, topologyFiles = 0;
+        for (const auto &item : std::filesystem::directory_iterator(directory))
+        {
+            pointFiles += item.path().filename().string().find("dnds-vtk-points-") == 0;
+            topologyFiles += item.path().filename().string().find("dnds-vtk-topology-") == 0;
+        }
+        CHECK(pointFiles == 1);
+        CHECK(topologyFiles == 1);
+        for (int step = 0; step < 2; ++step)
+        {
+            auto file = H5Fopen((directory / ("frame-" + std::to_string(step) + ".vtkhdf")).c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+            REQUIRE(file >= 0);
+            H5L_info_t link{};
+            REQUIRE(H5Lget_info(file, "/VTKHDF/Points", &link, H5P_DEFAULT) >= 0);
+            CHECK(link.type == H5L_TYPE_EXTERNAL);
+            CHECK(H5Lexists(file, "/VTKHDF/CellData/vtkGhostType", H5P_DEFAULT) == step);
+            auto ids = ReadCurrentOutputDataset(file, "/VTKHDF/CellData/identity_step");
+            auto mask = ReadCurrentOutputDataset(file, "/VTKHDF/CellData/Hole");
+            CHECK(ids.size() == 32);
+            CHECK(mask.size() == 16);
+            for (size_t i = 0; i < mask.size(); ++i)
+            {
+                CHECK(mask[i] == (int(ids[2 * i]) % 3 == 0));
+                CHECK(ids[2 * i + 1] == step);
+            }
+            H5Fclose(file);
+        }
+        std::filesystem::remove_all(directory);
+    }
+    MPI_Barrier(mpi.comm);
 }
 
 int main(int argc, char **argv)

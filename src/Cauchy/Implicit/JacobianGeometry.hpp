@@ -38,12 +38,15 @@ namespace DNDS::Cauchy
      * large stencil descriptor is published once and borrowed by array view,
      * avoiding both repeated geometry and oversized CUDA kernel arguments.
      */
-    struct JacobianGeometryView
+    template <class Stencil>
+    struct JacobianGeometryViewT
     {
-        Runtime::ArrayView<const index, Runtime::AccessBoundsChecks, Runtime::CSRRows> columns;
-        Runtime::ArrayView<const index, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> blockOffsets;
-        Runtime::ArrayView<const index, Runtime::AccessBoundsChecks, Runtime::CSRRows> incidences;
-        Runtime::ArrayView<const FiniteVolumeStencilView, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> stencil;
+        using StencilType = Stencil;
+        Runtime::ArrayView<const LocalIndex, Runtime::AccessBoundsChecks, Runtime::CSRRows> columns;
+        Runtime::ArrayView<const LocalIndex, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> blockOffsets;
+        Runtime::ArrayView<const LocalIndex, Runtime::AccessBoundsChecks, Runtime::CSRRows> incidences;
+        Runtime::ArrayView<const Stencil, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> stencil;
+        DNDS_DEVICE_CALLABLE bool IsActive(index cell) const { return stencil(0, 0).IsActive(cell); }
         DNDS_DEVICE_CALLABLE auto Points(index iCell, index iBlock) const
         {
             DNDS_HD_assert(iBlock >= 0 && iBlock < columns.RowSize(iCell));
@@ -61,6 +64,7 @@ namespace DNDS::Cauchy
             Runtime::ValidateViewDevices(device, columns, blockOffsets, incidences, stencil);
         }
     };
+    using JacobianGeometryView = JacobianGeometryViewT<FiniteVolumeStencilView>;
 
     /** @brief Rank-local sparse routing, retaining shared canonical geometry.
      * @details Numerical snapshots keep this owner after their FV plan is
@@ -71,9 +75,11 @@ namespace DNDS::Cauchy
      */
     class JacobianGeometryStorage
     {
-        Runtime::Array<index> _columns, _blockOffsets, _incidences;
+        Runtime::Array<LocalIndex> _columns, _blockOffsets, _incidences;
         FiniteVolumeStencilStorage::ReadAccess _stencil;
-        void Build(const std::vector<std::vector<index>> &, Geom::CellFaceIncidenceView,
+        template <class Topology>
+        void Build(const std::vector<std::vector<index>> &, const Topology &,
+                   Runtime::ArrayView<const CFV::LocalIndex, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>,
                    Runtime::ExecutionContext);
 
     public:
@@ -84,9 +90,18 @@ namespace DNDS::Cauchy
                                 const std::vector<std::vector<index>> &columns,
                                 Geom::CellFaceIncidenceView symbolicTopology,
                                 bool sameFrames, Runtime::ExecutionContext context);
+        /// Setup-only topology/prefix borrow. The caller retains the actual
+        /// host numerical topology and its authoritative incidence prefix until
+        /// construction returns; only integer sparse routes are placed. The
+        /// CFV prefix and Cauchy sparse routes retain their independent widths.
+        template <class Topology>
+        JacobianGeometryStorage(FiniteVolumeStencilStorage::ReadAccess stencil,
+                                const std::vector<std::vector<index>> &columns, const Topology &topology,
+                                Runtime::ArrayView<const CFV::LocalIndex, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> offsets,
+                                bool sameFrames, Runtime::ExecutionContext context);
         class ReadAccess
         {
-            Runtime::Array<index>::ReadLease _columns, _blockOffsets, _incidences;
+            Runtime::Array<LocalIndex>::ReadLease _columns, _blockOffsets, _incidences;
             FiniteVolumeStencilStorage::ReadAccess _stencil;
 
         public:
@@ -97,6 +112,16 @@ namespace DNDS::Cauchy
             {
                 return {_columns.View<Runtime::CSRRows>(), _blockOffsets.View<Runtime::FixedRows<1>>(),
                         _incidences.View<Runtime::CSRRows>(), _stencil.KernelDescriptor()};
+            }
+            template <class F>
+            decltype(auto) VisitTyped(F &&fn) const
+            {
+                return _stencil.VisitKernelDescriptor([&](auto descriptor) -> decltype(auto)
+                                                      {
+                    using Stencil = std::remove_const_t<typename decltype(descriptor)::value_type>;
+                    return std::forward<F>(fn)(JacobianGeometryViewT<Stencil>{
+                        _columns.View<Runtime::CSRRows>(), _blockOffsets.View<Runtime::FixedRows<1>>(),
+                        _incidences.View<Runtime::CSRRows>(), descriptor}); });
             }
         };
         /// Retain through asynchronous use of the borrowed geometry views.

@@ -37,6 +37,10 @@ namespace DNDS::Cauchy
         /// RANS values; density is computed at the current boundary point.
         std::array<real, 5> totalCondition{};
         std::array<real, 2> totalRANSPrimitive{};
+        WallFunctionKind wallFunction = WallFunctionKind::Resolved;
+        /// Host only. Intercept-constrained ghost trace supplied by the
+        /// immersed operator on this physical no-slip zone.
+        bool immersed = false;
         /// Setup-only projection for a perfect-gas CPU/CUDA kernel registry.
         /// Rejects mixture metadata and unresolved analytic profiles; the result
         /// owns only plain values and needs no host condition lifetime.

@@ -1,5 +1,7 @@
 #include "CFV/Detail/ReconstructionData.hpp"
 #include "CFV/CPU/ReconstructionKernels.hpp"
+#include "CFV/Detail/CartesianReconstruction.hpp"
+#include "CFV/Detail/CartesianLinearKernels.hpp"
 
 namespace DNDS::CFV
 {
@@ -9,7 +11,12 @@ namespace DNDS::CFV
                                                             const std::vector<index> &periodicVectorStarts) const
     {
         Require(ReconstructionOperation::LinearSystem);
-        auto meshRead = Metrics()._data->mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux());
+        if (_data && _data->IsCartesian())
+        {
+            Detail::CartesianLinear(_data, Detail::CartesianLinearOperation::Apply, coefficients, output, nullptr, nullptr, periodicVectorStarts);
+            return;
+        }
+        auto meshRead = Metrics()._data->Unstructured().mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux());
         Validate();
         const index n = NRecDOF();
         DNDS_check_throw_info(coefficients.Width() > 0 && coefficients.Width() % n == 0, "linear reconstruction width is not a mode multiple");
@@ -20,13 +27,15 @@ namespace DNDS::CFV
         R::PairReadView<real, R::AccessBoundsChecks, R::UniformTableRows> x{owned.View<R::UniformTableRows>(), ghost.View<R::UniformTableRows>()};
         auto write = output.Owned().Write();
         const auto y = write.View<R::UniformTableRows>();
-        auto offsetRead = _data->offsets.Read(), neighborRead = _data->neighbors.Read();
-        auto rotationRead = _data->neighborRotation.Read();
-        auto rotationActiveRead = _data->neighborRotationActive.Read();
+        auto offsetRead = _data->metrics.CellFaceOffsets().Read();
+        auto neighborRead = _data->Unstructured().neighbors.Read();
+        auto rotationRead = _data->Unstructured().neighborRotation.Read();
+        auto rotationActiveRead = _data->Unstructured().neighborRotationActive.Read();
         const auto rotations = rotationRead.View<R::FixedRows<9>>();
         const auto rotationActive = rotationActiveRead.View<R::FixedRows<1>>();
-        auto matrixRead = _data->rawMatrixB->Read(), diagonalRead = _data->localMatrix->Read();
-        const auto offsets = offsetRead.View<R::FixedRows<1>>(), neighbors = neighborRead.View<R::FixedRows<1>>();
+        auto matrixRead = _data->Unstructured().rawMatrixB->Read(), diagonalRead = _data->Unstructured().localMatrix->Read();
+        const auto offsets = offsetRead.View<R::FixedRows<1>>();
+        const auto neighbors = neighborRead.View<R::FixedRows<1>>();
         const auto matrices = matrixRead.View<R::TableRows>(), diagonals = diagonalRead.View<R::TableRows>();
         const index workers = std::min<index>(OMP::DistributedThreads(), std::max<index>(1, Metrics().NumCell()));
         R::Array<real> scratch(R::RowLayout::Dense(2 * workers, n * components));
@@ -47,7 +56,12 @@ namespace DNDS::CFV
                                                            FVField &output, const std::vector<index> &periodicVectorStarts) const
     {
         Require(ReconstructionOperation::LinearSystem);
-        auto meshRead = Metrics()._data->mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux());
+        if (_data && _data->IsCartesian())
+        {
+            Detail::CartesianLinear(_data, Detail::CartesianLinearOperation::RightHandSide, mean, output, nullptr, &boundary, periodicVectorStarts);
+            return;
+        }
+        auto meshRead = Metrics()._data->Unstructured().mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux());
         Validate();
         const index n = NRecDOF(), components = mean.Width();
         Detail::ValidateVectorBlocks(components, periodicVectorStarts);
@@ -61,13 +75,15 @@ namespace DNDS::CFV
         const auto bc = boundaryRead.View<R::TableRows>();
         auto write = output.Owned().Write();
         const auto y = write.View<R::UniformTableRows>();
-        auto offsetRead = _data->offsets.Read(), neighborRead = _data->neighbors.Read(), boundaryOffsetRead = _data->boundaryOffsets.Read();
-        auto rotationRead = _data->neighborRotation.Read();
-        auto rotationActiveRead = _data->neighborRotationActive.Read();
+        auto offsetRead = _data->metrics.CellFaceOffsets().Read(), boundaryOffsetRead = _data->Unstructured().boundaryOffsets.Read();
+        auto neighborRead = _data->Unstructured().neighbors.Read();
+        auto rotationRead = _data->Unstructured().neighborRotation.Read();
+        auto rotationActiveRead = _data->Unstructured().neighborRotationActive.Read();
         const auto rotations = rotationRead.View<R::FixedRows<9>>();
         const auto rotationActive = rotationActiveRead.View<R::FixedRows<1>>();
-        auto vectorRead = _data->rawVectorB->Read(), injectionRead = _data->rawBoundaryInjection->Read();
-        const auto offsets = offsetRead.View<R::FixedRows<1>>(), neighbors = neighborRead.View<R::FixedRows<1>>(), boundaryOffsets = boundaryOffsetRead.View<R::FixedRows<1>>();
+        auto vectorRead = _data->Unstructured().rawVectorB->Read(), injectionRead = _data->Unstructured().rawBoundaryInjection->Read();
+        const auto offsets = offsetRead.View<R::FixedRows<1>>(), boundaryOffsets = boundaryOffsetRead.View<R::FixedRows<1>>();
+        const auto neighbors = neighborRead.View<R::FixedRows<1>>();
         const auto vectors = vectorRead.View<R::TableRows>(), injections = injectionRead.View<R::TableRows>();
         const index workers = std::min<index>(OMP::DistributedThreads(), std::max<index>(1, Metrics().NumCell()));
         R::Array<real> scratch(R::RowLayout::Dense(2 * workers, n * components));
@@ -88,6 +104,11 @@ namespace DNDS::CFV
                                                         const std::vector<index> &periodicVectorStarts) const
     {
         Require(ReconstructionOperation::LinearSystem);
+        if (_data && _data->IsCartesian())
+        {
+            Detail::CartesianLinear(_data, Detail::CartesianLinearOperation::Residual, coefficients, output, &rhs, nullptr, periodicVectorStarts);
+            return;
+        }
         Metrics().ValidateField(rhs, coefficients.Width());
         DNDS_check_throw_info(!Algebra::Detail::Overlaps(rhs.Owned().Storage(), output.Owned().Storage()), "residual output aliases RHS");
         ApplyLinearOperator(coefficients, output, periodicVectorStarts);
@@ -100,12 +121,17 @@ namespace DNDS::CFV
     void VariationalReconstructionPlan::ApplyLocalPreconditioner(const FVField &input, FVField &output) const
     {
         Require(ReconstructionOperation::LocalPreconditioner);
+        if (_data && _data->IsCartesian())
+        {
+            Detail::CartesianLinear(_data, Detail::CartesianLinearOperation::Inverse, input, output, nullptr, nullptr, {});
+            return;
+        }
         auto geometry = Metrics().AcquireRead();
         Validate();
         const index n = NRecDOF();
         DNDS_check_throw_info(input.Width() > 0 && input.Width() % n == 0, "preconditioner width is not a mode multiple");
         Metrics().ValidateField(input, input.Width()), Metrics().ValidateField(output, input.Width());
-        auto read = input.Owned().Read(), matrixRead = _data->localInverse->Read();
+        auto read = input.Owned().Read(), matrixRead = _data->Unstructured().localInverse->Read();
         auto write = output.Owned().Write();
         const auto x = read.View<R::UniformTableRows>();
         const auto matrix = matrixRead.View<R::TableRows>();

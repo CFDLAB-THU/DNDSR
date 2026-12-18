@@ -1,5 +1,6 @@
 #include "DNDS/Runtime/Execution/CUDAStream.hpp"
 #include "Cauchy/State/CUDA/StateDiagnosticsKernels.hpp"
+#include "Cauchy/Discretization/CellKernelViews.hpp"
 #include "DNDS/Runtime/Execution/KernelArguments.hpp"
 #include "DNDS/Device/ReductionCompletion.hpp"
 #include <cuda_runtime.h>
@@ -11,7 +12,7 @@ namespace DNDS::Cauchy::CUDA
     namespace
     {
         constexpr int Threads = 128;
-        using Cells = R::ArrayView<const real, false, R::FixedRows<8>>;
+        using Cells = R::ArrayView<const real, false, R::FixedRows<1>>;
         template <int Components>
         struct StateBounds
         {
@@ -33,20 +34,24 @@ namespace DNDS::Cauchy::CUDA
                 return a;
             }
         };
-        template <int Components>
-        __global__ void Bounds(DiagnosticInput mean, BoundsOutput partial, BoundsOutput result, DiagnosticCounter completed)
+        template <int Components, class CellView>
+        __global__ void Bounds(DiagnosticInput mean, CellView cells, BoundsOutput partial, BoundsOutput result, DiagnosticCounter completed)
         {
             using Reduce = cub::BlockReduce<StateBounds<Components>, Threads, cub::BLOCK_REDUCE_RAKING>;
             __shared__ typename Reduce::TempStorage scratch;
             __shared__ bool last;
             StateBounds<Components> local;
             for (index iCell = index(blockIdx.x) * Threads + threadIdx.x; iCell < mean.RowCount(); iCell += index(gridDim.x) * Threads)
+            {
+                if (!cells.IsActive(iCell))
+                    continue;
                 for (int j = 0; j < Components; ++j)
                 {
                     const real value = mean(iCell, j);
                     local.values[2 * j] = fmax(local.values[2 * j], -value);
                     local.values[2 * j + 1] = fmax(local.values[2 * j + 1], value);
                 }
+            }
             const auto block = Reduce(scratch).Reduce(local, MergeBounds<Components>{});
             if (!threadIdx.x)
             {
@@ -86,14 +91,16 @@ namespace DNDS::Cauchy::CUDA
         struct ConstantDensity
         {
         };
-        template <class Physics>
-        __global__ void Rows(DiagnosticInput mean, DiagnosticInput residual, Cells cells, Physics gas,
+        template <class Physics, class CellView>
+        __global__ void Rows(DiagnosticInput mean, DiagnosticInput residual, CellView cells, Physics gas,
                              DiagnosticOutput partial, DiagnosticOutput result, DiagnosticCounter completed)
         {
             StateDiagnosticSummary value;
             for (index iCell = index(blockIdx.x) * Threads + threadIdx.x; iCell < mean.RowCount(); iCell += index(gridDim.x) * Threads)
             {
-                const real volume = cells(iCell, 0);
+                if (!cells.IsActive(iCell))
+                    continue;
+                const real volume = cells.GetCellVol(iCell);
                 if constexpr (std::is_same_v<Physics, ConstantDensity>)
                 {
                     value.mass += volume;
@@ -150,13 +157,18 @@ namespace DNDS::Cauchy::CUDA
         DNDS_check_throw_info(rows >= 0, "negative diagnostic row count");
         return std::max(index(1), std::min(index(256), rows / Threads + (rows % Threads != 0)));
     }
-    void MeasureStateBounds(R::ExecutionContext context, DiagnosticInput mean, BoundsOutput partial, BoundsOutput result, DiagnosticCounter completed)
+    template <class CellView>
+    void MeasureStateBounds(R::ExecutionContext context, DiagnosticInput mean, CellView cells, BoundsOutput partial, BoundsOutput result, DiagnosticCounter completed)
     {
-        R::ValidateViewDevices(context.device, mean, partial, result, completed);
+        R::ValidateViewDevices(context.device, mean, cells, partial, result, completed);
         DNDS_check_throw_info(context.device.space == R::MemorySpace::CUDA && mean.Width() >= 4 && mean.Width() <= 7 &&
+                                  cells.NumCell() == mean.RowCount() &&
                                   partial.RowCount() == StateDiagnosticScratchRows(mean.RowCount()) && partial.Width() == 2 * mean.Width() &&
                                   result.RowCount() == 1 && result.Width() == partial.Width() && completed.RowCount() == 1,
                               "invalid CUDA state bounds views");
+        for (const void *output : {static_cast<const void *>(partial.data), static_cast<const void *>(result.data), static_cast<const void *>(completed.data)})
+            DNDS_check_throw_info(!CellKernelDetail::Aliases(cells, output), "CUDA state bounds output aliases cell geometry");
+        R::CheckKernelArgumentBudget<DiagnosticInput, CellView, BoundsOutput, BoundsOutput, DiagnosticCounter>();
         const auto stream = R::CUDAStream(context);
         DNDS_check_throw_info(cudaMemsetAsync(completed.data, 0, sizeof(unsigned int), stream) == cudaSuccess,
                               "CUDA state bounds counter reset failed");
@@ -164,27 +176,28 @@ namespace DNDS::Cauchy::CUDA
         switch (mean.Width())
         {
         case 4:
-            Bounds<4><<<blocks, Threads, 0, stream>>>(mean, partial, result, completed);
+            Bounds<4><<<blocks, Threads, 0, stream>>>(mean, cells, partial, result, completed);
             break;
         case 5:
-            Bounds<5><<<blocks, Threads, 0, stream>>>(mean, partial, result, completed);
+            Bounds<5><<<blocks, Threads, 0, stream>>>(mean, cells, partial, result, completed);
             break;
         case 6:
-            Bounds<6><<<blocks, Threads, 0, stream>>>(mean, partial, result, completed);
+            Bounds<6><<<blocks, Threads, 0, stream>>>(mean, cells, partial, result, completed);
             break;
         case 7:
-            Bounds<7><<<blocks, Threads, 0, stream>>>(mean, partial, result, completed);
+            Bounds<7><<<blocks, Threads, 0, stream>>>(mean, cells, partial, result, completed);
             break;
         }
         DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "CUDA state bounds launch failed");
     }
+    template <class CellView>
     void AccumulateStateDiagnostics(R::ExecutionContext context, DiagnosticInput mean, DiagnosticInput residual,
-                                    Cells cells, std::optional<PerfectGas> gas, DiagnosticOutput partial, DiagnosticOutput result, DiagnosticCounter completed)
+                                    CellView cells, std::optional<PerfectGas> gas, DiagnosticOutput partial, DiagnosticOutput result, DiagnosticCounter completed)
     {
         R::ValidateViewDevices(context.device, mean, residual, cells, partial, result, completed);
         const index flowWidth = gas ? 5 : 4;
         DNDS_check_throw_info(context.device.space == R::MemorySpace::CUDA && mean.Width() >= flowWidth && mean.Width() <= flowWidth + 2 &&
-                                  mean.RowCount() == residual.RowCount() && mean.Width() == residual.Width() && cells.RowCount() >= mean.RowCount() &&
+                                  mean.RowCount() == residual.RowCount() && mean.Width() == residual.Width() && cells.NumCell() == mean.RowCount() &&
                                   partial.RowCount() == StateDiagnosticScratchRows(mean.RowCount()) && result.RowCount() == 1 &&
                                   completed.RowCount() == 1 && partial.data != result.data,
                               "invalid CUDA diagnostic views");
@@ -195,10 +208,11 @@ namespace DNDS::Cauchy::CUDA
         {
             for (index j = 0; j < i; ++j)
                 DNDS_check_throw_info(outputs[i] != outputs[j], "CUDA diagnostic outputs alias");
-            for (const auto input : {mean.data, residual.data, cells.data})
+            DNDS_check_throw_info(!CellKernelDetail::Aliases(cells, outputs[i]), "CUDA diagnostic output aliases cell geometry");
+            for (const auto input : {mean.data, residual.data})
                 DNDS_check_throw_info(!input || outputs[i] != input, "CUDA diagnostic output aliases input");
         }
-        R::CheckKernelArgumentBudget<DiagnosticInput, DiagnosticInput, Cells, PerfectGas, DiagnosticOutput, DiagnosticOutput, DiagnosticCounter>();
+        R::CheckKernelArgumentBudget<DiagnosticInput, DiagnosticInput, CellView, PerfectGas, DiagnosticOutput, DiagnosticOutput, DiagnosticCounter>();
         const auto stream = ::DNDS::Runtime::CUDAStream(context);
         DNDS_check_throw_info(cudaMemsetAsync(completed.data, 0, sizeof(unsigned int), stream) == cudaSuccess, "CUDA diagnostic counter reset failed");
         if (gas)
@@ -207,4 +221,20 @@ namespace DNDS::Cauchy::CUDA
             Rows<<<unsigned(partial.RowCount()), Threads, 0, stream>>>(mean, residual, cells, ConstantDensity{}, partial, result, completed);
         DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "CUDA diagnostic reduction launch failed");
     }
+    void MeasureStateBounds(R::ExecutionContext context, DiagnosticInput mean, BoundsOutput partial, BoundsOutput result, DiagnosticCounter completed)
+    {
+        MeasureStateBounds(context, mean, CellKernelDetail::SelectedRows{{}, mean.RowCount()}, partial, result, completed);
+    }
+    void AccumulateStateDiagnostics(R::ExecutionContext context, DiagnosticInput mean, DiagnosticInput residual,
+                                    Cells cells, std::optional<PerfectGas> gas, DiagnosticOutput partial, DiagnosticOutput result, DiagnosticCounter completed)
+    {
+        AccumulateStateDiagnostics(context, mean, residual, CFV::StoredFiniteVolumeCellView{cells, mean.RowCount()}, gas, partial, result, completed);
+    }
+#define DNDS_INSTANTIATE_DIAGNOSTICS(Cells)                                                                                                                                                   \
+    template void AccumulateStateDiagnostics(R::ExecutionContext, DiagnosticInput, DiagnosticInput, Cells, std::optional<PerfectGas>, DiagnosticOutput, DiagnosticOutput, DiagnosticCounter); \
+    template void MeasureStateBounds(R::ExecutionContext, DiagnosticInput, Cells, BoundsOutput, BoundsOutput, DiagnosticCounter);
+    DNDS_INSTANTIATE_DIAGNOSTICS(CFV::StoredFiniteVolumeCellView)
+    DNDS_INSTANTIATE_DIAGNOSTICS(CFV::CartesianFiniteVolumeCellView<2>)
+    DNDS_INSTANTIATE_DIAGNOSTICS(CFV::CartesianFiniteVolumeCellView<3>)
+#undef DNDS_INSTANTIATE_DIAGNOSTICS
 }

@@ -2,6 +2,8 @@
 #include "CFV/Math/PolynomialReconstruction.hpp"
 #include "CFV/Math/PeriodicFrame.hpp"
 #include "CFV/Detail/GradientKernels.hpp"
+#include "CFV/Detail/CartesianGradient.hpp"
+#include "CFV/Detail/CharacteristicKernels.hpp"
 #include "DNDS/Core/OMP.hpp"
 #include "DNDS/Runtime/Execution/CUDAExecution.hpp"
 
@@ -17,7 +19,26 @@ namespace DNDS::CFV
         _data->metrics.Validate();
         DNDS_check_throw_info(Device() == Runtime::Device::Host(), "gradient boundary coordinates are CPU setup data");
         DNDS_check_throw_info(iPoint >= 0 && iPoint < NumBoundaryQuadrature(), "gradient boundary point out of range");
-        return _data->boundary[iPoint];
+        if (IsCartesian())
+        {
+            const auto boundary = _data->Cartesian()->boundaryFaces.Read();
+            const index face = boundary.View()(iPoint, 0);
+            const index cell = boundary.View()(iPoint, 1);
+            const auto read = _data->metrics.AcquireRead();
+            return read.VisitTyped([&](const auto &metric) -> BoundaryQuadraturePoint
+                                   {
+                if constexpr (!std::is_same_v<std::decay_t<decltype(metric)>, FiniteVolumeHostView>)
+                {
+                    const int side = metric.NumericalTopology().ActiveParentSlot(face);
+                    auto normal = metric.GetFaceMeanNorm(face);
+                    if (side == 1) normal = -normal;
+                    return {IndexBounds::Cast<LocalIndex>(cell, "gradient boundary cell"),
+                        IndexBounds::Cast<LocalIndex>(face, "gradient boundary face"), -1,
+                        metric.Periodic().FacePoint(face, side, metric.GetFaceCent(face)), normal};
+                }
+                else { DNDS_check_throw_info(false, "gradient metric backend mismatch"); return {}; } });
+        }
+        return _data->Unstructured().boundary[iPoint];
     }
 
     Runtime::Array<real> GradientPlan::BuildBoundaryValues(index components) const
@@ -41,6 +62,8 @@ namespace DNDS::CFV
             R::Array<real>(R::RowLayout::Dense(_data->metrics.NumFaceProc(), count * count)),
             R::Array<real>(R::RowLayout::Dense(_data->metrics.NumFaceProc(), count * count)),
             _data->identity};
+        result.forward.SetName("CFV/gradient/characteristics/forward", DNDS_ALLOCATION_SITE());
+        result.inverse.SetName("CFV/gradient/characteristics/inverse", DNDS_ALLOCATION_SITE());
         for (auto *array : {&result.forward, &result.inverse})
         {
             auto write = array->Write();
@@ -76,8 +99,27 @@ namespace DNDS::CFV
         {
             const auto forward = transform.forward.Read(), inverse = transform.inverse.Read();
             const auto left = forward.View<R::TableRows>(), right = inverse.View<R::TableRows>();
-            OMP::ForSetupRows(0, _data->metrics.NumFaceProc(), [&](index iFace)
-                              {
+            if (IsCartesian())
+            {
+                const auto geometry = _data->metrics.AcquireRead();
+                const auto policies = _data->Cartesian()->boundaryPolicies.Read();
+                geometry.VisitTyped([&](const auto &metric)
+                                    {
+                    if constexpr (!std::is_same_v<std::decay_t<decltype(metric)>, FiniteVolumeHostView>)
+                    {
+                        const Detail::CartesianCharacteristicFacesView selection{metric.activeFaces.faces, policies.View(), 1, 2};
+                        selection.ValidateDevice(R::Device::Host());
+                        const Detail::DeviceCharacteristicView matrices{forward.View(), inverse.View(), transform.first, count};
+                        OMP::ForSetupRows(0, metric.mesh.ownedCells, [&](index cell)
+                        {
+                            DNDS_check_throw_info(selection.FirstInvalidFace(matrices, cell) == UnInitIndex,
+                                                  "gradient characteristic matrices must be finite mutual inverses");
+                        });
+                    } });
+            }
+            else
+                OMP::ForSetupRows(0, _data->metrics.NumFaceProc(), [&](index iFace)
+                                  {
                 Eigen::MatrixXd product(count, count);
                 const Eigen::Map<const Eigen::Matrix<real, Eigen::Dynamic, Eigen::Dynamic>> L(left[iFace].data(), count, count);
                 const Eigen::Map<const Eigen::Matrix<real, Eigen::Dynamic, Eigen::Dynamic>> Rm(right[iFace].data(), count, count);
@@ -96,6 +138,16 @@ namespace DNDS::CFV
                                 const std::vector<index> &periodicVectorStarts, ReconstructionRegion region) const
     {
         namespace R = Runtime;
+        if (IsCartesian())
+        {
+            auto workspace = BuildWorkspace(mean.Width(), periodicVectorStarts);
+            R::EagerEngine engine;
+            const auto stream = Device() == R::Device::Host() ? engine.CreateCPUStream()
+                                                              : engine.CreateStream(std::make_shared<R::CUDALauncher>(Device().ordinal));
+            Evaluate(engine, stream, mean, boundaryValues, gradient, workspace, region);
+            engine.Close();
+            return;
+        }
         if (Device() != R::Device::Host())
         {
 #ifndef DNDS_USE_CUDA
@@ -121,8 +173,8 @@ namespace DNDS::CFV
             u.ghost = ghost->View<R::UniformTableRows>();
         }
         auto outWrite = gradient.Owned().Write();
-        auto offsets = _data->offsets.Read(), boundaryIds = _data->boundaryIds.Read();
-        auto weights = _data->weights.Read();
+        auto offsets = _data->metrics.CellFaceOffsets().Read(), boundaryIds = _data->Unstructured().boundaryIds.Read();
+        auto weights = _data->Unstructured().weights.Read();
         auto codes = _data->metrics.FacePeriodicCodes().Read();
         auto parameters = _data->metrics.PeriodicParameters().Read();
         const auto topology = _data->metrics.AcquireTopologyRead();
@@ -132,7 +184,7 @@ namespace DNDS::CFV
         const auto &selected = _data->regionRows.Get(region);
         auto selectionRead = selected.indices.Read();
         const auto selectionRows = selectionRead.View<R::FixedRows<1>>();
-        const Runtime::RowSelection selection{selected.shape, selectionRows};
+        const LocalRowSelection selection{selected.shape, selectionRows};
         const Detail::GradientKernelView plan{offset, bnd, w, topology.View(), {codes.View<R::FixedRows<1>, false>(), parameters.View<R::FixedRows<1>, false>()}, _data->metrics.Dimension()};
         Detail::EvaluateGradient(plan, selection, {{periodicVectorStarts.data(), index(periodicVectorStarts.size())}}, u, boundary.View<R::UniformTableRows>(), output);
     }

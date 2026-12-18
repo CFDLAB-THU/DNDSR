@@ -2,6 +2,7 @@
 #include "Cauchy/Discretization/FiniteVolume.hpp"
 #include "Cauchy/Core/NumericalFailure.hpp"
 #include "Cauchy/Core/OperatorSchedule.hpp"
+#include "Cauchy/Core/TimeStageOperators.hpp"
 #include "Cauchy/Discretization/CPU/FiniteVolumeStateKernels.hpp"
 #include "DNDS/MPI/Failure.hpp"
 #include "Cauchy/Discretization/FiniteVolumeAuxiliaryInternal.hpp"
@@ -57,10 +58,10 @@ namespace DNDS::Cauchy
                     work.execution.push_back(_data->gradient.BuildWorkspace(field.Width(), work.vectors.back()));
             }
             work.fields = result.fields;
-            if (Device().space == R::MemorySpace::CUDA && _data->boundaryFaces.RowCount())
+            if (Device().space == R::MemorySpace::CUDA && _data->BoundaryFaces().RowCount())
             {
 #ifdef DNDS_USE_CUDA
-                const index rows = _data->boundaryFaces.RowCount();
+                const index rows = _data->BoundaryFaces().RowCount();
                 work.deviceBoundaryStatus.emplace(MeanGradients::Data::DeviceBoundaryStatus{
                     R::Array<NumericalStatus>(R::RowLayout::Dense(rows, 1), Device()),
                     R::Array<NumericalStatus>(R::RowLayout::Dense(CUDA::StateReductionScratchRows(rows), 1), Device()),
@@ -77,7 +78,7 @@ namespace DNDS::Cauchy
         {
             if (!workspace)
                 result._data->meanHalo.push_back(BindHalo(state.PhysicalField(iField)));
-            if (!workspace || (_data->equation.HasRANS() && _data->equation.RANS().ComponentNumber() == 2))
+            if (!workspace || _data->fluxPolicy.UsesDESDissipation() || (_data->equation.HasRANS() && _data->equation.RANS().ComponentNumber() == 2))
                 result._data->gradientHalo.push_back(BindHalo(result.fields[iField]));
         }
         return result;
@@ -89,12 +90,24 @@ namespace DNDS::Cauchy
     }
     void FiniteVolume::SubmitMeanGradientRows(R::EagerEngine &engine, const R::ExecutionStream &stream,
                                               const EquationDofs &state, MeanGradients &gradients,
-                                              CFV::ReconstructionRegion region) const
+                                              CFV::ReconstructionRegion region, OptionalRef<CFV::FVField> barthOutput) const
     {
         auto &work = *gradients._data;
+        if (barthOutput)
+        {
+            DNDS_check_throw_info(state.PhysicalFieldNumber() == 1, "fused Barth needs a combined gradient field");
+            _data->gradient.EvaluateBarth(engine, stream, state.PhysicalField(0), work.boundary[0],
+                                          gradients.fields[0], *barthOutput, work.execution[0], region);
+            SubmitInactiveGradientRows(engine, stream, gradients.fields[0].Owned());
+            SubmitInactiveGradientRows(engine, stream, barthOutput->Owned());
+            return;
+        }
         for (index iField = 0; iField < state.PhysicalFieldNumber(); ++iField)
+        {
             _data->gradient.Evaluate(engine, stream, state.PhysicalField(iField), work.boundary[iField],
                                      gradients.fields[iField], work.execution[iField], region);
+            SubmitInactiveGradientRows(engine, stream, gradients.fields[iField].Owned());
+        }
     }
     void FiniteVolume::PrepareAuxValues(EquationDofs &state, AuxiliaryValues &output, MeanGradients &gradients,
                                         Runtime::EagerEngine &engine, const Runtime::ExecutionStream &stream, real time,
@@ -125,7 +138,7 @@ namespace DNDS::Cauchy
         EquationDofs &state, AuxiliaryValues &output, MeanGradients &gradients,
         R::EagerEngine &engine, const R::ExecutionStream &stream, const R::ExecutionStream &communication,
         real time, std::optional<Physics::Chemistry::ChemicalWorkerPool> workers,
-        AuxiliaryInputs inputs, bool exchangeMeans) const
+        AuxiliaryInputs inputs, bool exchangeMeans, OptionalRef<CFV::FVField> barthOutput) const
     {
         using namespace EquationFVDetail;
         const bool overlap = _data->settings.execution.overlap;
@@ -171,7 +184,7 @@ namespace DNDS::Cauchy
         work.ghostsReady = false;
         const auto gradient = [&](CFV::ReconstructionRegion region)
         {
-            SubmitMeanGradientRows(engine, stream, state, gradients, region);
+            SubmitMeanGradientRows(engine, stream, state, gradients, region, barthOutput);
         };
         std::optional<AuxiliaryPreparation> preparation;
         // These closures and the retained preparation must outlive exceptional
@@ -249,10 +262,17 @@ namespace DNDS::Cauchy
             DNDS_check_throw_info(std::isfinite(cfl) && cfl > 0, "positive CFL required");
             ValidateAuxValues(state, values, time);
             DNDS_check_throw_info(values.cellSpectralSum, "CFL selection requires prepared cell spectral sums");
-            const auto geometry = Metrics().AcquireRead(); const auto metric = geometry.HostView();
-            const auto read = values.cellSpectralSum->Owned().Read(); const auto sums = read.View<R::UniformTableRows>();
-            dt = RequireNumericalSuccess(CPU::MinimumStableStep(sums, metric, cfl), "MinimumStableStep"); });
-        dt = MPI::AllreduceValue<MPI::Reduction::Min>(dt, Metrics().Communicator());
+            R::EagerEngine engine;
+            R::ExecutionStream stream;
+            if (Device() == R::Device::Host()) stream = engine.CreateCPUStream();
+#ifdef DNDS_USE_CUDA
+            else stream = engine.CreateStream(std::make_shared<R::CUDALauncher>(Device().ordinal));
+#else
+            else DNDS_check_throw_info(false, "CUDA stable-step selection is not compiled");
+#endif
+            const TimeStageOperators operation(Metrics(), stream.Context());
+            dt = operation.MinimumStableStep(engine, stream, values.cellSpectralSum->Owned(), cfl); });
+        dt = Reductions().Value<Runtime::Reduction::Min>(dt);
         return dt;
     }
     FiniteVolume::AuxiliaryPreparation FiniteVolume::BeginAuxValues(const EquationDofs &state, AuxiliaryValues &output, real time,
@@ -286,10 +306,10 @@ namespace DNDS::Cauchy
         const auto arrays = EquationAuxiliaryArrays(output);
         const index faces = _data->stencil.stencilFaces.RowCount();
         const index rows[10]{Metrics().NumCellProc(), faces, faces, faces, Metrics().NumCell(), Metrics().NumCell(), Metrics().NumCell(), Metrics().NumCellProc(), Metrics().NumCell(), Metrics().NumCellProc() - Metrics().NumCell()};
-        const index widths[8]{_data->equation.HasMixture() ? 5 : 3, 2, 1, 1, 1, 1, 1, 1};
+        const index widths[8]{_data->equation.HasMixture() ? 5 : 3, 2, 1, 2, 1, 1, 2, _data->fluxPolicy.UsesDESDissipation() ? 2 : 1};
         if (output.cellTurbulentViscosity)
             DNDS_check_throw_info(_data->equation.HasRANS() && output.cellTurbulentViscosity->Layout().Kind() == R::RowLayoutKind::Table,
-                                  "cell turbulent viscosity requires RANS and a scalar table");
+                                  "cell turbulent viscosity requires RANS and a dense table");
         for (int k = 0; k < int(arrays.size()); ++k)
             if (arrays[k])
             {
@@ -307,15 +327,18 @@ namespace DNDS::Cauchy
                     if (arrays[j])
                         DNDS_check_throw_info(!Algebra::Detail::Overlaps(arrays[k]->Storage(), arrays[j]->Storage()), "equation auxiliary outputs overlap");
             }
-        for (const auto *field : {&output.cellSpectralSum, &output.cellWaveJump, &output.cellPressureMinimum})
+        for (const auto *field : {&output.cellSpectralSum, &output.cellWaveJump})
             if (*field)
                 Metrics().ValidateField(**field, 1);
+        if (output.cellPressureMinimum)
+            Metrics().ValidateField(*output.cellPressureMinimum, 2);
         for (int part = 0; part < 2; ++part)
         {
             const auto &derived = part ? output.derivedGhost : output.derivedOwned;
             if (derived)
             {
                 DNDS_check_throw_info(derived->GhostPart() == bool(part), "equation derived row part differs");
+                derived->ValidateFor(Metrics());
                 (void)derived->Current(state, _data->equation);
             }
         }
@@ -332,8 +355,9 @@ namespace DNDS::Cauchy
             }
         }
         const bool needScratch = (arrays[4] && !arrays[1]) || (arrays[5] && !arrays[2]) || (arrays[6] && !arrays[3]);
-        if (needScratch && (!output._faceScratch || output._faceScratch->RowCount() != faces))
-            output._faceScratch.emplace(R::RowLayout::Dense(faces, 3), Device());
+        const index scratchWidth = arrays[6] ? 4 : 3;
+        if (needScratch && (!output._faceScratch || output._faceScratch->RowCount() != faces || output._faceScratch->Layout().Width() != scratchWidth))
+            output._faceScratch.emplace(R::RowLayout::Dense(faces, scratchWidth), Device());
         output._equationOrigin.reset();
         if (Device() != R::Device::Host())
             return AuxiliaryPreparation::BuildQueuedState(*this, state, output, time, inputs);

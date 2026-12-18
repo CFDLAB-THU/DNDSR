@@ -1,4 +1,6 @@
 #pragma once
+#include "Cauchy/Implicit/JacobianAssemblyMap.hpp"
+#include "Cauchy/Config/LocalRows.hpp"
 #include "Cauchy/Implicit/JacobianRowBatches.hpp"
 
 #include "DNDS/Core/NumericalStatus.hpp"
@@ -14,14 +16,16 @@
 #include "Cauchy/Boundary/BoundaryPointOperator.hpp"
 #include "Cauchy/Discretization/WallDistanceSamples.hpp"
 #include "DNDS/Algebra/DofComponentView.hpp"
+#include "Cauchy/Discretization/CellKernelViews.hpp"
 
 namespace DNDS::Cauchy::CPU
 {
     using JacobianInput = Eigen::Ref<const Eigen::VectorXd, 0, Eigen::InnerStride<Eigen::Dynamic>>;
     using JacobianScalarView = Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::TableRows>;
-    struct EquationJacobianView
+    template <class Geometry>
+    struct EquationJacobianViewT
     {
-        JacobianGeometryView geometry;
+        Geometry geometry;
         JacobianScalarView means, pressureDerivative, pressure, radius;
         SpanView<const uint8_t> active;
         RigidFrame frame;
@@ -29,10 +33,11 @@ namespace DNDS::Cauchy::CPU
         index components = 0, flowFirst = -1, speciesFirst = -1;
         bool allComponents = true, sixComponentProduct = false, sameComponentFrames = true;
     };
+    using EquationJacobianView = EquationJacobianViewT<JacobianGeometryView>;
     /// Add the frozen directional flux derivative without acquiring storage.
     /// Selection acts in the stored equation frame, after periodic transforms.
-    template <class Means, class Output>
-    void AddEquationJacobianPoint(const EquationJacobianView &snapshot,
+    template <class Geometry, class Means, class Output>
+    void AddEquationJacobianPoint(const EquationJacobianViewT<Geometry> &snapshot,
                                   const JacobianPointValue &point, Output &&output,
                                   const Means &values, bool weighted = true, bool selectComponents = true)
     {
@@ -85,8 +90,8 @@ namespace DNDS::Cauchy::CPU
         }
     }
     /// Closed-form identity-frame convection, retaining all EOS couplings.
-    template <class Means, class Output>
-    void AddFrozenEquationJacobianPoint(const EquationJacobianView &snapshot,
+    template <class Geometry, class Means, class Output>
+    void AddFrozenEquationJacobianPoint(const EquationJacobianViewT<Geometry> &snapshot,
                                         const JacobianPointValue &point, Output &&output,
                                         const Means &values, bool weighted = true, bool selectComponents = true)
     {
@@ -191,12 +196,15 @@ namespace DNDS::Cauchy::CPU
             }
         }
     }
-    void EvaluateEquationJacobianBlock(const EquationJacobianView &, index iRow, index iBlock, Eigen::Ref<Eigen::MatrixXd> output);
-    void ApplyEquationJacobianBlock(const EquationJacobianView &, index iRow, index iBlock, JacobianInput input, Eigen::Ref<Eigen::VectorXd> output);
+    template <class Geometry>
+    void EvaluateEquationJacobianBlock(const EquationJacobianViewT<Geometry> &, index iRow, index iBlock, Eigen::Ref<Eigen::MatrixXd> output);
+    template <class Geometry>
+    void ApplyEquationJacobianBlock(const EquationJacobianViewT<Geometry> &, index iRow, index iBlock, JacobianInput input, Eigen::Ref<Eigen::VectorXd> output);
 
-    struct FlowJacobianView
+    template <class Geometry>
+    struct FlowJacobianViewT
     {
-        JacobianGeometryView geometry;
+        Geometry geometry;
         Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::FixedRows<5>> means;
         JacobianScalarView radius, magnitudes;
         RigidFrame frame;
@@ -204,10 +212,13 @@ namespace DNDS::Cauchy::CPU
         bool roe = false, selected = false;
         std::array<bool, 5> active{};
     };
-    struct FlowJacobianPreparation
+    using FlowJacobianView = FlowJacobianViewT<JacobianGeometryView>;
+    template <class Stencil>
+    struct FlowJacobianPreparationT
     {
-        FiniteVolumeStencilView stencil;
-        CFV::FiniteVolumeHostView metric;
+        JacobianAssemblyMap mapping{};
+        Stencil stencil;
+        std::decay_t<decltype(Stencil{}.metric)> metric;
         SpanView<const BoundaryCondition> conditions;
         RHSFlowFieldView mean;
         RHSAuxiliaryViews packet;
@@ -221,19 +232,29 @@ namespace DNDS::Cauchy::CPU
         bool fullBlock = true, roe = false, evaluated = false, selected = false;
         std::array<bool, 5> active{};
         bool rowMajorBlocks = false;
+        bool sourcePrepared = false;
     };
-    void EvaluateFlowJacobianBlock(const FlowJacobianView &, const PerfectGas &, index iRow, index iBlock, Eigen::Ref<Eigen::MatrixXd> output);
-    void ApplyFlowJacobianBlock(const FlowJacobianView &, const PerfectGas &, index iRow, index iBlock, JacobianInput input, Eigen::Ref<Eigen::VectorXd> output);
-    NumericalStatus PrepareCompressibleFluxJacobian(const FlowJacobianPreparation &, const PerfectGas &, const Riemann::RiemannFlux &, Runtime::RowSelection) noexcept;
+    using FlowJacobianPreparation = FlowJacobianPreparationT<FiniteVolumeStencilView>;
+    template <class Geometry>
+    void EvaluateFlowJacobianBlock(const FlowJacobianViewT<Geometry> &, const PerfectGas &, index iRow, index iBlock, Eigen::Ref<Eigen::MatrixXd> output);
+    template <class Geometry>
+    void ApplyFlowJacobianBlock(const FlowJacobianViewT<Geometry> &, const PerfectGas &, index iRow, index iBlock, JacobianInput input, Eigen::Ref<Eigen::VectorXd> output);
+    template <class Stencil>
+    NumericalStatus PrepareCompressibleFluxJacobian(const FlowJacobianPreparationT<Stencil> &, const PerfectGas &, const Riemann::RiemannFlux &, LocalRowSelection) noexcept;
     void FreezeFlowJacobian(RHSFlowFieldView mean, RHSScalarView radius,
                             Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::FixedRows<5>> frozenMean,
                             Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::TableRows> frozenRadius);
+    template <class Cells>
+    void FreezeFlowJacobian(Cells cells, RHSFlowFieldView mean, RHSScalarView radius,
+                            Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::FixedRows<5>> frozenMean,
+                            Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::TableRows> frozenRadius);
 
-    struct EquationJacobianPreparation
+    template <class Stencil>
+    struct EquationJacobianPreparationT
     {
-        EquationJacobianView snapshot;
-        FiniteVolumeStencilView stencil;
-        CFV::FiniteVolumeHostView metric;
+        EquationJacobianViewT<JacobianGeometryViewT<Stencil>> snapshot;
+        Stencil stencil;
+        std::decay_t<decltype(Stencil{}.metric)> metric;
         SpanView<const BoundaryCondition> conditions;
         SpanView<const EquationBlockReadView> blocks;
         Algebra::DofComponentView<const real> input;
@@ -248,10 +269,15 @@ namespace DNDS::Cauchy::CPU
         int independent = 0;
         bool fullBlock = true, directChemicalSource = false, hasWalls = false;
         bool linearizeBoundary = true;
+        JacobianAssemblyMap mapping{};
         bool rowMajorBlocks = false;
     };
+    using EquationJacobianPreparation = EquationJacobianPreparationT<FiniteVolumeStencilView>;
     /// Initialize mass/rotation and freeze face signals before source addition.
-    NumericalStatus InitializeCompressibleFluxJacobian(const EquationJacobianPreparation &) noexcept;
+    /// Hole rows receive identity without reading physical inputs; subsequent
+    /// source contributors must preserve this numerical-domain restriction.
+    template <class Stencil>
+    NumericalStatus InitializeCompressibleFluxJacobian(const EquationJacobianPreparationT<Stencil> &) noexcept;
     /// Operator-created private thermodynamics and dense point scratch. No
     /// chemistry worker is acquired, nor scratch resized, inside an OMP team.
     struct EquationJacobianWorker
@@ -265,6 +291,23 @@ namespace DNDS::Cauchy::CPU
     };
     /// Prepare the remaining EOS rows, boundary derivatives and face blocks.
     /// ownedPropertiesPrepared skips only means already emitted by the source kernel.
-    NumericalStatus PrepareCompressibleFluxJacobian(const EquationJacobianPreparation &, const BoundaryPointOperator &,
+    template <class Stencil>
+    NumericalStatus PrepareCompressibleFluxJacobian(const EquationJacobianPreparationT<Stencil> &, const BoundaryPointOperator &,
                                                     SpanView<EquationJacobianWorker>, bool ownedPropertiesPrepared, const JacobianRowBatches &) noexcept;
+    // Preserve stored-view request calls, including aggregate-brace callers.
+    inline NumericalStatus PrepareCompressibleFluxJacobian(const FlowJacobianPreparation &request,
+                                                           const PerfectGas &gas, const Riemann::RiemannFlux &flux, LocalRowSelection rows) noexcept
+    {
+        return PrepareCompressibleFluxJacobian<FiniteVolumeStencilView>(request, gas, flux, rows);
+    }
+    inline NumericalStatus InitializeCompressibleFluxJacobian(const EquationJacobianPreparation &request) noexcept
+    {
+        return InitializeCompressibleFluxJacobian<FiniteVolumeStencilView>(request);
+    }
+    inline NumericalStatus PrepareCompressibleFluxJacobian(const EquationJacobianPreparation &request,
+                                                           const BoundaryPointOperator &boundary, SpanView<EquationJacobianWorker> workers,
+                                                           bool ownedPropertiesPrepared, const JacobianRowBatches &batches) noexcept
+    {
+        return PrepareCompressibleFluxJacobian<FiniteVolumeStencilView>(request, boundary, workers, ownedPropertiesPrepared, batches);
+    }
 }

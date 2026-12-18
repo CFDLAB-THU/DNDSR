@@ -1,6 +1,9 @@
 #include "Cauchy/Implicit/LocalAMGPreconditioner.hpp"
 #include "DNDS/Runtime/Execution/EagerArray.hpp"
 #include "DNDS/Algebra/AmgXDiagnostics.hpp"
+#ifdef DNDS_USE_CUDA
+#    include "Cauchy/Implicit/CUDA/AMGGeometry.hpp"
+#endif
 #include "nlohmann/json.hpp"
 #include <chrono>
 #include <cstdlib>
@@ -31,6 +34,8 @@ namespace DNDS::Cauchy
         std::shared_ptr<const Algebra::DofSpace::Partition> partition;
         std::shared_ptr<Algebra::AmgXPreconditioner> provider;
         R::ArrayStorage::Shared diagonalIdentity, offDiagonalIdentity;
+        std::optional<R::Array<int>> ownedSlots;
+        std::optional<R::Array<real>> ownedBlocks;
         index components = 0;
         uint64_t diagonalEpoch = 0, offDiagonalEpoch = 0;
         bool current = false;
@@ -50,8 +55,6 @@ namespace DNDS::Cauchy
         DNDS_check_throw_info(problem.Device().space == R::MemorySpace::CUDA && problem.HasAssembledOffDiagonal() &&
                                   problem.DiagonalMode() == DiagonalStorage::Block && problem.RowMajorBlocks() && problem.OffDiagonal().RowMajorBlocks() && problem.Components() >= 4 && problem.Components() <= 7,
                               "local AmgX requires native row-major assembled CUDA full 4/5/6/7 blocks");
-        DNDS_check_throw_info(!problem.Space().Distributed() || MPIInfo(problem.Space().Communicator()).size == 1,
-                              "copy-free local AmgX currently requires one rank; native principal-matrix partitions are future work");
         const index rows = index(problem.Space().OwnedRows()), n = problem.Components();
         DNDS_check_throw_info(rows <= INT_MAX / n, "AmgX vector extent exceeds int32");
         const auto &pattern = problem.HostPattern();
@@ -63,16 +66,63 @@ namespace DNDS::Cauchy
         data.components = n;
         data.diagonalIdentity = problem.Diagonal().SharedStorage();
         data.offDiagonalIdentity = problem.OffDiagonal().Values().SharedStorage();
-        // AmgX's public ROW_MAJOR + separate-diagonal upload consumes the exact
-        // native DNDS blocks. It copies into its private provider storage; DNDS
-        // neither assembles another matrix nor transposes, filters or converts.
+        // Both modes use the owned principal graph and row-major blocks.
+        // Native attachment borrows this numeric range from the outer matrix.
         settings.blockFormat = Algebra::AmgXBlockFormat::RowMajor;
         const auto &weights = problem.GeometricWeights();
         settings.geometricAggregation = true;
         settings.measureFirstCorrection = data.diagnostics;
+        // Mandatory Cauchy inverse: the adapter registers the custom guarded
+        // inverse/fallback for every level; native AmgX inversion is not allowed.
         data.provider = std::make_shared<Algebra::AmgXPreconditioner>(problem.Device(), settings);
-        data.provider->SetPattern(pattern.Offsets32(), pattern.Columns32(), int(n), true);
-        data.provider->SetGeometricWeights(weights);
+#ifdef DNDS_USE_CUDA
+        if (problem.Space().GhostRows())
+        {
+            const R::ExecutionContext context{problem.Device(), nullptr};
+            const auto off = pattern.Offsets32().Read(), col = pattern.Columns32().Read();
+            const auto offsets = off.View(), columns = col.View();
+            R::Array<int> localOffsets(R::RowLayout::Dense(rows + 1, 1));
+            std::vector<int> selected;
+            {
+                auto out = localOffsets.Write();
+                out.View()(0, 0) = 0;
+                for (index row = 0; row < rows; ++row)
+                {
+                    for (int slot = offsets(row, 0); slot < offsets(row + 1, 0); ++slot)
+                        if (columns(slot, 0) < rows)
+                            selected.push_back(slot);
+                    out.View()(row + 1, 0) = int(selected.size());
+                }
+            }
+            const auto layout = R::RowLayout::Dense(index(selected.size()), 1);
+            R::Array<int> localColumns(layout), hostSlots(layout);
+            {
+                auto cols = localColumns.Write(), slots = hostSlots.Write();
+                for (index i = 0; i < index(selected.size()); ++i)
+                {
+                    slots.View()(i, 0) = selected[i];
+                    cols.View()(i, 0) = columns(selected[i], 0);
+                }
+            }
+            auto slots = hostSlots.To(problem.Device(), context);
+            R::Array<real> localWeights(layout, problem.Device());
+            CUDA::GatherAMGSlots(context, slots, weights, localWeights);
+            if (!problem.HasNativeAMGXValues())
+            {
+                data.ownedSlots = std::move(slots);
+                data.ownedBlocks.emplace(R::RowLayout::Dense(index(selected.size()), n * n), problem.Device());
+                data.ownedBlocks->SetName("Cauchy/linear/amgx/localBlocks", DNDS_ALLOCATION_SITE());
+                data.ownedSlots->SetName("Cauchy/linear/amgx/localSlots", DNDS_ALLOCATION_SITE());
+            }
+            data.provider->SetPattern(localOffsets, localColumns, int(n), true);
+            data.provider->SetGeometricWeights(localWeights);
+        }
+        else
+#endif
+        {
+            data.provider->SetPattern(pattern.Offsets32(), pattern.Columns32(), int(n), true);
+            data.provider->SetGeometricWeights(weights);
+        }
         data.Report("provider_created", 0, uint64_t(rows + problem.OffDiagonal().Values().RowCount()) * n * n * sizeof(real));
     }
     void LocalAMGPreconditioner::Update(R::EagerEngine &engine, const R::ExecutionStream &stream, const LinearProblemContext &problem)
@@ -91,12 +141,18 @@ namespace DNDS::Cauchy
         // AmgX is an explicit host-visible boundary. Drain host-progressed MPI
         // before its device-wide join; this provider has no stream API.
         engine.Synchronize();
-        const auto diagonal = problem.Diagonal().Read(stream.Context());
-        const auto blocks = problem.OffDiagonal().Values().Read(stream.Context());
         if (problem.HasNativeAMGXValues())
             data.provider->AttachValues(stream.Context(), problem.NativeAMGXValues());
         else
+        {
+#ifdef DNDS_USE_CUDA
+            if (data.ownedSlots)
+                CUDA::GatherAMGSlots(stream.Context(), *data.ownedSlots, problem.OffDiagonal().Values(), *data.ownedBlocks);
+#endif
+            const auto diagonal = problem.Diagonal().Read(stream.Context());
+            const auto blocks = (data.ownedBlocks ? *data.ownedBlocks : problem.OffDiagonal().Values()).Read(stream.Context());
             data.provider->UpdateValuesBorrowed(stream.Context(), ScalarView(blocks.View()), ScalarView(diagonal.View()));
+        }
         data.diagonalEpoch = diagonalEpoch;
         data.offDiagonalEpoch = offEpoch;
         data.current = true;

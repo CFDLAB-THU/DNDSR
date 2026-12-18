@@ -1,6 +1,7 @@
 #include "DNDS/Runtime/Execution/CUDAStream.hpp"
 #include "CFV/Detail/ReconstructionDeviceKernels.hpp"
 #include "CFV/Detail/ReconstructionSweepArguments.hpp"
+#include "CFV/Math/WBAPScalar.hpp"
 #include <cuda_runtime.h>
 #include <cmath>
 
@@ -22,34 +23,30 @@ namespace DNDS::CFV::Detail
     // Stream-ordered after the update: never read and write status in the same
     // grid. Check only selected results, allowing unused FP64 inputs/rows to
     // exceed the narrower compute range. Commit remains guarded by this status.
-    __global__ void ValidateJacobiResult(Runtime::RowSelection selection, R::ArrayView<const real> output, R::ArrayView<int> status)
+    __global__ void ValidateJacobiResult(LocalRowSelection selection, R::ArrayView<const real> output, R::ArrayView<int> status)
     {
         for (index iWork = blockIdx.x; iWork < selection.RowCount(); iWork += gridDim.x)
             for (index i = threadIdx.x; i < output.width; i += blockDim.x)
                 if (!isfinite(output(selection.RowAt(iWork), i)))
                     atomicExch(&status(0, 0), 1);
     }
-    __device__ real Biway(real center, real other, real epsilon)
-    {
-        const real ratio = center / (fabs(other) + epsilon) * ((other > 0) - (other < 0));
-        const real r2 = ratio * ratio;
-        return other == 0 ? 0 : center * (1 + r2 * ratio) / (1 + r2 * r2);
-    }
     /// Limiter-only projection keeps unrelated raw/inverse/sweep tables out
     /// of the aggregate CUDA argument block.
     struct WBAPView
     {
-        R::ArrayView<const index> offsets, neighbors, faces;
+        R::ArrayView<const LocalIndex> offsets, faces;
+        R::ArrayView<const index> neighbors;
+        BoundaryFaceFlagsView boundaryFlags;
         R::ArrayView<const real> secondary, rotation;
         R::ArrayView<const uint8_t> rotationActive;
         index n;
         real wbapCenterWeight;
         bool rotated;
         explicit WBAPView(const ReconstructionDeviceView &p)
-            : offsets(p.offsets), neighbors(p.neighbors), faces(p.faces), secondary(p.secondary), rotation(p.rotation),
+            : offsets(p.offsets), faces(p.faces), neighbors(p.neighbors), boundaryFlags(p.boundaryFlags), secondary(p.secondary), rotation(p.rotation),
               rotationActive(p.rotationActive), n(p.n), wbapCenterWeight(p.wbapCenterWeight), rotated(p.rotated) {}
     };
-    __global__ void WBAP(WBAPView plan, Runtime::RowSelection selection, DevicePeriodicBlocks vectors,
+    __global__ void WBAP(WBAPView plan, LocalRowSelection selection, DevicePeriodicBlocks vectors,
                          R::PairReadView<real> input, R::ArrayView<real> output, R::ArrayView<real> scratch,
                          DeviceCharacteristicView transform, R::ArrayView<const real> indicator, R::ArrayView<int> status,
                          index begin, index modes, real threshold, real epsilon)
@@ -75,11 +72,15 @@ namespace DNDS::CFV::Detail
                 scratch(row + 5, i) = 1;
             }
             __syncthreads();
+            index boundaryOrdinal = 0;
             for (index entry = plan.offsets(iCell, 0); entry < plan.offsets(iCell + 1, 0); ++entry)
             {
-                const auto neighbor = plan.neighbors(entry, 0);
-                if (neighbor == UnInitIndex)
+                const index opposite = plan.neighbors(entry, 0);
+                const bool mirror = opposite == UnInitIndex;
+                if (mirror && !plan.boundaryFlags.MirrorsNext(iCell, boundaryOrdinal))
                     continue;
+                const index neighbor = mirror ? iCell : opposite;
+                const index face = plan.faces(entry, 0);
                 for (index i = threadIdx.x; i < count; i += blockDim.x)
                 {
                     const index mode = i % modes, component = i / modes;
@@ -90,7 +91,7 @@ namespace DNDS::CFV::Detail
                     scratch(row + 1, i) = value;
                 }
                 __syncthreads();
-                if (plan.rotated && plan.rotationActive(entry, 0))
+                if (mirror || (plan.rotated && plan.rotationActive(entry, 0)))
                 {
                     for (index i = threadIdx.x; i < count; i += blockDim.x)
                     {
@@ -100,7 +101,9 @@ namespace DNDS::CFV::Detail
                         {
                             value = 0;
                             for (index d = 0; d < 3; ++d)
-                                value += scratch(row + 1, (first + d) * modes + mode) * plan.rotation(entry, d * 3 + component - first);
+                                value += scratch(row + 1, (first + d) * modes + mode) *
+                                         (mirror ? plan.boundaryFlags.ReflectionEntry(face, component - first, d)
+                                                 : plan.rotation(entry, d * 3 + component - first));
                         }
                         scratch(row + 2, i) = value;
                     }
@@ -109,7 +112,6 @@ namespace DNDS::CFV::Detail
                         scratch(row + 1, i) = scratch(row + 2, i);
                     __syncthreads();
                 }
-                const auto face = plan.faces(entry, 0);
                 if (transform.count)
                 {
                     for (index i = threadIdx.x; i < modes * transform.count; i += blockDim.x)
@@ -138,7 +140,7 @@ namespace DNDS::CFV::Detail
                     __syncthreads();
                 }
                 for (index i = threadIdx.x; i < count; i += blockDim.x)
-                    scratch(row + 2, i) = Biway(scratch(row, i), scratch(row + 1, i), epsilon);
+                    scratch(row + 2, i) = Math::WBAPBiway(scratch(row, i), scratch(row + 1, i));
                 __syncthreads();
                 if (transform.count)
                 {
@@ -159,18 +161,24 @@ namespace DNDS::CFV::Detail
                 {
                     const index mode = i % modes, component = i / modes;
                     const real value = scratch(row + 2, i);
-                    const real ratio = input(iCell, component * plan.n + begin + mode) / (fabs(value) + epsilon) * ((value > 0) - (value < 0));
-                    scratch(row + 3, i) += ratio * ratio * ratio;
-                    scratch(row + 4, i) += ratio * ratio * ratio * ratio;
                     if (value == 0)
+                    {
                         scratch(row + 5, i) = 0;
+                        continue;
+                    }
+                    const real ratio = Math::WBAPClampedRatio(input(iCell, component * plan.n + begin + mode), value, epsilon);
+                    const real r2 = ratio * ratio;
+                    scratch(row + 3, i) += r2 * ratio;
+                    scratch(row + 4, i) += r2 * r2;
                 }
                 __syncthreads();
             }
             for (index i = threadIdx.x; i < count; i += blockDim.x)
             {
                 const index mode = i % modes, component = i / modes;
-                output(iCell, component * plan.n + begin + mode) *= scratch(row + 5, i) * scratch(row + 3, i) / scratch(row + 4, i);
+                const real v = scratch(row + 5, i);
+                output(iCell, component * plan.n + begin + mode) =
+                    v == 0 ? 0 : output(iCell, component * plan.n + begin + mode) * scratch(row + 3, i) / scratch(row + 4, i);
             }
             __syncthreads();
         }
@@ -187,7 +195,7 @@ namespace DNDS::CFV::Detail
         for (index i = index(blockIdx.x) * blockDim.x + threadIdx.x; i < output.rows * output.width; i += index(gridDim.x) * blockDim.x)
             output(i / output.width, i % output.width) = input(i / output.width, i % output.width);
     }
-    void LaunchJacobi(R::ExecutionContext context, ReconstructionDeviceView plan, Runtime::RowSelection selection, DevicePeriodicBlocks blocks,
+    void LaunchJacobi(R::ExecutionContext context, ReconstructionDeviceView plan, LocalRowSelection selection, DevicePeriodicBlocks blocks,
                       R::PairReadView<real> mean, R::PairReadView<real> input, R::ArrayView<const real> boundary, R::ArrayView<real> output, R::ArrayView<const int> status)
     {
         DNDS_check_throw_info(context.device.space == R::MemorySpace::CUDA, "CUDA Jacobi requires a CUDA context");
@@ -204,7 +212,7 @@ namespace DNDS::CFV::Detail
             RunGeneralFP64(args);
         DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "CUDA Jacobi launch failed");
     }
-    void LaunchValidateJacobiResult(R::ExecutionContext context, Runtime::RowSelection selection,
+    void LaunchValidateJacobiResult(R::ExecutionContext context, LocalRowSelection selection,
                                     R::ArrayView<const real> output, R::ArrayView<int> status)
     {
         R::ValidateViewDevices(context.device, selection, output, status);
@@ -212,7 +220,7 @@ namespace DNDS::CFV::Detail
             ValidateJacobiResult<<<unsigned(std::min<index>(selection.RowCount(), 256)), 128, 0, ::DNDS::Runtime::CUDAStream(context)>>>(selection, output, status);
         DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "CUDA Jacobi finite-result check failed");
     }
-    void LaunchJacobiFullAccumulation(R::ExecutionContext context, ReconstructionDeviceView plan, Runtime::RowSelection selection,
+    void LaunchJacobiFullAccumulation(R::ExecutionContext context, ReconstructionDeviceView plan, LocalRowSelection selection,
                                       DevicePeriodicBlocks blocks, R::PairReadView<real> mean, R::PairReadView<real> input,
                                       R::ArrayView<const real> boundary, R::ArrayView<real> output, R::ArrayView<int> status, bool floatFloat)
     {
@@ -232,16 +240,16 @@ namespace DNDS::CFV::Detail
         LaunchValidateJacobiResult(context, selection, output.ConstView(), status);
         DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "full accumulation CUDA Jacobi launch failed");
     }
-    void LaunchJacobiMatrixShared(R::ExecutionContext context, ReconstructionDeviceView plan, Runtime::RowSelection selection,
+    void LaunchJacobiMatrixShared(R::ExecutionContext context, ReconstructionDeviceView plan, LocalRowSelection selection,
                                   DevicePeriodicBlocks blocks, R::PairReadView<real> mean, R::PairReadView<real> input,
                                   R::ArrayView<const real> boundary, R::ArrayView<real> output, R::ArrayView<const int> status)
     {
         LaunchStagedJacobi(context, plan, selection, blocks, mean, input, boundary, output, status, {}, ReconstructionSweepArithmetic::FP64MatrixShared);
     }
-    void LaunchLimitedJacobi(R::ExecutionContext context, ReconstructionDeviceView plan, Runtime::RowSelection selection,
+    void LaunchLimitedJacobi(R::ExecutionContext context, ReconstructionDeviceView plan, LocalRowSelection selection,
                              DevicePeriodicBlocks blocks, R::PairReadView<real> mean, R::PairReadView<real> input,
                              R::ArrayView<const real> boundary, R::ArrayView<const real> target, R::ArrayView<const real> alpha,
-                             R::ArrayView<real> output, R::ArrayView<int> status, bool pipeline, const ReconstructionSweepLaunch &options)
+                             R::ArrayView<real> output, R::ArrayView<int> status, bool pipeline, const ReconstructionSweepLaunch &options, ReconstructionSweepArithmetic arithmetic)
     {
         DNDS_check_throw_info(context.device.space == R::MemorySpace::CUDA, "CUDA limited Jacobi requires a CUDA context");
         R::ValidateViewDevices(context.device, plan, selection, blocks, mean, input, boundary, target, alpha, output, status);
@@ -249,18 +257,22 @@ namespace DNDS::CFV::Detail
                               "CUDA limited Jacobi penalty/target shape mismatch");
         R::CheckKernelArgumentBudget<RawReconstructionSweepView, decltype(selection), decltype(blocks), decltype(mean), decltype(input),
                                      decltype(boundary), decltype(output), decltype(status), decltype(target), decltype(alpha)>();
-        if (!selection.RowCount())
-            return;
         // A separate stream-ordered validation pass avoids a status read/write
         // race between cell blocks and prevents partial publication on error.
-        ValidatePenalty<<<unsigned(std::min<index>(256, (alpha.rows + 127) / 128)), 128, 0, ::DNDS::Runtime::CUDAStream(context)>>>(alpha, status);
+        if (alpha.rows)
+            ValidatePenalty<<<unsigned(std::min<index>(256, (alpha.rows + 127) / 128)), 128, 0, ::DNDS::Runtime::CUDAStream(context)>>>(alpha, status);
+        if (!selection.RowCount())
+        {
+            DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "CUDA limited Jacobi penalty validation failed");
+            return;
+        }
         if (pipeline)
-            LaunchLimitedStagedJacobi(context, plan, selection, blocks, mean, input, boundary, output, status.ConstView(), target, alpha, options);
+            LaunchLimitedStagedJacobi(context, plan, selection, blocks, mean, input, boundary, output, status.ConstView(), target, alpha, options, arithmetic);
         else
             RunGeneralLimited({context, plan, selection, blocks, mean, input, boundary, output, status.ConstView(), target, alpha});
         DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "CUDA limited Jacobi launch failed");
     }
-    void LaunchWBAP(R::ExecutionContext context, ReconstructionDeviceView plan, Runtime::RowSelection selection, DevicePeriodicBlocks blocks,
+    void LaunchWBAP(R::ExecutionContext context, ReconstructionDeviceView plan, LocalRowSelection selection, DevicePeriodicBlocks blocks,
                     R::PairReadView<real> input, R::ArrayView<real> output, R::ArrayView<real> scratch, DeviceCharacteristicView transform,
                     R::ArrayView<const real> indicator, R::ArrayView<int> status, index begin, index modes, real threshold, index blocksCount)
     {

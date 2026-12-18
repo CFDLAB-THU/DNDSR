@@ -1,4 +1,5 @@
 #pragma once
+#include "Cauchy/Implicit/LinearPattern.hpp"
 #include "DNDS/Algebra/BlockMatrixStorage.hpp"
 #include "DNDS/Runtime/Array/RowSelection.hpp"
 #include "DNDS/Algebra/DofField.hpp"
@@ -24,7 +25,7 @@ namespace DNDS::Cauchy
      */
     struct EvaluatedLinearAction
     {
-        Runtime::Array<index> rows;
+        Runtime::Array<LocalIndex> rows;
         Runtime::RowSelectionShape selection;
         Runtime::Array<real> diagonal, owned, output;
         std::optional<Runtime::Array<real>> rhs, ghost;
@@ -57,7 +58,7 @@ namespace DNDS::Cauchy
         virtual index BlockNumber(index iRow) const = 0;
         /// Borrow one immutable CSR column row without reconstructing a host
         /// vector. The retained evaluator owns this range through publication.
-        virtual SpanView<const index> ColumnRow(index iRow) const = 0;
+        virtual LinearColumnsView::Row ColumnRow(index iRow) const = 0;
         virtual void EvaluateBlock(index iRow, index iBlock, Eigen::Ref<Eigen::MatrixXd> output) const = 0;
         /// Apply one frozen off-diagonal block directly, without constructing
         /// a components-by-components temporary. This contract has no dense

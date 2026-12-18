@@ -1,5 +1,6 @@
 #include "Geom/IO/NativeMeshArchive.hpp"
 #include "Geom/Unstructured/UnstructuredMesh.hpp"
+#include "Geom/Unstructured/NativeMeshBuilder.hpp"
 #include "DNDS/Runtime/Array/ArrayIO.hpp"
 #include "DNDS/MPI/CollectiveStage.hpp"
 #include <nlohmann/json.hpp>
@@ -130,8 +131,8 @@ namespace DNDS::Geom
             return result;
         }
 
-        template <class F>
-        void Companions(NativeOwnedMeshData &data, F &&visit)
+        template <class Data, class F>
+        void Companions(Data &data, F &&visit)
         {
             visit("coordinates", EntityKind::Node, data.coords, "float64");
             visit("node_wall_distance", EntityKind::Node, data.nodeWallDist, "float64");
@@ -153,7 +154,7 @@ namespace DNDS::Geom
             return layout.IsVariable() ? -1 : index(layout.Width());
         }
 
-        Json Metadata(NativeOwnedMeshData &data, const MPIInfo &mpi, bool perRank)
+        Json Metadata(const NativeOwnedMeshData &data, const MPIInfo &mpi, bool perRank)
         {
             const auto &q = data.requirements;
             Json result{{"format", "DNDSR.NativeMesh"}, {"version", 2}, {"writer_ranks", mpi.size}, {"per_rank", perRank}, {"dimension", data.dimension}, {"periodic", data.periodic}, {"namespace", data.identity.meshNamespace}, {"requirements", {q.faces, q.inverse, q.edges, q.cellFaceNeighbors, q.wallDistance, q.allFaceCellsLocal}}};
@@ -259,9 +260,12 @@ namespace DNDS::Geom
     void UnstructuredMesh::WriteNativeArchive(S::SerializerBaseSSP serializer, const std::string &name) const
     {
         DNDS_check_throw_info(mpi.comm != MPI_COMM_NULL, "native archive requires a communicator");
+        std::shared_ptr<const UnstructuredMeshState> state;
         ArchiveStage(mpi, [&]
-                     { DNDS_check_throw_info(_nativeState, "publish native mesh state before native archive write"); });
-        WriteNativeMeshArchive(*_nativeState, mpi, std::move(serializer), name);
+                     {
+                         state = _nativeState.Load();
+                         DNDS_check_throw_info(state, "publish native mesh state before native archive write"); });
+        WriteNativeMeshArchive(*state, mpi, std::move(serializer), name);
     }
 
     std::shared_ptr<UnstructuredMesh> UnstructuredMesh::ReadNativeArchive(
@@ -274,15 +278,22 @@ namespace DNDS::Geom
                                 S::SerializerBaseSSP serializer, const std::string &name)
     {
         Arguments(mpi, serializer, name);
-        auto owned = NativeMeshAssembler::CaptureOwned(source, mpi);
+        WriteNativeMeshArchive(NativeMeshAssembler::CaptureOwned(source, mpi), mpi, std::move(serializer), name);
+    }
+
+    void WriteNativeMeshArchive(const NativeOwnedMeshData &owned, const MPIInfo &mpi,
+                                S::SerializerBaseSSP serializer, const std::string &name)
+    {
+        Arguments(mpi, serializer, name);
         Json metadata;
         std::string encoded;
         ArchiveStage(mpi, [&]
                      { metadata = Metadata(owned, mpi, serializer->IsPerRank()); encoded = metadata.dump(); });
         Agree(mpi, encoded);
         size_t familyNumber = 0;
-        for (const auto &[kind, space] : owned.spaces)
+        for (const auto &entry : owned.spaces)
         {
+            const auto &space = entry.second;
             std::vector<index> counts;
             ArchiveStage(mpi, [&]
                          { counts.resize(size_t(mpi.size)); });
@@ -470,8 +481,10 @@ namespace DNDS::Geom
             } });
         for (const auto &[kind, total] : totals)
             owned.ids.emplace(kind, ReadRows<index>(serializer, "ids_" + std::to_string(int(kind)), mpi, partition, 1, R::ArraySchema<index>()));
-        for (const auto &[kind, width] : provenanceWidths)
+        for (const auto &entry : provenanceWidths)
         {
+            const auto kind = entry.first;
+            const auto width = entry.second;
             auto values = ReadRows<index>(serializer, "ancestry_" + std::to_string(int(kind)), mpi, partition, width, R::ArraySchema<index>());
             ArchiveStage(mpi, [&]
                          {
@@ -520,7 +533,36 @@ namespace DNDS::Geom
             using Array = typename std::decay_t<decltype(rows)>::value_type;
             using T = std::remove_const_t<std::remove_reference_t<decltype(std::declval<Array>().Read().View()(0, 0))>>;
             rows = ReadRows<T>(serializer, field, mpi, partition, Integer(metadata["companions"][field].at("width"), -1), schema); });
-        return owned;
+        if (owned.relations[size_t(MeshRelation::BoundaryCells)])
+            return owned;
+
+        // Primary archives carry the same authoritative cones as the legacy
+        // Euler archive. Derive partition inputs here and defer faces/edges
+        // to the normal solver preparation after redistribution.
+        std::optional<NativeMeshInput> input;
+        ArchiveStage(mpi, [&]
+                     {
+            const auto &cellNodes = owned.relations[size_t(MeshRelation::CellNodes)];
+            const auto &boundaryNodes = owned.relations[size_t(MeshRelation::BoundaryNodes)];
+            const auto relationCount = std::count_if(owned.relations.begin(), owned.relations.end(),
+                                                     [](const auto &relation) { return relation.has_value(); });
+            DNDS_check_throw_info(owned.spaces.size() == 3 && relationCount == 2 && cellNodes && boundaryNodes &&
+                                      owned.namedRelations.empty() && owned.coords && owned.cellInfo && owned.bndInfo,
+                                  "native primary archive must contain only cell and boundary node cones and their companions");
+            input.emplace(NativeMeshInput{mpi, owned.dimension,
+                                          owned.spaces.at(EntityKind::Cell), owned.spaces.at(EntityKind::Node),
+                                          owned.spaces.at(EntityKind::Bnd), *cellNodes, *boundaryNodes,
+                                          *owned.coords, *owned.cellInfo, *owned.bndInfo, std::move(owned.ids)});
+            input->identity = std::move(owned.identity);
+            input->provenance = std::move(owned.provenance);
+            input->periodic = owned.periodic;
+            input->periodicInfo = owned.periodicInfo;
+            input->cellNodesPbi = std::move(owned.cellNodesPbi);
+            input->boundaryNodesPbi = std::move(owned.bndNodesPbi); });
+        auto primary = NativeMeshBuilder::Build(std::move(*input), {1, true});
+        primary.nodeWallDist = std::move(owned.nodeWallDist);
+        primary.requirements.wallDistance = primary.nodeWallDist.has_value();
+        return primary;
     }
 
     std::shared_ptr<const UnstructuredMeshState> ReadNativeMeshArchive(const MPIInfo &mpi, S::SerializerBaseSSP serializer,

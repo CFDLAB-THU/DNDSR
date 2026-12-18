@@ -1,4 +1,5 @@
 #include "CFV/Plans/GradientPlan.hpp"
+#include "CFV/Detail/CartesianGradient.hpp"
 #include "CFV/Math/PeriodicFrame.hpp"
 #include "DNDS/Core/OMP.hpp"
 #include <limits>
@@ -19,8 +20,9 @@ namespace DNDS::CFV
     {
         _data->metrics.Validate();
         metrics.Validate();
-        DNDS_check_throw_info(metrics.Space().Same(_data->metrics.Space()) && metrics.Device() == context.device,
-                              "gradient placement metrics have a different origin/device");
+        DNDS_check_throw_info(metrics.SameNumericalDomain(_data->metrics) && metrics.Device() == context.device &&
+                                  metrics.SameBoundaryFlags(_data->metrics),
+                              "gradient placement metrics differ in origin, device or WBAP boundary policy");
         if (metrics.Device() == Device())
             return *this;
         DNDS_check_throw_info(Device() == R::Device::Host() && metrics.Device().space == R::MemorySpace::CUDA,
@@ -28,16 +30,20 @@ namespace DNDS::CFV
         auto placed = std::make_shared<Data>(*_data);
         placed->metrics = std::move(metrics);
         const auto device = placed->metrics.Device();
-        placed->offsets = _data->offsets.To(device, context);
-        placed->boundaryIds = _data->boundaryIds.To(device, context);
+        if (IsCartesian())
+        {
+            placed->backend = std::make_shared<const Detail::CartesianGradientData>(_data->Cartesian()->Placed(device, context));
+            placed->regionRows.Place(context, "CFV/gradient");
+            return GradientPlan(std::move(placed));
+        }
+        placed->Unstructured().boundaryIds = _data->Unstructured().boundaryIds.To(device, context);
         placed->regionRows.Place(context, "CFV/gradient");
-        placed->weights = _data->weights.To(device, context);
-        placed->offsets.SetName("CFV/gradient/offsets", DNDS_ALLOCATION_SITE());
-        placed->boundaryIds.SetName("CFV/gradient/boundaryIds", DNDS_ALLOCATION_SITE());
-        placed->weights.SetName("CFV/gradient/weights", DNDS_ALLOCATION_SITE());
+        placed->Unstructured().weights = _data->Unstructured().weights.To(device, context);
+        placed->Unstructured().boundaryIds.SetName("CFV/gradient/boundaryIds", DNDS_ALLOCATION_SITE());
+        placed->Unstructured().weights.SetName("CFV/gradient/weights", DNDS_ALLOCATION_SITE());
         // Boundary coordinates are setup inputs, not device gradient operands.
         // The boundary-row count survives without retaining their CPU payload.
-        std::vector<BoundaryQuadraturePoint>().swap(placed->boundary);
+        std::vector<BoundaryQuadraturePoint>().swap(placed->Unstructured().boundary);
         return GradientPlan(std::move(placed));
     }
     GradientWorkspace GradientPlan::BuildWorkspace(index components, const std::vector<index> &periodicVectorStarts, bool withLimiter) const
@@ -45,7 +51,7 @@ namespace DNDS::CFV
         _data->metrics.Validate();
         DNDS_check_throw_info(components > 0 && components <= std::numeric_limits<index>::max() / (6 * _data->metrics.Dimension()),
                               "gradient component count is invalid");
-        if (Device().space == R::MemorySpace::CUDA)
+        if (Device().space == R::MemorySpace::CUDA && !IsCartesian())
             DNDS_check_throw_info(components >= 4 && components <= 7, "CUDA gradient requires a combined table with 4 to 7 components");
         Detail::ValidateVectorBlocks(components, periodicVectorStarts);
         R::Array<index> starts(R::RowLayout::Dense(index(periodicVectorStarts.size()), 1));
@@ -64,8 +70,17 @@ namespace DNDS::CFV
         work.withLimiter = withLimiter;
         if (withLimiter)
         {
-            work.limiterScratch = R::Array<real>(Device() == R::Device::Host()
-                                                     ? R::RowLayout::Dense(OMP::DistributedThreads(), 6 * components * _data->metrics.Dimension())
+            index workers = OMP::DistributedThreads();
+            if (Device().space == R::MemorySpace::CUDA)
+            {
+                workers = 0;
+#ifdef DNDS_USE_CUDA
+                if (IsCartesian())
+                    workers = Detail::CartesianGradientWorkerCount(Device(), _data->metrics.NumCell());
+#endif
+            }
+            work.limiterScratch = R::Array<real>(Device() == R::Device::Host() || IsCartesian()
+                                                     ? R::RowLayout::Dense(workers, 6 * components * _data->metrics.Dimension())
                                                      : R::RowLayout::Dense(0, 0),
                                                  Device());
             work.deviceStatus = R::Array<int>(R::RowLayout::Dense(Device() == R::Device::Host() ? 0 : 1, 1), Device());

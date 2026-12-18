@@ -2,15 +2,17 @@
 
 namespace DNDS::Cauchy::CPU
 {
+    template <class Cells>
     NumericalStatus MeasureRateNorm(Algebra::DofComponentView<const real> rate,
-                                    Algebra::DofComponentView<const real> reference, CFV::FiniteVolumeHostView metric,
+                                    Algebra::DofComponentView<const real> reference, Cells metric,
                                     int normOrder, SpanView<real> sum, SpanView<real> partials,
-                                    Algebra::DofComponentView<const real> rawACMRate) noexcept
+                                    Algebra::DofComponentView<const real> rawACMRate, WallConstraintView wall) noexcept
     {
         const auto accumulate = [&](auto measureContinuity)
         {
             return OMP::SumRows(rate.RowCount(), sum, partials, [&](index iCell, SpanView<real> local) -> NumericalStatus
                                 {
+            if (!metric.IsActive(iCell)) return {};
             const real volume = metric.GetCellVol(iCell);
             local[rate.ComponentNumber()] += volume;
             if constexpr (decltype(measureContinuity)::value)
@@ -20,6 +22,7 @@ namespace DNDS::Cauchy::CPU
             }
             for (index j = 0; j < rate.ComponentNumber(); ++j)
             {
+                if (wall.Prescribed(iCell, j)) continue;
                 const real value = rate(iCell, j) - (reference.RowCount() ? reference(iCell, j) : 0);
                 if (!std::isfinite(value) || !(volume > 0)) return {NumericalError::InvalidState, 1, iCell};
                 local[j] += normOrder == 1 ? volume * std::abs(value) : volume * value * value;
@@ -28,18 +31,19 @@ namespace DNDS::Cauchy::CPU
         };
         return rawACMRate.RowCount() ? accumulate(std::true_type{}) : accumulate(std::false_type{});
     }
+    template <class Cells>
     NumericalStatus AssembleDefect(EquationLayoutView<const real> mean, EquationLayoutView<const real> residual,
                                    EquationLayoutView<const real> constant, EquationLayoutView<real> output,
-                                   CFV::FiniteVolumeHostView metric, PhysicalAccumulationKind accumulation,
+                                   Cells metric, PhysicalAccumulationKind accumulation,
                                    real inverseDt, real rhsScale, SpanView<const uint8_t> active,
-                                   int normOrder, bool measureNorm, SpanView<real> norm, SpanView<real> partials) noexcept
+                                   int normOrder, bool measureNorm, SpanView<real> norm, SpanView<real> partials, WallConstraintView wall) noexcept
     {
         const auto selected = [&](index j)
         { return active.empty() || active[j]; };
         return DispatchStageShape(accumulation, mean.ComponentNumber(), [&](auto kind, auto width)
                                   { return DispatchCPUEquationLayouts([&](auto u, auto r, auto b, auto y)
                                                                       { return AssembleDefectRows<decltype(kind)::value, decltype(width)::value>(u, r, b, y, metric, mean.ComponentNumber(),
-                                                                                                                                                 inverseDt, rhsScale, selected, normOrder, measureNorm, norm, partials); }, mean, residual, constant, output); });
+                                                                                                                                                 inverseDt, rhsScale, selected, normOrder, measureNorm, norm, partials, wall); }, mean, residual, constant, output); });
     }
 
     // Keep these helpers at namespace scope: clangd 21.1.0 and 23.1.0
@@ -84,7 +88,8 @@ namespace DNDS::Cauchy::CPU
         };
     }
 
-    NumericalResult<CorrectionResult> ApplyCorrection(const CorrectionControls &control,
+    template <class Cells>
+    NumericalResult<CorrectionResult> ApplyCorrection(Cells cells, const CorrectionControls &control,
                                                       Algebra::DofComponentView<const real> inputMean, Algebra::DofComponentView<const real> inputDelta,
                                                       Algebra::DofComponentView<real> output, CorrectionWorkspace workspace) noexcept
     {
@@ -112,6 +117,11 @@ namespace DNDS::Cauchy::CPU
             const index end = begin + mean.RowCount() / partitions + (part < mean.RowCount() % partitions);
             for (index iCell = begin; iCell < end; ++iCell)
             {
+                if (!cells.IsActive(iCell))
+                {
+                    for (index j = 0; j < components; ++j) candidate(iCell, j) = mean(iCell, j);
+                    continue;
+                }
                 const ThermalAdmissibilityDetail::PointRow<decltype(mean)> old{mean, iCell};
                 using Selected = SelectedIncrement<decltype(delta)>;
                 Selected change{delta, iCell, scale, active};
@@ -235,7 +245,8 @@ namespace DNDS::Cauchy::CPU
         }
         return result;
     }
-    NumericalResult<AlphaStatistics> PreparePseudoTime(const PseudoTimeRequest &request) noexcept
+    template <class Cells>
+    NumericalResult<AlphaStatistics> PreparePseudoTime(const PseudoTimeRequestT<Cells> &request) noexcept
     {
         index rhsLimited = 0;
         real rhsAlpha = 1;
@@ -256,6 +267,15 @@ namespace DNDS::Cauchy::CPU
 #endif
         for (index iCell = 0; iCell < inverse.RowCount(); ++iCell)
         {
+            if (!metric.IsActive(iCell))
+            {
+                inverse(iCell, 0) = 0;
+                if (request.alphas)
+                    (*request.alphas)(iCell, 0) = 1;
+                for (index j = 0; j < nv; ++j)
+                    defect(iCell, j) = 0;
+                continue;
+            }
             const real volume = metric.GetCellVol(iCell);
             const real factor = smoothScale.RowCount() ? smoothScale(iCell, 0) : 1;
             real value = spectral(iCell, 0) / (request.pseudoCFL * volume * factor);
@@ -309,13 +329,20 @@ namespace DNDS::Cauchy::CPU
             return NumericalStatus{NumericalError::InvalidState, 2, firstBadAlpha};
         return AlphaStatistics{rhsLimited, rhsAlpha};
     }
-    void ApplyAgreedRHSAlpha(
-        Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows> alpha,
-        Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows> inverse,
-        Algebra::DofComponentView<real> defect, real minimum, AlphaReduction reduction, bool compressRHS)
+    template <class Cells>
+    void ApplyAgreedRHSAlpha(Cells cells,
+                             Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows> alpha,
+                             Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows> inverse,
+                             Algebra::DofComponentView<real> defect, real minimum, AlphaReduction reduction, bool compressRHS)
     {
         OMP::ForRows(0, alpha.RowCount(), [&](index iCell)
                      {
+            if (!cells.IsActive(iCell))
+            {
+                inverse(iCell, 0) = 0;
+                for (index j = 0; j < defect.ComponentNumber(); ++j) defect(iCell, j) = 0;
+                return;
+            }
             const real fraction = SelectAlpha(alpha(iCell, 0), minimum, reduction);
             if (compressRHS)
                 for (index j = 0; j < defect.ComponentNumber(); ++j)
@@ -323,4 +350,93 @@ namespace DNDS::Cauchy::CPU
             else
                 inverse(iCell, 0) /= std::max(fraction, smallReal); });
     }
+    NumericalResult<CorrectionResult> ApplyCorrection(const CorrectionControls &control,
+                                                      Algebra::DofComponentView<const real> mean, Algebra::DofComponentView<const real> delta,
+                                                      Algebra::DofComponentView<real> candidate, CorrectionWorkspace workspace) noexcept
+    {
+        return ApplyCorrection(CellKernelDetail::SelectedRows{{}, mean.RowCount()}, control, mean, delta, candidate, workspace);
+    }
+    void ApplyAgreedRHSAlpha(
+        Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows> alpha,
+        Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows> inverse,
+        Algebra::DofComponentView<real> defect, real minimum, AlphaReduction reduction, bool compressRHS)
+    {
+        ApplyAgreedRHSAlpha(CellKernelDetail::SelectedRows{{}, alpha.RowCount()}, alpha, inverse, defect, minimum, reduction, compressRHS);
+    }
+
+    template NumericalStatus MeasureRateNorm(Algebra::DofComponentView<const real> rate,
+                                             Algebra::DofComponentView<const real> reference, CFV::FiniteVolumeHostView metric,
+                                             int normOrder, SpanView<real> sum, SpanView<real> partials,
+                                             Algebra::DofComponentView<const real> rawACMRate, WallConstraintView wall) noexcept;
+    template NumericalStatus MeasureRateNorm(Algebra::DofComponentView<const real> rate,
+                                             Algebra::DofComponentView<const real> reference, CFV::StoredFiniteVolumeCellView metric,
+                                             int normOrder, SpanView<real> sum, SpanView<real> partials,
+                                             Algebra::DofComponentView<const real> rawACMRate, WallConstraintView wall) noexcept;
+    template NumericalStatus MeasureRateNorm(Algebra::DofComponentView<const real> rate,
+                                             Algebra::DofComponentView<const real> reference, CFV::CartesianFiniteVolumeCellView<2> metric,
+                                             int normOrder, SpanView<real> sum, SpanView<real> partials,
+                                             Algebra::DofComponentView<const real> rawACMRate, WallConstraintView wall) noexcept;
+    template NumericalStatus MeasureRateNorm(Algebra::DofComponentView<const real> rate,
+                                             Algebra::DofComponentView<const real> reference, CFV::CartesianFiniteVolumeCellView<3> metric,
+                                             int normOrder, SpanView<real> sum, SpanView<real> partials,
+                                             Algebra::DofComponentView<const real> rawACMRate, WallConstraintView wall) noexcept;
+    template NumericalStatus AssembleDefect(EquationLayoutView<const real> mean, EquationLayoutView<const real> residual,
+                                            EquationLayoutView<const real> constant, EquationLayoutView<real> output,
+                                            CFV::FiniteVolumeHostView metric, PhysicalAccumulationKind accumulation,
+                                            real inverseDt, real rhsScale, SpanView<const uint8_t> active,
+                                            int normOrder, bool measureNorm, SpanView<real> norm, SpanView<real> partials, WallConstraintView wall) noexcept;
+    template NumericalStatus AssembleDefect(EquationLayoutView<const real> mean, EquationLayoutView<const real> residual,
+                                            EquationLayoutView<const real> constant, EquationLayoutView<real> output,
+                                            CFV::StoredFiniteVolumeCellView metric, PhysicalAccumulationKind accumulation,
+                                            real inverseDt, real rhsScale, SpanView<const uint8_t> active,
+                                            int normOrder, bool measureNorm, SpanView<real> norm, SpanView<real> partials, WallConstraintView wall) noexcept;
+    template NumericalStatus AssembleDefect(EquationLayoutView<const real> mean, EquationLayoutView<const real> residual,
+                                            EquationLayoutView<const real> constant, EquationLayoutView<real> output,
+                                            CFV::CartesianFiniteVolumeCellView<2> metric, PhysicalAccumulationKind accumulation,
+                                            real inverseDt, real rhsScale, SpanView<const uint8_t> active,
+                                            int normOrder, bool measureNorm, SpanView<real> norm, SpanView<real> partials, WallConstraintView wall) noexcept;
+    template NumericalStatus AssembleDefect(EquationLayoutView<const real> mean, EquationLayoutView<const real> residual,
+                                            EquationLayoutView<const real> constant, EquationLayoutView<real> output,
+                                            CFV::CartesianFiniteVolumeCellView<3> metric, PhysicalAccumulationKind accumulation,
+                                            real inverseDt, real rhsScale, SpanView<const uint8_t> active,
+                                            int normOrder, bool measureNorm, SpanView<real> norm, SpanView<real> partials, WallConstraintView wall) noexcept;
+    template NumericalResult<CorrectionResult> ApplyCorrection(CFV::FiniteVolumeHostView cells, const CorrectionControls &control,
+                                                               Algebra::DofComponentView<const real> inputMean, Algebra::DofComponentView<const real> inputDelta,
+                                                               Algebra::DofComponentView<real> output, CorrectionWorkspace workspace) noexcept;
+    template NumericalResult<CorrectionResult> ApplyCorrection(CFV::StoredFiniteVolumeCellView cells, const CorrectionControls &control,
+                                                               Algebra::DofComponentView<const real> inputMean, Algebra::DofComponentView<const real> inputDelta,
+                                                               Algebra::DofComponentView<real> output, CorrectionWorkspace workspace) noexcept;
+    template NumericalResult<CorrectionResult> ApplyCorrection(CFV::CartesianFiniteVolumeCellView<2> cells, const CorrectionControls &control,
+                                                               Algebra::DofComponentView<const real> inputMean, Algebra::DofComponentView<const real> inputDelta,
+                                                               Algebra::DofComponentView<real> output, CorrectionWorkspace workspace) noexcept;
+    template NumericalResult<CorrectionResult> ApplyCorrection(CFV::CartesianFiniteVolumeCellView<3> cells, const CorrectionControls &control,
+                                                               Algebra::DofComponentView<const real> inputMean, Algebra::DofComponentView<const real> inputDelta,
+                                                               Algebra::DofComponentView<real> output, CorrectionWorkspace workspace) noexcept;
+    template NumericalResult<CorrectionResult> ApplyCorrection(CellKernelDetail::SelectedRows cells, const CorrectionControls &control,
+                                                               Algebra::DofComponentView<const real> inputMean, Algebra::DofComponentView<const real> inputDelta,
+                                                               Algebra::DofComponentView<real> output, CorrectionWorkspace workspace) noexcept;
+    template NumericalResult<AlphaStatistics> PreparePseudoTime(const PseudoTimeRequestT<CFV::FiniteVolumeHostView> &request) noexcept;
+    template NumericalResult<AlphaStatistics> PreparePseudoTime(const PseudoTimeRequestT<CFV::StoredFiniteVolumeCellView> &request) noexcept;
+    template NumericalResult<AlphaStatistics> PreparePseudoTime(const PseudoTimeRequestT<CFV::CartesianFiniteVolumeCellView<2>> &request) noexcept;
+    template NumericalResult<AlphaStatistics> PreparePseudoTime(const PseudoTimeRequestT<CFV::CartesianFiniteVolumeCellView<3>> &request) noexcept;
+    template void ApplyAgreedRHSAlpha(CFV::FiniteVolumeHostView cells,
+                                      Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows> alpha,
+                                      Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows> inverse,
+                                      Algebra::DofComponentView<real> defect, real minimum, AlphaReduction reduction, bool compressRHS);
+    template void ApplyAgreedRHSAlpha(CFV::StoredFiniteVolumeCellView cells,
+                                      Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows> alpha,
+                                      Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows> inverse,
+                                      Algebra::DofComponentView<real> defect, real minimum, AlphaReduction reduction, bool compressRHS);
+    template void ApplyAgreedRHSAlpha(CFV::CartesianFiniteVolumeCellView<2> cells,
+                                      Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows> alpha,
+                                      Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows> inverse,
+                                      Algebra::DofComponentView<real> defect, real minimum, AlphaReduction reduction, bool compressRHS);
+    template void ApplyAgreedRHSAlpha(CFV::CartesianFiniteVolumeCellView<3> cells,
+                                      Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows> alpha,
+                                      Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows> inverse,
+                                      Algebra::DofComponentView<real> defect, real minimum, AlphaReduction reduction, bool compressRHS);
+    template void ApplyAgreedRHSAlpha(CellKernelDetail::SelectedRows cells,
+                                      Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows> alpha,
+                                      Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows> inverse,
+                                      Algebra::DofComponentView<real> defect, real minimum, AlphaReduction reduction, bool compressRHS);
 }

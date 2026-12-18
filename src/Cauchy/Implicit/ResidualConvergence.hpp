@@ -15,51 +15,82 @@ namespace DNDS::Cauchy
     {
         const ImplicitSettings &_settings;
         Norms _initial{}, _reference{};
-        std::vector<index> _components;
+        struct Term
+        {
+            std::vector<index> components;
+            std::optional<real> relative, absolute;
+            bool disjunction = false;
+        };
+        std::vector<Term> _terms;
         bool _started = false, _accepted = false;
         real _ratio = 0, _relativeRatio = 0;
 
     public:
         /// Settings must be validated and outlive this policy.
         explicit BasicResidualConvergence(const ImplicitSettings &settings, const EquationSchema &schema, Norms prototype = {})
-            : _settings(settings), _initial(prototype), _reference(prototype), _components(schema.ResolveComponents(
-                                                                                   settings.ResolveResidualComponents(schema.AccumulationKind() == PhysicalAccumulationKind::ConstantDensityVelocityPressure)))
+            : _settings(settings), _initial(prototype), _reference(prototype)
         {
             index width = 0;
             for (const auto &block : schema.blocks)
                 width += index(block.components.size());
             DNDS_check_throw_info(width == index(prototype.size()), "residual norms differ from equation schema");
+            for (const auto &term : settings.convergenceConditions)
+                _terms.push_back({schema.ResolveComponents(term.components), term.relativeTolerance, term.absoluteTolerance, term.combine == "or"});
+            if (_terms.empty())
+            {
+                const auto names = settings.ResolveResidualComponents(schema.AccumulationKind() == PhysicalAccumulationKind::ConstantDensityVelocityPressure);
+                _terms.push_back({schema.ResolveComponents(names), {}, {}, false});
+                if (_terms.front().components.empty())
+                    for (index i = 0; i < width; ++i)
+                        _terms.front().components.push_back(i);
+            }
         }
-        void Observe(const Norms &residual)
+        void Observe(const Norms &residual, const Norms *precedingStageMax = nullptr)
         {
             DNDS_check_throw_info(residual.size() == _initial.size(), "residual component count changed");
             for (auto value : residual)
                 DNDS_check_throw_info(std::isfinite(value) && value >= 0, "invalid global residual norm");
             if (!_started)
+            {
                 _initial = _reference = residual;
-            else if (_settings.residualReference == "runningMaximum")
+                if (precedingStageMax && _settings.residualReference == "stepRunningMaximum")
+                {
+                    DNDS_check_throw_info(precedingStageMax->size() == residual.size(), "preceding stage residual reference shape differs");
+                    for (auto value : *precedingStageMax)
+                        DNDS_check_throw_info(std::isfinite(value) && value >= 0, "invalid preceding stage residual reference");
+                    _reference = *precedingStageMax;
+                }
+            }
+            if (_settings.residualReference != "initial")
                 for (index j = 0; j < index(residual.size()); ++j)
                     _reference[j] = std::max(_reference[j], residual[j]);
             _started = true;
             _accepted = true;
             _ratio = _relativeRatio = 0;
-            const index count = _components.empty() ? index(residual.size()) : index(_components.size());
-            for (index iComponent = 0; iComponent < count; ++iComponent)
+            // A condition is the intersection of its component tests. Fold
+            // left, without precedence, using the same operations on ratios.
+            for (const auto &term : _terms)
             {
-                const index j = _components.empty() ? iComponent : _components[iComponent];
-                const real target = std::max(_settings.absoluteTolerance, _settings.relativeTolerance * _reference[j]);
-                _accepted = _accepted && residual[j] <= target;
-                // A zero requested tolerance means exact zero. Keep diagnostics
-                // finite rather than serializing an infinity as JSON null.
-                const auto ratio = [value = residual[j]](real denominator)
+                const auto absolute = term.absolute.value_or(_settings.absoluteTolerance);
+                const auto relative = term.relative.value_or(_settings.relativeTolerance);
+                bool accepted = true;
+                real worst = 0;
+                for (const auto j : term.components)
                 {
-                    constexpr real limit = std::numeric_limits<real>::max();
-                    if (denominator > 0)
-                        return std::min(value / denominator, limit);
-                    return value == 0 ? real(0) : limit;
-                };
-                _ratio = std::max(_ratio, ratio(target));
-                _relativeRatio = std::max(_relativeRatio, ratio(_reference[j]));
+                    const real target = std::max(absolute, relative * _reference[j]);
+                    accepted = accepted && residual[j] <= target;
+                    const auto ratio = [value = residual[j]](real denominator)
+                    {
+                        constexpr real limit = std::numeric_limits<real>::max();
+                        if (denominator > 0)
+                            return std::min(value / denominator, limit);
+                        return value == 0 ? real(0) : limit;
+                    };
+                    worst = std::max(worst, ratio(target));
+                    _relativeRatio = std::max(_relativeRatio, ratio(_reference[j]));
+                }
+                _accepted = term.disjunction ? (_accepted || accepted) : (_accepted && accepted);
+                _ratio = term.disjunction ? std::min(_ratio, worst) : std::max(_ratio, worst);
             }
         }
         void Restore(const Norms &initial, const Norms &reference)

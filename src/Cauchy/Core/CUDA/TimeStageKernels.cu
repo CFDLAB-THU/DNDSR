@@ -1,4 +1,5 @@
 #include "DNDS/Runtime/Execution/CUDAStream.hpp"
+#include "Cauchy/Discretization/CellKernelViews.hpp"
 #include "Cauchy/Core/CUDA/TimeStageKernels.hpp"
 #include "DNDS/Runtime/Execution/KernelArguments.hpp"
 #include <cuda_runtime.h>
@@ -39,20 +40,24 @@ namespace DNDS::Cauchy::CUDA
                 value = Merge{}(value, partial(iRow, 0));
             Publish(value, result);
         }
-        __global__ void Blend(TimeStageCells cells, TimeStageInput initial, TimeStageInput stage,
+        template <class Cells>
+        __global__ void Blend(Cells cells, TimeStageInput initial, TimeStageInput stage,
                               TimeStageInput high, TimeStageInput low, ThermalBounds bounds, ExplicitStageCoefficients c,
                               TimeStageSummaryOutput partial)
         {
             TimeStageSummary value;
             for (index iCell = index(blockIdx.x) * Threads + threadIdx.x; iCell < stage.RowCount(); iCell += index(gridDim.x) * Threads)
             {
+                if (!cells.IsActive(iCell))
+                    continue;
+                const real volume = cells.GetCellVol(iCell);
                 FlowState base, target;
                 bool finite = true;
                 for (int j = 0; j < 5; ++j)
                 {
                     const real constant = c.historyWeight * initial(iCell, j) + c.stageWeight * stage(iCell, j);
-                    base[j] = constant + c.stageWeight * c.dt * low(iCell, j) / cells(iCell, 0);
-                    target[j] = constant + c.stageWeight * c.dt * high(iCell, j) / cells(iCell, 0);
+                    base[j] = constant + c.stageWeight * c.dt * low(iCell, j) / volume;
+                    target[j] = constant + c.stageWeight * c.dt * high(iCell, j) / volume;
                     finite &= std::isfinite(base[j]) && std::isfinite(target[j]);
                 }
                 if (!finite)
@@ -73,16 +78,24 @@ namespace DNDS::Cauchy::CUDA
             }
             Publish(value, partial);
         }
-        __global__ void Flow(TimeStageCells cells, TimeStageInput initial, TimeStageInput rhs,
+        template <class Cells>
+        __global__ void Flow(Cells cells, TimeStageInput initial, TimeStageInput rhs,
                              TimeStageInput low, TimeStageOutput stage, real alpha, ExplicitStageCoefficients c)
         {
             const index iCell = index(blockIdx.x) * Threads + threadIdx.x;
             if (iCell >= stage.RowCount())
                 return;
+            if (!cells.IsActive(iCell))
+            {
+                for (int j = 0; j < 5; ++j)
+                    stage(iCell, j) = initial(iCell, j);
+                return;
+            }
+            const real volume = cells.GetCellVol(iCell);
             for (int j = 0; j < 5; ++j)
             {
                 const real residual = alpha == 1 ? rhs(iCell, j) : (1 - alpha) * low(iCell, j) + alpha * rhs(iCell, j);
-                stage(iCell, j) = c.historyWeight * initial(iCell, j) + c.stageWeight * (stage(iCell, j) + c.dt * residual / cells(iCell, 0));
+                stage(iCell, j) = c.historyWeight * initial(iCell, j) + c.stageWeight * (stage(iCell, j) + c.dt * residual / volume);
             }
         }
         struct StepIncrement
@@ -92,14 +105,17 @@ namespace DNDS::Cauchy::CUDA
             real dtScale, volume;
             __device__ real operator[](index j) const { return dtScale * values(row, j) / volume; }
         };
-        __global__ void PhysicalStep(TimeStageCells cells, TimeStageInput mean, TimeStageInput rhs,
+        template <class Cells>
+        __global__ void PhysicalStep(Cells cells, TimeStageInput mean, TimeStageInput rhs,
                                      ThermalView thermal, real dt, real relax, real scale, int power, TimeStageSummaryOutput partial)
         {
             TimeStageSummary result;
             for (index iCell = index(blockIdx.x) * Threads + threadIdx.x; iCell < mean.RowCount(); iCell += index(gridDim.x) * Threads)
             {
+                if (!cells.IsActive(iCell))
+                    continue;
                 const ThermalAdmissibilityDetail::PointRow<TimeStageInput> row{mean, iCell};
-                const StepIncrement delta{rhs, iCell, dt * scale, cells(iCell, 0)};
+                const StepIncrement delta{rhs, iCell, dt * scale, cells.GetCellVol(iCell)};
                 int error = thermal.Admissible(row) ? 0 : 1;
                 for (index j = 0; j < mean.Width() && !error; ++j)
                     if (!std::isfinite(delta[j]))
@@ -126,23 +142,30 @@ namespace DNDS::Cauchy::CUDA
             }
             Publish(result, partial);
         }
-        template <int N>
-        __global__ void Extended(TimeStageCells cells, TimeStageInput initial, TimeStageInput rhs,
+        template <int N, class Cells>
+        __global__ void Extended(Cells cells, TimeStageInput initial, TimeStageInput rhs,
                                  TimeStageOutput stage, RANSStateView rans, ExplicitStageCoefficients c, TimeStageSummaryOutput partial)
         {
             TimeStageSummary result;
             for (index iCell = index(blockIdx.x) * Threads + threadIdx.x; iCell < stage.RowCount(); iCell += index(gridDim.x) * Threads)
             {
+                if (!cells.IsActive(iCell))
+                {
+                    for (int j = 0; j < N; ++j)
+                        stage(iCell, j) = initial(iCell, j);
+                    continue;
+                }
+                const real volume = cells.GetCellVol(iCell);
                 // PP POLICY: flow keeps the conservative SSPRK increment.
                 // Only the separate RANS block receives exponential repair.
                 for (int j = 0; j < 5; ++j)
-                    stage(iCell, j) = c.historyWeight * initial(iCell, j) + c.stageWeight * (stage(iCell, j) + c.dt * rhs(iCell, j) / cells(iCell, 0));
+                    stage(iCell, j) = c.historyWeight * initial(iCell, j) + c.stageWeight * (stage(iCell, j) + c.dt * rhs(iCell, j) / volume);
                 std::array<real, 2> old{}, change{}, next{};
                 bool finite = true;
                 for (int j = 0; j < N - 5; ++j)
                 {
                     old[j] = stage(iCell, 5 + j);
-                    change[j] = c.historyWeight * initial(iCell, 5 + j) + c.stageWeight * (old[j] + c.dt * rhs(iCell, 5 + j) / cells(iCell, 0)) - old[j];
+                    change[j] = c.historyWeight * initial(iCell, 5 + j) + c.stageWeight * (old[j] + c.dt * rhs(iCell, 5 + j) / volume) - old[j];
                     finite &= std::isfinite(change[j]);
                 }
                 if (!finite)
@@ -164,10 +187,11 @@ namespace DNDS::Cauchy::CUDA
         void CheckRows(R::ExecutionContext context, View view, index rows, index width)
         {
             view.ValidateDevice(context.device);
-            DNDS_check_throw_info(view.kind == R::RowLayoutKind::Table && view.RowCount() == rows && view.Width() == width,
+            DNDS_check_throw_info(view.kind == R::RowLayoutKind::Table && view.RowCount() == rows && view.Width() == width && (!rows || view.data),
                                   "explicit CUDA stage requires matching combined AoS rows");
         }
-        void Check(R::ExecutionContext context, TimeStageCells cells, TimeStageInput initial,
+        template <class Cells>
+        void Check(R::ExecutionContext context, Cells cells, TimeStageInput initial,
                    TimeStageInput rhs, ExplicitStageCoefficients c)
         {
             DNDS_check_throw_info(context.device.space == R::MemorySpace::CUDA && initial.Width() >= 5 && initial.Width() <= 7 &&
@@ -177,7 +201,16 @@ namespace DNDS::Cauchy::CUDA
             CheckRows(context, initial, initial.RowCount(), initial.Width());
             CheckRows(context, rhs, initial.RowCount(), initial.Width());
             cells.ValidateDevice(context.device);
-            DNDS_check_throw_info(cells.RowCount() >= initial.RowCount(), "explicit CUDA geometry lacks owned rows");
+            DNDS_check_throw_info(cells.NumCell() >= initial.RowCount(), "explicit CUDA geometry lacks owned rows");
+        }
+        template <class Cells>
+        void CheckStage(R::ExecutionContext context, Cells cells, TimeStageInput initial, TimeStageInput rhs, TimeStageOutput stage)
+        {
+            CheckRows(context, stage, initial.RowCount(), initial.Width());
+            // Empty ranks may have null pointers for every operand.
+            DNDS_check_throw_info(!stage.RowCount() || (!CellKernelDetail::Aliases(cells, stage.data) &&
+                                                        stage.data != initial.data && stage.data != rhs.data),
+                                  "explicit CUDA stage aliases an input");
         }
         void CheckSummary(R::ExecutionContext context, index rows, TimeStageSummaryOutput partial, TimeStageSummaryOutput result)
         {
@@ -188,7 +221,8 @@ namespace DNDS::Cauchy::CUDA
         void CheckLaunch() { DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "explicit CUDA stage launch failed"); }
     }
     index TimeStageScratchRows(index rows) { return std::max(index(1), std::min(index(256), (rows + Threads - 1) / Threads)); }
-    void LimitPhysicalStep(R::ExecutionContext context, TimeStageCells cells, TimeStageInput mean, TimeStageInput rhs,
+    template <class Cells>
+    void LimitPhysicalStep(R::ExecutionContext context, Cells cells, TimeStageInput mean, TimeStageInput rhs,
                            ThermalView thermal, real dt, real relax, real scale, int power, TimeStageSummaryOutput partial, TimeStageSummaryOutput result)
     {
         Check(context, cells, mean, rhs, {dt, 0, 1});
@@ -197,13 +231,14 @@ namespace DNDS::Cauchy::CUDA
                                   thermal.speciesEnergies[0].empty() && thermal.speciesEnergies[1].empty() && std::isfinite(relax) && relax > 0 && relax <= 1 &&
                                   std::isfinite(scale) && scale > 0 && power > 0 && power <= INT_MAX / 2,
                               "CUDA physical-step forecast needs matching perfect-gas policy and valid controls");
-        R::CheckKernelArgumentBudget<TimeStageCells, TimeStageInput, TimeStageInput, ThermalView, real, real, real, int, TimeStageSummaryOutput>();
+        R::CheckKernelArgumentBudget<Cells, TimeStageInput, TimeStageInput, ThermalView, real, real, real, int, TimeStageSummaryOutput>();
         const auto stream = ::DNDS::Runtime::CUDAStream(context);
         PhysicalStep<<<unsigned(partial.RowCount()), Threads, 0, stream>>>(cells, mean, rhs, thermal, dt, relax, scale, power, partial);
         Finish<<<1, Threads, 0, stream>>>(partial, result);
         CheckLaunch();
     }
-    void MeasureExplicitBlend(R::ExecutionContext context, TimeStageCells cells, TimeStageInput initial,
+    template <class Cells>
+    void MeasureExplicitBlend(R::ExecutionContext context, Cells cells, TimeStageInput initial,
                               TimeStageInput stage, TimeStageInput high, TimeStageInput low, ThermalBounds bounds, ExplicitStageCoefficients c,
                               TimeStageSummaryOutput partial, TimeStageSummaryOutput result)
     {
@@ -212,42 +247,42 @@ namespace DNDS::Cauchy::CUDA
         CheckRows(context, stage, initial.RowCount(), 5);
         CheckRows(context, low, initial.RowCount(), 5);
         CheckSummary(context, initial.RowCount(), partial, result);
-        R::CheckKernelArgumentBudget<TimeStageCells, TimeStageInput, TimeStageInput, TimeStageInput, TimeStageInput,
+        R::CheckKernelArgumentBudget<Cells, TimeStageInput, TimeStageInput, TimeStageInput, TimeStageInput,
                                      ThermalBounds, ExplicitStageCoefficients, TimeStageSummaryOutput>();
         const auto stream = ::DNDS::Runtime::CUDAStream(context);
         Blend<<<unsigned(partial.RowCount()), Threads, 0, stream>>>(cells, initial, stage, high, low, bounds, c, partial);
         Finish<<<1, Threads, 0, stream>>>(partial, result);
         CheckLaunch();
     }
-    void UpdateExplicitFlow(R::ExecutionContext context, TimeStageCells cells, TimeStageInput initial,
+    template <class Cells>
+    void UpdateExplicitFlow(R::ExecutionContext context, Cells cells, TimeStageInput initial,
                             TimeStageInput rhs, TimeStageInput low, TimeStageOutput stage, real alpha, ExplicitStageCoefficients c)
     {
         Check(context, cells, initial, rhs, c);
-        CheckRows(context, stage, initial.RowCount(), 5);
-        DNDS_check_throw_info(initial.Width() == 5 && alpha >= 0 && alpha <= 1 && stage.data != initial.data && stage.data != rhs.data,
-                              "invalid explicit flow blend or aliased state");
+        CheckStage(context, cells, initial, rhs, stage);
+        DNDS_check_throw_info(initial.Width() == 5 && alpha >= 0 && alpha <= 1, "invalid explicit flow blend");
         if (alpha != 1)
         {
             CheckRows(context, low, initial.RowCount(), 5);
-            DNDS_check_throw_info(stage.data != low.data, "explicit low residual aliases stage");
+            DNDS_check_throw_info(!stage.RowCount() || stage.data != low.data, "explicit low residual aliases stage");
         }
-        R::CheckKernelArgumentBudget<TimeStageCells, TimeStageInput, TimeStageInput, TimeStageInput, TimeStageOutput, real, ExplicitStageCoefficients>();
+        R::CheckKernelArgumentBudget<Cells, TimeStageInput, TimeStageInput, TimeStageInput, TimeStageOutput, real, ExplicitStageCoefficients>();
         if (stage.RowCount())
             Flow<<<unsigned((stage.RowCount() + Threads - 1) / Threads), Threads, 0,
                    ::DNDS::Runtime::CUDAStream(context)>>>(cells, initial, rhs, low, stage, alpha, c);
         CheckLaunch();
     }
-    void UpdateExplicitExtended(R::ExecutionContext context, TimeStageCells cells, TimeStageInput initial,
+    template <class Cells>
+    void UpdateExplicitExtended(R::ExecutionContext context, Cells cells, TimeStageInput initial,
                                 TimeStageInput rhs, TimeStageOutput stage, RANSStateView rans, ExplicitStageCoefficients c,
                                 TimeStageSummaryOutput partial, TimeStageSummaryOutput result)
     {
         Check(context, cells, initial, rhs, c);
-        CheckRows(context, stage, initial.RowCount(), initial.Width());
+        CheckStage(context, cells, initial, rhs, stage);
         CheckSummary(context, initial.RowCount(), partial, result);
-        DNDS_check_throw_info((initial.Width() == 6 || initial.Width() == 7) && rans.components == initial.Width() - 5 &&
-                                  stage.data != initial.data && stage.data != rhs.data,
-                              "explicit extended CUDA profile or alias differs");
-        R::CheckKernelArgumentBudget<TimeStageCells, TimeStageInput, TimeStageInput, TimeStageOutput, RANSStateView, ExplicitStageCoefficients, TimeStageSummaryOutput>();
+        DNDS_check_throw_info((initial.Width() == 6 || initial.Width() == 7) && rans.components == initial.Width() - 5,
+                              "explicit extended CUDA profile differs");
+        R::CheckKernelArgumentBudget<Cells, TimeStageInput, TimeStageInput, TimeStageOutput, RANSStateView, ExplicitStageCoefficients, TimeStageSummaryOutput>();
         const auto stream = ::DNDS::Runtime::CUDAStream(context);
         if (initial.Width() == 6)
             Extended<6><<<unsigned(partial.RowCount()), Threads, 0, stream>>>(cells, initial, rhs, stage, rans, c, partial);
@@ -256,4 +291,59 @@ namespace DNDS::Cauchy::CUDA
         Finish<<<1, Threads, 0, stream>>>(partial, result);
         CheckLaunch();
     }
+    void LimitPhysicalStep(R::ExecutionContext context, TimeStageCells cells, TimeStageInput mean, TimeStageInput rhs,
+                           ThermalView thermal, real dt, real relax, real scale, int power, TimeStageSummaryOutput partial, TimeStageSummaryOutput result)
+    {
+        LimitPhysicalStep(context, CFV::StoredFiniteVolumeCellView{cells, cells.RowCount()}, mean, rhs, thermal, dt, relax, scale, power, partial, result);
+    }
+    void MeasureExplicitBlend(R::ExecutionContext context, TimeStageCells cells, TimeStageInput initial,
+                              TimeStageInput stage, TimeStageInput high, TimeStageInput low, ThermalBounds bounds, ExplicitStageCoefficients c,
+                              TimeStageSummaryOutput partial, TimeStageSummaryOutput result)
+    {
+        MeasureExplicitBlend(context, CFV::StoredFiniteVolumeCellView{cells, cells.RowCount()}, initial, stage, high, low, bounds, c, partial, result);
+    }
+    void UpdateExplicitFlow(R::ExecutionContext context, TimeStageCells cells, TimeStageInput initial,
+                            TimeStageInput rhs, TimeStageInput low, TimeStageOutput stage, real alpha, ExplicitStageCoefficients c)
+    {
+        UpdateExplicitFlow(context, CFV::StoredFiniteVolumeCellView{cells, cells.RowCount()}, initial, rhs, low, stage, alpha, c);
+    }
+    void UpdateExplicitExtended(R::ExecutionContext context, TimeStageCells cells, TimeStageInput initial,
+                                TimeStageInput rhs, TimeStageOutput stage, RANSStateView rans, ExplicitStageCoefficients c,
+                                TimeStageSummaryOutput partial, TimeStageSummaryOutput result)
+    {
+        UpdateExplicitExtended(context, CFV::StoredFiniteVolumeCellView{cells, cells.RowCount()}, initial, rhs, stage, rans, c, partial, result);
+    }
+    template void LimitPhysicalStep(Runtime::ExecutionContext, CFV::StoredFiniteVolumeCellView, TimeStageInput mean, TimeStageInput rhs,
+                                    ThermalView, real dt, real relax, real scale, int compressionPower,
+                                    TimeStageSummaryOutput partial, TimeStageSummaryOutput result);
+    template void MeasureExplicitBlend(Runtime::ExecutionContext, CFV::StoredFiniteVolumeCellView, TimeStageInput initial,
+                                       TimeStageInput stage, TimeStageInput high, TimeStageInput low, ThermalBounds, ExplicitStageCoefficients,
+                                       TimeStageSummaryOutput partial, TimeStageSummaryOutput result);
+    template void UpdateExplicitFlow(Runtime::ExecutionContext, CFV::StoredFiniteVolumeCellView, TimeStageInput initial,
+                                     TimeStageInput rhs, TimeStageInput low, TimeStageOutput stage, real alpha, ExplicitStageCoefficients);
+    template void UpdateExplicitExtended(Runtime::ExecutionContext, CFV::StoredFiniteVolumeCellView, TimeStageInput initial,
+                                         TimeStageInput rhs, TimeStageOutput stage, RANSStateView, ExplicitStageCoefficients,
+                                         TimeStageSummaryOutput partial, TimeStageSummaryOutput result);
+    template void LimitPhysicalStep(Runtime::ExecutionContext, CFV::CartesianFiniteVolumeCellView<2>, TimeStageInput mean, TimeStageInput rhs,
+                                    ThermalView, real dt, real relax, real scale, int compressionPower,
+                                    TimeStageSummaryOutput partial, TimeStageSummaryOutput result);
+    template void MeasureExplicitBlend(Runtime::ExecutionContext, CFV::CartesianFiniteVolumeCellView<2>, TimeStageInput initial,
+                                       TimeStageInput stage, TimeStageInput high, TimeStageInput low, ThermalBounds, ExplicitStageCoefficients,
+                                       TimeStageSummaryOutput partial, TimeStageSummaryOutput result);
+    template void UpdateExplicitFlow(Runtime::ExecutionContext, CFV::CartesianFiniteVolumeCellView<2>, TimeStageInput initial,
+                                     TimeStageInput rhs, TimeStageInput low, TimeStageOutput stage, real alpha, ExplicitStageCoefficients);
+    template void UpdateExplicitExtended(Runtime::ExecutionContext, CFV::CartesianFiniteVolumeCellView<2>, TimeStageInput initial,
+                                         TimeStageInput rhs, TimeStageOutput stage, RANSStateView, ExplicitStageCoefficients,
+                                         TimeStageSummaryOutput partial, TimeStageSummaryOutput result);
+    template void LimitPhysicalStep(Runtime::ExecutionContext, CFV::CartesianFiniteVolumeCellView<3>, TimeStageInput mean, TimeStageInput rhs,
+                                    ThermalView, real dt, real relax, real scale, int compressionPower,
+                                    TimeStageSummaryOutput partial, TimeStageSummaryOutput result);
+    template void MeasureExplicitBlend(Runtime::ExecutionContext, CFV::CartesianFiniteVolumeCellView<3>, TimeStageInput initial,
+                                       TimeStageInput stage, TimeStageInput high, TimeStageInput low, ThermalBounds, ExplicitStageCoefficients,
+                                       TimeStageSummaryOutput partial, TimeStageSummaryOutput result);
+    template void UpdateExplicitFlow(Runtime::ExecutionContext, CFV::CartesianFiniteVolumeCellView<3>, TimeStageInput initial,
+                                     TimeStageInput rhs, TimeStageInput low, TimeStageOutput stage, real alpha, ExplicitStageCoefficients);
+    template void UpdateExplicitExtended(Runtime::ExecutionContext, CFV::CartesianFiniteVolumeCellView<3>, TimeStageInput initial,
+                                         TimeStageInput rhs, TimeStageOutput stage, RANSStateView, ExplicitStageCoefficients,
+                                         TimeStageSummaryOutput partial, TimeStageSummaryOutput result);
 }

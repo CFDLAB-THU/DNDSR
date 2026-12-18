@@ -18,13 +18,32 @@ namespace DNDS::Cauchy
         ThermalPolicy thermal;
         ModalPositivityPolicy policy;
         FiniteVolumeStencilStorage::ReadAccess stencil;
-        std::optional<CFV::ReconstructionBasisRead> hostBasis;
-        std::optional<CFV::ReconstructionResidentRead> residentBasis;
-        std::optional<R::Array<index>::ReadLease> volumeOffsets;
-        std::optional<R::Array<real>::ReadLease> volumePoints, volumeBasis;
-        ModalPositivityGeometry geometry;
-        R::Array<index> degree;
-        R::Array<real> beta;
+        std::optional<CFV::ReconstructionBasisRead> basisRead;
+        std::optional<CFV::CellPolynomialSamplingRead> volumeRead;
+        std::variant<ModalPositivityGeometryT<FiniteVolumeStencilView>,
+                     ModalPositivityGeometryT<CartesianFiniteVolumeStencilView<2>>,
+                     ModalPositivityGeometryT<CartesianFiniteVolumeStencilView<3>>>
+            geometry;
+        using DescriptorStorage = std::variant<R::MetadataBuffer<ModalPositivityGeometryT<FiniteVolumeStencilView>>,
+                                               R::MetadataBuffer<ModalPositivityGeometryT<CartesianFiniteVolumeStencilView<2>>>,
+                                               R::MetadataBuffer<ModalPositivityGeometryT<CartesianFiniteVolumeStencilView<3>>>>;
+        std::optional<DescriptorStorage> deviceGeometry;
+        template <class F>
+        decltype(auto) VisitDeviceGeometry(F &&fn) const
+        {
+            DNDS_check_throw_info(deviceGeometry, "modal PP device descriptor is missing");
+            return std::visit([&](const auto &buffer) -> decltype(auto)
+                              {
+                const auto values = buffer.View(buffer.GetDevice());
+                using Geometry = std::remove_cv_t<std::remove_reference_t<decltype(values[0])>>;
+                const auto &host = std::get<Geometry>(geometry);
+                const R::ArrayView<const Geometry, R::AccessBoundsChecks, R::FixedRows<1>> view{
+                    values.data(), nullptr, index(values.size()), 1, 1, nullptr, R::RowLayoutKind::Table, buffer.GetDevice()};
+                return fn(ModalPositivityGeometryReference<Geometry>{view, host.ModeCount(), host.VolumeParentCount(), host.maximumCellPoints}); }, *deviceGeometry);
+        }
+        // The CPU summary is published by a queued host callback. Its small
+        // reservation protects LocalStatistics without per-cell decision arrays.
+        R::Array<index> hostCompletion;
         std::vector<CPU::ModalPositivityWorkerScratch> cpuWorkers;
         CUDA::ModalPositivityLaunch launch;
         struct DeviceStorage
@@ -32,6 +51,10 @@ namespace DNDS::Cauchy
             R::Array<NumericalStatus> partialStatus, status;
             R::Array<index> partialCount, count;
             R::Array<real> partialMinimum, minimum;
+            R::Array<index> total;
+            R::Array<real> lowest;
+            std::shared_ptr<const R::GlobalReductionBinding> countSum, minimumValue;
+            std::optional<R::ExecutionStream> producer;
         };
         std::optional<DeviceStorage> device;
         bool pending = false;
@@ -56,15 +79,13 @@ namespace DNDS::Cauchy
               thermal(owner->equation, owner->settings.numerics.densityFloor, owner->settings.numerics.temperatureFloor,
                       owner->settings.numerics.sensibleEnergyFloor, owner->settings.numerics.pressureFloor,
                       workers ? workers->Acquire() : Physics::Chemistry::ChemicalWorkerPool::Lease{}),
-              stencil(owner->stencil.Read({owner->metrics.Device(), nullptr})),
-              degree(R::RowLayout::Dense(owner->metrics.NumCell(), 1), owner->metrics.Device()),
-              beta(degree.Layout(), owner->metrics.Device())
+              stencil(owner->stencil.Read({owner->metrics.Device(), nullptr}))
         {
             DNDS_check_throw_info(owner->quadrature.positivity && owner->reconstruction,
                                   "modal PP requires prepared cell-local geometry and a variational plan");
-            volumeOffsets.emplace(owner->quadrature.positivity->volumeOffsets.Read({owner->metrics.Device(), nullptr}));
-            volumePoints.emplace(owner->quadrature.positivity->volumePoints.Read({owner->metrics.Device(), nullptr}));
-            volumeBasis.emplace(owner->quadrature.positivity->volumeBasis.Read({owner->metrics.Device(), nullptr}));
+            DNDS_check_throw_info(owner->quadrature.volumeSampling, "modal PP volume sampling is missing");
+            basisRead.emplace(owner->reconstruction->AcquireBasisRead({owner->metrics.Device(), nullptr}));
+            volumeRead.emplace(owner->quadrature.volumeSampling->AcquireRead({owner->metrics.Device(), nullptr}));
             const auto &numerics = owner->settings.numerics;
             policy.bounds = thermal.View();
             policy.components = int(input.ComponentNumber());
@@ -97,22 +118,33 @@ namespace DNDS::Cauchy
                 }
                 DNDS_assert(policy.ransFirst >= 0);
             }
-            geometry.stencil = stencil.KernelDescriptor();
-            geometry.volumeOffsets = volumeOffsets->View<R::FixedRows<1>>();
-            geometry.volumePoints = volumePoints->View<R::FixedRows<3>>();
-            geometry.volumeBasis = volumeBasis->View<R::TableRows>();
-            geometry.volumeCachedDerivatives = owner->quadrature.positivity->cachedDerivatives;
-            geometry.maximumCellPoints = owner->quadrature.positivity->maximumCellPoints;
+            stencil.VisitKernelDescriptor([&](const auto &descriptor)
+                                          {
+                using Stencil = std::remove_cv_t<std::remove_reference_t<decltype(descriptor(0, 0))>>;
+                ModalPositivityGeometryT<Stencil> prepared;
+                prepared.stencil = descriptor;
+                prepared.basis = ReadStencilPointBasis<Stencil>(*basisRead);
+                bool matched = false;
+                volumeRead->VisitTyped([&](const auto &volume)
+                {
+                    if constexpr (std::is_same_v<std::decay_t<decltype(volume)>, typename StencilBasisTraits<Stencil>::VolumeSampling>)
+                    {
+                        prepared.volume = volume;
+                        matched = true;
+                    }
+                });
+                DNDS_check_throw_info(matched, "modal PP volume sampling does not match its numerical stencil");
+                prepared.maximumCellPoints = owner->quadrature.positivity->maximumCellPoints;
+                prepared.ValidateDevice(owner->metrics.Device());
+                geometry = prepared; });
             const auto deviceLocation = owner->metrics.Device();
             if (deviceLocation == R::Device::Host())
             {
-                hostBasis.emplace(owner->reconstruction->AcquireBasisRead());
-                const auto &view = hostBasis->EvaluationView();
-                geometry.basis = {view.cached, view.moments, view.geometry.cells,
-                                  CFV::Math::TaylorBasis(view.dimension, view.degree).KernelParameters(), view.cachedDerivatives, 1};
+                hostCompletion = R::Array<index>(R::RowLayout::Dense(1, 1), deviceLocation);
+                hostCompletion.SetName("Cauchy/modalPP/hostCompletion", DNDS_ALLOCATION_SITE());
                 const index threads = std::min<index>(OMP::DistributedThreads(), std::max<index>(1, owner->metrics.NumCell()));
                 for (index iWorker = 0; iWorker < threads; ++iWorker)
-                    cpuWorkers.emplace_back(policy.components, policy.modes, geometry.maximumCellPoints, policy.meanBase);
+                    cpuWorkers.emplace_back(policy.components, policy.modes, owner->quadrature.positivity->maximumCellPoints, policy.meanBase);
             }
             else
             {
@@ -120,8 +152,6 @@ namespace DNDS::Cauchy
                 DNDS_check_throw_info(input.PhysicalFieldNumber() == 1 && !owner->equation.HasMixture() &&
                                           input.ComponentNumber() >= 5 && input.ComponentNumber() <= 7,
                                       "CUDA modal PP requires combined perfect-gas flow5/SA/2EQ fields");
-                residentBasis.emplace(owner->reconstruction->AcquireResidentRead());
-                geometry.basis = residentBasis->PointBasisView();
                 if (const char *mapping = std::getenv("DNDS_CAUCHY_CUDA_MODAL_PP_MAPPING"))
                 {
                     const std::string value(mapping);
@@ -132,7 +162,14 @@ namespace DNDS::Cauchy
                 DNDS_check_throw_info(threads <= INT_MAX, "modal PP block size overflows int");
                 launch.threads = int(threads);
                 launch.blocks = EnvironmentInteger("DNDS_CAUCHY_CUDA_MODAL_PP_BLOCKS", 0);
-                CUDA::PrepareModalPositivityLaunch(deviceLocation, policy, geometry.maximumCellPoints, launch);
+                std::visit([&](const auto &view)
+                           {
+                    using Geometry = std::decay_t<decltype(view)>;
+                    auto buffer = R::MetadataBuffer<Geometry>({view}).CopyTo(deviceLocation, {deviceLocation, nullptr});
+                    buffer.SetDiagnosticName("Cauchy/modalPP/geometryDescriptor", DNDS_ALLOCATION_SITE());
+                    deviceGeometry.emplace(std::move(buffer)); }, geometry);
+                VisitDeviceGeometry([&](const auto &view)
+                                    { CUDA::PrepareModalPositivityLaunch<std::decay_t<decltype(view)>>(deviceLocation, policy, view.maximumCellPoints, launch); });
                 const index partials = CUDA::ModalPositivitySummaryRows(owner->metrics.NumCell(), launch);
                 device.emplace(DeviceStorage{
                     R::Array<NumericalStatus>(R::RowLayout::Dense(partials, 1), deviceLocation),
@@ -142,6 +179,11 @@ namespace DNDS::Cauchy
                     R::Array<real>(R::RowLayout::Dense(partials, 1), deviceLocation),
                     R::Array<real>(R::RowLayout::Dense(1, 1), deviceLocation)});
                 device->partialStatus.SetName("Cauchy/modalPP/statusPartials", DNDS_ALLOCATION_SITE());
+                const auto scalar = R::RowLayout::Dense(1, 1);
+                device->total = R::Array<index>(scalar, deviceLocation);
+                device->lowest = R::Array<real>(scalar, deviceLocation);
+                device->countSum = owner->reductions.Bind(device->count, device->total, R::Reduction::Sum);
+                device->minimumValue = owner->reductions.Bind(device->minimum, device->lowest, R::Reduction::Min);
                 device->status.SetName("Cauchy/modalPP/statusResult", DNDS_ALLOCATION_SITE());
                 device->partialCount.SetName("Cauchy/modalPP/countPartials", DNDS_ALLOCATION_SITE());
                 device->count.SetName("Cauchy/modalPP/count", DNDS_ALLOCATION_SITE());
@@ -151,9 +193,8 @@ namespace DNDS::Cauchy
                 DNDS_check_throw_info(false, "CUDA modal PP is unavailable in this build");
 #endif
             }
-            geometry.ValidateDevice(deviceLocation);
-            degree.SetName("Cauchy/positivity/degree", DNDS_ALLOCATION_SITE());
-            beta.SetName("Cauchy/positivity/beta", DNDS_ALLOCATION_SITE());
+            std::visit([&](const auto &view)
+                       { view.ValidateDevice(deviceLocation); }, geometry);
         }
     };
 }

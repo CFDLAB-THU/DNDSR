@@ -46,6 +46,32 @@ namespace DNDS::Algebra
             return Runtime::RowLayout::TiledColMajor(rows, width, 32);
         }
     };
+    /// Rows logically visit owned columns before ghost columns. When split,
+    /// values store all ghost blocks first, then all owned blocks in CSR order.
+    struct BlockColumnPartitionView
+    {
+        const int *ownedOffsets = nullptr;
+        index ghostBlocks = 0;
+
+        DNDS_DEVICE_CALLABLE index Slot(index row, index rowStart, index block) const
+        {
+            if (!ownedOffsets)
+                return rowStart + block;
+            const index ownedStart = ownedOffsets[row], ownedEnd = ownedOffsets[row + 1];
+            return block < ownedEnd - ownedStart ? ghostBlocks + ownedStart + block
+                                                 : rowStart + block - ownedEnd;
+        }
+    };
+    struct BlockColumnPartition
+    {
+        Runtime::MetadataBuffer<int> ownedOffsets;
+        index ghostBlocks = 0;
+
+        BlockColumnPartitionView View(Runtime::Device device) const
+        {
+            return ownedOffsets.empty() ? BlockColumnPartitionView{} : BlockColumnPartitionView{ownedOffsets.View(device).data(), ghostBlocks};
+        }
+    };
     /** @brief Borrowed dense-block rows for CPU and device kernels.
      * @details Each value row is one square block in the declared dense order. Sparse-row
      * offsets are field data with the same residency as values. The owner must
@@ -59,6 +85,7 @@ namespace DNDS::Algebra
         Runtime::ArrayView<const index, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> offsets;
         index blockSize = 0;
         bool rowMajorBlocks = false;
+        BlockColumnPartitionView partition;
         DNDS_DEVICE_CALLABLE index RowNumber() const { return offsets.RowCount() - 1; }
         DNDS_DEVICE_CALLABLE index BlockNumber(index iRow) const
         {
@@ -70,7 +97,7 @@ namespace DNDS::Algebra
         {
             if constexpr (Runtime::AccessBoundsChecks)
                 DNDS_HD_assert(iRow >= 0 && iRow < RowNumber() && iBlock >= 0 && iBlock < BlockNumber(iRow));
-            return values[offsets(iRow, 0) + iBlock];
+            return values[partition.Slot(iRow, offsets(iRow, 0), iBlock)];
         }
         DNDS_DEVICE_CALLABLE Scalar &Element(index iRow, index iBlock, index i, index j) const
         {
@@ -97,18 +124,20 @@ namespace DNDS::Algebra
         index _rows, _componentStride;
         bool _rowMajorBlocks;
         index _blockSize;
+        BlockColumnPartitionView _partition;
 
     public:
         explicit BlockMatrixView(BlockMatrixArrayView<Scalar> view)
             : BlockMatrixView(ArrayView{view.values.data, view.values.offsets, view.values.rows, view.values.width, view.values.stride,
                                         view.values.sizes, view.values.kind, view.values.device},
-                              view.offsets, view.blockSize, view.rowMajorBlocks)
+                              view.offsets, view.blockSize, view.rowMajorBlocks, view.partition)
         {
             view.ValidateDevice(Runtime::Device::Host());
         }
-        BlockMatrixView(ArrayView values, decltype(_offsets) offsets, index blockSize, bool rowMajorBlocks = false)
+        BlockMatrixView(ArrayView values, decltype(_offsets) offsets, index blockSize, bool rowMajorBlocks = false,
+                        BlockColumnPartitionView partition = {})
             : _blocks(values, blockSize, blockSize, Runtime::Device::Host(), rowMajorBlocks), _offsets(offsets),
-              _rows(offsets.RowCount() - 1), _componentStride(values.ElementStride()), _rowMajorBlocks(rowMajorBlocks), _blockSize(blockSize) {}
+              _rows(offsets.RowCount() - 1), _componentStride(values.ElementStride()), _rowMajorBlocks(rowMajorBlocks), _blockSize(blockSize), _partition(partition) {}
         index RowNumber() const { return _rows; }
         /// Scalar spacing inside each dense block; contiguous-only leaf
         /// specializations must test this once before their row loop.
@@ -128,7 +157,7 @@ namespace DNDS::Algebra
                     using Contiguous = Runtime::ArrayView<Scalar, Runtime::AccessBoundsChecks, Runtime::TableRows>;
                     callback(BlockMatrixView<Scalar, Runtime::TableRows>{Contiguous{values.data, nullptr, values.rows, values.width,
                                                                                     values.stride, nullptr, values.kind, values.device},
-                                                                         _offsets, _blockSize});
+                                                                         _offsets, _blockSize, false, _partition});
                     return;
                 }
             }
@@ -144,7 +173,7 @@ namespace DNDS::Algebra
         {
             if constexpr (Runtime::AccessBoundsChecks)
                 DNDS_assert(iRow >= 0 && iRow < _rows && iBlock >= 0 && iBlock < BlockNumber(iRow));
-            return _blocks[_offsets(iRow, 0) + iBlock];
+            return _blocks[_partition.Slot(iRow, _offsets(iRow, 0), iBlock)];
         }
     };
 
@@ -159,6 +188,7 @@ namespace DNDS::Algebra
             index blockSize;
             bool rowMajorBlocks;
             Runtime::AllocationOptions allocation;
+            BlockColumnPartition partition;
         };
         std::shared_ptr<const Layout> _layout;
         Runtime::Array<real> _values;
@@ -178,7 +208,8 @@ namespace DNDS::Algebra
                 : _layout(std::move(layout)), _lease(std::move(lease)), _offsets(std::move(offsets)) {}
             BlockMatrixArrayView<const real> ArrayView() const
             {
-                return {_lease.View<Runtime::UniformTableRows>(), _offsets.View<Runtime::FixedRows<1>>(), _layout->blockSize, _layout->rowMajorBlocks};
+                const auto values = _lease.View<Runtime::UniformTableRows>();
+                return {values, _offsets.View<Runtime::FixedRows<1>>(), _layout->blockSize, _layout->rowMajorBlocks, _layout->partition.View(values.device)};
             }
             auto View() const
             {
@@ -196,7 +227,8 @@ namespace DNDS::Algebra
                 : _layout(std::move(layout)), _lease(std::move(lease)), _offsets(std::move(offsets)) {}
             BlockMatrixArrayView<real> ArrayView() const
             {
-                return {_lease.View<Runtime::UniformTableRows>(), _offsets.View<Runtime::FixedRows<1>>(), _layout->blockSize, _layout->rowMajorBlocks};
+                const auto values = _lease.View<Runtime::UniformTableRows>();
+                return {values, _offsets.View<Runtime::FixedRows<1>>(), _layout->blockSize, _layout->rowMajorBlocks, _layout->partition.View(values.device)};
             }
             auto View() const
             {
@@ -210,7 +242,7 @@ namespace DNDS::Algebra
 
         BlockMatrixStorage(const std::vector<index> &blocksPerRow, index blockSize,
                            Runtime::Device device = Runtime::Device::Host(), MatrixTableOptions options = {}, bool rowMajorBlocks = false,
-                           std::optional<Runtime::Array<real>> values = {})
+                           std::optional<Runtime::Array<real>> values = {}, const std::vector<int> &ownedOffsets = {})
         {
             DNDS_check_throw_info(blockSize > 0 && blockSize <= std::numeric_limits<rowsize>::max() / blockSize,
                                   "invalid dense block dimension");
@@ -219,6 +251,8 @@ namespace DNDS::Algebra
             layout->rowMajorBlocks = rowMajorBlocks;
             layout->allocation = options.Allocation();
             layout->rows = index(blocksPerRow.size());
+            DNDS_check_throw_info(ownedOffsets.empty() || (ownedOffsets.size() == blocksPerRow.size() + 1 && ownedOffsets.front() == 0),
+                                  "invalid owned-column block offsets");
             _offsets = Runtime::Array<index>(Runtime::RowLayout::Dense(layout->rows + 1, 1));
             index totalBlocks = 0;
             {
@@ -228,11 +262,22 @@ namespace DNDS::Algebra
                 for (index iRow = 0; iRow < layout->rows; ++iRow)
                 {
                     const index count = blocksPerRow[iRow];
+                    if (!ownedOffsets.empty())
+                        DNDS_check_throw_info(ownedOffsets[iRow + 1] >= ownedOffsets[iRow] && index(ownedOffsets[iRow + 1]) - ownedOffsets[iRow] <= count,
+                                              "invalid owned-column block count");
                     DNDS_check_throw_info(count >= 0 && count <= std::numeric_limits<index>::max() - totalBlocks,
                                           "invalid block row length or total block overflow");
                     totalBlocks += count;
                     offsets(iRow + 1, 0) = totalBlocks;
                 }
+            }
+            if (!ownedOffsets.empty() && ownedOffsets.back() && ownedOffsets.back() < totalBlocks)
+            {
+                layout->partition.ownedOffsets = Runtime::MetadataBuffer<int>(ownedOffsets);
+                if (device != Runtime::Device::Host())
+                    layout->partition.ownedOffsets = layout->partition.ownedOffsets.CopyTo(device, {device, nullptr});
+                layout->partition.ownedOffsets.SetDiagnosticName("Algebra/blockMatrix/ownedColumnOffsets", DNDS_ALLOCATION_SITE());
+                layout->partition.ghostBlocks = totalBlocks - ownedOffsets.back();
             }
             if (values)
             {
@@ -262,6 +307,8 @@ namespace DNDS::Algebra
             return result;
         }
         const Runtime::Array<index> &OffsetArray() const { return _offsets; }
+        const BlockColumnPartition &Partition() const { return _layout->partition; }
+        /// Whole off-diagonal values in physical order. Use Read()/Write() for logical row/block addressing.
         const Runtime::Array<real> &Values() const { return _values; }
         Runtime::Device GetDevice() const { return _values.GetDevice(); }
         /// Explicit completed placement/snapshot. No host payload mirror is
@@ -272,7 +319,14 @@ namespace DNDS::Algebra
             if (!_values.Name().empty())
                 values.SetName(_values.Name());
             values.CopyFrom(_values, context).Wait();
-            return {_layout, std::move(values), _offsets.To(device, context)};
+            auto layout = _layout;
+            if (!Partition().ownedOffsets.empty() && device != GetDevice())
+            {
+                auto placed = std::make_shared<Layout>(*_layout);
+                placed->partition.ownedOffsets = Partition().ownedOffsets.CopyTo(device, context);
+                layout = std::move(placed);
+            }
+            return {std::move(layout), std::move(values), _offsets.To(device, context)};
         }
         ReadAccess Read(Runtime::ExecutionContext context = Runtime::ExecutionContext::Host()) const
         {

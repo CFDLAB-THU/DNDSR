@@ -20,7 +20,8 @@ namespace DNDS::Cauchy::CUDA
                 return a;
             }
         };
-        __global__ void Rows(ForceGeometry geometry, ForceInput values,
+        template <class Stencil>
+        __global__ void Rows(ForceGeometryT<Stencil> geometry, ForceInput values,
                              SpanView<const int> zones, ForceOutput partial, ForceOutput result, ForceCounter completed)
         {
             const auto &stencil = geometry.stencil(0, 0);
@@ -28,7 +29,7 @@ namespace DNDS::Cauchy::CUDA
             for (index iBoundary = index(blockIdx.x) * Threads + threadIdx.x; iBoundary < geometry.faces.RowCount(); iBoundary += index(gridDim.x) * Threads)
             {
                 const auto range = geometry.faces(iBoundary, 0);
-                const int zone = stencil.topology.GetFaceZone(range.face);
+                const int zone = stencil.FaceZone(range.face);
                 bool selected = false;
                 for (index iZone = 0; iZone < zones.size(); ++iZone)
                     selected |= zones[iZone] == zone;
@@ -68,7 +69,8 @@ namespace DNDS::Cauchy::CUDA
         DNDS_check_throw_info(points >= 0, "negative boundary force point count");
         return std::max(index(1), std::min(index(256), points / Threads + (points % Threads != 0)));
     }
-    void AccumulateBoundaryForce(R::ExecutionContext context, ForceGeometry geometry, ForceInput values,
+    template <class Stencil>
+    void AccumulateBoundaryForce(R::ExecutionContext context, ForceGeometryT<Stencil> geometry, ForceInput values,
                                  SpanView<const int> zones, ForceOutput partial, ForceOutput result, ForceCounter completed)
     {
         R::ValidateViewDevices(context.device, geometry, values, partial, result, completed);
@@ -83,10 +85,14 @@ namespace DNDS::Cauchy::CUDA
             for (const void *input : {static_cast<const void *>(geometry.stencil.data), static_cast<const void *>(geometry.faces.data), static_cast<const void *>(values.data)})
                 DNDS_check_throw_info(!input || outputs[i] != input, "CUDA boundary force output aliases input");
         }
-        R::CheckKernelArgumentBudget<ForceGeometry, ForceInput, SpanView<const int>, ForceOutput, ForceOutput, ForceCounter>();
+        R::CheckKernelArgumentBudget<ForceGeometryT<Stencil>, ForceInput, SpanView<const int>, ForceOutput, ForceOutput, ForceCounter>();
         const auto stream = ::DNDS::Runtime::CUDAStream(context);
         DNDS_check_throw_info(cudaMemsetAsync(completed.data, 0, sizeof(unsigned int), stream) == cudaSuccess, "CUDA boundary force counter reset failed");
         Rows<<<unsigned(partial.RowCount()), Threads, 0, stream>>>(geometry, values, zones, partial, result, completed);
         DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "CUDA boundary force reduction launch failed");
     }
+    template void AccumulateBoundaryForce(R::ExecutionContext, ForceGeometryT<FiniteVolumeStencilView>, ForceInput, SpanView<const int>, ForceOutput, ForceOutput, ForceCounter);
+    template void AccumulateBoundaryForce(R::ExecutionContext, ForceGeometryT<CartesianFiniteVolumeStencilView<2>>, ForceInput, SpanView<const int>, ForceOutput, ForceOutput, ForceCounter);
+    template void AccumulateBoundaryForce(R::ExecutionContext, ForceGeometryT<CartesianFiniteVolumeStencilView<3>>, ForceInput, SpanView<const int>, ForceOutput, ForceOutput, ForceCounter);
+
 }

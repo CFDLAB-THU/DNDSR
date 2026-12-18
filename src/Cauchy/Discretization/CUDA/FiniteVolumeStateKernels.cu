@@ -1,5 +1,6 @@
 #include "DNDS/Runtime/Execution/CUDAStream.hpp"
 #include "Cauchy/Discretization/CUDA/FiniteVolumeStateKernels.hpp"
+#include "Cauchy/Discretization/CellKernelViews.hpp"
 #include "DNDS/Runtime/Execution/KernelArguments.hpp"
 #include <cuda_runtime.h>
 #include <cub/block/block_reduce.cuh>
@@ -12,7 +13,7 @@ namespace DNDS::Cauchy::CUDA
     namespace
     {
         constexpr int Threads = 128;
-        using Cells = R::ArrayView<const real, false, R::FixedRows<8>>;
+        using Cells = R::ArrayView<const real, false, R::FixedRows<1>>;
         using ActiveRows = R::ArrayView<const uint8_t, R::AccessBoundsChecks, R::FixedRows<1>>;
         __device__ StateReductionValue Merge(StateReductionValue a, StateReductionValue b)
         {
@@ -72,24 +73,28 @@ namespace DNDS::Cauchy::CUDA
                               static_cast<unsigned long long>(reduced.firstInvalid));
             }
         }
-        __global__ void AdmissibilityRows(StateInput means, AdmissibilityView bounds, StateReductionOutput scratch, ActiveRows activeRows)
+        template <class CellView>
+        __global__ void AdmissibilityRows(StateInput means, AdmissibilityView bounds, StateReductionOutput scratch, CellView cells)
         {
             StateReductionValue value{1, -1};
             for (index iCell = index(blockIdx.x) * blockDim.x + threadIdx.x; iCell < means.RowCount(); iCell += index(gridDim.x) * blockDim.x)
-                if ((!activeRows.RowCount() || activeRows(iCell, 0)) && !bounds.Admissible(means[iCell]))
+                if (cells.IsActive(iCell) && !bounds.Admissible(means[iCell]))
                     value = Merge(value, {0, iCell});
             AtomicBlockMinimum(value, scratch);
         }
-        __global__ void StableStepRows(StateInput sums, Cells cells, real cfl, StateReductionOutput result)
+        template <class CellView>
+        __global__ void StableStepRows(StateInput sums, CellView cells, real cfl, StateReductionOutput result)
         {
             StateReductionValue value{std::numeric_limits<real>::max(), -1};
             for (index iCell = index(blockIdx.x) * blockDim.x + threadIdx.x; iCell < sums.RowCount(); iCell += index(gridDim.x) * blockDim.x)
             {
+                if (!cells.IsActive(iCell))
+                    continue;
                 const real radius = sums(iCell, 0);
                 if (!(isfinite(radius) && radius > 0))
                     value = Merge(value, {value.value, iCell});
                 else
-                    value = Merge(value, {cfl * cells(iCell, 0) / radius, -1});
+                    value = Merge(value, {cfl * cells.GetCellVol(iCell) / radius, -1});
             }
             using Reduce = cub::BlockReduce<StateReductionValue, Threads, cub::BLOCK_REDUCE_RAKING_COMMUTATIVE_ONLY>;
             __shared__ typename Reduce::TempStorage temporary;
@@ -140,25 +145,25 @@ namespace DNDS::Cauchy::CUDA
         StatusRows<<<1, Threads, 0, stream>>>(scratch.ConstView(), {}, result);
         DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "CUDA status final reduction launch failed");
     }
+    template <class CellView>
     void AdmissibleMeans(R::ExecutionContext context, StateInput means, AdmissibilityView bounds,
-                         StateReductionOutput result, ActiveRows activeRows)
+                         StateReductionOutput result, CellView cells)
     {
         DNDS_check_throw_info(context.device.space == R::MemorySpace::CUDA, "CUDA admissibility requires a CUDA context");
         R::ValidateViewDevices(context.device, means, result);
         DNDS_check_throw_info(means.kind == R::RowLayoutKind::Table && result.RowCount() == 1 &&
                                   static_cast<const void *>(means.data) != result.data &&
-                                  static_cast<const void *>(activeRows.data) != result.data,
+                                  !CellKernelDetail::Aliases(cells, result.data),
                               "CUDA admissibility result shape/alias differs");
-        if (activeRows.RowCount())
-            activeRows.ValidateDevice(context.device);
-        DNDS_check_throw_info(!activeRows.RowCount() || activeRows.RowCount() == means.RowCount(), "CUDA admissibility row mask differs");
+        cells.ValidateDevice(context.device);
+        DNDS_check_throw_info(cells.NumCell() == means.RowCount(), "CUDA admissibility cell count differs");
         const int flowWidth = bounds.thermal.flowFirst < 0 ? 4 : 5;
         DNDS_check_throw_info(means.Width() >= flowWidth && means.Width() <= flowWidth + 2 && bounds.thermal.components == means.Width() &&
                                   bounds.thermal.independent == 0 &&
                                   bounds.thermal.speciesEnergies[0].empty() && bounds.thermal.speciesEnergies[1].empty() &&
                                   bounds.rans.components == means.Width() - flowWidth && (!bounds.rans.components || bounds.ransFirst == flowWidth),
                               "CUDA admissibility view differs from the declared flow and RANS blocks");
-        R::CheckKernelArgumentBudget<StateInput, AdmissibilityView, StateReductionOutput, ActiveRows>();
+        R::CheckKernelArgumentBudget<StateInput, AdmissibilityView, StateReductionOutput, CellView>();
         const auto stream = ::DNDS::Runtime::CUDAStream(context);
         // The temporary all-ones value bits are an unsigned atomic identity,
         // never read as a floating value. Every block publishes exact 0 or 1;
@@ -167,29 +172,45 @@ namespace DNDS::Cauchy::CUDA
         DNDS_check_throw_info(cudaMemsetAsync(result.data, 0xff, sizeof(StateReductionValue), stream) == cudaSuccess,
                               "CUDA admissibility identity reset failed");
         const auto blocks = unsigned(std::max<index>(1, std::min<index>(INT_MAX, means.RowCount() / Threads + (means.RowCount() % Threads != 0))));
-        AdmissibilityRows<<<blocks, Threads, 0, stream>>>(means, bounds, result, activeRows);
+        AdmissibilityRows<<<blocks, Threads, 0, stream>>>(means, bounds, result, cells);
         DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "CUDA admissibility row launch failed");
     }
-    void MinimumStableStep(R::ExecutionContext context, StateInput sums, Cells cells, real cfl,
+    template <class CellView>
+    void MinimumStableStep(R::ExecutionContext context, StateInput sums, CellView cells, real cfl,
                            StateReductionInput identity, StateReductionOutput result)
     {
         DNDS_check_throw_info(context.device.space == R::MemorySpace::CUDA, "CUDA CFL reduction needs a CUDA context");
         R::ValidateViewDevices(context.device, sums, cells, identity, result);
         DNDS_check_throw_info(sums.kind == R::RowLayoutKind::Table && sums.Width() == 1 &&
-                                  cells.RowCount() >= sums.RowCount() && std::isfinite(cfl) && cfl > 0 &&
+                                  cells.NumCell() == sums.RowCount() && std::isfinite(cfl) && cfl > 0 &&
                                   identity.RowCount() == 1 && result.RowCount() == 1 && identity.data != result.data &&
-                                  static_cast<const void *>(result.data) != sums.data && static_cast<const void *>(result.data) != cells.data,
+                                  static_cast<const void *>(result.data) != sums.data && !CellKernelDetail::Aliases(cells, result.data),
                               "CUDA stable-step shape/control differs");
         const auto stream = ::DNDS::Runtime::CUDAStream(context);
         DNDS_check_throw_info(cudaMemcpyAsync(result.data, identity.data, sizeof(StateReductionValue), cudaMemcpyDeviceToDevice, stream) == cudaSuccess,
                               "CUDA stable-step reset failed");
         if (!sums.RowCount())
             return;
-        R::CheckKernelArgumentBudget<StateInput, Cells, real, StateReductionOutput>();
+        R::CheckKernelArgumentBudget<StateInput, CellView, real, StateReductionOutput>();
         // Grid-stride iteration handles even inputs beyond the hardware grid limit;
         // there is no partial-buffer capacity constraining the launch.
         const auto blocks = unsigned(std::min<index>(INT_MAX, sums.RowCount() / Threads + (sums.RowCount() % Threads != 0)));
         StableStepRows<<<blocks, Threads, 0, stream>>>(sums, cells, cfl, result);
         DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "CUDA stable-step row launch failed");
     }
+    void AdmissibleMeans(R::ExecutionContext context, StateInput means, AdmissibilityView bounds, StateReductionOutput result, ActiveRows active)
+    {
+        AdmissibleMeans(context, means, bounds, result, CellKernelDetail::SelectedRows{active, means.RowCount()});
+    }
+    void MinimumStableStep(R::ExecutionContext context, StateInput sums, Cells cells, real cfl, StateReductionInput identity, StateReductionOutput result)
+    {
+        MinimumStableStep(context, sums, CFV::StoredFiniteVolumeCellView{cells, sums.RowCount()}, cfl, identity, result);
+    }
+#define DNDS_INSTANTIATE_CELL_STATE(Cells)                                                                          \
+    template void AdmissibleMeans(R::ExecutionContext, StateInput, AdmissibilityView, StateReductionOutput, Cells); \
+    template void MinimumStableStep(R::ExecutionContext, StateInput, Cells, real, StateReductionInput, StateReductionOutput);
+    DNDS_INSTANTIATE_CELL_STATE(CFV::StoredFiniteVolumeCellView)
+    DNDS_INSTANTIATE_CELL_STATE(CFV::CartesianFiniteVolumeCellView<2>)
+    DNDS_INSTANTIATE_CELL_STATE(CFV::CartesianFiniteVolumeCellView<3>)
+#undef DNDS_INSTANTIATE_CELL_STATE
 }

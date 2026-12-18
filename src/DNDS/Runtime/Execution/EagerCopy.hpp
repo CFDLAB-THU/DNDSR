@@ -21,7 +21,7 @@ namespace DNDS::Runtime
         DNDS_check_throw_info(Detail::IndependentBuffers(source, destination) &&
                                   source.Bytes() == destination.Bytes(),
                               "eager copy requires independent nonoverlapping equal-size buffers");
-        DNDS_check_throw_info(gpu == (context.device.space == MemorySpace::CUDA) &&
+        DNDS_check_throw_info(gpu == (context.device != Device::Host()) &&
                                   (srcDevice == Device::Host() || srcDevice == context.device) &&
                                   (dstDevice == Device::Host() || dstDevice == context.device),
                               "eager copy placement mismatch");
@@ -49,12 +49,18 @@ namespace DNDS::Runtime
                                {
                 retained->source.Complete(!error);
                 retained->destination.Complete(!error);
-                try
+                if (!error)
                 {
-                    for (auto *owner : {&retained->sourceOwner, &retained->destinationOwner})
-                        if (owner->GetDevice().space == MemorySpace::CUDA && owner->CanReleaseOrdered(retained->context))
-                            owner->ReleaseOn(retained->context);
-                }
-                catch (...) { std::terminate(); } }, {{source, AccessMode::Read}, {destination, AccessMode::Write}});
+                    try
+                    {
+                        for (auto *owner : {&retained->sourceOwner, &retained->destinationOwner})
+                            if (owner->GetDevice().space == MemorySpace::CUDA && owner->CanReleaseOrdered(retained->context))
+                                owner->ReleaseOn(retained->context);
+                    }
+                    catch (...)
+                    {
+                        std::terminate();
+                    }
+                } }, {{source, AccessMode::Read}, {destination, AccessMode::Write}});
     }
 }

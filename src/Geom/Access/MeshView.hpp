@@ -71,6 +71,7 @@ namespace DNDS::Geom
         Runtime::PairReadView<NodePeriodicBits> cellFaceBits{};
         Runtime::PairReadView<ElemInfo> faceInfo{};
         bool periodic = false;
+        Runtime::PairReadView<index> cellFaceNeighbors{};
 
         void ValidateDevice(Runtime::Device device) const
         {
@@ -78,6 +79,8 @@ namespace DNDS::Geom
             faceInfo.ValidateDevice(device);
             if (periodic)
                 cellFaceBits.ValidateDevice(device);
+            if (cellFaceNeighbors.owned.RowCount())
+                cellFaceNeighbors.ValidateDevice(device);
         }
         DNDS_DEVICE_CALLABLE auto CellFaces(index iCell) const { return cellFaces[iCell]; }
         DNDS_DEVICE_CALLABLE Runtime::RowSpan<const index, Runtime::AccessBoundsChecks, 2, 2> FaceCells(index iFace) const
@@ -102,6 +105,8 @@ namespace DNDS::Geom
         }
         DNDS_DEVICE_CALLABLE index CellFaceOther(index iCell, index iFace, rowsize slot) const
         {
+            if (iCell < cellFaceNeighbors.owned.RowCount())
+                return cellFaceNeighbors(iCell, slot);
             return FaceCells(iFace)[CellIsFaceBack(iCell, iFace, slot) ? 1 : 0];
         }
     };

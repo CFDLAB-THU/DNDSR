@@ -1,4 +1,6 @@
 #pragma once
+#include "Cauchy/Implicit/JacobianAssemblyMap.hpp"
+#include "Cauchy/Config/LocalRows.hpp"
 #include "Cauchy/Discretization/EquationPhysicsProfile.hpp"
 
 #include "Cauchy/Implicit/ACMJacobianRow.hpp"
@@ -15,10 +17,11 @@
 
 namespace DNDS::Cauchy::CPU
 {
-    struct ACMJacobianPreparation
+    template <class Stencil>
+    struct ACMJacobianPreparationT
     {
         ACM::Parameters physics;
-        FiniteVolumeStencilView stencil;
+        Stencil stencil;
         SpanView<const BoundaryCondition> conditions;
         Algebra::DofComponentView<const real> input;
         RHSScalarView tau, radius;
@@ -31,7 +34,17 @@ namespace DNDS::Cauchy::CPU
         bool physicalBoundary = true;
         RigidFrameParameters frame;
         RHSScalarView incoming;
-        Runtime::RowSelection rows;
+        LocalRowSelection rows;
+        /// The additive source entrance initialized this diagonal row.
+        /// Laminar source-free requests may leave it uninitialized.
+        bool sourcePrepared = false;
+        JacobianAssemblyMap mapping{};
     };
-    NumericalStatus PrepareACMFluxJacobian(const ACMJacobianPreparation &) noexcept;
+    using ACMJacobianPreparation = ACMJacobianPreparationT<FiniteVolumeStencilView>;
+    template <class Stencil>
+    NumericalStatus PrepareACMFluxJacobian(const ACMJacobianPreparationT<Stencil> &) noexcept;
+    inline NumericalStatus PrepareACMFluxJacobian(const ACMJacobianPreparation &request) noexcept
+    {
+        return PrepareACMFluxJacobian<FiniteVolumeStencilView>(request);
+    }
 }

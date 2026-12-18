@@ -1,17 +1,20 @@
 #pragma once
+#include "CFV/Detail/LocalRows.hpp"
 
 #include "CFV/Detail/ReconstructionDeviceView.hpp"
 #include "CFV/Math/FaceGeometry.hpp"
 #include "DNDS/Runtime/Storage/Buffer.hpp"
 #include "DNDS/Core/Span.hpp"
 
+#include "CFV/Math/BoundaryFaceFlags.hpp"
+
 namespace DNDS::CFV::Detail
 {
-    using GradientIndices = Runtime::ArrayView<const index, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>;
+    using GradientIndices = Runtime::ArrayView<const LocalIndex, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>;
     using GradientField = Runtime::PairReadView<real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows>;
     using GradientInput = Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows>;
     using GradientOutput = Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows>;
-    using GradientCellGeometry = Runtime::ArrayView<const real, false, Runtime::FixedRows<8>>;
+    using GradientCellGeometry = Runtime::ArrayView<const real, false, Runtime::FixedRows<1>>;
 
     /// Prepared incidence weights for GG/LS/GGMP. Boundary IDs index physical
     /// face-center targets. A weight has three directions; the unused third
@@ -23,6 +26,12 @@ namespace DNDS::CFV::Detail
         Geom::CellFaceIncidenceView topology;
         FacePeriodicView periodic;
         int dimension = 0;
+        DNDS_DEVICE_CALLABLE index Select(index cell) const { return cell; }
+        DNDS_DEVICE_CALLABLE auto Faces(index cell) const { return topology.CellFaces(cell); }
+        DNDS_DEVICE_CALLABLE index Other(index cell, index face, rowsize slot) const { return topology.CellFaceOther(cell, face, slot); }
+        DNDS_DEVICE_CALLABLE bool Back(index cell, index face, rowsize slot) const { return topology.CellIsFaceBack(cell, face, slot); }
+        DNDS_DEVICE_CALLABLE index BoundaryRow(index cell, index, rowsize slot) const { return boundaryIds(offsets(cell, 0) + slot, 0); }
+        DNDS_DEVICE_CALLABLE real Weight(index, index cell, index, rowsize slot, int direction) const { return weights(offsets(cell, 0) + slot, direction); }
         void ValidateDevice(Runtime::Device device) const
         {
             Runtime::ValidateViewDevices(device, offsets, boundaryIds, weights, topology, periodic);
@@ -42,10 +51,20 @@ namespace DNDS::CFV::Detail
         }
     };
 
-    void EvaluateGradient(GradientKernelView plan, Runtime::RowSelection selection, GradientVectorRanges vectors,
+    void EvaluateGradient(GradientKernelView plan, LocalRowSelection selection, GradientVectorRanges vectors,
                           GradientField mean, GradientInput boundary, GradientOutput output);
-    void LaunchGradient(Runtime::ExecutionContext context, GradientKernelView plan, Runtime::RowSelection selection, DevicePeriodicBlocks vectors,
+    void LaunchGradient(Runtime::ExecutionContext context, GradientKernelView plan, LocalRowSelection selection, DevicePeriodicBlocks vectors,
                         GradientField mean, GradientInput boundary, GradientOutput output);
+
+    struct GradientBarthGeometry
+    {
+        Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::FixedRows<3>> centers, faces;
+        void ValidateDevice(Runtime::Device device) const { Runtime::ValidateViewDevices(device, centers, faces); }
+    };
+    void EvaluateGradientBarth(GradientKernelView, GradientBarthGeometry, LocalRowSelection, GradientVectorRanges,
+                               GradientField, GradientInput, GradientOutput raw, GradientOutput limited);
+    void LaunchGradientBarth(Runtime::ExecutionContext, GradientKernelView, GradientBarthGeometry, LocalRowSelection,
+                             DevicePeriodicBlocks, GradientField, GradientInput, GradientOutput raw, GradientOutput limited);
 
     /// Linear-mode projection. toCoefficients scales gradients by the isotropic
     /// cell length and clears higher modes; extraction divides only the linear
@@ -63,6 +82,12 @@ namespace DNDS::CFV::Detail
         Geom::CellFaceIncidenceView topology;
         FacePeriodicView periodic;
         int dimension = 0;
+        BoundaryFaceFlagsView boundaryFlags;
+        DNDS_DEVICE_CALLABLE auto Faces(index cell) const { return topology.CellFaces(cell); }
+        DNDS_DEVICE_CALLABLE index Other(index cell, index face, rowsize slot) const { return topology.CellFaceOther(cell, face, slot); }
+        DNDS_DEVICE_CALLABLE bool Back(index cell, index face, rowsize slot) const { return topology.CellIsFaceBack(cell, face, slot); }
+        DNDS_DEVICE_CALLABLE bool Mirror(index cell, index, rowsize, index &ordinal) const { return boundaryFlags.MirrorsNext(cell, ordinal); }
+        DNDS_DEVICE_CALLABLE Geom::tGPoint Reflection(index face) const { return boundaryFlags.Reflection(face); }
         void ValidateDevice(Runtime::Device device) const
         {
             Runtime::ValidateViewDevices(device, offsets, topology, periodic);
@@ -86,8 +111,8 @@ namespace DNDS::CFV::Detail
     };
     /// scratch is a reserved CPU-worker table with six gradient-width segments
     /// per row. CUDA uses bounded thread-local scratch for 4 to 7 components.
-    void LimitGradient(GradientLimiterView plan, Runtime::RowSelection selection, GradientVectorRanges vectors,
+    void LimitGradient(GradientLimiterView plan, LocalRowSelection selection, GradientVectorRanges vectors,
                        GradientLimiterValues values, GradientOutput output, GradientOutput scratch);
-    void LaunchGradientLimiter(Runtime::ExecutionContext context, GradientLimiterView plan, Runtime::RowSelection selection,
+    void LaunchGradientLimiter(Runtime::ExecutionContext context, GradientLimiterView plan, LocalRowSelection selection,
                                DevicePeriodicBlocks vectors, GradientLimiterValues values, GradientOutput output, Runtime::ArrayView<int> status);
 }

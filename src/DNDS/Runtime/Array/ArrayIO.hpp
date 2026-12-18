@@ -538,7 +538,7 @@ namespace DNDS::Runtime
         Detail::IOCheck(valid, mpi, perRank, "native Array output policy disagrees with logical shape or allocation failed");
         {
             auto write = result->Write();
-            auto pointer = write.View<uint8_t>().data;
+            auto pointer = write.BorrowData<uint8_t>();
             if (format == 4)
                 // Collective dataset order comes from the archive. A selected
                 // CSR or padded destination can lack a width even with rows.

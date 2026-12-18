@@ -24,7 +24,7 @@ namespace DNDS::Cauchy
         {
             std::shared_ptr<Runtime::CommunicationContext> control;
             std::vector<DomainFiles> domains;
-            Json resolved, outputController, domainPaths, snapshotManifest;
+            Json resolved, outputController, domainPaths, snapshotManifest, overset;
             std::string checkpointPath, temporaryManifest, snapshotPath;
             real time = 0;
             index step = 0;
@@ -51,6 +51,8 @@ namespace DNDS::Cauchy
                     serializer.OpenFile(temporaryManifest, false);
                     serializer.WriteInt("cauchy_simulation_format", 1);
                     serializer.WriteString("domains_json", domainPaths.dump());
+                    if (!overset.is_null())
+                        serializer.WriteString("tree_overset_json", overset.dump());
                     serializer.WriteReal("accepted_time", time);
                     serializer.WriteIndex("accepted_step", step);
                     if (!outputController.is_null())
@@ -134,7 +136,7 @@ namespace DNDS::Cauchy
             if (checkpoint)
             {
                 files.checkpointPath = plan.InternalCheckpointPath(iDomain, token);
-                files.checkpoint.emplace(domain.CaptureInternalCheckpoint(files.communication, state, true, _data->staging));
+                files.checkpoint.emplace(domain.CaptureInternalCheckpoint(files.communication, state, true, config.Output().implicit.exactCheckpoint, _data->staging));
             }
             batch->domains.push_back(std::move(files));
             return [batch] { batch->Write(); }; });
@@ -154,6 +156,7 @@ namespace DNDS::Cauchy
             batch->snapshotPath = plan.SnapshotManifestPath(token);
             batch->checkpointPath = plan.CheckpointPath(token);
             batch->checkpoint = checkpoint;
+            if (checkpoint) batch->overset=simulation.OversetCheckpoint();
             batch->time = simulation.Time();
             batch->step = index(simulation.Step());
             const auto &placement = simulation.Placement();

@@ -39,6 +39,66 @@ namespace DNDS::Physics::RANS
         return {};
     }
 
+    /// RANS fraction used by the active hybrid source, sampled at the cell
+    /// mean. DDES and SST keep full shielding when the DES length does not
+    /// activate in the F2-shielded path. SST-IDDES uses its own shielding.
+    DNDS_DEVICE_CALLABLE inline NumericalResult<real> TryDESShield(const PointParameters &parameters, const Point &point) noexcept
+    {
+        const auto status = CheckPoint(parameters, point);
+        if (!status)
+            return status;
+        if (!(parameters.desScale > 0 && parameters.desScale <= 100 &&
+              std::isfinite(point.cellLength) && point.cellLength > 0))
+            return NumericalStatus{NumericalError::InvalidInput};
+        const real d = std::min(point.wallDistance, std::pow(veryLargeReal, 1. / 6.));
+        const real rho = point.state[0], nu = point.molecularViscosity / rho;
+        const real lesLength = parameters.desScale * point.cellLength;
+        if (parameters.kind == ModelKind::KOmegaSST)
+        {
+            if (parameters.UsesSSTHybridLength())
+            {
+                if (parameters.sstHybridMode == SSTHybridMode::WMLES)
+                    return SSTIDDESShield(point.wallDistance, point.cellLength, 0, 0, parameters.sstHybridMode);
+                const Eigen::Vector3d velocity = point.state.template segment<3>(1) / rho;
+                const Eigen::Matrix3d gradU =
+                    (point.gradient.template block<3, 3>(0, 1) - point.gradient.col(0) * velocity.transpose()) / rho;
+                const real mut = GetMut_SST<3, const Eigen::Matrix<real, 7, 1> &, const Eigen::Matrix<real, 3, 7> &, false>(
+                    point.state, point.gradient, point.molecularViscosity, point.wallDistance, parameters.sst);
+                return SSTIDDESShield(point.wallDistance, point.cellLength, mut / rho, gradU.norm(), parameters.sstHybridMode);
+            }
+            const real floor = std::pow(verySmallReal, 1. / 4.);
+            const real k = std::max(point.state[5] / rho, floor);
+            const real omega = std::max(point.state[6] / rho, floor);
+            const real f2 = SSTF2(k, omega, nu, point.wallDistance);
+            return std::sqrt(k) / (.09 * omega) * (1 - f2) > lesLength ? f2 : 1.0;
+        }
+        if (parameters.kind != ModelKind::SA)
+            return NumericalStatus{NumericalError::UnsupportedRequest};
+        if (parameters.desMode == SAHybridMode::DES97)
+            return d <= lesLength ? 1.0 : 0.0;
+
+        const real chi = point.state[5] * parameters.viscosityReference / point.molecularViscosity;
+        const real chi3 = cube(chi);
+        const real fnu1 = chi > 0 ? chi3 / (chi3 + cube(SA::cnu1)) : 0.0;
+        const real nuTur = chi > 0 ? nu * chi * fnu1 : 0.0;
+        const Eigen::Vector3d velocity = point.state.template segment<3>(1) / rho;
+        const Eigen::Matrix3d velocityGradient =
+            (point.gradient.template block<3, 3>(0, 1) - point.gradient.col(0) * velocity.transpose()) / rho;
+        const real denominator = SADESDenominator(d, velocityGradient.norm());
+        real shield = 0;
+        if (parameters.desMode == SAHybridMode::DDES)
+        {
+            const real ft2 = parameters.sa.useFt2 ? 1.2 * std::exp(-.5 * sqr(chi)) : 0.0;
+            const real psi = SADESPsi(chi, fnu1, 1 - chi / (1 + chi * fnu1), ft2);
+            shield = d <= lesLength * psi ? 1.0 : SADDESShield((nuTur + nu) / denominator);
+        }
+        else
+            shield = SAIDDESShield(.25 - d / point.cellLength, nuTur / denominator, parameters.desMode);
+        if (!std::isfinite(shield))
+            return NumericalStatus{NumericalError::InvalidState};
+        return shield;
+    }
+
     /// Euler turbulent transport formulas. The false diagnostic template
     /// arguments suppress legacy fatal printing; outputs are checked here and
     /// failures returned explicitly. No clipping or alternate closure is added.
@@ -106,7 +166,8 @@ namespace DNDS::Physics::RANS
         switch (parameters.kind)
         {
         case ModelKind::SA:
-            GetVisFlux_SA<3>(point.state, gradient, normal, parameters.viscosityReference, point.molecularViscosity, flux);
+            GetVisFlux_SA<3>(point.state, gradient, normal, parameters.viscosityReference, point.molecularViscosity, flux,
+                             parameters.saDensityCorrection);
             break;
         case ModelKind::KOmegaWilcox:
             GetVisFlux_KOWilcox<3>(point.state, gradient, normal, turbulentViscosity, point.wallDistance, point.molecularViscosity, flux, parameters.kOmega);
@@ -147,14 +208,16 @@ namespace DNDS::Physics::RANS
         case ModelKind::SA:
             GetSource_SA<3, State, Gradient, Source, false>(point.state, point.gradient, parameters.viscosityReference, point.molecularViscosity, point.gamma,
                                                             std::min(point.wallDistance, std::pow(veryLargeReal, 1. / 6.)), parameters.desScale, point.cellLength, parameters.desMode,
-                                                            source, parameters.saRotationCorrection, mode, parameters.sa, parameters.saVersion);
+                                                            source, parameters.saRotationCorrection, mode, parameters.sa, parameters.saVersion,
+                                                            parameters.saDensityCorrection);
             break;
         case ModelKind::KOmegaWilcox:
             GetSource_KOWilcox<3>(point.state, point.gradient, point.molecularViscosity, point.wallDistance, source, mode, parameters.kOmega);
             break;
         case ModelKind::KOmegaSST:
             GetSource_SST<3>(point.state, point.gradient, point.molecularViscosity, point.wallDistance,
-                             point.cellLength * parameters.desScale, source, mode, parameters.sst, parameters.sstProduction);
+                             point.cellLength * parameters.desScale, source, mode, parameters.sst, parameters.sstProduction,
+                             point.cellLength, parameters.desScale, parameters.sstHybridMode);
             break;
         default:
             break;

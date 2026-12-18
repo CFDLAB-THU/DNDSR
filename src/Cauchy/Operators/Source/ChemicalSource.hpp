@@ -4,6 +4,11 @@
 #include "DNDS/Core/OptionalRef.hpp"
 #include "Physics/Chemistry/ReactorStepSettings.hpp"
 
+namespace DNDS::CFV
+{
+    class FiniteVolumePlan;
+}
+
 namespace DNDS::Cauchy
 {
     /// Synchronous owned-only CPU point-source operator. Replaces values with
@@ -46,4 +51,11 @@ namespace DNDS::Cauchy
     void AdvanceChemicalSource(const EquationSystem &, const EquationDofs &, EquationDofs &,
                                const Physics::Chemistry::ChemicalWorkerPool &, real dt,
                                const Physics::Chemistry::ReactorStepSettings &controls = {}, real sourceScale = 1);
+    /// Geometry-bound form used by the domain reactor stage. Solid rows are
+    /// copied exactly and never submitted to the EOS or chemical integrator.
+    void AdvanceChemicalSource(const CFV::FiniteVolumePlan &, const EquationSystem &,
+                               const EquationDofs &, EquationDofs &,
+                               const Physics::Chemistry::ChemicalWorkerPool &, real dt,
+                               const Physics::Chemistry::ReactorStepSettings &controls = {}, real sourceScale = 1);
+
 }

@@ -71,6 +71,115 @@ TEST_CASE("Work classification rejects missing deeper closure without fetching r
         CHECK_NOTHROW(EntityWorkPartition::Build(*fixture.mesh, EntityKind::Cell, {path}));
 }
 
+TEST_CASE("Explicit work dependencies classify input families and preserve empty ranks")
+{
+    for (bool emptyPeer : {false, true})
+    {
+        const int active = emptyPeer && mpi.size > 1 ? mpi.size - 1 : mpi.size;
+        const I owned = mpi.rank < active ? 3 : 0;
+        const auto cells = EntitySpace::CreateOwned(EntityKind::Cell, mpi, owned);
+        const auto ownedNodes = cells.CreateSibling(EntityKind::Node, owned ? 2 : 0);
+        std::vector<I> ghosts;
+        if (owned && active > 1)
+            ghosts.push_back(2 * ((mpi.rank + 1) % active));
+        const auto nodes = ownedNodes.WithGhosts(ghosts);
+        auto state = std::make_shared<const int>(17);
+        std::vector<EntityWorkPartition::DependencyRows> dependencies{
+            {nodes, std::vector<std::vector<I>>(size_t(owned))},
+            {cells, std::vector<std::vector<I>>(size_t(owned))}};
+        std::vector<I> core, dependent;
+        for (I row = 0; row < owned; ++row)
+        {
+            dependencies[1].rows[size_t(row)] = {row};
+            if (row == 0)
+                dependencies[0].rows[0] = {0, 0};
+            if (row == 1)
+            {
+                const I input = nodes.NumGhost() ? nodes.NumOwned() : 1;
+                dependencies[0].rows[1] = {input, input};
+            }
+            (row == 1 && nodes.NumGhost() ? dependent : core).push_back(row);
+        }
+        auto partition = EntityWorkPartition::Build(cells, dependencies, state, [] {});
+        CHECK(partition.Core() == core);
+        CHECK(partition.HaloDependent() == dependent);
+        CHECK_NOTHROW(partition.ValidateFor(cells));
+        // Rows are setup inputs, not a borrowed mutable dependency container.
+        dependencies.clear();
+        CHECK(partition.Core() == core);
+        CHECK(partition.HaloDependent() == dependent);
+
+        const auto independent = EntityWorkPartition::Build(cells, {}, state, [] {});
+        CHECK(independent.Core().size() == size_t(owned));
+        CHECK(independent.HaloDependent().empty());
+        // A new canonical mapping is not interchangeable merely by row count.
+        const auto replacement = cells.WithGhosts({});
+        CHECK_FALSE(cells.SameOrder(replacement));
+        CHECK_THROWS(partition.ValidateFor(replacement));
+    }
+}
+
+TEST_CASE("Explicit work dependencies reject malformed local rows and foreign domains")
+{
+    const auto cells = EntitySpace::CreateOwned(EntityKind::Cell, mpi, 2);
+    const auto nodes = cells.CreateSibling(EntityKind::Node, 2);
+    const auto foreign = EntitySpace::CreateOwned(EntityKind::Node, mpi, 2);
+    auto state = std::make_shared<const int>(23);
+    const std::vector<EntityWorkPartition::DependencyRows> valid{{nodes, {{0}, {1}}}};
+    CHECK_THROWS(EntityWorkPartition::Build(cells, valid, {}, [] {}));
+    CHECK_THROWS(EntityWorkPartition::Build(cells, valid, state, {}));
+    CHECK_THROWS(EntityWorkPartition::Build(cells, {{nodes, {{0}}}}, state, [] {}));
+    CHECK_THROWS(EntityWorkPartition::Build(cells, {{nodes, {{0}, {1}, {}}}}, state, [] {}));
+    CHECK_THROWS(EntityWorkPartition::Build(cells, {{nodes, {{0, -1}, {1}}}}, state, [] {}));
+    CHECK_THROWS(EntityWorkPartition::Build(cells, {{nodes, {{nodes.NumLocal()}, {1}}}}, state, [] {}));
+    CHECK_THROWS(EntityWorkPartition::Build(cells, {{foreign, {{0}, {1}}}}, state, [] {}));
+    if (mpi.size > 1)
+    {
+        const auto haloNodes = nodes.WithGhosts({2 * ((mpi.rank + 1) % mpi.size)});
+        // Finding one ghost must not stop validation of subsequent inputs.
+        CHECK_THROWS(EntityWorkPartition::Build(cells, {{haloNodes, {{haloNodes.NumOwned(), haloNodes.NumLocal()}, {}}}}, state, [] {}));
+    }
+    CHECK_NOTHROW(EntityWorkPartition::Build(cells, valid, state, [] {}));
+}
+
+TEST_CASE("Explicit work dependencies retain and validate their producer publication")
+{
+    struct DependencyState
+    {
+        DNDS::Runtime::VersionTracker versions;
+    };
+    const auto cells = EntitySpace::CreateOwned(EntityKind::Cell, mpi, mpi.rank == 0 ? 1 : 0);
+    auto state = std::make_shared<DependencyState>();
+    std::weak_ptr<DependencyState> lifetime = state;
+    const auto stamp = state->versions.Stamp(DNDS::Runtime::Change::Topology);
+    std::optional<EntityWorkPartition> partition(EntityWorkPartition::Build(cells, {}, state, [stamp]
+                                                                            { stamp.Validate(); }));
+    state.reset();
+    REQUIRE_FALSE(lifetime.expired());
+    CHECK_NOTHROW(partition->Validate());
+    {
+        const auto retained = lifetime.lock();
+        auto edit = retained->versions.BeginMutation(DNDS::Runtime::Change::Topology);
+        edit.Commit();
+    }
+    CHECK_THROWS(partition->Validate());
+    CHECK_THROWS(EntityWorkPartition::Build(cells, {}, lifetime.lock(), [stamp]
+                                            { stamp.Validate(); }));
+    partition.reset();
+    CHECK(lifetime.expired());
+
+    // Explicit rows using an Unstructured publication also observe its entity
+    // epoch, even if a producer's separate immutable token needs no extra check.
+    auto fixture = OverlapTest::BuildNativeFixture(mpi);
+    auto immutable = std::make_shared<const int>(31);
+    const auto retained = EntityWorkPartition::Build(fixture.mesh->Entities(EntityKind::Cell), {}, immutable, [] {});
+    {
+        auto edit = fixture.mesh->versions.BeginMutation(DNDS::Runtime::Change::Layout);
+        edit.Commit();
+    }
+    CHECK_THROWS(retained.Validate());
+}
+
 int main(int argc, char **argv)
 {
     MPI_Init(&argc, &argv);

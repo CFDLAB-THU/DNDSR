@@ -1,37 +1,40 @@
 #pragma once
-
 #include "Cauchy/Core/Domain.hpp"
-#include "Cauchy/Implicit/NonlinearOperators.hpp"
+#include "Cauchy/Interface/InterfaceDiagnostics.hpp"
 
 namespace DNDS::Cauchy
 {
-    /// One pressure datum for each closed reciprocal ACM interface component.
-    /// Each domain must describe one connected fluid region. This coordinator
-    /// checks patch reciprocity; it does not flood-fill the cell graph.
-    /// The simulation owns the placement and participating domains for the
-    /// lifetime of this coordinator. Nonmembers hold only component metadata.
+    /// One component datum per free pressure mode, shared by every domain
+    /// and both linear routes. Only component fragments on this rank persist.
     class ConnectedPressureGauge
     {
-        struct Component
-        {
-            std::vector<index> domains;                    ///< First in configuration order owns the target.
-            std::optional<NonlinearOperators> measurement; ///< Anchor-domain ranks only.
-        };
-        const DomainPlacement &_placement;
-        const std::vector<std::unique_ptr<Domain>> &_domains;
-        std::vector<Component> _components;
+        struct Data;
+        std::shared_ptr<Data> _data;
         enum class Phase
         {
             Initial,
+            Transferred,
             Stage,
-            RestartMeans
+            Probe,
+            Means,
+            Resume
         };
-        void Project(Phase, int stage = 0);
-        static void ShiftReceiver(Domain &, int stage, real offset);
+        using Candidates = std::vector<std::optional<Domain::CheckpointCandidate>>;
+        void Project(Phase phase, int stage, Candidates *candidates = nullptr);
+        ConnectedPressureGauge() = default;
 
     public:
-        ConnectedPressureGauge(const SimulationConfig &, const DomainPlacement &, const std::vector<std::unique_ptr<Domain>> &);
+        ConnectedPressureGauge(const SimulationConfig &, const DomainPlacement &,
+                               const std::vector<std::unique_ptr<Domain>> &, const std::vector<InterfaceDonorRow> &,
+                               const ConnectedPressureGauge *previous = nullptr);
         void ProjectStage(int stage) { Project(Phase::Stage, stage); }
-        void ProjectRestartMeans() { Project(Phase::RestartMeans); }
+        /// Project unpublished trial means before rebuilding their traces.
+        void ProjectProbe() { Project(Phase::Probe, 0); }
+        bool Enabled() const { return bool(_data); }
+        /// Verify the stage graph without changing the accepted gauge.
+        void ValidateStage(const SimulationConfig &, const std::vector<std::unique_ptr<Domain>> &,
+                           const std::vector<InterfaceDonorRow> &) const;
+        std::unique_ptr<ConnectedPressureGauge> PrepareRestart(Candidates &, bool resume) const;
+        std::unique_ptr<ConnectedPressureGauge> Rebound(const std::vector<std::unique_ptr<Domain>> &) const;
     };
 }

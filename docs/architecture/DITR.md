@@ -59,13 +59,39 @@ weights and queues owned row arithmetic on the supplied Runtime stream.
 The pressure component of an ACM state has zero physical mass. Its rate
 still contributes to the midpoint and endpoint equations.
 
+### Moving ACM constraints
+
+On moving support (immersed walls or a tree overset group with a positive
+motion interval), continuity is an algebraic constraint at **each current
+stage**, including on the background. The shared time stepper uses
+`RateHistory::DifferentialOnly` for these cases. It retains momentum
+history and the raw rates at both stages. When forming a correction source
+it excludes the pressure row of a known rate. Thus the middle and endpoint
+solves drive their own continuity defects to zero. The two stage RMS
+checks still see the measured rates. The restart workspace and migrated
+stepper use the same policy.
+
+For example, at U2R1 with a = 1/3 and theta = 8/9 the initial rate has
+zero weight. The two full pressure equations are (2/3) g_m = 0 and
+(3/4) g_m + (1/4) g_e = 0, where g denotes the continuity defect. They
+have the same exact solution as g_m = g_e = 0. If a middle correction
+leaves a finite defect, the full second equation would instead target
+g_e = -3 g_m during that sweep. With a moving mask, a defect inherited
+from another support also has no physical accumulation. For methods
+with nonzero initial weights, dropping an initial defect is an explicit
+choice and equivalence to the full equations assumes consistent initial
+data. Initial admission and refreshed endpoint checks remain separate.
+
 ## Common control and current validation
 
 `DITRSequential2StagePolicy` observes after both corrections, once per iteration.
-LastCoupledTargetRatio is the same selected-component I+H ratio as the single
-nonlinear report. All component norms remain observable. Compressible flow defaults to density.
-ACM uses its configured velocity components and independently checks continuity
-at both stages. Reacting domains can select species by name. A finite admissible
+`LastCoupledTargetRatio` takes the maximum of the ordered component result
+on I+H and the two ACM stage continuity ratios when present. All component
+norms remain observable. Compressible flow defaults to density.
+ACM defaults to relative tests of velocity and pressure and checks spatial
+continuity against a separate running maximum at each stage. See
+[common convergence control](CauchyImplicit.md#ordered-component-conditions).
+Reacting domains can select species by name. A finite admissible
 capped iterate may be accepted by default, retaining converged=false; explicit
 implicit.rejectUnconvergedStages rejects it.
 
@@ -75,6 +101,26 @@ deprecated overrides; omitted/null keys inherit. Explicit zero is retained for
 minimum iterations and tolerances. JSON serialization preserves inheritance
 with null, so writing defaults does not turn them into overrides. Inherited and
 overridden bounds must be consistent. They do not create an outer loop.
+
+The built-in two-stage policy accepts `time.ditr.confirmations`, an
+optional nonnegative number of extra globally successful observations
+after the first one (default 0). With a positive count the policy keeps
+the converged means fixed, refreshes both stage exchanges and observes
+the two rates again. A failed recheck resets the count and releases the
+affected domains for correction. Each round uses the same live iteration
+budget. Exhausting the cap with confirmations outstanding records an
+unconverged stage even if the last residual met its thresholds. The
+controller saves the consecutive count for an internal restart.
+Single-stage solves retain their before-correction stopping rule.
+
+The canonical history records `stage_converged` on stage rows and
+`capped_stages` on accepted rows. For ACM, `continuity_rms_0` and
+`continuity_rms_1` and their `continuity_max_*` references are the
+middle and endpoint spatial continuity samples for DITR. Single-stage
+solves use slot 0. `rank_linear_solves` counts the writer rank's work
+on the current graph. Moving mesh counts are global and repeated per
+domain. Overset change counts refer to the current assembly epoch.
+For IBM they describe the latest accepted mask and adaptation.
 Named components, norm/reference and pseudo-CFL come from implicit.
 There is no inner convergence tolerance for each individual correction.
 

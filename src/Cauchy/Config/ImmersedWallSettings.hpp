@@ -1,0 +1,47 @@
+#pragma once
+
+#include "Cauchy/Motion/RigidMotion.hpp"
+
+namespace DNDS::Cauchy
+{
+    struct ImmersedBodyMotion
+    {
+        index body = -1;
+        RigidMotionSettings motion;
+        DNDS_DECLARE_CONFIG(ImmersedBodyMotion)
+        {
+            DNDS_FIELD(body, "Material ID from mesh.cartesian.solids");
+            config.field_section(&T::motion, "motion", "Rigid motion in world coordinates");
+        }
+    };
+
+    /// Motion relative to a stationary Cartesian frame. Domain motion, in contrast,
+    /// acts on the entire mesh and changes the coordinate frame of the flow.
+    struct ImmersedWallSettings
+    {
+        bool enabled = false;
+        RigidMotionSettings motion;
+        std::vector<ImmersedBodyMotion> bodies;
+        real maximumTravelFraction = .5, followBand = 0;
+
+        const RigidMotionSettings &Motion(index body) const
+        {
+            if (bodies.empty())
+                return motion;
+            for (const auto &entry : bodies)
+                if (entry.body == body)
+                    return entry.motion;
+            DNDS_check_throw_info(false, "missing immersed motion for body " + std::to_string(body));
+            return motion;
+        }
+
+        DNDS_DECLARE_CONFIG(ImmersedWallSettings)
+        {
+            DNDS_FIELD(enabled, "Center-based ghost extension for rigid walls on a CPU Cartesian domain");
+            config.field_section(&T::motion, "motion", "Rigid body kinematics in stationary world axes");
+            config.field_array_of<ImmersedBodyMotion>(&T::bodies, "bodies", "One motion per analytical body ID when multiple walls are present");
+            DNDS_FIELD(followBand, "Exterior wall band in world units following analytic solids with wallResolution. Zero keeps a fixed tree");
+            DNDS_FIELD(maximumTravelFraction, "Maximum certified material travel per step in finest tree widths, in (0, 0.5]");
+        }
+    };
+}

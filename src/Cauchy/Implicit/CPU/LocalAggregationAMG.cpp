@@ -1,12 +1,13 @@
 #include "Cauchy/Implicit/CPU/LocalAggregationAMG.hpp"
 #include "Cauchy/State/CPU/FieldKernels.hpp"
 #include "Cauchy/State/EquationDofs.hpp"
+#include "DNDS/Core/IndexBounds.hpp"
 #include <climits>
 #include <type_traits>
 
 namespace DNDS::Cauchy
 {
-    CPUAMG::CPUAMG(const LinearProblemContext &problem, int aggregateSize)
+    CPUAMG::CPUAMG(const LinearProblemContext &problem, int aggregateSize, int maxLevels)
         : rows(problem.Space().OwnedRows()), width(problem.Components())
     {
         DNDS_check_throw_info(rows < INT_MAX && problem.Device() == R::Device::Host() &&
@@ -27,7 +28,8 @@ namespace DNDS::Cauchy
                     DNDS_check_throw_info(columns.size() < INT_MAX, "CPU AMG local graph exceeds int32");
                     columns.push_back(int(cols(i, j)));
                     weights.push_back(weightsView(globalSlot, 0));
-                    slots.push_back(globalSlot);
+                    if (!problem.NativeCPUAMGOffDiagonal())
+                        slots.push_back(IndexBounds::Cast<LocalIndex>(globalSlot, "Cauchy CPU AMG off-diagonal block map"));
                 }
             offsets.push_back(int(columns.size()));
         }
@@ -44,16 +46,25 @@ namespace DNDS::Cauchy
                 ww.View()(i, 0) = weights[i];
             }
         }
-        blocks = R::Array<real>(R::RowLayout::Dense(slots.size(), width * width));
-        diagonal = R::Array<real>(R::RowLayout::Dense(rows, width * width));
+        if (problem.NativeCPUAMGOffDiagonal())
+        {
+            blocks = *problem.NativeCPUAMGOffDiagonal();
+            diagonal = problem.Diagonal();
+        }
+        else
+        {
+            blocks = R::Array<real>(R::RowLayout::Dense(slots.size(), width * width));
+            diagonal = R::Array<real>(R::RowLayout::Dense(rows, width * width));
+            blocks.SetName("Cauchy/linear/cpuAMG/blocks", DNDS_ALLOCATION_SITE());
+            diagonal.SetName("Cauchy/linear/cpuAMG/diagonal", DNDS_ALLOCATION_SITE());
+        }
         input = R::Array<real>(R::RowLayout::Dense(rows, width));
         output = R::Array<real>(R::RowLayout::Dense(rows, width));
-        blocks.SetName("Cauchy/linear/cpuAMG/blocks", DNDS_ALLOCATION_SITE());
-        diagonal.SetName("Cauchy/linear/cpuAMG/diagonal", DNDS_ALLOCATION_SITE());
         input.SetName("Cauchy/linear/cpuAMG/input", DNDS_ALLOCATION_SITE());
         output.SetName("Cauchy/linear/cpuAMG/output", DNDS_ALLOCATION_SITE());
         Solver::AggregationAMGSettings settings;
         settings.aggregateSize = aggregateSize;
+        settings.maxLevels = maxLevels;
         solver = std::make_unique<Solver::AggregationAMG>(o, c, w, int(width), settings);
     }
     void CPUAMG::Update(R::EagerEngine &engine, const LinearProblemContext &problem)
@@ -63,6 +74,7 @@ namespace DNDS::Cauchy
         if (current && dEpoch == diagonalEpoch && aEpoch == offEpoch)
             return;
         engine.Synchronize();
+        if (!problem.NativeCPUAMGOffDiagonal())
         {
             const auto d = problem.Diagonal().Read(), a = problem.OffDiagonal().Values().Read();
             auto dw = diagonal.Write(), aw = blocks.Write();

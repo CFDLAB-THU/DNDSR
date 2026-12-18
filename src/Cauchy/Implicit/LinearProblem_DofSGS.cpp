@@ -66,7 +66,7 @@ namespace DNDS::Cauchy
         }
         template <bool Upper, class Forward>
         void Scan(Forward forwardValues, Algebra::DofComponentView<real> destination, Algebra::DofComponentView<const real> ghost,
-                  Runtime::RowSelection rows)
+                  LocalRowSelection rows)
         {
             const auto b = rhsRead.ComponentLayout();
             std::optional<Algebra::DofComponentLayout<const real>> old;

@@ -174,10 +174,11 @@ namespace DNDS::Cauchy
                                                        const Riemann::AcousticState &leftMeanData, const Riemann::AcousticState &rightMeanData,
                                                        const Vector3 &normal, const Vector3 &gridVelocity) const
     {
-        if (!flux.RequiredInputs().meanStates)
+        const auto required = flux.RequiredInputs();
+        if (!required.meanStates && !required.outerWaveBounds)
         {
             PreparedRiemannData data{};
-            data.required = flux.RequiredInputs();
+            data.required = required;
             return data;
         }
         // Mixture Rusanov requires no Roe/shock/AUSM producer; all other

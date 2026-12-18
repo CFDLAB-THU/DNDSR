@@ -1,0 +1,49 @@
+{
+  "defaults": {
+    "mesh": {
+      "kind": "cartesian", "dimension": 2,
+      "cartesian": {
+        "origin": [-5, -5, 0], "side": 10, "height": 12,
+        "baseSize": 0.3125, "minimumSide": 0.3125, "maximumLevel": 5,
+        "ordering": "hilbert", "balance": "face",
+        "periodicAxes": [true, true, false]
+      }
+    },
+    "equation": {
+      "system": "incompressibleACM", "eos": "none", "transport": "inviscid",
+      "acmAlpha": 0, "acmBeta2": 4, "acmPressureMean": 0,
+      "referenceScales": {"rho0": 1, "U0": 1, "L0": 1, "T0": 300}
+    },
+    "initialState": {"type": "primUP", "state": [1, 1, 0, 0]},
+    "initialField": {
+      "integrationOrder": 6,
+      "exprtkInitializers": [{
+        "stateType": "primUP",
+        "exprs": [
+          "var k := 0.62831853071795865; var phaseX := k*(x[0]-t); var phaseY := k*(x[1]-t);",
+          "UExprtk[0] := 1 + 0.2*sin(phaseX)*cos(phaseY); UExprtk[1] := 1 - 0.2*cos(phaseX)*sin(phaseY);",
+          "UExprtk[2] := 0; UExprtk[3] := 0.01*(cos(2*phaseX)+cos(2*phaseY)); inRegion := 1; 0;"
+        ]
+      }]
+    },
+    "numerics": {
+      "reconstruction": "variational", "flux": "rusanov", "limiter": "none",
+      "positivity": false, "faceFallback": false, "viscousGradient": "polynomial",
+      "reconstructionIterations": 320, "reconstructionTolerance": 1e-11,
+      "cfv": {"maxOrder": 3, "intOrder": 6, "jacobiRelax": 0.8, "boundaryDerivativeWeights": [1, 0, 0, 0]}
+    },
+    "implicit": {
+      "nIterCellSmoothScale": 0, "diagonal": "block", "jacobianAction": "assembled",
+      "iterations": 800, "relativeTolerance": 1e-8, "absoluteTolerance": 1e-10,
+      "residualComponents": ["u", "v", "p"], "rejectUnconvergedStages": true,
+      "linear": {"method": "jacobi", "stopping": "fixedCount", "iterations": 8}
+    }
+  },
+  "time": {"method": "bdf1", "dt": 0.05, "steps": 200, "tEnd": 10, "wallSeconds": 600, "maxRetries": 6},
+  "output": {
+    "checkpointFullMesh": true,
+    "prefix": "data/cauchy/cartesian/acm_translating_vortex/run",
+    "checkpointInterval": 0, "visualizationInterval": 0, "historyInterval": 1,
+    "visualizationIncludeHoles": false
+  }
+}

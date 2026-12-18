@@ -7,10 +7,57 @@
 #include "Cauchy/State/RANSState.hpp"
 #include "Euler/Physics/PhysicsProperties.hpp"
 #include <cstdlib>
+#include <limits>
 
 namespace C = DNDS::Cauchy;
 namespace P = DNDS::Physics;
 namespace E = DNDS::Euler;
+
+TEST_CASE("Physical input tags preserve units, dimensionless directions and scalar scaling")
+{
+    using State = P::StateInput;
+    using Form = State::Form;
+    const P::ReferenceScales scales{2, 4, 8, 16};
+    struct Example
+    {
+        std::string tag;
+        Form form;
+        std::vector<double> units;
+    };
+    const Example examples[] = {
+        {"cons", Form::Conservative, {2, 8, 8, 8, 32, 16, 2}},
+        {"consSensible", Form::Sensible, {2, 8, 8, 8, 32, 16, 2}},
+        {"primRhoP", Form::RhoP, {2, 4, 4, 4, 32, 8, 1}},
+        {"primRhoT", Form::RhoT, {2, 4, 4, 4, 16, 8, 1}},
+        {"primTP", Form::TP, {16, 4, 4, 4, 32, 8, 1}},
+        {"totalPT", Form::TotalPT, {32, 16, 1, 1, 1, 8, 1}},
+        {"primUP", Form::VelocityPressure, {4, 4, 4, 32, 8, 1}}};
+    for (const auto &example : examples)
+    {
+        CAPTURE(example.tag);
+        const std::vector<double> ones(example.units.size(), 1);
+        for (bool physical : {false, true})
+        {
+            const auto &input = physical ? example.units : ones;
+            auto state = State::Parse({{"type", example.tag + (physical ? "_phy" : "")}, {"state", input}});
+            CHECK(state.form == example.form);
+            CHECK(state.physical == physical);
+            state.ToCodeUnits(scales, {8, 1});
+            CHECK_FALSE(state.physical);
+            CHECK(state.values == ones);
+            state.ToPhysicalUnits(scales, {8, 1});
+            CHECK(state.physical);
+            CHECK(state.values == example.units);
+        }
+    }
+    CHECK(State::Parse({1, 2, 3, 4, 5}).form == Form::Sensible);
+    CHECK_THROWS(State::Parse({{"type", "bad_phy"}, {"state", {1, 2, 3, 4, 5}}}));
+    CHECK_THROWS(State::Parse({1, 2, 3, 4}));
+    CHECK_THROWS(State::Parse({1, 2, 3, 4, std::numeric_limits<double>::infinity()}));
+    auto state = State::Parse({{"type", "cons_phy"}, {"state", {1, 2, 3, 4, 5, 6}}});
+    CHECK_THROWS(state.ToCodeUnits(scales, {}));
+    CHECK_THROWS(state.ToCodeUnits(scales, {0}));
+}
 
 TEST_CASE("ACM velocity and relative pressure use independent physical scales")
 {

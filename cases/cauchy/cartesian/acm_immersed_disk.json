@@ -1,0 +1,56 @@
+{
+  "defaults": {
+    "mesh": {
+      "kind": "cartesian", "dimension": 2,
+      "cartesian": {
+        "origin": [-16, -16, 0], "side": 32, "height": 18,
+        "baseSize": 1, "minimumSide": 0.0625, "maximumLevel": 9,
+        "ordering": "hilbert", "balance": "face", "boundaryZones": [3, 4, 3, 3, 0, 0],
+        "sizeRegions": [
+          {"region": {"kind": "sphere", "radius": 1.25}, "size": 0.0625},
+          {"region": {"kind": "box", "center": [2, 0, 0], "halfExtents": [3, 1, 0]}, "size": 0.125},
+          {"region": {"kind": "sphere", "radius": 4}, "size": 0.25},
+          {"region": {"kind": "sphere", "radius": 8}, "size": 0.5}
+        ],
+        "solids": [{"id": 0, "zone": 2, "region": {"kind": "sphere", "radius": 0.5}}],
+        "requiredFluidProbes": [[-3, 0, 0], [3, 0, 0]]
+      }
+    },
+    "immersedWall": {
+      "enabled": true,
+      "maximumTravelFraction": 0.5,
+      "motion": {"center": [0, 0, 0], "translationVelocity": [0.125, 0, 0], "angularVelocity": [0, 0, 0.4]}
+    },
+    "equation": {
+      "system": "incompressibleACM", "eos": "none", "transport": "Newtonian",
+      "viscosity": 0.05, "viscosityModel": "constantKinematic", "acmBeta2": 4,
+      "referenceScales": {"rho0": 1, "U0": 1, "L0": 1, "T0": 300}
+    },
+    "initialState": {"type": "primUP", "state": [0.125, 0, 0, 0]},
+    "boundaries": {
+      "2": {"kind": "noSlipWall"},
+      "3": {"kind": "velocityInlet", "state": {"type": "primUP", "state": [0.125, 0, 0, 0]}},
+      "4": {"kind": "pressureOutlet", "state": {"type": "primUP", "state": [0.125, 0, 0, 0]}}
+    },
+    "numerics": {
+      "reconstruction": "gradient", "gradient": "greenGauss", "flux": "rusanov",
+      "limiter": "none", "p1Limiter": "none", "positivity": false,
+      "faceFallback": false, "viscousGradient": "polynomial"
+    },
+    "implicit": {
+      "nIterCellSmoothScale": 0, "diagonal": "block", "jacobianAction": "assembled",
+      "iterations": 300, "relativeTolerance": 0.005, "absoluteTolerance": 1e-7,
+      "algebraicRateTolerance": 0.0001,
+      "pseudoCFL": 2, "pseudoGrowth": 1.58, "pseudoGrowthStart": 0, "maxPseudoCFL": 20,
+      "residualComponents": ["u", "v"], "rejectUnconvergedStages": true,
+      "linear": {"method": "ilu", "stopping": "fixedCount", "iterations": 2},
+      "ilu": {"fill": 1}
+    }
+  },
+  "time": {"method": "bdf1", "dt": 0.025, "steps": 12, "tEnd": 0.3, "wallSeconds": 120},
+  "output": {
+    "prefix": "data/cauchy/cartesian/immersed/run", "historyInterval": 1,
+    "checkpointFullMesh": true, "checkpointInterval": 6, "visualizationInterval": 3,
+    "visualizationIncludeHoles": true, "forceZones": [2]
+  }
+}

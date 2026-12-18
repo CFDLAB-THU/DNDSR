@@ -1,6 +1,9 @@
 #include "DNDS/Runtime/Execution/CUDAStream.hpp"
 #include "DNDS/Algebra/AmgXPreconditioner.hpp"
+#include "DNDS/Algebra/AmgXPreconditioner_Inverse.hpp"
+#include "DNDS/Device/CUDADeviceScope.hpp"
 #include "DNDS/Runtime/Array/Array.hpp"
+#include <cstdlib>
 #include <cmath>
 #include <chrono>
 #include <limits>
@@ -16,9 +19,6 @@
 
 namespace DNDS::Algebra
 {
-#ifdef DNDS_USE_AMGX
-    int ComputeAmgXBlockInverse(int rows, int width, const int *diag, const double *values, double *inverse);
-#endif
     namespace
     {
         template <class T>
@@ -67,7 +67,7 @@ namespace DNDS::Algebra
             CheckCUDA(cudaMemcpy(&value, data + oneBased - 1, sizeof(value), cudaMemcpyDeviceToHost));
             return std::abs(value);
         }
-        void ReadAllocatorMemory(AmgXMemorySnapshot &output)
+        void ReadAllocatorMemory(AmgXAllocatorSnapshot &output)
         {
             AMGX_allocator_memory_info info{};
             Check(AMGX_get_allocator_memory(&info));
@@ -85,20 +85,7 @@ namespace DNDS::Algebra
             output.cudaPoolUsedPeak = info.cuda_pool_used_peak_bytes;
             output.cudaPoolReservedPeak = info.cuda_pool_reserved_peak_bytes;
         }
-        struct DeviceScope
-        {
-            int previous = -1;
-            explicit DeviceScope(int ordinal)
-            {
-                CheckCUDA(cudaGetDevice(&previous));
-                CheckCUDA(cudaSetDevice(ordinal));
-            }
-            ~DeviceScope()
-            {
-                if (cudaSetDevice(previous) != cudaSuccess)
-                    std::abort();
-            }
-        };
+        using DeviceScope = DNDS::Device::CUDADeviceScope;
         std::string Configuration(const AmgXSettings &s)
         {
             // NOSOLVER uses fixed coarsest_sweeps of the same Jacobi smoother.
@@ -160,6 +147,9 @@ namespace DNDS::Algebra
             }
             auto resources = std::make_shared<ProviderResources>();
             resources->device = device;
+            if (Runtime::AllocationDiagnostics::Enabled())
+                DNDS_check_throw_info(::setenv("AMGX_TRACK_ALLOCATIONS", "1", 0) == 0,
+                                      "cannot enable AmgX allocation tracking");
             Check(AMGX_initialize());
             resources->initialized = true;
             // Resource parameters are independent of per-matrix cycle settings.
@@ -183,7 +173,7 @@ namespace DNDS::Algebra
         uint64_t weightEpoch = 0;
         index rows = 0, entries = 0;
         int blockSize = 1;
-        bool pattern = false, uploaded = false, ready = false;
+        bool pattern = false, uploaded = false, vectorsBound = false, solverSetup = false, ready = false;
         std::optional<Runtime::Array<real>> nativeValues;
         uint64_t nativeEpoch = 0;
         AmgXCopyStatistics copies;
@@ -193,12 +183,33 @@ namespace DNDS::Algebra
         AMGX_matrix_handle matrix = nullptr;
         AMGX_vector_handle rhs = nullptr, solution = nullptr;
         AMGX_solver_handle solver = nullptr;
+        // Registry and provider handles are protected by Provider().mutex.
+        static std::vector<State *> &Live()
+        {
+            static std::vector<State *> states;
+            return states;
+        }
+        void ReadHierarchyMemory(AmgXHierarchySnapshot &output) const
+        {
+            output.nativeStorage = bool(nativeValues);
+            output.copies = copies;
+            if (!ready || !rows)
+                return;
+            int count = 0;
+            Check(AMGX_solver_get_hierarchy_memory(solver, 0, nullptr, &count));
+            std::vector<AMGX_level_memory_info> levels(size_t(count), AMGX_level_memory_info{});
+            Check(AMGX_solver_get_hierarchy_memory(solver, count, levels.data(), &count));
+            for (const auto &level : levels)
+                output.levels.push_back({level.level, level.block_rows, level.block_nonzeros, level.block_dim,
+                                         level.numeric_owned_bytes, level.numeric_borrowed_bytes, level.pattern_bytes,
+                                         level.inverse_bytes, level.transfer_bytes, level.workspace_bytes});
+        }
         // Native values may already be attached. Reattaching them would reset
         // provider structure and copy indices on every nonlinear iteration.
         void SetupOrRefresh(Runtime::ExecutionContext context)
         {
             const auto start = std::chrono::steady_clock::now();
-            const bool refresh = geometricAggregation && uploaded;
+            const bool refresh = geometricAggregation && solverSetup;
             if (refresh)
             {
                 Check(AMGX_solver_resetup(solver, matrix));
@@ -215,6 +226,7 @@ namespace DNDS::Algebra
                     CheckCUDA(cudaDeviceSynchronize());
                 }
                 Check(AMGX_solver_setup(solver, matrix));
+                solverSetup = true;
             }
             CheckCUDA(cudaDeviceSynchronize());
             const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
@@ -229,6 +241,8 @@ namespace DNDS::Algebra
             if (!provider)
                 return;
             std::lock_guard<std::mutex> lock(Provider().mutex);
+            auto &live = Live();
+            live.erase(std::remove(live.begin(), live.end(), this), live.end());
             // Destruction is rank-local and cannot throw or start MPI cleanup.
             int previous = -1;
             if (cudaGetDevice(&previous) != cudaSuccess || cudaSetDevice(device.ordinal) != cudaSuccess)
@@ -280,15 +294,16 @@ namespace DNDS::Algebra
         DeviceScope scope(device.ordinal);
         _state->provider = AcquireResources(device);
         Check(AMGX_config_create(&_state->config, Configuration(settings).c_str()));
-        if (settings.robustACMInverse)
-        {
-            static const AMGX_block_inverse inverse{ComputeAmgXBlockInverse};
-            Check(AMGX_config_set_block_inverse(_state->config, &inverse));
-        }
+        // Cauchy must always use its application-owned inverse and fallback,
+        // also for coarse resetup and runtime-selected modal block widths.
+        // Register before solver construction; never silently use native AmgX.
+        static const AMGX_block_inverse inverse{ComputeAmgXBlockInverse};
+        Check(AMGX_config_set_block_inverse(_state->config, &inverse));
         Check(AMGX_matrix_create(&_state->matrix, _state->provider->handle, AMGX_mode_dDDI));
         Check(AMGX_vector_create(&_state->rhs, _state->provider->handle, AMGX_mode_dDDI));
         Check(AMGX_vector_create(&_state->solution, _state->provider->handle, AMGX_mode_dDDI));
         Check(AMGX_solver_create(&_state->solver, _state->provider->handle, AMGX_mode_dDDI, _state->config));
+        State::Live().push_back(_state.get());
 #endif
     }
     AmgXPreconditioner::~AmgXPreconditioner() = default;
@@ -350,7 +365,7 @@ namespace DNDS::Algebra
         _state->blockSize = blockSize;
         _state->separateDiagonal = separateDiagonal;
         _state->pattern = true;
-        _state->uploaded = _state->ready = false;
+        _state->uploaded = _state->vectorsBound = _state->solverSetup = _state->ready = false;
     }
 
     void AmgXPreconditioner::SetGeometricWeights(const Runtime::Array<real> &weights)
@@ -392,11 +407,15 @@ namespace DNDS::Algebra
             {
                 Check(AMGX_matrix_upload_all(_state->matrix, int(_state->rows), int(_state->entries), _state->blockSize, _state->blockSize,
                                              _state->offsetRead->View().data, _state->columnRead->View().data, values.data, diagonal ? diagonal->data : nullptr));
+                _state->copies.patternHostToDevice += uint64_t(sizeof(int)) * (_state->rows + 1 + _state->entries);
+                _state->uploaded = true;
+            }
+            if (!_state->vectorsBound)
+            {
                 Check(AMGX_vector_bind(_state->rhs, _state->matrix));
                 Check(AMGX_vector_bind(_state->solution, _state->matrix));
+                _state->vectorsBound = true;
             }
-            if (!_state->uploaded)
-                _state->copies.patternHostToDevice += uint64_t(sizeof(int)) * (_state->rows + 1 + _state->entries);
             _state->copies.matrixDeviceToDevice += uint64_t(sizeof(real)) * (_state->entries + (_state->separateDiagonal ? _state->rows : 0)) * _state->blockSize * _state->blockSize;
             _state->SetupOrRefresh(context);
         }
@@ -415,17 +434,17 @@ namespace DNDS::Algebra
                               "AmgX attachment requires one compatible compact native values allocation");
         DNDS_check_throw_info(!_state->geometricAggregation || !_state->nativeValues || (values.Identity() == _state->nativeValues->Identity() && values.Storage().SameRange(_state->nativeValues->Storage())),
                               "geometric AmgX refresh requires the originally attached coefficient range");
-        _state->ready = false;
         auto read = values.Read(context);
-        // Retain before entering the provider so failed setup cannot leave a
-        // dangling external numeric view during provider retirement.
-        _state->nativeValues = values;
+        _state->ready = false;
 #ifdef DNDS_USE_AMGX
         std::lock_guard<std::mutex> lock(Provider().mutex);
         DeviceScope scope(context.device.ordinal);
         CheckCUDA(cudaStreamSynchronize(::DNDS::Runtime::CUDAStream(context)));
         if (_state->rows)
         {
+            // Retain before entering the provider so failed setup cannot leave a
+            // dangling external numeric view during provider retirement.
+            _state->nativeValues = values;
             // Matrix owns only a non-owning numeric view; this retained Array
             // owns the actual allocation until after provider destruction.
             if (!_state->geometricAggregation || !_state->uploaded)
@@ -434,14 +453,20 @@ namespace DNDS::Algebra
                                                        _state->offsetRead->View().data, _state->columnRead->View().data,
                                                        const_cast<real *>(read.View().data), size_t(elements), _state->separateDiagonal));
                 _state->copies.patternHostToDevice += uint64_t(sizeof(int)) * (_state->rows + 1 + _state->entries);
+                _state->uploaded = true;
             }
-            if (!_state->uploaded)
+            if (!_state->vectorsBound)
             {
                 Check(AMGX_vector_bind(_state->rhs, _state->matrix));
                 Check(AMGX_vector_bind(_state->solution, _state->matrix));
+                _state->vectorsBound = true;
             }
             _state->SetupOrRefresh(context);
         }
+        else
+            _state->nativeValues = values;
+#else
+        _state->nativeValues = values;
 #endif
         _state->nativeEpoch = values.MutationEpoch();
         _state->uploaded = _state->ready = true;
@@ -449,26 +474,32 @@ namespace DNDS::Algebra
     AmgXMemorySnapshot AmgXPreconditioner::MemorySnapshot() const
     {
         AmgXMemorySnapshot output;
-        output.nativeStorage = bool(_state->nativeValues);
-        output.copies = _state->copies;
 #ifdef DNDS_USE_AMGX
         std::lock_guard<std::mutex> lock(Provider().mutex);
         DeviceScope scope(GetDevice().ordinal);
         CheckCUDA(cudaDeviceSynchronize());
-        if (_state->ready && _state->rows)
-        {
-            int count = 0;
-            Check(AMGX_solver_get_hierarchy_memory(_state->solver, 0, nullptr, &count));
-            std::vector<AMGX_level_memory_info> levels(size_t(count), AMGX_level_memory_info{});
-            Check(AMGX_solver_get_hierarchy_memory(_state->solver, count, levels.data(), &count));
-            for (const auto &level : levels)
-                output.levels.push_back({level.level, level.block_rows, level.block_nonzeros, level.block_dim,
-                                         level.numeric_owned_bytes, level.numeric_borrowed_bytes, level.pattern_bytes,
-                                         level.inverse_bytes, level.transfer_bytes, level.workspace_bytes});
-        }
+        _state->ReadHierarchyMemory(output);
         ReadAllocatorMemory(output);
 #endif
         return output;
+    }
+    std::optional<AmgXProcessMemorySnapshot> AmgXPreconditioner::ProcessMemorySnapshot()
+    {
+#ifdef DNDS_USE_AMGX
+        std::lock_guard<std::mutex> lock(Provider().mutex);
+        const auto &live = State::Live();
+        if (!live.empty())
+        {
+            AmgXProcessMemorySnapshot output;
+            output.device = live.front()->device;
+            DeviceScope scope(output.device.ordinal);
+            ReadAllocatorMemory(output.allocator);
+            for (const auto *state : live)
+                state->ReadHierarchyMemory(output.hierarchies.emplace_back());
+            return output;
+        }
+#endif
+        return std::nullopt;
     }
     AmgXMemorySnapshot AmgXPreconditioner::AllocatorMemorySnapshot(Runtime::Device device)
     {

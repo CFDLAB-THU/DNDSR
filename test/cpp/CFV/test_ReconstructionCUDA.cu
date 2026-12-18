@@ -3,6 +3,7 @@
 #include "CFV/Plans/FiniteVolumePlan.hpp"
 #include "CFV/Plans/PolynomialSamplingPlan.hpp"
 #include "CFV/Plans/GradientPlan.hpp"
+#include "CFV/Transition/DerivedDataTransfer.hpp"
 #include "CFV/Math/PeriodicFrame.hpp"
 #include "CFV/Detail/ReconstructionDeviceKernels.hpp"
 #include "DNDS/Runtime/Execution/CUDAExecution.hpp"
@@ -16,6 +17,7 @@
 #include <optional>
 #include "RotatedSectorFixture.hpp"
 #include "ReconstructionFixture.hpp"
+#include "MirroredWBAPFixture.hpp"
 
 namespace C = DNDS::CFV;
 namespace R = DNDS::Runtime;
@@ -23,6 +25,18 @@ namespace G = DNDS::Geom;
 using I = DNDS::index;
 static DNDS::MPIInfo mpi;
 static std::shared_ptr<R::NCCLTransferProvider> nccl;
+TEST_CASE("CUDA mirrored gradient and modal WBAP agree with a real CPU donor" * doctest::test_suite("halo"))
+{
+    for (const int dim : {2, 3})
+    {
+        const int first = dim == 3 ? 1 : 0;
+        const auto reference = MirroredWBAPTest::Evaluate(mpi, dim, true, false, R::Device::Host(), first);
+        const auto actual = MirroredWBAPTest::Evaluate(mpi, dim, false, true, R::Device::CUDA(0), first);
+        REQUIRE(actual.size() == reference.size());
+        for (size_t i = 0; i < reference.size(); ++i)
+            CHECK(actual[i] == doctest::Approx(reference[i]).epsilon(1e-9).scale(1));
+    }
+}
 static R::TransferBinding Halo(const C::VariationalReconstructionPlan &plan, C::FVField &field, R::TransferTransport transport = R::TransferTransport::Direct)
 {
     R::TransferOptions options;
@@ -48,6 +62,64 @@ static void Equal(const C::FVField &a, const C::FVField &b, double tolerance = 5
     for (I iRow = 0; iRow < host.RowCount(); ++iRow)
         for (I iComp = 0; iComp < I(a.Width()); ++iComp)
             CHECK(right.View()(iRow, iComp) == doctest::Approx(left.View()(iRow, iComp)).epsilon(tolerance).scale(1));
+}
+
+TEST_CASE("Resident VR migration exports numerical blocks without full FV residency")
+{
+    const auto mesh = CFVTest::CartesianHexes(mpi, 2);
+    const auto metrics = C::FiniteVolumePlan::ConstructMetrics(mesh, 3);
+    C::ReconstructionSettings settings;
+    settings.maxOrder = 2;
+    settings.intOrder = 3;
+    const auto resident = [&]
+    {
+        auto plan = C::VariationalReconstructionPlan::ConstructRecCoeff(metrics, settings);
+        C::ReconstructionResidencyOptions options;
+        options.retainHostPayloads = false;
+        options.arbitraryPointSampling = true;
+        return plan.Place(R::Device::CUDA(0), R::ExecutionContext::CUDA(0), options);
+    }();
+    CHECK_FALSE(resident.RetainsHostPayloads());
+    G::ReorderInput input;
+    if (mpi.size == 1)
+    {
+        std::vector<I> reversed(size_t(metrics.NumCell()));
+        for (I i = 0; i < metrics.NumCell(); ++i)
+            reversed[i] = metrics.NumCell() - 1 - i;
+        input.localPermutations.emplace(G::EntityKind::Cell, std::move(reversed));
+    }
+    else
+        input.explicitMaps.push_back({G::EntityKind::Cell, std::vector<DNDS::MPI_int>(size_t(metrics.NumCell()), (mpi.rank + 1) % mpi.size)});
+    G::MeshTransitionHandle handle(mesh);
+    auto transition = G::PreparedMeshTransition::Prepare(handle, input, {});
+    C::DerivedDataTransfer transfer(transition);
+    const auto nextMetrics = C::FiniteVolumePlan::ConstructMetrics(transition.DestinationMesh(), 3);
+    const auto moved = resident.Redistribute(nextMetrics, transfer, C::DerivedDataPolicy::Migrate);
+    const auto cold = C::VariationalReconstructionPlan::ConstructRecCoeff(nextMetrics, settings);
+    bool imported = false;
+    for (const auto &record : transfer.Records())
+        if (record.field == "CFV/VR/matrixAInvB")
+            imported |= record.migrated;
+    CHECK(imported);
+    auto mean = nextMetrics.BuildField(1);
+    Fill(mean, 1);
+    nextMetrics.BindHalo(mean).Begin().Wait();
+    const auto sweep = [&](const auto &plan)
+    {
+        auto coefficients = plan.BuildCoefficients(1);
+        Fill(coefficients, .02);
+        plan.BindHalo(coefficients).Begin().Wait();
+        auto boundary = plan.BuildBoundaryValues(1);
+        {
+            auto write = boundary.values.Write();
+            for (I i = 0; i < boundary.values.RowCount(); ++i)
+                write.View()(i, 0) = 1;
+        }
+        auto workspace = plan.BuildWorkspace(1);
+        plan.DoReconstructionIter(mean, coefficients, workspace, boundary);
+        return coefficients;
+    };
+    Equal(sweep(cold), sweep(moved));
 }
 
 static void CompareSharedSweep(const C::FiniteVolumePlan &metrics, const C::VariationalReconstructionPlan &plan,
@@ -81,7 +153,7 @@ static void CompareSharedSweep(const C::FiniteVolumePlan &metrics, const C::Vari
     const auto originalGhost = coefficients.Ghost().Clone();
     plan.DoReconstructionIter(mean, coefficients, cpu, boundary);
     std::vector<C::ReconstructionDeviceKernel> kernels{C::ReconstructionDeviceKernel::FP64,
-                                                       C::ReconstructionDeviceKernel::FP64Pipelined};
+                                                       C::ReconstructionDeviceKernel::FP64V2};
     // Comparison policies have one deliberately bounded C=5/M=19 fixture.
     // Other shapes retain their full CPU/general/production sweep coverage.
     if (components == 5 && plan.NRecDOF() == 19 && !plan.Settings().storage.Raw())
@@ -122,7 +194,8 @@ TEST_CASE("Queued FV gradients and linear-mode projection share CPU and CUDA inc
         C::GradientMethod method;
         bool sector;
     };
-    for (const auto profile : {Profile{2, 5, C::GradientMethod::GreenGauss, false},
+    for (const auto profile : {Profile{2, 4, C::GradientMethod::GreenGauss, false},
+                               Profile{2, 5, C::GradientMethod::GreenGauss, false},
                                Profile{2, 6, C::GradientMethod::LeastSquares, true},
                                Profile{3, 7, C::GradientMethod::GGMP, false}})
     {
@@ -155,6 +228,12 @@ TEST_CASE("Queued FV gradients and linear-mode projection share CPU and CUDA inc
         const auto context = R::ExecutionContext::CUDA(0);
         auto deviceMetrics = metrics.Placed(device, context);
         auto resident = gradientPlan.Placed(deviceMetrics, context);
+        const auto sharedNeighbors = deviceMetrics.SharedFaceNeighbors();
+        REQUIRE(sharedNeighbors);
+        const auto sharedRead = sharedNeighbors->Read(context);
+        const auto residentReconstruction = reconstruction.Place(device, context, {}, &deviceMetrics);
+        CHECK(residentReconstruction.AcquireResidentRead().DeviceView().neighbors.data == sharedRead.View().data);
+        CHECK(deviceMetrics.AcquireTopologyRead().View().cellFaceNeighbors.owned.data == sharedRead.View().data);
         auto deviceMean = deviceMetrics.BuildField(components), result = deviceMetrics.BuildField(width), recovered = deviceMetrics.BuildField(width);
         auto coefficients = deviceMetrics.BuildField(components * reconstruction.NRecDOF());
         deviceMean.Owned().CopyFrom(mean.Owned(), context).Wait();
@@ -196,7 +275,7 @@ TEST_CASE("Queued FV gradients and linear-mode projection share CPU and CUDA inc
                 write.View()(iCell, 0) = iCell % 2;
         }
         auto deviceActivation = activation.To(device, context);
-        for (const I transformed : {I(0), I(5)})
+        for (const I transformed : {I(0), std::min(I(5), components)})
         {
             auto transform = gradientPlan.BuildFaceTransform(0, transformed);
             if (transformed)
@@ -258,7 +337,7 @@ TEST_CASE("Queued polynomial sampling covers cached and direct derivatives on ow
                 ids.View()(iCell, 0) = iCell;
                 const auto center = geometry.GetCellCent(iCell);
                 for (int d = 0; d < 3; ++d)
-                    position.View()(iCell, d) = center[d] + (d < profile.dimension ? .13 * (d + 1) * geometry.cells(iCell, 7) : 0);
+                    position.View()(iCell, d) = center[d] + (d < profile.dimension ? .13 * (d + 1) * geometry.GetCellScale(iCell) : 0);
             }
         }
         auto mean = metrics.BuildField(profile.components), coefficients = metrics.BuildField(profile.components * modes);
@@ -500,17 +579,21 @@ TEST_CASE("Resident face basis supports direct and partial caches without unrela
         plan.reset();
         auto read = resident.AcquireResidentRead();
         CHECK_THROWS(read.MetricView());
-        bool moments = false, cellGeometry = false;
+        bool moments = false;
         for (const auto &buffer : resident.ResidentBuffers())
         {
             CHECK(buffer.name != "faceQuadrature");
             CHECK(buffer.name != "radialMoment");
-            CHECK(buffer.name != "faceMean");
+            CHECK(buffer.name != "faceCent");
+            CHECK(buffer.name != "faceMeanNorm");
+            CHECK(buffer.name != "faceArea");
             moments |= buffer.name == "quadrature/cellMoments";
-            cellGeometry |= buffer.name == "quadrature/cellGeometry";
         }
         CHECK(moments == (cacheOrder < 1));
-        CHECK(cellGeometry == (cacheOrder < 1));
+        // Cell geometry is now borrowed from the FV owner, not duplicated in
+        // the reconstruction allocation inventory. Check the borrowed views.
+        CHECK(read.PointBasisView().cellCent.RowCount() == (cacheOrder < 1 ? metrics.NumCellProc() : 0));
+        CHECK(read.PointBasisView().cellScale.RowCount() == (cacheOrder < 1 ? metrics.NumCellProc() : 0));
         R::Array<double> output(R::RowLayout::Dense(I(queries.size()), 3 * modes), device);
         {
             const auto queryRead = residentQueries.Read(context);
@@ -582,7 +665,9 @@ TEST_CASE("Device publications retain actual mesh metrics and basis with explici
 {
     auto fixture = G::OverlapTest::BuildNativeFixture(mpi, false);
     auto metrics = C::FiniteVolumePlan::ConstructMetrics(fixture.mesh);
-    auto plan = C::VariationalReconstructionPlan::ConstructRecCoeff(metrics);
+    C::ReconstructionSettings settings;
+    settings.cacheDiffBase = true;
+    auto plan = C::VariationalReconstructionPlan::ConstructRecCoeff(metrics, settings);
     auto resident = plan.Place(R::Device::CUDA(0), R::ExecutionContext::CUDA(0), {true, true, true});
     auto read = resident.AcquireResidentRead();
     auto mesh = resident.MeshSnapshot().AcquireRead(R::ExecutionContext::CUDA(0));
@@ -743,8 +828,8 @@ TEST_CASE("Raw VR packs B and the full inverse independently while using the FP6
         const auto plan = C::VariationalReconstructionPlan::ConstructRecCoeff(metrics, settings, capabilities);
         const auto resident = plan.Place(device, context);
         const auto buffers = resident.ResidentBuffers();
-        CHECK_FALSE(resident.SupportsKernel(C::ReconstructionDeviceKernel::FP64));
-        CHECK(resident.SupportsKernel(C::ReconstructionDeviceKernel::FP64Pipelined));
+        CHECK(resident.SupportsKernel(C::ReconstructionDeviceKernel::FP64));
+        CHECK(resident.SupportsKernel(C::ReconstructionDeviceKernel::FP64V2));
         for (const auto &[name, reduced] : {std::pair{"rawMatrixB", packed.first}, std::pair{"localInverse", packed.second}})
         {
             const auto originalBytes = bytes(fullBuffers, name);
@@ -760,13 +845,14 @@ TEST_CASE("Raw VR packs B and the full inverse independently while using the FP6
         auto work = resident.BuildWorkspace(components);
         auto deviceBoundary = resident.PlaceBoundaryValues(plan.BuildBoundaryValues(components));
         resident.SubmitReconstructionIterTo(engine, stream, deviceMean, deviceInput, work, deviceBoundary,
-                                            C::ReconstructionRegion::All, C::ReconstructionDeviceKernel::FP64Pipelined);
+                                            C::ReconstructionRegion::All, C::ReconstructionDeviceKernel::FP64V2);
         engine.Synchronize();
         resident.CheckStatus(work);
         Equal(referenceWork.temporary, work.temporary, 2e-5);
     }
 }
 
+#ifdef DNDS_CFV_CUDA_ENABLE_V1_KERNELS
 TEST_CASE("Opt-in FP32 sweep maps retain FP64 coefficients and avoid duplicate device matrix storage")
 {
     const auto device = R::Device::CUDA(0);
@@ -787,11 +873,11 @@ TEST_CASE("Opt-in FP32 sweep maps retain FP64 coefficients and avoid duplicate d
         auto reduced = cpu.Place(device, context, options);
         CHECK(reduced.SupportsKernel(C::ReconstructionDeviceKernel::FP32));
         CHECK(reduced.SupportsKernel(C::ReconstructionDeviceKernel::FP32FullAccumulation));
-#ifdef DNDS_USE_CCCL_COMPUTE
+#    ifdef DNDS_USE_CCCL_COMPUTE
         CHECK(reduced.SupportsKernel(C::ReconstructionDeviceKernel::FP32FloatFloatAccumulation));
-#else
+#    else
         CHECK_FALSE(reduced.SupportsKernel(C::ReconstructionDeviceKernel::FP32FloatFloatAccumulation));
-#endif
+#    endif
         CHECK_FALSE(full.SupportsKernel(C::ReconstructionDeviceKernel::FP32FullAccumulation));
         CHECK_FALSE(reduced.SupportsKernel(C::ReconstructionDeviceKernel::FP64));
         const auto fullBuffers = full.ResidentBuffers(), smallBuffers = reduced.ResidentBuffers();
@@ -834,10 +920,10 @@ TEST_CASE("Opt-in FP32 sweep maps retain FP64 coefficients and avoid duplicate d
         const auto stream = engine.CreateStream(std::make_shared<R::CUDALauncher>(0));
         CHECK_THROWS(full.SubmitReconstructionIterTo(engine, stream, deviceMean, deviceInput, deviceWork, deviceBoundary,
                                                      C::ReconstructionRegion::All, C::ReconstructionDeviceKernel::FP32FullAccumulation));
-#ifndef DNDS_USE_CCCL_COMPUTE
+#    ifndef DNDS_USE_CCCL_COMPUTE
         CHECK_THROWS(reduced.SubmitReconstructionIterTo(engine, stream, deviceMean, deviceInput, accumulationWork, deviceBoundary,
                                                         C::ReconstructionRegion::All, C::ReconstructionDeviceKernel::FP32FloatFloatAccumulation));
-#endif
+#    endif
         // Compare each sweep with exactly the same input. This isolates local
         // arithmetic error instead of mixing it with iterative error growth.
         for (int iteration = 0; iteration < 3; ++iteration)
@@ -909,7 +995,7 @@ TEST_CASE("Opt-in FP32 sweep maps retain FP64 coefficients and avoid duplicate d
         cpu.DoReconstructionIterLimitedTo(mean, input, work, boundary, target, penalty);
         auto limitedWork = full.BuildWorkspace(components, std::vector<I>{1});
         const auto fullBoundary = full.PlaceBoundaryValues(boundary);
-        for (const auto kernel : {C::ReconstructionDeviceKernel::FP64, C::ReconstructionDeviceKernel::FP64Pipelined})
+        for (const auto kernel : {C::ReconstructionDeviceKernel::FP64, C::ReconstructionDeviceKernel::FP64V2})
         {
             full.SubmitReconstructionIterLimitedTo(engine, stream, deviceMean, deviceInput, limitedWork, fullBoundary,
                                                    deviceTarget, devicePenalty, C::ReconstructionRegion::All, kernel);
@@ -989,6 +1075,8 @@ TEST_CASE("Opt-in FP32 sweep maps retain FP64 coefficients and avoid duplicate d
     }
 }
 
+#endif
+
 TEST_CASE("CUDA Jacobi and WBAP agree with CPU for physical DOF layouts and direct MPI split work" * doctest::test_suite("halo"))
 {
     auto fixture = G::OverlapTest::BuildNativeFixture(mpi, false);
@@ -1052,7 +1140,7 @@ TEST_CASE("CUDA Jacobi and WBAP agree with CPU for physical DOF layouts and dire
                 else
                     pending = deviceHalo.Begin(R::ExecutionContext::CUDA(0));
                 const auto kernel = step == 3 && shape.Kind() == R::RowLayoutKind::Table
-                                        ? C::ReconstructionDeviceKernel::FP64Pipelined
+                                        ? C::ReconstructionDeviceKernel::FP64V2
                                         : C::ReconstructionDeviceKernel::FP64;
                 resident.SubmitReconstructionIterTo(engine, stream, deviceMean, coefficients, work, deviceBC, C::ReconstructionRegion::Core, kernel);
                 if (nccl)

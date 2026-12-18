@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include "Cauchy/Discretization/FiniteVolume.hpp"
 #include "Cauchy/Core/Domain.hpp"
+#include "Cauchy/Core/DomainMesh.hpp"
 #include "Cauchy/Core/Simulation.hpp"
 #include "Cauchy/Core/StepResult.hpp"
 #include "DNDS/Algebra/DofHalo.hpp"
@@ -211,6 +212,94 @@ TEST_CASE("Default Cauchy CGNS loader propagates the configured preflight policy
             }
     }
 }
+TEST_CASE("Partition-only H5 preserves nodal wall distances in the input frame")
+{
+    const auto root = std::filesystem::path(__FILE__).parent_path().parent_path().parent_path().parent_path();
+    int pid = int(getpid());
+    MPI_Bcast(&pid, 1, MPI_INT, 0, mpi.comm);
+    const auto archive = (std::filesystem::temp_directory_path() / ("cauchy-partition-" + std::to_string(pid) + ".dnds.h5")).string();
+    C::DomainSettings settings;
+    settings.mesh.file = (root / "data/mesh/Uniform_3x3_wall.cgns").string();
+    settings.mesh.boundaryIds = {{"WALL", 7}};
+    settings.mesh.scale = 2;
+    settings.mesh.bisect = 1;
+    settings.mesh.partitionWallDistance = true;
+    settings.mesh.partitionOutput = archive;
+    SUBCASE("compressed mesh archive")
+    {
+        settings.mesh.hdfChunkSize = 65536;
+        settings.mesh.hdfDeflateLevel = 4;
+    }
+    SUBCASE("contiguous mesh archive")
+    {
+        settings.mesh.hdfChunkSize = 0;
+        settings.mesh.hdfDeflateLevel = 0;
+    }
+    settings.boundaries["7"].kind = "noSlipWall";
+    settings.equation.transport = "NewtonianFourier";
+    settings.equation.viscosity = .001;
+    const auto config = C::SimulationConfig::ResolveCollective({{"defaults", C::Json(settings)}}, mpi.comm);
+    C::WritePartitionedMeshes(config, mpi.comm);
+    if (mpi.rank == 0)
+    {
+        const auto file = H5Fopen(archive.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+        CHECK(file >= 0);
+        if (file >= 0)
+        {
+            CHECK(H5Lexists(file, "/meshPart/fixed_0", H5P_DEFAULT) > 0);
+            CHECK(H5Lexists(file, "/meshPart/fixed_1", H5P_DEFAULT) > 0);
+            CHECK(H5Lexists(file, "/meshPart/fixed_2", H5P_DEFAULT) == 0);
+            CHECK(H5Lexists(file, "/meshPart/fixed_3", H5P_DEFAULT) == 0);
+            CHECK(H5Lexists(file, "/meshPart/ids_1", H5P_DEFAULT) == 0);
+            CHECK(H5Lexists(file, "/meshPart/named_0", H5P_DEFAULT) == 0);
+            const auto nodes = H5Dopen2(file, "/meshPart/coordinates/values", H5P_DEFAULT);
+            CHECK(nodes >= 0);
+            if (nodes >= 0)
+            {
+                const auto properties = H5Dget_create_plist(nodes);
+                hsize_t chunk = 0;
+                unsigned int flags = 0, level = 0;
+                size_t count = 1;
+                if (settings.mesh.hdfDeflateLevel > 0)
+                {
+                    CHECK(H5Pget_chunk(properties, 1, &chunk) == 1);
+                    CHECK(chunk == hsize_t(settings.mesh.hdfChunkSize));
+                    CHECK(H5Pget_filter_by_id2(properties, H5Z_FILTER_DEFLATE, &flags, &count, &level, 0, nullptr, nullptr) >= 0);
+                    CHECK(level == unsigned(settings.mesh.hdfDeflateLevel));
+                }
+                else
+                {
+                    CHECK(H5Pget_nfilters(properties) == 0);
+                    CHECK(H5Pget_layout(properties) == H5D_CONTIGUOUS);
+                }
+                H5Pclose(properties);
+                H5Dclose(nodes);
+            }
+            H5Fclose(file);
+        }
+    }
+    auto domain = config.Domains().front();
+    auto communication = std::make_shared<R::CommunicationContext>(mpi.comm);
+    C::DomainSetupTimings timing;
+    const auto original = C::EnsureDomainWallDistance(C::ReadDomainMesh(domain, mpi, communication, timing, {}), settings, {});
+    std::vector<double> reference(size_t(original->Entities(DNDS::Geom::EntityKind::Node).NumGlobal()));
+    for (DNDS::index i = 0; i < original->NumNode(); ++i)
+        reference[original->OriginalEntityId(DNDS::Geom::EntityKind::Node, i)] = original->NodeWallDist(i).norm();
+    MPI_Allreduce(MPI_IN_PLACE, reference.data(), int(reference.size()), MPI_DOUBLE, MPI_SUM, mpi.comm);
+    domain.settings.mesh.file = archive;
+    for (bool repartition : {false, true})
+    {
+        domain.settings.mesh.repartition = repartition;
+        const auto restored = C::ReadDomainMesh(domain, mpi, communication, timing, {});
+        REQUIRE(restored->HasNodeWallDist());
+        CHECK(restored->Entities(DNDS::Geom::EntityKind::Face).NumGlobal() ==
+              original->Entities(DNDS::Geom::EntityKind::Face).NumGlobal());
+        for (DNDS::index i = 0; i < restored->NumNodeProc(); ++i)
+            CHECK(restored->NodeWallDist(i).norm() == doctest::Approx(reference.at(restored->OriginalEntityId(DNDS::Geom::EntityKind::Node, i))).scale(1));
+    }
+    if (mpi.rank == 0)
+        std::filesystem::remove(archive);
+}
 TEST_CASE("Cauchy collective switch reaches prepared halos without changing the P3 RHS")
 {
     const auto mesh = CauchyTest::PeriodicQuads(mpi, 3);
@@ -392,7 +481,7 @@ TEST_CASE("Euler reconstruction PP selects a mean or progressively truncated ref
                 // independent maximum-order PP bank hidden alongside them.
                 bool foundVolume = false;
                 for (const auto &record : R::AllocationDiagnostics::Snapshot().allocations)
-                    if (std::find(record.names.begin(), record.names.end(), "Cauchy/quadrature/volume/points") != record.names.end())
+                    if (std::find(record.names.begin(), record.names.end(), "CFV/metrics/volumeQ" + std::to_string(quadratureOrder) + "/points") != record.names.end())
                     {
                         foundVolume = true;
                         // Cell-major offsets now imply cell identity: no PP
@@ -771,7 +860,7 @@ TEST_CASE("Cauchy direct P1 owns Barth and thermal PP without variational storag
         C::DomainSettings settings;
         settings.numerics.reconstruction = "gradient";
         settings.numerics.gradient = "leastSquares";
-        settings.numerics.limiter = limiter;
+        settings.numerics.p1Limiter = limiter;
         settings.numerics.positivity = positivity;
         settings.numerics.positivityBetaCutoff = 0;
         settings.numerics.faceFallback = false;
@@ -1165,8 +1254,9 @@ TEST_CASE("Cauchy matching-partition restart preserves layouts continuation and 
                     CHECK(left.View()(iCell, j) == right.View()(iCell, j));
         }
         REQUIRE(restored.PrepareStep(.001).accepted);
-        restored.Residual().CoupledField();
-        CHECK_THROWS(restored.CommitStep());
+        CHECK_THROWS(restored.Residual());
+        restored.CommitStep();
+        CHECK(restored.Epoch().acceptedStep == 3);
         const auto shifted = CauchyTest::PeriodicQuads(mpi, 4);
         shifted->ApplyAffineGeometryTransform(Eigen::Matrix3d::Identity(), DNDS::Geom::tPoint{.01, 0, 0});
         C::Domain different("flow", shifted, settings);
@@ -1283,10 +1373,14 @@ TEST_CASE("Cauchy observation cadence leaves a fixed-sweep P3 trajectory unchang
     settings.numerics.reconstruction = "variational";
     settings.numerics.cfv.maxOrder = 3;
     settings.numerics.reconstructionIterations = 4;
-    C::Domain observed("observed", mesh, settings), control("control", mesh, settings);
+    C::TimeSettings time;
+    time.exactReconstructionRollback = true;
+    C::Domain observed("observed", mesh, settings, time), control("control", mesh, settings, time);
     const auto first = observed.Diagnostics(settings, {});
     const auto repeat = observed.Diagnostics(settings, {});
-    CHECK(first == repeat);
+    CHECK(std::isnan(first[4])); // No spatial evaluation has run yet.
+    CHECK(std::isnan(repeat[4]));
+    CHECK(first[0] == repeat[0]);
     for (int step = 0; step < 3; ++step)
     {
         observed.Diagnostics(settings, {});
@@ -1295,9 +1389,13 @@ TEST_CASE("Cauchy observation cadence leaves a fixed-sweep P3 trajectory unchang
     }
     const auto accepted = observed.Diagnostics(settings, {});
     REQUIRE(observed.PrepareStep(.002).accepted);
-    CHECK(observed.Diagnostics(settings, {}) == accepted);
+    const auto pending = observed.Diagnostics(settings, {});
+    CHECK(pending[0] == accepted[0]); // Accepted means, last natural RHS.
     observed.DiscardStep();
-    CHECK(observed.Diagnostics(settings, {}) == accepted);
+    const auto discarded = observed.Diagnostics(settings, {});
+    CHECK(std::isnan(discarded[4])); // The rejected RHS is no longer observable.
+    for (int j = 0; j < 4; ++j)
+        CHECK(discarded[j] == accepted[j]);
     REQUIRE(observed.Advance(.001).accepted);
     REQUIRE(control.Advance(.001).accepted);
     auto a = observed.Dofs().CoupledField().Owned().Read(), b = control.Dofs().CoupledField().Owned().Read();
@@ -1692,7 +1790,7 @@ TEST_CASE("Riemann spatial stencils are computed by owners and exchanged across 
                 const auto point = fv.Metrics().GetCellCent(iCell);
                 const auto own = primitive(point[0], point[1]);
                 const auto sound = std::sqrt(settings.equation.gamma * own[4] / own[0]);
-                double expectedJump = 0, expectedPressure = own[4], expectedRadius = 0;
+                double expectedJump = 0, expectedPressure = own[4], expectedMaxPressure = own[4], expectedRadius = 0;
                 // Independent Cartesian oracle. In particular, ghost rows
                 // include all four neighbors of their owner, not only the
                 // subset incident to this rank's owned cells.
@@ -1706,12 +1804,14 @@ TEST_CASE("Riemann spatial stencils are computed by owners and exchanged across 
                         const double velocityJump = sign * (next[1 + direction] - own[1 + direction]);
                         expectedJump = std::max({expectedJump, std::abs(velocityJump + acousticJump), std::abs(velocityJump - acousticJump), std::abs(acousticJump)});
                         expectedPressure = std::min(expectedPressure, next[4]);
+                        expectedMaxPressure = std::max(expectedMaxPressure, next[4]);
                         expectedRadius += std::max(std::abs(own[1 + direction]) + sound,
                                                    std::abs(next[1 + direction]) + std::sqrt(settings.equation.gamma * next[4] / next[0])) /
                                           8.;
                     }
                 CHECK(waves(iCell, 0) == doctest::Approx(expectedJump).epsilon(3e-12));
                 CHECK(pressures(iCell, 0) == doctest::Approx(expectedPressure).epsilon(3e-12));
+                CHECK(pressures(iCell, 1) == doctest::Approx(expectedMaxPressure).epsilon(3e-12));
                 if (iCell < fv.Metrics().NumCell())
                     CHECK(sums.View()(iCell, 0) == doctest::Approx(expectedRadius).epsilon(3e-12));
                 ++tested[iCell < fv.Metrics().NumCell() ? 0 : 1];
@@ -2003,8 +2103,21 @@ TEST_CASE("A checkpoint predating spatial Riemann options retains explicit manua
     input["defaults"]["numerics"]["riemann"]["useStencil"] = true;
     const auto automatic = C::SimulationConfig::ResolveCollective(input, mpi.comm);
     C::Domain different("fluid", mesh, automatic.Domains()[0].settings);
-    CHECK_THROWS(different.ReadCheckpoint(path, automatic.Root()));
-    CHECK(different.Epoch().acceptedStep == 0);
+    CHECK_NOTHROW(different.ReadCheckpoint(path, automatic.Root()));
+    CHECK(different.Epoch().acceptedStep == 1);
+    input["restart"]["policies"]["/domains/0/settings/numerics/riemann/useStencil"] = "checkConsistency";
+    const auto strict = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+    C::Domain rejected("fluid", mesh, strict.Domains()[0].settings);
+    const auto version = rejected.Dofs().CoupledField().Owned().Version();
+    CHECK_THROWS(rejected.ReadCheckpoint(path, strict.Root()));
+    CHECK(rejected.Epoch().acceptedStep == 0);
+    CHECK(rejected.Dofs().CoupledField().Owned().Version() == version);
+    input["restart"]["policies"]["/domains/0/settings/numerics/riemann/useStencil"] = "fromCheckpoint";
+    const auto selected = C::SimulationConfig::ResolveCollective(input, mpi.comm).WithCheckpointConfiguration(oldConfig, mpi.size);
+    CHECK_FALSE(selected.Domains()[0].settings.numerics.riemann.useStencil);
+    C::Domain manual("fluid", mesh, selected.Domains()[0].settings);
+    CHECK_NOTHROW(manual.ReadCheckpoint(path, selected.Root()));
+    CHECK(manual.Epoch().acceptedStep == 1);
     MPI_Barrier(mpi.comm);
     if (mpi.rank == 0)
         CHECK(std::filesystem::remove(path));
@@ -2033,16 +2146,23 @@ TEST_CASE("Checkpoint PP policy preserves pre-Euler archives without silently ch
         input["defaults"]["numerics"]["positivityReconstruction"] = "Euler";
         const auto euler = C::SimulationConfig::ResolveCollective(input, mpi.comm);
         C::Domain changed("fluid", mesh, euler.Domains()[0].settings);
-        if (positivity)
-        {
-            CHECK_THROWS(changed.ReadCheckpoint(path, euler.Root()));
-            CHECK(changed.Epoch().acceptedStep == 0);
-        }
-        else
-        {
-            CHECK_NOTHROW(changed.ReadCheckpoint(path, euler.Root()));
-            CHECK(changed.Epoch().acceptedStep == 1);
-        }
+        CHECK_NOTHROW(changed.ReadCheckpoint(path, euler.Root()));
+        CHECK(changed.Epoch().acceptedStep == 1);
+        // An explicit consistency policy compares the selected control even
+        // when PP is inactive; fromConfig remains tolerant in either case.
+        input["restart"]["policies"]["/domains/0/settings/numerics/positivityReconstruction"] = "checkConsistency";
+        const auto strict = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+        C::Domain rejected("fluid", mesh, strict.Domains()[0].settings);
+        const auto version = rejected.Dofs().CoupledField().Owned().Version();
+        CHECK_THROWS(rejected.ReadCheckpoint(path, strict.Root()));
+        CHECK(rejected.Epoch().acceptedStep == 0);
+        CHECK(rejected.Dofs().CoupledField().Owned().Version() == version);
+        input["restart"]["policies"]["/domains/0/settings/numerics/positivityReconstruction"] = "fromCheckpoint";
+        const auto selected = C::SimulationConfig::ResolveCollective(input, mpi.comm).WithCheckpointConfiguration(oldConfig, mpi.size);
+        CHECK(selected.Domains()[0].settings.numerics.positivityReconstruction == "Segment");
+        C::Domain segment("fluid", mesh, selected.Domains()[0].settings);
+        CHECK_NOTHROW(segment.ReadCheckpoint(path, selected.Root()));
+        CHECK(segment.Epoch().acceptedStep == 1);
         auto expected = source.Dofs().CoupledField().Owned().Read(), actual = restored.Dofs().CoupledField().Owned().Read();
         for (DNDS::index iCell = 0; iCell < mesh->NumCell(); ++iCell)
             for (int j = 0; j < 5; ++j)
@@ -2402,6 +2522,7 @@ TEST_CASE("Stateless RHS consumes packed auxiliary views and preserves frozen in
     const auto mesh = CFVTest::CartesianHexes(mpi, 16);
     for (const std::string flux : {"rusanov", "Roe_M9", "AUSMPWPlus"})
     {
+        CAPTURE(flux);
         C::DomainSettings settings;
         settings.mesh.dimension = 3;
         settings.boundaries["7"].kind = "extrapolate";
@@ -2413,6 +2534,7 @@ TEST_CASE("Stateless RHS consumes packed auxiliary views and preserves frozen in
         C::FiniteVolume fv(mesh, settings, equation);
         auto state = fv.Metrics().BuildField(5), reference = fv.Metrics().BuildField(5);
         auto full = fv.Metrics().BuildField(5), split = fv.Metrics().BuildField(5);
+        auto uncachedResult = fv.Metrics().BuildField(5);
         {
             auto write = state.Owned().Write();
             const auto values = write.View<R::UniformTableRows>();
@@ -2461,7 +2583,8 @@ TEST_CASE("Stateless RHS consumes packed auxiliary views and preserves frozen in
             diagnostics.Merge(rhs.ApplyBorrowedChecked(input, {output.View<C::RHSFlowRows>()}));
             auto uncached = input;
             uncached.auxiliary.meanThermodynamics.reset();
-            diagnostics.Merge(rhs.ApplyBorrowedChecked(uncached, {output.View<C::RHSFlowRows>()}));
+            auto uncachedOutput = uncachedResult.Owned().Write();
+            diagnostics.Merge(rhs.ApplyBorrowedChecked(uncached, {uncachedOutput.View<C::RHSFlowRows>()}));
             auto missing = input;
             if (auxiliary.cellWaveJump)
             {
@@ -2491,12 +2614,20 @@ TEST_CASE("Stateless RHS consumes packed auxiliary views and preserves frozen in
             input.coefficients.ghost = ghost.View<R::UniformTableRows>();
             diagnostics.Merge(rhs.ApplyBorrowedChecked(input, {output.View<C::RHSFlowRows>()}, DNDS::CFV::ReconstructionRegion::HaloDependent));
         }
-        auto a = reference.Owned().Read(), b = full.Owned().Read(), c = split.Owned().Read();
+        auto a = reference.Owned().Read(), b = full.Owned().Read(), c = split.Owned().Read(), d = uncachedResult.Owned().Read();
         for (DNDS::index iCell = 0; iCell < fv.Metrics().NumCell(); ++iCell)
             for (int j = 0; j < 5; ++j)
             {
-                CHECK(a.View()(iCell, j) == b.View()(iCell, j));
+                // Default Evaluate uses the unified face-owned Equation kernel;
+                // AcquireRHSOperator exercises the legacy cell-centered FixedFlow5
+                // leaf whose face-summation order can differ by rounding ULP.
+                CHECK(std::abs(a.View()(iCell, j) - b.View()(iCell, j)) <=
+                      8 * std::numeric_limits<DNDS::real>::epsilon() * std::max(1., std::abs(b.View()(iCell, j))));
                 CHECK(b.View()(iCell, j) == c.View()(iCell, j));
+                // Inline EOS evaluation can round differently from the cached
+                // property kernel. Keep exact checks for the same operands.
+                CHECK(std::abs(d.View()(iCell, j) - b.View()(iCell, j)) <=
+                      8 * std::numeric_limits<DNDS::real>::epsilon() * std::max(1., std::abs(b.View()(iCell, j))));
             }
         CHECK(state.Owned().Version() == meanVersion);
         CHECK(coefficients.Owned().Version() == coefficientVersion);
@@ -2506,13 +2637,17 @@ TEST_CASE("Stateless RHS consumes packed auxiliary views and preserves frozen in
         // catches an operator that silently re-prepares or ignores the bundle.
         if (auxiliary.cellWaveJump || auxiliary.cellPressureMinimum)
         {
-            auto substitute = fv.Metrics().BuildField(1), changed = fv.Metrics().BuildField(5);
+            auto substitute = fv.Metrics().BuildField(auxiliary.cellPressureMinimum ? 2 : 1), changed = fv.Metrics().BuildField(5);
             for (auto *array : {&substitute.Owned(), &substitute.Ghost()})
             {
                 auto write = array->Write();
                 const auto view = write.View<R::UniformTableRows>();
                 for (DNDS::index iCell = 0; iCell < view.RowCount(); ++iCell)
+                {
                     view(iCell, 0) = auxiliary.cellWaveJump ? 100 : 1e-6;
+                    if (auxiliary.cellPressureMinimum)
+                        view(iCell, 1) = 1.;
+                }
             }
             auto own = substitute.Owned().Read(), ghost = substitute.Ghost().Read(), recGhost = coefficients.Ghost().Read();
             auto modified = input;
@@ -2536,6 +2671,100 @@ TEST_CASE("Stateless RHS consumes packed auxiliary views and preserves frozen in
             CHECK(anyDiffers == 1);
         }
     }
+}
+
+TEST_CASE("Pressure stencil blends the final rotated flux toward the selected face-normal flux")
+{
+    using Blend = C::Riemann::PressureBlendFlux;
+    auto target = Blend::LLF;
+    SUBCASE("LLF") { target = Blend::LLF; }
+    SUBCASE("HLL") { target = Blend::HLL; }
+    SUBCASE("HLLE") { target = Blend::HLLE; }
+    const auto mesh = CFVTest::CartesianHexes(mpi, 4);
+    for (const bool generic : {false, true})
+        for (const double ratio : {1.04, 1.525, 2.1})
+        {
+            CAPTURE(generic);
+            CAPTURE(ratio);
+            const auto evaluate = [&](Blend blend, bool direct, double coefficient = 1, bool smoothReference = false)
+            {
+                C::DomainSettings settings;
+                settings.boundaries["7"].kind = "extrapolate";
+                settings.numerics.reconstruction = "gradient";
+                settings.numerics.cfv.maxOrder = 1;
+                settings.numerics.flux = direct ? (target == Blend::LLF ? "rusanov" : target == Blend::HLL ? "HLL"
+                                                                                                           : "HLLE")
+                                                : "HLLC";
+                auto &riemann = settings.numerics.riemann;
+                riemann.useStencil = false;
+                if (!direct)
+                {
+                    riemann.rotation = "velocityJump";
+                    riemann.secondaryFlux = "Roe_M9";
+                }
+                riemann.pressureBlendFlux = blend;
+                if (smoothReference)
+                {
+                    riemann.pressureRatioStart = 3;
+                    riemann.pressureRatioFull = 4;
+                }
+                if (coefficient != 1)
+                {
+                    riemann.dissipationMode = C::Riemann::DissipationMode::Constant;
+                    riemann.dissipationCoefficient = coefficient;
+                }
+                const auto equation = C::EquationSystem::Resolve(settings.equation);
+                C::FiniteVolume fv(mesh, settings, equation);
+                CHECK(fv.CompleteRHSAuxiliaryRequest().cellPressureMinimum == (blend != Blend::None || coefficient < 1));
+                auto state = fv.Metrics().BuildField(5), residual = fv.Metrics().BuildField(5);
+                {
+                    auto write = state.Owned().Write();
+                    for (DNDS::index cell = 0; cell < write.View().RowCount(); ++cell)
+                    {
+                        const auto point = fv.Metrics().GetCellCent(cell);
+                        const bool high = int(4 * point[0]) % 2 == 0;
+                        const auto u = equation.Gas().Conservative({high ? 1.2 : 1., high ? .6 : .1, high ? -.2 : .3, .04, high ? ratio : 1.});
+                        for (int j = 0; j < 5; ++j)
+                            write.View()(cell, j) = u[j];
+                    }
+                }
+                auto logical = Bind(fv, state), output = Bind(fv, residual);
+                auto reconstruction = fv.BuildReconstructionState(logical);
+                auto work = fv.BuildWorkspace(logical, {}, C::FiniteVolume::WorkspaceOptions(generic ? C::FiniteVolume::RHSKernelPolicy::Generic : C::FiniteVolume::RHSKernelPolicy::Auto));
+                R::EagerEngine engine;
+                const auto stream = engine.CreateCPUStream();
+                fv.Evaluate(logical, output, *reconstruction, *work, engine, stream);
+                engine.Synchronize();
+                return residual.Owned();
+            };
+            const auto base = evaluate(Blend::None, false), shock = evaluate(Blend::None, true), blend = evaluate(target, false);
+            const auto a = base.Read(), b = shock.Read(), c = blend.Read();
+            const double weight = ratio < 1.05 ? 0. : ratio > 2 ? 1.
+                                                                : .5;
+            double difference = 0;
+            for (DNDS::index cell = 0; cell < a.View().RowCount(); ++cell)
+                for (int j = 0; j < 5; ++j)
+                {
+                    const double expected = (1 - weight) * a.View()(cell, j) + weight * b.View()(cell, j);
+                    CHECK(c.View()(cell, j) == doctest::Approx(expected).epsilon(1e-11).scale(1));
+                    difference = std::max(difference, std::abs(a.View()(cell, j) - b.View()(cell, j)));
+                }
+            MPI_Allreduce(MPI_IN_PLACE, &difference, 1, MPI_DOUBLE, MPI_MAX, mpi.comm);
+            CHECK(difference > 1e-5);
+            {
+                const auto central = evaluate(Blend::None, false, 0, true), guarded = evaluate(Blend::None, false, .25), combined = evaluate(target, false, .25);
+                const auto d = central.Read(), e = combined.Read(), g = guarded.Read();
+                const double alpha = .25 + .75 * weight;
+                for (DNDS::index cell = 0; cell < a.View().RowCount(); ++cell)
+                    for (int j = 0; j < 5; ++j)
+                    {
+                        const double scaled = (1 - alpha) * d.View()(cell, j) + alpha * a.View()(cell, j);
+                        CHECK(g.View()(cell, j) == doctest::Approx(scaled).epsilon(1e-11).scale(1));
+                        const double expected = (1 - weight) * scaled + weight * b.View()(cell, j);
+                        CHECK(e.View()(cell, j) == doctest::Approx(expected).epsilon(1e-11).scale(1));
+                    }
+            }
+        }
 }
 
 TEST_CASE("Direct FV consumes physical gradients without coefficients and splits flux from source")

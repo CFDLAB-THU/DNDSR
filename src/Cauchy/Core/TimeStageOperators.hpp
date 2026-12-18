@@ -20,6 +20,8 @@ namespace DNDS::Cauchy
      * drain; MPI agreement and step rejection belong to the controller.
      * No cellwise flow/species increment compression is permitted here.
      */
+    /// Explicit stage writers copy the initial reference at inactive cells;
+    /// stability and positivity reductions ignore their numerical operands.
     class TimeStageOperators
     {
         struct Data;

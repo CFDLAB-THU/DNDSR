@@ -1,12 +1,9 @@
 # Single-device AmgX dependency
 
-The current direct adapter uses one rank and one device, with the native
-int32 pattern and row-major compact blocks supplied directly to AmgX. The
-longer-term rank-local preconditioner vision requires native principal-matrix
-partitions; it does not authorize hidden off-rank filtering or repacking.
-There is no delegated multi-rank provider communication. This document records
-the build recipe; an enabled dependency is not evidence of a completed solver
-adapter or numerical validation.
+The flow linear solver uses one single-device AmgX hierarchy per rank. Cauchy
+performs the distributed residual evaluation and halo exchange between local
+corrections. The projected reconstruction AMG provider has its own single-rank
+restriction.
 
 The canonical `cfd_externals` package now builds the modified AmgX fork, pinned
 by `dependency_versions.json` (native storage, diagnostics and geometric aggregation API version 1).
@@ -68,20 +65,12 @@ order. Although public upload supports `COL_MAJOR` for some other algorithms,
 the selected `BLOCK_JACOBI` hierarchy explicitly requires `ROW_MAJOR`; this
 adapter rejects another format before entering the provider. The public provider upload performs its own internal copies.
 
-The Cauchy adapter currently supports **one rank** with a primary native int32
-linear pattern, native row-major full compact AoS diagonal/off-diagonal arrays and compact AoS
-vectors. Cauchy constructs its primary blocks in row-major order when AmgX is selected,
-using `ROW_MAJOR` with the existing separate diagonal. The same native blocks
-are interpreted by DNDS matrix actions/inversion; no second format is kept. It performs
-no DNDS packing, transposition, sorting, off-rank filtering, padding removal or
-int64-to-int32 conversion. Incompatible representation fails explicitly before
-provider execution. Select `implicit.linear.matrixStorage.indices="auto"` (the
-default, choosing native int32 for AmgX), or `"int32"`. Diagonal and off-diagonal
-matrix layouts must be `"aos"`; the inverse matrix layout is independent. Future
-multi-rank support requires a genuinely native principal-matrix partition, not
-a hidden copied/filtered matrix. Numeric block views currently retain their
-separate int64 block-row offsets; those are distinct from the primary provider
-int32 CSR and are not converted or uploaded.
+For distributed flow, each rank builds a principal CSR from its owned
+columns and their geometric weights. It applies AmgX to its owned vector.
+Cauchy uses the full distributed matrix for the next residual. Both
+`upload` and `native` support this operation with compact row-major AoS
+blocks and 32-bit CSR indices. With `upload`, ranks with ghost columns
+gather the selected off-diagonal blocks again at each numerical refresh.
 
 `UpdateValuesBorrowed` takes FP64 device values and optional separate diagonal;
 `ApplyBorrowed` takes device residual/correction views. Both wrappers check
@@ -111,7 +100,8 @@ edges are checked when the linear problem is created. The physical coupled
 blocks supply the V-cycle operator. Equation ordering, individual block
 entries and changing pseudo-time steps do not change the matching weights.
 
-The flow selector targets four cells per aggregate in 2D and eight in 3D.
+The flow selector defaults to two cells per aggregate in every dimension and
+a six-level cap. Explicit aggregate sizes four and eight remain supported.
 At each coarser level the provider sums all fine strengths crossing between
 the same two aggregates. Subsequent coefficient updates on the same linear
 problem preserve the aggregate maps, transfers and CSR slot order. A numeric
@@ -119,6 +109,37 @@ resetup recomputes the physical coarse blocks and block-Jacobi inverses.
 Changing connectivity, ordering or relative geometry requires a newly
 prepared spatial operator and linear problem. Each pMG level owns its own
 linear system. CFV reconstruction AMG retains its algebraic matching policy.
+
+For retained 4/5/6/7-component flow hierarchies, numeric refresh caches the fine
+block contributors to each coarse block. It consumes the actual retained R
+ordering and accumulates in the same order as the original traversal, including
+separate diagonal contributions. The cache adds integer offsets and block IDs;
+its capacities are included in the provider's hierarchy pattern-memory report.
+It is built on the first numeric refresh and reused while topology remains
+immutable. A new full setup replaces the attachment. This changes neither the
+aggregate maps nor the number of V-cycles or outer halo exchanges.
+
+Every DNDS AmgX adapter registers the same application-owned inverse, including
+Cauchy ACM, compressible flow, pMG and reconstruction hierarchies. Coarse setup
+and coefficient refresh retain this callback; there is no implicit native AmgX
+inverse fallback. Supported runtime widths are 1 through 10 and 19. These select
+compiled specializations, not an unrestricted arbitrary-size kernel.
+
+For widths 2 through 10 and 19, guarded nonpivoted Gauss–Jordan assigns one
+diagonal to a group of 8, 16 or 32 lanes. The pivot owner computes its reciprocal
+once. Nonfinite input/output, unsafe pivots or excessive elimination growth
+reject that result. Exceptional blocks replay the immutable original diagonal
+with maximum-magnitude row scaling, partial-pivot LU and, if necessary, filtered
+SVD. The GJ screens do not estimate reciprocal condition and are not equivalent
+to LU's condition-based acceptance. Width 1 keeps the checked original scalar
+diagonal because AmgX's scalar smoother divides by it.
+
+Singular blocks use the explicitly row-scaled generalized-inverse problem;
+the result need not be the Moore–Penrose inverse of the unscaled matrix. This
+changes the historical ACM signed-diagonal normalization, which could badly
+scale a well-conditioned block with a tiny diagonal. Both GJ and LU/SVD source
+algorithms remain available for inspection, while production selects one
+combined family. Unsupported widths fail before entering native AmgX.
 
 For a single-device diagnostic, set `DNDS_AMGX_FLOW_DIAGNOSTICS=1`.
 The emitted report includes initial setup and numeric refresh times. The first
@@ -181,15 +202,19 @@ Historical results therefore also differ in effective smoother damping.
 
 ## Native attached storage and diagnostics (Plan 61-6)
 
-The ordinary `upload` path passes native numeric pointers directly to public
-AmgX upload, which makes its own device copy. Explicit
-`implicit.linear.matrixStorage.amgxStorage="native"` instead allocates the
-canonical matrix once as `[off-diagonal blocks][diagonal blocks]`.
-`LinearProblemContext` exposes the usual diagonal and off-diagonal Arrays as
-disjoint shared-allocation subranges. There is no second DNDS numeric matrix.
-The fork's restricted attachment API gives AmgX a non-owning numeric view of
-that allocation; CSR indices, coarse operators and smoother inverses are still
-provider-owned. Matrix-vector action uses the same native blocks.
+Rank-local CPU AMG (`amg`) and CUDA AmgX (`amgx`) share the fine-grid
+coefficients by default (`implicit.linear.matrixStorage.amgxStorage="native"`). This works
+with one or multiple MPI ranks. Each rank stores the off-diagonal coefficients
+in the order `[ghost-column blocks][owned-column blocks]`. The outer operator
+uses both ranges. The rank-local hierarchy borrows the owned-column range and
+the diagonal directly through numerical refresh. On CUDA the diagonal follows
+the owned columns in memory for AmgX attachment. On CPU the diagonal has its
+own allocation so host assembly can write both tables concurrently.
+The hierarchy owns its symbolic graph, coarse operators and smoother inverses.
+
+Native sharing requires compact row-major dense blocks. CUDA AmgX also
+requires 32-bit CSR indices. Set the storage to `upload` to pack owned principal
+blocks when needed and use a provider-owned device copy with AmgX.
 
 `AmgXPreconditioner::AttachValues(context, array)` is the reusable managed
 boundary. For inline diagonals the allocation includes all CSR blocks plus
@@ -231,15 +256,9 @@ and owner retirement separately. Production numerical kernels contain no
 allocation-statistics atomics.
 
 
-The maintained `dnds_benchmark_amgx` target emits one JSON record at each
-matrix/setup/apply/refresh/retirement boundary for a reproducible block-CSR
-microbenchmark. For example, separately run `65536 5 upload 8` and
-`65536 5 native 8` on the same selected device. Repeat without
-`AMGX_TRACK_ALLOCATIONS` for timing; allocation-traced setup is diagnostic work.
-These synthetic operators qualify ownership/copy cost and do not replace CFD
-convergence evidence. `LocalAMGPreconditioner::MemorySnapshot` forwards the same
-explicit diagnostics for a prepared flow operator after the caller drains its
-engine; do not query during host-progressed communication.
+`LocalAMGPreconditioner::MemorySnapshot` exposes explicit memory diagnostics
+for a prepared flow operator after the caller drains its engine; do not query
+during host-progressed communication.
 
 For a bounded real flow run, `DNDS_AMGX_FLOW_DIAGNOSTICS=1` prints
 `AMGX_FLOW_MEMORY` JSON records at provider creation, initial setup, value
@@ -257,6 +276,31 @@ singular unprojected reconstruction matrices using its own diagonal inverse.
 Repeated neighbor columns, including periodic self columns, are accumulated
 into unique block-CSR columns. Raw full/triangular input is normalized during
 CPU preparation; precomputed input supplies the same projected maps directly.
+
+For Cartesian geometry, `ExportCartesianOperator` produces the host CSR
+without requiring a linked provider. The exporter derives each row from the
+shared physical-level bank. Periodic self-image couplings are already folded
+into the effective local matrix before its filtered inverse; they are not
+subtracted again. The projected diagonal is identity even when the local
+matrix is rank deficient. Physical BC packet rows use the sorted boundary
+face list and reference quadrature ordinal, including active-parent1 solid
+faces. The GPU defect uses the same shared-bank arithmetic as the maintained
+CPU leaf: `Aeff^+*(B*x + rhs) - x`.
+
+Cartesian setup currently forms each projected donor block by a dense product,
+so its work is `O(N F m^3)` for `N` owned cells, bounded facial incidence `F`,
+and modal width `m <= 19`. The ordinary bank remains shared; these products
+are written directly into the explicit AMG sparse matrix. Caching projected
+products by shared class and represented level could reduce repeated setup
+work, but is a later performance optimization and is not implemented here.
+
+Cartesian hole rows contain only identity, and active rows have no hole
+columns. Defect formation writes zero for holes before inspecting their mean,
+coefficient or boundary values. Correction scatter preserves the destination's
+inactive bytes; the normal CFV commit updates active rows only. An all-hole
+mesh consequently has zero defect and does not evaluate physical inputs.
+The general provider accepts zero-row plans; a valid nonempty Cartesian tree
+with all cells marked solid is the empty-fluid case.
 
 The current profile is one rank/device, non-LVR and no rotated periodicity.
 It preserves the existing mean and boundary forcing. Translation periodicity
@@ -318,8 +362,14 @@ Both upload and native VR routes use the same boundary-value production,
 boundary refresh between corrections, caller-owned warm coefficients,
 commit, WBAP and PP schedule. AMG is unsplit even when the enclosing execution
 uses overlap; its explicit synchronization does not promise hidden MPI time.
-The normal resident CFV publication keeps sampling and optional WBAP data but
+The normal resident U publication keeps sampling and optional WBAP data but
 omits ordinary sweep matrices/inverses, avoiding a second large device matrix.
+Cartesian placement shares its bounded reconstruction bank with AMG. Only the
+explicit projected sparse operator and one immutable launch descriptor are
+added; no cell metric, basis, template-ID or per-incidence injection cache is
+constructed. Retained reads pin the matching geometry, activity and bank
+publication through correction completion. A mismatched shared resident plan
+or metric publication is rejected before provider mutation.
 Mutable per-component adaptation buffers belong to the temporary workspace.
 The pMG direct-gradient coarse operators have no VR system: they reset this
 reconstruction solver choice to relaxation. Their independent flow linear

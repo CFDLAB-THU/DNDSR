@@ -1,5 +1,9 @@
 #include "Cauchy/Core/DomainComponents.hpp"
+#include "Cauchy/IO/BoundaryName.hpp"
+#include "Cauchy/Core/DomainMesh.hpp"
+#include "Cauchy/Geometry/DomainGeometryAdmission.hpp"
 #include "Cauchy/Discretization/WallDistanceSamples.hpp"
+#include "DNDS/Runtime/Communication/CollectiveValidation.hpp"
 
 namespace DNDS::Cauchy
 {
@@ -15,31 +19,6 @@ namespace DNDS::Cauchy
                 settings.equation.source == "chemical")
                 result.equation.source = "none";
             return result;
-        }
-        ssp<Geom::UnstructuredMesh> PrepareWallField(
-            ssp<Geom::UnstructuredMesh> mesh, const EquationSystem &equation,
-            const DomainSettings &settings, Diagnostics::SetupProgress progress)
-        {
-            if (!equation.HasRANS())
-                return mesh;
-            auto setupStage = progress.Stage("mesh/wall-distance");
-            const auto mpi = mesh->getMPI();
-            int available = mesh->HasNodeWallDist();
-            available = MPI::AllreduceValue<MPI::Reduction::Sum>(available,
-                                                                 mpi.comm);
-            DNDS_check_throw_info(
-                available == 0 || available == mpi.size,
-                "RANS nodal wall-field presence differs between ranks");
-            if (!available)
-                mesh->BuildNodeWallDist(
-                    [&](auto zone)
-                    {
-                        const auto found = settings.boundaries.find(
-                            std::to_string(zone));
-                        return found != settings.boundaries.end() &&
-                               found->second.kind == "noSlipWall";
-                    });
-            return mesh;
         }
         R::RowLayout FlowLayout(const DomainSettings &settings,
                                 index width = 5)
@@ -119,6 +98,26 @@ namespace DNDS::Cauchy
             auto setupStage = progress.Stage(std::move(phase));
             return build();
         }
+        PreparedDomainGeometry WithWallDistance(PreparedDomainGeometry geometry,
+                                                const EquationSystem &equation, const DomainSettings &settings,
+                                                Diagnostics::SetupProgress progress)
+        {
+            if (!equation.HasRANS() || geometry.IsCartesian())
+                return geometry;
+            const auto comm = geometry.Communicator();
+            R::CommunicationDetail::AgreePolicy(comm, settings.implicit.collectiveChecks);
+            ssp<Geom::UnstructuredMesh> mesh;
+            R::CommunicationDetail::LocalStage(comm, settings.implicit.collectiveChecks, [&]
+                                               {
+                geometry.Validate();
+                mesh = geometry.UnstructuredOwner(); }, "invalid wall-distance source on another rank");
+            mesh = EnsureDomainWallDistance(std::move(mesh), settings, progress);
+            // Preserve the epoch's active projection when installing the
+            // nodal wall field on a migrated foreground.
+            if (geometry.Activity())
+                return PreparedDomainGeometry(std::move(mesh)).WithActivity(*geometry.Activity(), geometry.InterfaceZone());
+            return PrepareUnstructuredDomainGeometry(std::move(mesh), comm, settings.implicit.collectiveChecks);
+        }
     }
 
     DomainProblem::DomainProblem(std::string domainName,
@@ -127,10 +126,17 @@ namespace DNDS::Cauchy
                                  const TimeSettings &time,
                                  EquationSystem domainEquation,
                                  Diagnostics::SetupProgress progress)
+        : DomainProblem(std::move(domainName), PrepareUnstructuredDomainGeometry(mesh, mesh ? mesh->getMPI().comm : MPI_COMM_NULL, settings.implicit.collectiveChecks), settings, time,
+                        std::move(domainEquation), std::move(progress)) {}
+
+    DomainProblem::DomainProblem(std::string domainName, PreparedDomainGeometry geometry,
+                                 const DomainSettings &settings, const TimeSettings &time,
+                                 EquationSystem domainEquation, Diagnostics::SetupProgress progress)
         : name(std::move(domainName)), equation(std::move(domainEquation)),
-          finiteVolume(PrepareWallField(std::move(mesh), equation, settings, progress),
-                       SpatialSettings(settings, time), equation, std::move(progress))
+          finiteVolume(WithWallDistance(std::move(geometry), equation, settings, progress),
+                       SpatialSettings(settings, time), equation, progress)
     {
+        ValidateDomainGeometry(finiteVolume, equation);
     }
 
     DomainState::DomainState(
@@ -160,13 +166,13 @@ namespace DNDS::Cauchy
         DomainProblem &problem, DomainState &state,
         const ExecutionSettings &settings,
         std::optional<Physics::Chemistry::ChemicalWorkerPool> workers,
-        Diagnostics::SetupProgress progress)
+        Diagnostics::SetupProgress progress, bool alreadyPlaced)
         : context(settings, std::move(workers))
     {
         {
             auto placementStage = progress.Stage("device/place");
             const auto where = context.ComputeStream().Context();
-            if (where.device != R::Device::Host())
+            if (!alreadyPlaced && where.device != R::Device::Host())
             {
                 // Mesh/CFV setup and programmable initial-value evaluation remain
                 // host operations. Place the finalized immutable plan once, then
@@ -195,7 +201,12 @@ namespace DNDS::Cauchy
         }
         {
             auto workspaceStage = progress.Stage("state/workspace");
-            workspace = problem.finiteVolume.BuildWorkspace(state.trial, context.ChemicalWorkers());
+            const auto &statistics = problem.finiteVolume.Settings().statistics;
+            const bool captureBoundary = (statistics.enabled && statistics.boundary) ||
+                                         problem.finiteVolume.Settings().boundaryFacialFluxes ||
+                                         HasIntegratedBoundaries(problem.finiteVolume.Settings());
+            workspace = problem.finiteVolume.BuildWorkspace(state.trial, context.ChemicalWorkers(),
+                                                            FiniteVolume::WorkspaceOptions{FiniteVolume::RHSKernelPolicy::Auto, captureBoundary, true});
         }
     }
 }

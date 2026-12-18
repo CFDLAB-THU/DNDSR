@@ -36,7 +36,7 @@ namespace DNDS::Cauchy::CUDA::PositivityReductionDetail
      * row/point ordering. No floating-point sum or full-cell scan is introduced.
      */
     template <int Threads>
-    __device__ void PublishPositivitySummary(SummaryValue local, ModalPositivitySummary output)
+    __device__ void PublishPositivitySummary(SummaryValue local, const ModalPositivitySummary &output)
     {
         using Reduce = cub::BlockReduce<SummaryValue, Threads>;
         __shared__ typename Reduce::TempStorage temporary;

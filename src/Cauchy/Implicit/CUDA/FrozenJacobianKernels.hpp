@@ -1,5 +1,5 @@
 #pragma once
-#include "DNDS/Runtime/Array/RowSelection.hpp"
+#include "Cauchy/Config/LocalRows.hpp"
 
 #include "Cauchy/Implicit/CUDA/LinearBlockKernels.hpp"
 #include "Cauchy/Implicit/JacobianGeometry.hpp"
@@ -33,20 +33,23 @@ namespace DNDS::Cauchy::CUDA
      * images that happen to address the same sparse block. All values are
      * retained by the calling operation; this POD acquires no leases.
      */
-    struct FrozenJacobianInput
+    template <class Stencil>
+    struct FrozenJacobianInputT
     {
-        JacobianGeometryView geometry;
+        JacobianGeometryViewT<Stencil> geometry;
         VectorReadRows means;
         LinearReadRows pressure, pressureDerivative, radius, magnitudes;
         FrozenJacobianParameters parameters;
     };
+    using FrozenJacobianInput = FrozenJacobianInputT<FiniteVolumeStencilView>;
     using FrozenJacobianStatus = Runtime::ArrayView<NumericalStatus, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>;
 
     /// Fill selected owned off-diagonal block rows, overwriting every selected
     /// block. Status is per owned cell. No diagonal, source or BC work is done:
     /// those contributions belong to the diagonal-preparation producer.
-    void AssembleFrozenJacobian(Runtime::ExecutionContext context, const FrozenJacobianInput &snapshot,
-                                Runtime::RowSelection selected, Algebra::BlockMatrixArrayView<real> output,
+    template <class Stencil>
+    void AssembleFrozenJacobian(Runtime::ExecutionContext context, const FrozenJacobianInputT<Stencil> &snapshot,
+                                LocalRowSelection selected, Algebra::BlockMatrixArrayView<real> output,
                                 FrozenJacobianStatus status);
 
     /// Evaluate y=A*x (jacobi=false) or D^-1*(b-Aoff*x) (jacobi=true) directly
@@ -58,8 +61,9 @@ namespace DNDS::Cauchy::CUDA
     /// or componentwise numerical fallback inside the device kernel.
     /// Status must initially contain success; failures are sticky until an
     /// explicit caller reset. A failed row produces NaNs rather than stale data.
-    void ApplyFrozenJacobian(Runtime::ExecutionContext context, const FrozenJacobianInput &snapshot,
-                             Runtime::RowSelection selected, MatrixReadRows diagonal, bool fullDiagonal,
+    template <class Stencil>
+    void ApplyFrozenJacobian(Runtime::ExecutionContext context, const FrozenJacobianInputT<Stencil> &snapshot,
+                             LocalRowSelection selected, MatrixReadRows diagonal, bool fullDiagonal,
                              VectorReadRows rhs, VectorReadRows owned, VectorReadRows ghost,
                              LinearWriteRows output, FrozenJacobianStatus status, bool jacobi, bool rowMajorBlocks = false);
 }

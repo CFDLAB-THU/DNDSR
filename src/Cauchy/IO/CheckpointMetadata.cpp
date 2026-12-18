@@ -1,22 +1,60 @@
 #include "Cauchy/IO/CheckpointMetadata.hpp"
 #include "Cauchy/Core/Domain.hpp"
+#include "Cauchy/Discretization/ImmersedWall.hpp"
+#include "Cauchy/Geometry/PreparedDomainGeometry.hpp"
+#include "Geom/DyadicTree/Sfc.hpp"
 #include "Geom/Unstructured/UnstructuredMesh.hpp"
 #include "DNDS/MPI/Failure.hpp"
+#include "DNDS/IO/ContentHash.hpp"
 
 namespace DNDS::Cauchy::CheckpointMetadata
 {
-    static void RemoveInactiveQCR(Json &model)
+    static void NormalizeRANS(Json &model)
     {
         // This optional switch did not exist in early RANS checkpoints.
         // Only the inactive default normalizes away; true remains physical.
         if (model.is_object() && !model.value("useQCR", false))
             model.erase("useQCR");
+        if (model.is_object() && model.value("saDensityCorrection", std::string{"None"}) == "None")
+            model.erase("saDensityCorrection");
+        if (model.contains("desMode"))
+            model["desMode"] = model["desMode"].get<Physics::RANS::SAHybridMode>();
+        if (model.is_object() && model.value("sstHybridMode", std::string{}) == "F2Shielded")
+            model.erase("sstHybridMode");
     }
     nlohmann::json CompatibleEquationMetadata(Json value)
     {
         if (value.is_object() && value.contains("rans"))
-            RemoveInactiveQCR(value["rans"]);
+            NormalizeRANS(value["rans"]);
         return value;
+    }
+    nlohmann::json EquationStateIdentity(Json value)
+    {
+        if (!value.is_object())
+            return value;
+        // RANS parameter changes do not change the transported component's
+        // meaning; block names/units and energy/species references still do.
+        for (const auto *key : {"rans", "gamma", "gas_constant", "acm"})
+            value.erase(key);
+        return value;
+    }
+    bool ConfigurationSelected(const Json &saved, const Json &current, bool exactInternal)
+    {
+        if (!saved.is_object() || !current.is_object())
+            return false;
+        if (!saved.contains("domains") || !current.contains("domains"))
+            return CompatibleConfig(saved) == CompatibleConfig(current);
+        const auto selected = SelectRestartConfiguration(current, saved);
+        const auto previous = NormalizeCheckpointConfiguration(saved);
+        for (size_t d = 0; d < selected.at("domains").size(); ++d)
+            DNDS_check_throw_info(selected["domains"][d]["settings"]["equation"]["referenceScales"] ==
+                                      previous["domains"][d]["settings"]["equation"]["referenceScales"],
+                                  "checkpoint state reference units differ; an explicit field conversion is required");
+        DNDS_check_throw_info(nlohmann::json(selected) == nlohmann::json(NormalizeRestartConfiguration(current)),
+                              "checkpoint controls were not selected before setup; use Simulation::ResolveRestartConfiguration");
+        // An active stage carries operator-dependent buffers. Choosing new
+        // controls cannot make those buffers compatible; meansOnly discards them.
+        return !exactInternal || CompatibleConfig(saved) == CompatibleConfig(current);
     }
     static index CanonicalPeriodicZone(index zone)
     {
@@ -80,12 +118,14 @@ namespace DNDS::Cauchy::CheckpointMetadata
         // Display/config JSON preserves insertion order. Semantic restart
         // equality must not: filling old defaults appends keys at another
         // position. Return ordinary object JSON for order-independent keys.
-        // Time/output/placement/execution choices and polynomial setup do
-        // not change stored means. Keep other physical/numerical choices
-        // explicit: e.g. an old manual Roe stencil must not silently become
-        // automatic. Raw non-root caller metadata is still compared exactly.
+        // This legacy operator signature is still used for exact internal
+        // state, in addition to the stage/reconstruction signatures. New
+        // accepted-state imports select controls through restart policies.
+        // Raw non-root caller metadata is still compared exactly.
         if (!config.is_object() || !config.contains("domains") || !config["domains"].is_array())
             return config;
+        config = NormalizeCheckpointConfiguration(std::move(config));
+        config.erase("restart");
         config.erase("time");
         config.erase("output");
         for (auto &domain : config["domains"])
@@ -112,15 +152,22 @@ namespace DNDS::Cauchy::CheckpointMetadata
             if (settings.contains("equation") && settings["equation"].value("eos", std::string("perfectGas")) == "perfectGas")
                 settings["equation"].erase("mixture");
             if (settings.contains("equation") && settings["equation"].contains("rans"))
-                RemoveInactiveQCR(settings["equation"]["rans"]);
+                NormalizeRANS(settings["equation"]["rans"]);
             settings.erase("execution");
             settings.erase("implicit");
-            if (settings.contains("motion") && settings["motion"].value("angularVelocity", Vector3{}) == Vector3{} &&
+            if (settings.contains("motion") && settings["motion"].contains("exprtk") &&
+                settings["motion"]["exprtk"] == nlohmann::ordered_json(RigidExpressionSettings{}))
+                settings["motion"].erase("exprtk");
+            if (settings.contains("motion") && !settings["motion"].contains("exprtk") &&
+                settings["motion"].value("angularVelocity", Vector3{}) == Vector3{} &&
                 settings["motion"].value("translationVelocity", Vector3{}) == Vector3{})
                 settings.erase("motion"); // Old fixed-frame archives had no motion section.
             if (settings.contains("boundaries") && settings["boundaries"].is_object())
                 for (auto &condition : settings["boundaries"])
                 {
+                    condition.erase("integrateFlux"); // Diagnostics, not the physical boundary state.
+                    if (condition.value("wallFunction", std::string("resolved")) == "resolved")
+                        condition.erase("wallFunction");
                     if (condition.value("wallVelocityFrame", std::string("mesh")) == "mesh")
                         condition.erase("wallVelocityFrame");
                     // Old flow5 archives predate species boundary input.
@@ -130,7 +177,13 @@ namespace DNDS::Cauchy::CheckpointMetadata
                         condition.erase("massFractions");
                 }
             if (settings.contains("mesh") && settings["mesh"].is_object())
-                settings["mesh"].erase("file");
+            {
+                // Archive paths, ownership and optional persisted wall vectors
+                // describe mesh I/O. The mesh envelope checks physical identity.
+                for (const char *key : {"file", "partition", "partitionOutput", "partitionWallDistance", "repartition",
+                                        "hdfChunkSize", "hdfDeflateLevel", "hdfBitshuffleLZ4", "hdfCompression", "hdfCompressionLevel"})
+                    settings["mesh"].erase(key);
+            }
             if (mode == CheckpointLoadMode::MeansOnly)
                 settings.erase("numerics"); // The new solve initializes every numerical workspace from the means.
             if (settings.contains("numerics") && settings["numerics"].is_object())
@@ -210,8 +263,6 @@ namespace DNDS::Cauchy::CheckpointMetadata
                 // non-PP continuation and need not invalidate old archives.
                 if (numerics.value("positivity", false))
                 {
-                    if (!numerics.contains("positivityReconstruction"))
-                        numerics["positivityReconstruction"] = "Segment";
                     // The old explicit positivityVolumePoints option describes
                     // a retired face-only/maximum-volume-grid policy. Do not
                     // invent that option for new archives or normalize away
@@ -232,8 +283,29 @@ namespace DNDS::Cauchy::CheckpointMetadata
                 else
                     for (const auto *name : {"positivityReconstruction", "positivityVolumePoints", "positivityCompressToMean", "positivityBetaPower"})
                         numerics.erase(name);
-                if (numerics.contains("riemann") && numerics["riemann"].is_object() && !numerics["riemann"].contains("useStencil"))
-                    numerics["riemann"]["useStencil"] = false;
+                if (auto riemann = numerics.find("riemann"); riemann != numerics.end() && riemann->is_object())
+                {
+                    if (!riemann->contains("rotation"))
+                        (*riemann)["rotation"] = "none";
+                    if (!riemann->contains("secondaryFlux"))
+                        (*riemann)["secondaryFlux"] = "";
+                    const auto mode = riemann->value("dissipationMode", Riemann::DissipationMode::FullUpwind);
+                    if (mode == Riemann::DissipationMode::FullUpwind)
+                        for (const auto *name : {"dissipationMode", "dissipationCoefficient"})
+                            riemann->erase(name);
+                    else
+                        (*riemann)["dissipationMode"] = mode;
+                    RiemannSettings::NormalizePressureAliases(*riemann);
+                    const bool blend = riemann->value("pressureBlendFlux", Riemann::PressureBlendFlux::None) != Riemann::PressureBlendFlux::None;
+                    if (!blend)
+                        riemann->erase("pressureBlendFlux");
+                    const bool pressureRamp = blend || (mode != Riemann::DissipationMode::FullUpwind && riemann->value("dissipationCoefficient", 1.) < 1);
+                    if (!pressureRamp)
+                    {
+                        riemann->erase("pressureRatioStart");
+                        riemann->erase("pressureRatioFull");
+                    }
+                }
             }
         }
         return config;
@@ -245,16 +317,42 @@ namespace DNDS::Cauchy::CheckpointMetadata
         std::array<real, 3> translation;
         std::copy_n(frame.pose.rotation.data(), 9, rotation.data());
         std::copy_n(frame.pose.translation.data(), 3, translation.data());
-        return {{"convention", "absolute-velocity-and-energy-in-mesh-axes"}, {"law", fv.Motion().Settings()}, {"rotation_column_major", rotation}, {"translation", translation}};
+        Json result{{"convention", "absolute-velocity-and-energy-in-mesh-axes"}, {"law", fv.Motion().Settings()}, {"rotation_column_major", rotation}, {"translation", translation}};
+        if (const auto &wall = fv.PreparedGeometry().Immersed())
+        {
+            Json catalog = Json::array();
+            for (const auto &entry : wall->bodies)
+            {
+                const auto &law = entry.motion.Settings();
+                const auto k = entry.motion.Sample(time);
+                DNDS_check_throw_info(k.acceleration && k.angularAcceleration, "immersed checkpoint needs acceleration data");
+                Json value = {{"body", entry.surface.Body()}, {"zone", entry.surface.Zone()}, {"material", entry.surface.Fingerprint()}, {"law", law}, {"revision", law.trajectory ? law.trajectory->revision : 0}, {"center", k.center}, {"orientation", k.orientation}, {"velocity", k.velocity}, {"omega", k.angularVelocity}, {"acceleration", *k.acceleration}, {"alpha", *k.angularAcceleration}};
+                catalog.push_back(std::move(value));
+            }
+            // Preserve the original single-body checkpoint spelling.
+            if (catalog.size() == 1)
+                result["immersed"] = catalog.front();
+            else
+                result["immersed"] = std::move(catalog);
+            if (fv.Settings().immersedWall.followBand > 0)
+                result["immersedSizing"] = {{"followBand", fv.Settings().immersedWall.followBand},
+                                            {"cartesian", fv.Settings().mesh.cartesian}};
+        }
+        return result;
     }
     bool CompatibleFrame(const Json &metadata, const FiniteVolume &fv, real time)
     {
         if (!metadata.is_object() || !metadata.contains("frame"))
-            return !fv.Motion().At(0).moving;
+            return !fv.Motion().At(0).moving && !fv.PreparedGeometry().Immersed();
         try
         {
             const auto expected = FrameMetadata(fv, time);
             const auto &stored = metadata["frame"];
+            if (stored.contains("immersedSizing") != expected.contains("immersedSizing") ||
+                (stored.contains("immersedSizing") && nlohmann::json(stored.at("immersedSizing")) != nlohmann::json(expected.at("immersedSizing"))) ||
+                stored.contains("immersed") != expected.contains("immersed") ||
+                (stored.contains("immersed") && nlohmann::json(stored.at("immersed")) != nlohmann::json(expected.at("immersed"))))
+                return false;
             if (stored.at("convention") != expected["convention"] || stored.at("law") != expected["law"])
                 return false;
             for (const auto *name : {"rotation_column_major", "translation"})
@@ -303,19 +401,139 @@ namespace DNDS::Cauchy::CheckpointMetadata
         DNDS_check_throw_info(rows >= 0, "negative restart row count");
         return rows;
     }
+    std::optional<Runtime::Array<index>> OversetActivity(const FiniteVolume &fv)
+    {
+        const auto &active = fv.PreparedGeometry().Activity();
+        if (!active)
+            return {};
+        const auto read = active->AcquireRead();
+        const auto view = read.HostView();
+        std::optional<Runtime::Array<uint32_t>::ReadLease> ages;
+        if (const auto &age = fv.PreparedGeometry().BackgroundAge())
+            ages.emplace(age->Read());
+        // Encode effective face roles and zones in material slot order. The
+        // numerical rank and local offsets are deliberately absent.
+        return Runtime::BuildArrayRows<index>(view.ownedCells, [&](size_t i)
+                                              { return size_t(1 + 2 * view.CellFaces(i).size() + bool(ages)); }, [&](size_t i, auto row)
+                                              {
+                row[0]=view.IsActive(i);
+                size_t column=1;
+                for (const auto &face:view.CellFaces(i))
+                {
+                    row[column++]=index(face.kind);
+                    row[column++]=face.zone;
+                }
+                if (ages) row[column]=ages->View()(i,0); });
+    }
     Runtime::Array<index> CellIds(const Domain &domain)
     {
         const auto &cells = domain.Discretization().Metrics().Cells();
         Runtime::Array<index> ids(Runtime::RowLayout::Dense(cells.NumOwned(), 1));
         auto write = ids.Write();
-        for (index iCell = 0; iCell < cells.NumOwned(); ++iCell)
-            write.View()(iCell, 0) = domain.Discretization().Mesh().OriginalEntityId(Geom::EntityKind::Cell, iCell);
+        domain.Discretization().PreparedGeometry().VisitSource([&](const auto &source)
+                                                               {
+            using Source = std::decay_t<decltype(source)>;
+            if constexpr (std::is_same_v<Source, ssp<Geom::UnstructuredMesh>>)
+                for (index cell = 0; cell < cells.NumOwned(); ++cell)
+                    write.View()(cell, 0) = source->OriginalEntityId(Geom::EntityKind::Cell, cell);
+            else
+            {
+                constexpr int dim = std::is_same_v<Source, CartesianDomainSource<2>> ? 2 : 3;
+                const auto &tree = source.space.Mesh().Topology();
+                const Geom::DyadicTree::SfcCodec<dim> identity(tree.Topology().Height(), Geom::DyadicTree::SfcOrdering::Morton);
+                for (index cell = 0; cell < cells.NumOwned(); ++cell)
+                {
+                    const auto code = identity.Interval(tree.OwnedNode(cell)).begin;
+                    DNDS_check_throw_info(code <= uint64_t(INT64_MAX), "Cartesian checkpoint cell identity overflow");
+                    write.View()(cell, 0) = index(code);
+                }
+            } });
         return ids;
     }
-    // Exact per-owned-cell records, not a collision-prone hash. These are
-    // restart metadata; the numerical flow payload is never packed/copied.
-    MeshEnvelope DescribeMesh(const Domain &domain)
+
+    namespace
     {
+        template <int dim>
+        MeshEnvelope DescribeCartesian(const CartesianDomainSource<dim> &source)
+        {
+            const auto &mesh = source.space.Mesh();
+            const auto &tree = mesh.Topology();
+            const auto height = tree.Topology().Height();
+            const Geom::DyadicTree::SfcCodec<dim> identity(height, Geom::DyadicTree::SfcOrdering::Morton);
+            const auto geometryRead = mesh.AcquireRead();
+            const auto geometry = geometryRead.HostView();
+            const auto solidRead = source.solid.AcquireRead();
+            const auto solid = solidRead.HostView();
+            MeshEnvelope envelope;
+            envelope.algorithm = "cartesian-leaf-solid-fnv1a64-mix-v1";
+            const auto &summary = source.solid.Summary();
+            // Cartesian nodes/faces are derived topology, not persistent
+            // archived entities. Full keys and resolved patches bind their
+            // geometry; only owned leaf cardinality is a stored entity count.
+            envelope.globalCounts = {0, index(summary.cells[0] + summary.cells[1] + summary.cells[2]), 0};
+            for (index cell = 0; cell < tree.OwnedCount(); ++cell)
+            {
+                const auto key = tree.OwnedNode(cell);
+                const auto &record = solid.Record(cell);
+                std::vector<index> row{dim, index(height), index(key.level)};
+                for (auto anchor : key.anchor)
+                    row.push_back(index(anchor));
+                row.insert(row.end(), {index(record.kind), record.body, record.zone});
+                std::vector<std::array<index, 4>> patches;
+                for (const auto &face : solid.faces.CellFaces(cell))
+                    if (face.kind != Geom::TreeOverset::ActiveFaceKind::Neighbor)
+                    {
+                        const auto route = geometry.FaceInCell(cell, face.face, face.slot);
+                        patches.push_back({route.boxSide, route.subface, index(face.kind), face.zone});
+                    }
+                std::sort(patches.begin(), patches.end());
+                for (const auto &patch : patches)
+                    row.insert(row.end(), patch.begin(), patch.end());
+                envelope.localHashes[0] ^= DNDS::IO::ContentHash(identity.Interval(key).begin, row.data(), row.size() * sizeof(index));
+            }
+            if (tree.Rank() == 0)
+            {
+                std::array<index, 3 + 2 * dim> policy{};
+                policy[0] = dim;
+                policy[1] = height;
+                policy[2] = mesh.Periodic().Mask();
+                for (int side = 0; side < 2 * dim; ++side)
+                    policy[3 + side] = mesh.BoundaryZones()[side];
+                envelope.localHashes[0] ^= DNDS::IO::ContentHash(uint64_t(-1), policy.data(), sizeof(policy));
+                std::array<real, 1 + dim + dim * dim> coordinates{};
+                coordinates[0] = mesh.Root().side;
+                for (int axis = 0; axis < dim; ++axis)
+                {
+                    coordinates[1 + axis] = mesh.Root().origin[axis];
+                    for (int other = 0; other < dim; ++other)
+                        coordinates[1 + dim + dim * axis + other] = mesh.Root().axes[axis][other];
+                }
+                for (auto &value : coordinates)
+                    if (value == 0)
+                        value = 0;
+                envelope.localHashes[1] = DNDS::IO::ContentHash(uint64_t(-1), coordinates.data(), sizeof(coordinates));
+            }
+            return envelope;
+        }
+    }
+    // The hash binds cell-local slots to persistent cell IDs. XOR of independently
+    // hashed rows is invariant under both local permutation and redistribution.
+    MeshEnvelope DescribeMesh(const Domain &domain, bool legacyRows)
+    {
+        if (domain.Discretization().PreparedGeometry().IsCartesian())
+        {
+            DNDS_check_throw_info(!legacyRows, "Cartesian restart requires a leaf/solid hash envelope");
+            return domain.Discretization().PreparedGeometry().VisitSource([](const auto &source) -> MeshEnvelope
+                                                                          {
+                using Source = std::decay_t<decltype(source)>;
+                if constexpr (!std::is_same_v<Source, ssp<Geom::UnstructuredMesh>>)
+                    return DescribeCartesian(source);
+                else
+                {
+                    DNDS_check_throw_info(false, "Cartesian checkpoint source changed");
+                    return {};
+                } });
+        }
         const auto &mesh = domain.Discretization().Mesh();
         // The metric read pins the same facade publication and its CellFlux
         // groups. Borrow only while this scope prevents mesh replacement.
@@ -323,11 +541,12 @@ namespace DNDS::Cauchy::CheckpointMetadata
         const auto state = mesh.CurrentNativeState();
         const auto view = state->BorrowHostView();
         std::vector<size_t> topologySizes, coordinateSizes;
-        for (index iCell = 0; iCell < view.NumCell(); ++iCell)
-        {
-            topologySizes.push_back(4 + 2 * view.CellNodes(iCell).size() + 3 * view.CellFaces(iCell).size());
-            coordinateSizes.push_back(3 * view.CellNodes(iCell).size());
-        }
+        if (legacyRows)
+            for (index iCell = 0; iCell < view.NumCell(); ++iCell)
+            {
+                topologySizes.push_back(4 + 2 * view.CellNodes(iCell).size() + 3 * view.CellFaces(iCell).size());
+                coordinateSizes.push_back(3 * view.CellNodes(iCell).size());
+            }
         MeshEnvelope envelope{Runtime::Array<index>(Runtime::RowLayout::Ragged(topologySizes)),
                               Runtime::Array<real>(Runtime::RowLayout::Ragged(coordinateSizes)),
                               Runtime::Array<real>(Runtime::RowLayout::Dense(1, view.IsPeriodic() ? 45 : 0))};
@@ -345,14 +564,19 @@ namespace DNDS::Cauchy::CheckpointMetadata
                         transforms.View()(0, base + 6 + 3 * d + k) = periodic.rotation[axis].map()(d, k);
                 }
         }
+        std::array<uint64_t, 2> hashes{};
+        std::vector<index> cellTopology;
+        std::vector<real> cellCoordinates;
         auto topology = envelope.topology.Write();
         auto coordinates = envelope.coordinates.Write();
         std::vector<Geom::NodePeriodicBits> faceBits;
         for (index iCell = 0; iCell < view.NumCell(); ++iCell)
         {
-            auto row = topology.View()[iCell];
             const auto nodes = view.CellNodes(iCell), faces = view.CellFaces(iCell);
             auto element = view.GetCellElement(iCell);
+            cellTopology.resize(4 + 2 * nodes.size() + 3 * faces.size());
+            cellCoordinates.resize(3 * nodes.size());
+            auto &row = cellTopology;
             row[0] = index(view.GetCellInfo(iCell).getElemType());
             row[1] = view.GetCellZone(iCell);
             row[2] = nodes.size();
@@ -363,7 +587,7 @@ namespace DNDS::Cauchy::CheckpointMetadata
                 row[5 + 2 * slot] = view.IsPeriodic() ? index(uint8_t(view.CellNodePeriodicBits(iCell)[slot])) : 0;
                 const auto point = view.GetCoordNodeOnCell(iCell, slot);
                 for (int d = 0; d < 3; ++d)
-                    coordinates.View()(iCell, 3 * slot + d) = point[d];
+                    cellCoordinates[3 * slot + d] = point[d] == 0 ? 0 : point[d];
             }
             for (rowsize slot = 0; slot < rowsize(faces.size()); ++slot)
             {
@@ -387,8 +611,30 @@ namespace DNDS::Cauchy::CheckpointMetadata
                 }
                 row[offset + 2] = frame;
             }
+            const auto id = mesh.OriginalEntityId(Geom::EntityKind::Cell, iCell);
+            hashes[0] ^= DNDS::IO::ContentHash(id, row.data(), row.size() * sizeof(index));
+            hashes[1] ^= DNDS::IO::ContentHash(id, cellCoordinates.data(), cellCoordinates.size() * sizeof(real));
+            if (legacyRows)
+            {
+                std::copy(row.begin(), row.end(), topology.View()[iCell].data());
+                std::copy(cellCoordinates.begin(), cellCoordinates.end(), coordinates.View()[iCell].data());
+            }
         }
+        if (view.IsPeriodic() && mesh.getMPI().rank == 0)
+        {
+            const auto t = envelope.periodicTransforms.Read();
+            hashes[1] ^= DNDS::IO::ContentHash(uint64_t(-1), t.View().data, 45 * sizeof(real));
+        }
+        envelope.localHashes = hashes;
+        envelope.globalCounts = {mesh.NumNodeGlobal(), mesh.NumCellGlobal(), mesh.NumBndGlobal()};
         return envelope;
+    }
+
+    Json GlobalMeshHashes(const MeshEnvelope &envelope, const MPIInfo &mpi)
+    {
+        auto hashes = envelope.localHashes;
+        MPI::AllreduceInPlace<MPI::Reduction::BitXor>(MPI::ContiguousView<uint64_t>{hashes.data(), hashes.size()}, mpi.comm);
+        return {{"algorithm", envelope.algorithm}, {"nodes", envelope.globalCounts[0]}, {"cells", envelope.globalCounts[1]}, {"boundaries", envelope.globalCounts[2]}, {"topology", hashes[0]}, {"coordinates", hashes[1]}};
     }
     bool SameRows(const Runtime::Array<real> &left, const Runtime::Array<real> &right)
     {

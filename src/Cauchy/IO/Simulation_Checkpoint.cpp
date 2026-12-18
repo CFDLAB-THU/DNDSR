@@ -1,6 +1,8 @@
 #include "Cauchy/Core/Simulation.hpp"
+#include "Cauchy/Geometry/TreeOversetRuntime.hpp"
 #include "Cauchy/Core/ConnectedPressureGauge.hpp"
 #include "Cauchy/IO/CheckpointMetadata.hpp"
+#include "Cauchy/IO/OutputMeasurement.hpp"
 #include "DNDS/MPI/Failure.hpp"
 #include "Cauchy/Interface/InterfaceCoupling.hpp"
 #include "DNDS/Serializer/SerializerH5.hpp"
@@ -58,12 +60,26 @@ namespace DNDS::Cauchy
             return placement.DomainNumber() == 1 && placement.Group(0).ranks.size() == size_t(placement.Size());
         }
     }
+    Json Simulation::OversetCheckpoint() const
+    {
+        DNDS_check_throw_info(!_awaitingOversetRestart && !_awaitingImmersedRestart, "cannot checkpoint empty restart geometry");
+        if (!_tree)
+            return {};
+        Json state;
+        const MPIInfo control(_placement.Control());
+        MPI::LocalStage(control, [&]
+                        { state = _tree->Checkpoint(_config, _time); });
+        AgreeJson(control, state);
+        return state;
+    }
+
     void Simulation::WriteCheckpoint(const std::string &path, bool includeReconstruction,
                                      Json outputController) const
     {
         const MPIInfo control(_placement.Control());
         AgreePath(control, path);
         AgreeJson(control, outputController);
+        const auto history = OversetCheckpoint();
         int flags[]{int(includeReconstruction), -int(includeReconstruction)};
         MPI::AllreduceInPlace<MPI::Reduction::Min>(
             MPI::ContiguousView<int>{flags, 2}, control.comm);
@@ -105,6 +121,8 @@ namespace DNDS::Cauchy
         serializer.OpenFile(temporary.string(), false);
         serializer.WriteInt("cauchy_simulation_format", 1);
         serializer.WriteString("domains_json", domains.dump());
+        if (!history.is_null())
+            serializer.WriteString("tree_overset_json", history.dump());
         serializer.WriteReal("accepted_time", _time);
         serializer.WriteIndex("accepted_step", index(_step));
         if (!outputController.is_null())
@@ -113,8 +131,41 @@ namespace DNDS::Cauchy
         MPI::LocalStage(control, [&]
                         { if (control.rank == 0) std::filesystem::rename(temporary, manifest); });
     }
+    SimulationConfig Simulation::ResolveRestartConfiguration(const SimulationConfig &config, const std::string &path, MPI_Comm comm)
+    {
+        const MPIInfo mpi(comm);
+        AgreePath(mpi, path);
+        std::string file = path, text;
+        for (int depth = 0; depth < 2; ++depth)
+        {
+            MPI::LocalStage(mpi, [&]
+                            { DNDS_check_throw_info(std::filesystem::is_regular_file(file), "checkpoint does not exist: " + file); });
+            Serializer::SerializerH5 serializer(mpi);
+            serializer.OpenFile(file, true);
+            const auto keys = serializer.ListCurrentPath();
+            if (keys.count("resolved_config"))
+            {
+                serializer.ReadString("resolved_config", text);
+                serializer.CloseFile();
+                break;
+            }
+            std::string children;
+            MPI::LocalStage(mpi, [&]
+                            { DNDS_check_throw_info(depth == 0 && keys.count("domains_json"), "checkpoint has no resolved configuration"); });
+            serializer.ReadString("domains_json", children);
+            serializer.CloseFile();
+            MPI::LocalStage(mpi, [&]
+                            { file = (std::filesystem::path(path).parent_path() / Json::parse(children).at(0).at("file").get<std::string>()).string(); });
+        }
+        std::optional<SimulationConfig> result;
+        MPI::LocalStage(mpi, [&]
+                        { result.emplace(config.WithCheckpointConfiguration(Json::parse(text), mpi.size)); });
+        AgreeJson(mpi, result->Root());
+        return std::move(*result);
+    }
     void Simulation::ReadCheckpoint(const std::string &path, CheckpointLoadMode mode)
     {
+        const OutputMeasurement reading("checkpoint_read");
         const MPIInfo control(_placement.Control());
         AgreePath(control, path);
         CheckpointMetadata::AgreeLoadMode(control, mode);
@@ -182,7 +233,23 @@ namespace DNDS::Cauchy
                     paths.push_back((manifest.parent_path() / child).string());
                 } });
         }
+        std::string history;
+        if (keys.count("tree_overset_json"))
+            serializer.ReadString("tree_overset_json", history);
         serializer.CloseFile();
+        MPI::LocalStage(control, [&]
+                        {
+            if (_config.Domains().front().settings.immersedWall.enabled)
+                DNDS_check_throw_info(_awaitingImmersedRestart && resume && _time == time, "prepare the immersed checkpoint geometry at the accepted time before resuming");
+            DNDS_check_throw_info(!_awaitingOversetRestart || !history.empty(),"missing overset restart history");
+            if (!history.empty())
+            {
+                DNDS_check_throw_info(_tree && (!_config.TreeOverset()->motionInterval || _time==time) &&
+                                      ((!resume && !_config.TreeOverset()->motionInterval) || _tree->Checkpoint(_config,time)==Json::parse(history)),
+                                      "prepare the matching overset checkpoint geometry before reading fields");
+            }
+            else DNDS_check_throw_info(!_tree || !_config.TreeOverset()->motionInterval,
+                                        "moving restart lacks the admitted assembly"); });
         std::vector<std::optional<Domain::CheckpointCandidate>> checkpoints;
         std::optional<Domain::InternalCheckpointCandidate> internalCheckpoint;
         MPI::LocalStage(control, [&]
@@ -204,25 +271,34 @@ namespace DNDS::Cauchy
                             { DNDS_check_throw_info(internalCheckpoint->TrialEpoch().acceptedStep == uint64_t(step),
                                                     "internal checkpoint trial belongs to another accepted step"); });
         }
+        std::unique_ptr<ConnectedPressureGauge> restoredGauge;
         if (_interfaces)
         {
-            if (!resume)
-                _pressureGauge->ProjectRestartMeans();
+            restoredGauge = _pressureGauge->PrepareRestart(checkpoints, resume);
             // Complete the restored donor halos on the domain communicator. The
             // exchange is collective and must propagate failure directly.
             std::vector<InterfaceDomainInput> ports;
             MPI::LocalStage(control, [&]
                             { ports.resize(_domains.size()); });
-            LocalDomains(_placement, [&](index iDomain)
-                         {
-                auto &domain = GetDomain(iDomain);
-                auto &candidate = *checkpoints[iDomain];
-                ports[iDomain] = {domain.PrepareCheckpointInterfaceDonor(candidate)}; });
             StateEpoch epoch;
             epoch.acceptedStep = uint64_t(step);
-            _interfaces->Refresh(ports, time, epoch);
-            LocalDomains(_placement, [&](index iDomain)
-                         { if (const auto input = _interfaces->Inputs(iDomain)) GetDomain(iDomain).BindInterfaceInputs(*input); });
+            const auto publish = [&](bool reconstructed)
+            {
+                LocalDomains(_placement, [&](index iDomain)
+                             {
+                    auto &domain = GetDomain(iDomain);
+                    auto &candidate = *checkpoints[iDomain];
+                    ports[iDomain] = {domain.PrepareCheckpointInterfaceDonor(candidate, reconstructed)}; });
+                _interfaces->Refresh(ports, time, epoch);
+                LocalDomains(_placement, [&](index iDomain)
+                             { if (const auto input = _interfaces->Inputs(iDomain)) GetDomain(iDomain).BindInterfaceInputs(*input); });
+            };
+            publish(false);
+            for (int sweep = 0; sweep < AcceptedTraceSweeps(); ++sweep)
+            {
+                ++epoch.couplingIteration;
+                publish(true);
+            }
         }
         try
         {
@@ -254,9 +330,13 @@ namespace DNDS::Cauchy
         if (internalCheckpoint)
             GetDomain(0).CommitInternalCheckpoint(*internalCheckpoint);
         if (_interfaces)
+        {
             _interfaces->Commit();
+            _pressureGauge.swap(restoredGauge);
+        }
         _time = time;
         _step = uint64_t(step);
+        _awaitingOversetRestart = _awaitingImmersedRestart = false;
         _restoredOutputController = std::move(outputController);
     }
     void Simulation::WriteVisualization(const std::string &prefix, int hdfDeflateLevel)

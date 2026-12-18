@@ -1,6 +1,7 @@
 #include "Cauchy/Multigrid/PolynomialMultigrid.hpp"
 #include "Cauchy/Core/NumericalFailure.hpp"
 #include "Cauchy/Multigrid/PolynomialMultigridOperations.hpp"
+#include "Cauchy/Geometry/PreparedDomainGeometry.hpp"
 
 #include "Cauchy/Core/DomainExecutionContext.hpp"
 #include "DNDS/MPI/Failure.hpp"
@@ -101,7 +102,7 @@ namespace DNDS::Cauchy
                     : rate(Operations::NewVector(input)), derivative(solver.BuildSourceDerivative(input)) {}
             };
             static void IdentityTransfer(const State &input, State &output, const MPIInfo &mpi,
-                                         const Operations &operations, bool collectiveChecks = true)
+                                         const Operations &operations, bool collectiveChecks = true, bool neutralHoles = false)
             {
                 // Only construction-validated equal cell orders may use this
                 // explicit cross-space copy. Ordinary algebra stays strict.
@@ -109,7 +110,10 @@ namespace DNDS::Cauchy
                 {
                     Profile::CheckTransfer(input, output);
                     Operations::RequireDistinct(input, output);
-                    operations.CopyIdentityRows(input, output);
+                    if (neutralHoles)
+                        operations.CopyActiveIdentityRows(input, output);
+                    else
+                        operations.CopyIdentityRows(input, output);
                     // Explicit level-edge publication: synchronous FAS
                     // callbacks return ready values and release pool borrows.
                     operations.Synchronize();
@@ -124,24 +128,26 @@ namespace DNDS::Cauchy
                 std::shared_ptr<typename Profile::ReconstructionState> reconstruction;
                 std::shared_ptr<typename Profile::Workspace> workspace;
                 std::unique_ptr<Solver> solver;
-                static FiniteVolume PrepareLevel(ssp<Geom::UnstructuredMesh> mesh, const DomainSettings &settings,
+                static FiniteVolume PrepareLevel(const DomainSettings &settings,
                                                  const FiniteVolume &fine, R::ExecutionContext context)
                 {
-                    FiniteVolume level(std::move(mesh), settings, fine.Equation());
+                    FiniteVolume level(fine.PreparedGeometry(), settings, fine.Equation());
                     return context.device == R::Device::Host() ? level : level.Placed(context.device, context);
                 }
-                Coarse(ssp<Geom::UnstructuredMesh> mesh, DomainSettings settings, const FiniteVolume &fine,
+                Coarse(DomainSettings settings, const FiniteVolume &fine,
                        const State &prototype, R::EagerEngine &engine, const R::ExecutionStream &stream,
                        const std::optional<Physics::Chemistry::ChemicalWorkerPool> &workers,
-                       const std::optional<DomainExecutionContext> &context, std::shared_ptr<const real> pressureGauge)
-                    : discrete(PrepareLevel(std::move(mesh), settings, fine, stream.Context())), state(Profile::NewState(discrete, prototype))
+                       const std::optional<DomainExecutionContext> &context, std::shared_ptr<const real> pressureGauge,
+                       const Operations &operations)
+                    : discrete(PrepareLevel(settings, fine, stream.Context())), state(Profile::NewState(discrete, prototype))
                 {
                     DNDS_check_throw_info(discrete.Metrics().Cells().SameOrder(fine.Metrics().Cells()),
                                           "polynomial FAS levels changed cell identity/order");
+                    operations.BindLevel(discrete.Metrics());
                     // A level solver validates its physical background at
                     // construction. Restriction has not run yet: seed the
                     // owned state explicitly instead of exposing zero means.
-                    IdentityTransfer(prototype, state, MPIInfo(discrete.Metrics().Communicator()), Operations(stream));
+                    IdentityTransfer(prototype, state, MPIInfo(discrete.Metrics().Communicator()), operations);
                     reconstruction = discrete.BuildReconstructionState(state);
                     workspace = Profile::BuildWorkspace(discrete, state, workers);
                     if (context)
@@ -167,7 +173,7 @@ namespace DNDS::Cauchy
             std::vector<Transfer> transferDefinitions;
             std::vector<real> smootherCFL, smootherBaseCFL, smootherMaxCFL;
             real mass = 0, rhsScale = 1, time = 0;
-            real continuityRatio = 0;
+            real continuityRMS = 0;
             int stage = 0;
             Report *report = nullptr;
             // Opt-in local timings only: no barriers/reductions or clock calls
@@ -252,7 +258,8 @@ namespace DNDS::Cauchy
                         {
                             if (cached)
                                 cached->stateStamp.reset();
-                            const auto [limited, alpha] = relax->ApplyCorrection(u, delta, settings.multigrid.damping, settings.multigrid.updateComponents);
+                            const auto [limited, alpha] = relax->ApplyCorrection(u, delta, settings.multigrid.damping,
+                                                                                 settings.multigrid.updateComponents, time);
                             report->incrementLimited += limited;
                             report->minimumIncrementAlpha = std::min(report->minimumIncrementAlpha, alpha);
                         },
@@ -336,10 +343,10 @@ namespace DNDS::Cauchy
                         // queued; observation is at the recursion boundary.
                         operations.Synchronize(); }, "polynomial multigrid local phase failed"); }, std::move(acquireScratch), operations);
             }
-            void Build(const ssp<Geom::UnstructuredMesh> &mesh, R::EagerEngine &engine, const R::ExecutionStream &stream,
+            void Build(R::EagerEngine &engine, const R::ExecutionStream &stream,
                        const DomainSettings &controls, const std::optional<Physics::Chemistry::ChemicalWorkerPool> &workers = std::nullopt)
             {
-                operations = Operations(stream);
+                operations = Operations(stream, fine.Metrics());
                 smootherCFL.assign(size_t(settings.multigrid.levels + 1), settings.pseudoCFL);
                 smootherProfiles.resize(smootherCFL.size());
                 operatorSeconds.resize(smootherCFL.size());
@@ -352,18 +359,25 @@ namespace DNDS::Cauchy
                 {
                     IdentityTransfer(input, output, mpi, operations, checks);
                 };
+                const auto activeIdentity = [mpi = mpi, checks = settings.collectiveChecks, operations = operations](const State &input, State &output)
+                {
+                    IdentityTransfer(input, output, mpi, operations, checks, true);
+                };
                 for (int level = 0; level < settings.multigrid.levels; ++level)
                 {
                     auto lower = PolynomialMultigrid::CoarseSettings(controls, level);
                     smootherBaseCFL.push_back(lower.implicit.pseudoCFL);
                     smootherMaxCFL.push_back(lower.implicit.maxPseudoCFL);
-                    coarse.push_back(std::make_unique<Coarse>(mesh, lower, fine, state, engine, stream, workers, executionOwner, fineSolver.PressureGauge()));
+                    coarse.push_back(std::make_unique<Coarse>(lower, fine, state, engine, stream, workers, executionOwner, fineSolver.PressureGauge(), operations));
                     levelDefinitions.push_back(MakeLevel(coarse.back()->state, *coarse.back()->solver, level + 1));
                     // These equations use cell-volume-normalized rates. Every
                     // level has the same schema and cell order. Identity
                     // restriction thus commutes with M for both I and the
                     // constant ACM pressure projection, even on curved cells.
-                    transferDefinitions.push_back({identity, identity, identity, true});
+                    // State restriction preserves the fixed hole reference.
+                    // Residual/correction edges publish zeros before reading
+                    // hole inputs, including full-component FAS cycles.
+                    transferDefinitions.push_back({identity, activeIdentity, activeIdentity, true});
                 }
                 BuildCycle();
             }
@@ -401,8 +415,8 @@ namespace DNDS::Cauchy
                 const bool acm = fine.Equation().IsACM();
                 const auto accumulate = [&]
                 {
-                    sum = fineSolver.MeasureRateNorm(source, settings.normOrder, std::cref(value),
-                                                     acm ? OptionalRef<const State>(fineRate->rate) : OptionalRef<const State>{});
+                    sum = fineSolver.SubmitGlobalRateNorm(source, settings.normOrder, 0, std::cref(value),
+                                                          acm ? OptionalRef<const State>(fineRate->rate) : OptionalRef<const State>{})();
                 };
                 // Only the diagnostic preflight is optional. The residual
                 // norm below is a mathematical collective in both modes.
@@ -411,12 +425,10 @@ namespace DNDS::Cauchy
                     MPI::LocalStage(mpi, accumulate);
                 else
                     accumulate();
-                MPI::AllreduceInPlace<MPI::Reduction::Sum>(
-                    MPI::ContiguousView<real>{sum.data(), sum.size()}, mpi.comm);
                 const real volume = sum[norms.size()];
                 DNDS_check_throw_info(volume > 0 && std::isfinite(volume), "invalid FAS global volume");
                 if (acm)
-                    continuityRatio = std::sqrt(sum.back() / volume) / settings.algebraicRateTolerance;
+                    continuityRMS = std::sqrt(sum.back() / volume);
                 for (index j = 0; j < index(norms.size()); ++j)
                 {
                     norms[j] = settings.normOrder == 1 ? sum[j] : std::sqrt(sum[j]);
@@ -506,7 +518,7 @@ namespace DNDS::Cauchy
                      },
                      {},
                      [this]
-                     { return continuityRatio; }});
+                     { return std::array<real, 2>{continuityRMS, 0}; }});
                 const auto result = SolveNonlinear(session);
                 if (profileEnabled && (!mpi.rank || profileAllRanks))
                 {
@@ -556,7 +568,7 @@ namespace DNDS::Cauchy
                                         std::cref(fineRate->rate), fineRate->publishedDerivative));
                      },
                      std::move(lifetime), [this]
-                     { return continuityRatio; }});
+                     { return std::array<real, 2>{continuityRMS, 0}; }});
             }
             void SetBoundaryInputs(const BoundaryInputs &input)
             {
@@ -595,30 +607,52 @@ namespace DNDS::Cauchy
         lower.numerics.reconstructionSolver = ReconstructionSolverSettings{};
         lower.numerics.firstOrderConvection = level > 0;
         lower.numerics.cfv.maxOrder = 1;
-        lower.numerics.limiter = fine.implicit.multigrid.coarseGradientBarth ? "Barth" : "none";
+        const auto &coarse = fine.implicit.multigrid;
+        lower.numerics.p1Limiter = coarse.coarseGradientLimiter.empty() ? (coarse.coarseGradientBarth ? "Barth" : "none")
+                                                                        : coarse.coarseGradientLimiter;
+        lower.numerics.limiter = lower.numerics.p1Limiter;
         lower.coarseGradientPositivity = fine.equation.system == "compressible" &&
                                          fine.implicit.multigrid.coarseGradientPositivity;
         return lower;
     }
 
-    PolynomialMultigrid::PolynomialMultigrid(ssp<Geom::UnstructuredMesh> mesh, const FiniteVolume &fine, EquationDofs &state,
+    PolynomialMultigrid::PolynomialMultigrid(const FiniteVolume &fine, EquationDofs &state,
                                              NonlinearSolver &solver, Runtime::EagerEngine &engine, Runtime::ExecutionStream stream, const DomainSettings &settings,
                                              std::optional<Physics::Chemistry::ChemicalWorkerPool> workers)
     {
         MPI::LocalStage(MPIInfo(fine.Metrics().Communicator()), [&]
                         { _data = std::make_shared<Data>(fine, state, solver, settings); });
-        _data->Build(mesh, engine, stream, settings, workers);
+        _data->Build(engine, stream, settings, workers);
     }
     PolynomialMultigrid::PolynomialMultigrid(
-        ssp<Geom::UnstructuredMesh> mesh, const FiniteVolume &fine,
+        const FiniteVolume &fine,
         EquationDofs &state, NonlinearSolver &solver,
         DomainExecutionContext context, const DomainSettings &settings)
     {
         MPI::LocalStage(MPIInfo(fine.Metrics().Communicator()), [&]
                         { _data = std::make_shared<Data>(fine, state, solver, settings); });
         _data->executionOwner.emplace(context);
-        _data->Build(mesh, context.Engine(), context.ComputeStream(), settings, context.ChemicalWorkers());
+        _data->Build(context.Engine(), context.ComputeStream(), settings, context.ChemicalWorkers());
     }
+    namespace
+    {
+        const FiniteVolume &CheckedLegacyGeometry(const ssp<Geom::UnstructuredMesh> &mesh, const FiniteVolume &fine)
+        {
+            MPI::LocalStage(MPIInfo(fine.Metrics().Communicator()), [&]
+                            { DNDS_check_throw_info(!fine.PreparedGeometry().IsCartesian() && mesh &&
+                                                        mesh == fine.PreparedGeometry().UnstructuredOwner(),
+                                                    "polynomial multigrid mesh differs from the fine plan's prepared geometry"); });
+            return fine;
+        }
+    }
+    PolynomialMultigrid::PolynomialMultigrid(ssp<Geom::UnstructuredMesh> mesh, const FiniteVolume &fine, EquationDofs &state,
+                                             NonlinearSolver &solver, Runtime::EagerEngine &engine, Runtime::ExecutionStream stream,
+                                             const DomainSettings &settings, std::optional<Physics::Chemistry::ChemicalWorkerPool> workers)
+        : PolynomialMultigrid(CheckedLegacyGeometry(mesh, fine), state, solver, engine, std::move(stream), settings, std::move(workers)) {}
+
+    PolynomialMultigrid::PolynomialMultigrid(ssp<Geom::UnstructuredMesh> mesh, const FiniteVolume &fine, EquationDofs &state,
+                                             NonlinearSolver &solver, DomainExecutionContext context, const DomainSettings &settings)
+        : PolynomialMultigrid(CheckedLegacyGeometry(mesh, fine), state, solver, std::move(context), settings) {}
     NonlinearIterationReport PolynomialMultigrid::Solve(const EquationDofs &source, real mass, real rhsScale, real time, int stage,
                                                         NonlinearSolveControl control)
     {

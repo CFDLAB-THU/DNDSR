@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Cauchy/Implicit/LinearProblem.hpp"
+#include "Cauchy/Core/NumericalReductions.hpp"
 #include "DNDS/Core/OptionalRef.hpp"
 #include "Solver/FieldGMRES.hpp"
 #include "DNDS/Runtime/Communication/RowTransfer.hpp"
@@ -34,7 +35,7 @@ namespace DNDS::Cauchy
         /// from zero; no preconditioner halo is needed in that mode.
         int jacobiLocalSweeps = 1;
         int amgxAggregateSize = 2;
-        bool robustACMInverse = false;
+        int amgMaxLevels = 6;
         /// Optional block-inverse residual corrections: 0 preserves the
         /// original policy, 1..3 preserves the SVD cutoff/retained subspace.
         /// Applies to SGS/Jacobi, not ILU or provider-owned AMG inverses.
@@ -73,7 +74,16 @@ namespace DNDS::Cauchy
         /// same operator schedule. Streams are weak handles; their context must
         /// outlive Solve. No solver-specific worker pool is created when bound.
         std::optional<Streams> streams;
+        std::optional<NumericalReductions> reductions;
     };
+    /// Local to this solver instance. Logical inbound payloads exclude MPI
+    /// control traffic. Storage counts numerical tables, excluding scratch.
+    struct LinearWork
+    {
+        size_t rows = 0, haloRows = 0, matrixBytes = 0, iluBytes = 0;
+        uint64_t solves = 0, iterations = 0, incrementBytes = 0, meanBytes = 0;
+    };
+
     /// Domain-local shared CPU/CUDA linear orchestration. Owns reusable native vectors and
     /// persistent bindings; numerical matrices and kernels remain independent.
     /// All domain ranks construct and call Solve together with agreed controls.
@@ -105,6 +115,8 @@ namespace DNDS::Cauchy
         Linear::LinearIterationReport Solve(const Field &rhs,
                                             OptionalRef<const Field> initialGuess = {},
                                             const std::vector<real> &componentScales = {});
+        LinearWork Work() const;
+        void UpdateTolerances(index maxIterations, real relativeTolerance, real absoluteTolerance);
         /// Sharing result handle; storage survives session destruction but may be
         /// overwritten by the next Solve. Copy values explicitly for history. Always inspect its
         /// report; finite fixed-count or iteration-limited results are usable
@@ -144,7 +156,9 @@ namespace DNDS::Cauchy
         /// Same optional frozen component-scale metric as LinearSolver.
         Linear::LinearIterationReport Solve(const EquationDofs &rhs,
                                             OptionalRef<const EquationDofs> initialGuess = {},
-                                            const std::vector<real> &componentScales = {});
+                                            const std::vector<real> &componentScales = {}, OptionalRef<IterationChecks> checks = {});
+        LinearWork Work() const;
+        void UpdateTolerances(index maxIterations, real relativeTolerance, real absoluteTolerance);
         EquationDofs Solution() const;
     };
 }

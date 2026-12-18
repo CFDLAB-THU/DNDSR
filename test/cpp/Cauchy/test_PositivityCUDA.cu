@@ -1,6 +1,6 @@
 #include "DNDS/Runtime/Execution/CUDAStream.hpp"
-#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest.h"
+#include "CUDATestStream.hpp"
 #include "Cauchy/Discretization/CUDA/FiniteVolumePositivityKernels.hpp"
 #include "Cauchy/Discretization/CPU/FiniteVolumePositivityKernels.hpp"
 #include "Cauchy/Discretization/CPU/ModalPositivityKernels.hpp"
@@ -65,18 +65,28 @@ namespace
     {
         const I cells = means.RowCount(), components = means.Layout().Width();
         const auto device = R::Device::CUDA(0), host = R::Device::Host();
-        const auto context = R::ExecutionContext::CUDA(0);
+        CauchyTest::NonDefaultCUDAStream nonDefaultStream;
+        const auto context = nonDefaultStream.Context();
         auto faceRows = Table<I>(cells, 0, [](I, I)
                                  { return I(0); });
-        auto offsets = Table<I>(cells + 1, 1, [](I i, I)
-                                { return 2 * i; });
+        // Volume rows define the cell range for IsActive, even with no
+        // faces, a null activity mask and precomputed point bases.
+        auto volumes = Table<real>(cells, 1, [](I, I)
+                                   { return real(1); });
+        const auto volumeRead = volumes.Read();
+        auto offsets = Table<DNDS::CFV::LocalIndex>(cells + 1, 1, [](I i, I)
+                                                    { return 2 * i; });
         auto basis = Table<real>(2 * cells, old.modes, [](I q, I mode)
                                  { return (q % 2 ? -1. : 1.) / (mode + 1); });
-        R::Array<real> points(R::RowLayout::Dense(0, 3)), empty(R::RowLayout::Dense(0, 0)), cellGeometry(R::RowLayout::Dense(0, 8));
-        const auto faceRead = faceRows.Read(), offsetsRead = offsets.Read();
-        const auto basisRead = basis.Read(), pointRead = points.Read(), emptyRead = empty.Read(), geometryRead = cellGeometry.Read();
+        R::Array<real> points(R::RowLayout::Dense(0, 3)), empty(R::RowLayout::Dense(0, 0)),
+            cellCent(R::RowLayout::Dense(0, 3)), cellScale(R::RowLayout::Dense(0, 1));
+        const auto faceRead = faceRows.Read();
+        const auto offsetsRead = offsets.Read();
+        const auto basisRead = basis.Read(), pointRead = points.Read(), emptyRead = empty.Read(),
+                   centRead = cellCent.Read(), scaleRead = cellScale.Read();
         C::FiniteVolumeStencilView stencil;
         stencil.topology.cellFaces = {faceRead.View(), {}};
+        stencil.metric.cellVolume = volumeRead.View<R::FixedRows<1>, false>();
         auto descriptors = Table<C::FiniteVolumeStencilView>(1, 1, [&](I, I)
                                                              { return stencil; });
         const auto descriptorRead = descriptors.Read();
@@ -89,7 +99,8 @@ namespace
         geometry.maximumCellPoints = 2;
         geometry.basis.cached = emptyRead.View<R::TableRows>();
         geometry.basis.moments = emptyRead.View<R::TableRows>();
-        geometry.basis.cells = geometryRead.View<R::FixedRows<8>>();
+        geometry.basis.cellCent = centRead.View<R::FixedRows<3>>();
+        geometry.basis.cellScale = scaleRead.View<R::FixedRows<1>>();
         geometry.basis.polynomial = DNDS::CFV::Math::TaylorBasis(2, 3).KernelParameters();
         geometry.basis.availableDerivatives = 1;
         C::ModalPositivityPolicy policy;
@@ -104,12 +115,18 @@ namespace
         policy.clippedPolicy = old.clippedPolicy;
         policy.modeEnd = {0, 2, 5, 9};
         auto dmeans = means.To(device), dbasis = basis.To(device);
-        auto dfaces = faceRows.To(device), doffsets = offsets.To(device);
-        auto dpoints = points.To(device), dempty = empty.To(device), dcells = cellGeometry.To(device);
-        const auto deviceFaces = dfaces.Read(context), deviceOffsets = doffsets.Read(context);
-        const auto deviceBasis = dbasis.Read(context), devicePoints = dpoints.Read(context), deviceEmpty = dempty.Read(context), deviceCells = dcells.Read(context);
+        auto dfaces = faceRows.To(device);
+        auto dvolumes = volumes.To(device);
+        auto doffsets = offsets.To(device);
+        auto dpoints = points.To(device), dempty = empty.To(device), dcent = cellCent.To(device), dscale = cellScale.To(device);
+        const auto deviceFaces = dfaces.Read(context);
+        const auto deviceOffsets = doffsets.Read(context);
+        const auto deviceBasis = dbasis.Read(context), devicePoints = dpoints.Read(context), deviceEmpty = dempty.Read(context),
+                   deviceCent = dcent.Read(context), deviceScale = dscale.Read(context);
         auto deviceStencil = stencil;
+        const auto deviceVolumes = dvolumes.Read(context);
         deviceStencil.topology.cellFaces.owned = deviceFaces.View();
+        deviceStencil.metric.cellVolume = deviceVolumes.View<R::FixedRows<1>, false>();
         auto deviceDescriptorSource = Table<C::FiniteVolumeStencilView>(1, 1, [&](I, I)
                                                                         { return deviceStencil; });
         auto deviceDescriptors = deviceDescriptorSource.To(device);
@@ -121,7 +138,8 @@ namespace
         resident.volumePoints = devicePoints.View<R::FixedRows<3>>();
         resident.basis.cached = deviceEmpty.View<R::TableRows>();
         resident.basis.moments = deviceEmpty.View<R::TableRows>();
-        resident.basis.cells = deviceCells.View<R::FixedRows<8>>();
+        resident.basis.cellCent = deviceCent.View<R::FixedRows<3>>();
+        resident.basis.cellScale = deviceScale.View<R::FixedRows<1>>();
         auto deviceInitial = initial.To(device);
         const auto initialRead = deviceInitial.Read(context);
         const auto meanRead = means.Read(), deviceMean = dmeans.Read(context);
@@ -147,6 +165,21 @@ namespace
             }
             Compare(cpuOutput, expected);
             Compare(cpuBeta, expectedBeta);
+            {
+                auto summaryOnly = initial.To(host);
+                {
+                    auto write = summaryOnly.Write();
+                    const auto output = Components(write.View<R::UniformTableRows>());
+                    std::vector<C::CPU::ModalPositivityWorkerScratch> workers;
+                    workers.emplace_back(components, old.modes, 2, meanBase);
+                    const C::CPU::ModalPositivityRequest request{geometry, policy, meanLayout.View(), {}, output.View(), {}, {}, false};
+                    const auto result = C::CPU::LimitPositiveModalCoefficients(request, {workers.data(), I(workers.size())});
+                    REQUIRE(bool(result));
+                    CHECK(result.value.limited == cpuStatistics.limited);
+                    CHECK(result.value.minimum == cpuStatistics.minimum);
+                }
+                Compare(summaryOnly, cpuOutput);
+            }
             for (const auto mapping : {K::ModalPositivityMapping::WarpPerCell, K::ModalPositivityMapping::BlockPerCell})
                 for (const int threads : {128, 256, 512})
                     for (const bool refresh : {false, true})
@@ -169,15 +202,18 @@ namespace
                             auto errors = status.Write(context), finalError = finalStatus.Write(context);
                             const K::ModalPositivitySummary partials{errors.View<R::FixedRows<1>>(), count.View<R::FixedRows<1>>(), minimum.View<R::FixedRows<1>>()};
                             const K::ModalPositivitySummary final{finalError.View<R::FixedRows<1>>(), finalN.View<R::FixedRows<1>>(), finalMin.View<R::FixedRows<1>>()};
+                            const bool diagnostics = threads != 128;
                             K::LimitPositiveModalCoefficients(context,
                                                               {resident, policy, deviceMean.View<R::TableRows>(), refresh ? initialRead.View<R::TableRows>() : K::ModalInput{}, coefficients.View<R::TableRows>(),
-                                                               b.View<R::FixedRows<1>>(), d.View<R::FixedRows<1>>(), refresh},
+                                                               diagnostics ? b.View<R::FixedRows<1>>() : K::ModalScalar{},
+                                                               diagnostics ? d.View<R::FixedRows<1>>() : K::ModalIndex{}, refresh},
                                                               partials, launch);
                             K::FinalizeModalPositivity(context, partials, final);
                             REQUIRE(cudaStreamSynchronize(::DNDS::Runtime::CUDAStream(context)) == cudaSuccess);
                         }
                         Compare(output, cpuOutput);
-                        Compare(beta, cpuBeta);
+                        if (threads != 128)
+                            Compare(beta, cpuBeta);
                         const auto errors = finalStatus.To(host);
                         const auto count = finalCount.To(host);
                         const auto minimum = finalMinimum.To(host);
@@ -206,20 +242,21 @@ TEST_CASE("CUDA physical-dt forecast ignores RANS bounds and reports invalid mea
                            {
         if (j >= 5) return real(-1e20);
         return i == 1 && j == 4 ? real(-100) : i == 2 && j == 0 ? real(-10) : real(0); });
-    auto geometry = Table<real>(3, 8, [](I i, I j)
-                                { return j == 0 ? real(i + 1) : real(0); });
+    auto geometry = Table<real>(3, 1, [](I i, I)
+                                { return real(i + 1); });
     std::pair<I, real> expected;
     {
         const auto u = means.Read(), r = rhs.Read(), g = geometry.Read();
         const auto meanLayout = Components(u.View<R::UniformTableRows>()), rhsLayout = Components(r.View<R::UniformTableRows>());
         DNDS::CFV::FiniteVolumeHostView metrics;
-        metrics.cells = g.View<R::FixedRows<8>, false>();
+        metrics.cellVolume = g.View<R::FixedRows<1>, false>();
         const auto result = C::CPU::LimitPhysicalStepRows(meanLayout.View(), rhsLayout.View(), metrics, thermal.View(), .1, .5, 1, 1);
         REQUIRE(bool(result));
         expected = result.value;
     }
     const auto device = R::Device::CUDA(0), host = R::Device::Host();
-    const auto context = R::ExecutionContext::CUDA(0);
+    CauchyTest::NonDefaultCUDAStream nonDefaultStream;
+    const auto context = nonDefaultStream.Context();
     auto du = means.To(device), dr = rhs.To(device), dg = geometry.To(device);
     R::Array<real> alpha(R::RowLayout::Dense(3, 1), device);
     R::Array<DNDS::NumericalStatus> status(R::RowLayout::Dense(3, 1), device);
@@ -228,7 +265,7 @@ TEST_CASE("CUDA physical-dt forecast ignores RANS bounds and reports invalid mea
         const auto u = du.Read(context), r = dr.Read(context), g = dg.Read(context);
         auto a = alpha.Write(context);
         auto s = status.Write(context);
-        K::LimitPhysicalStepRows(context, u.View<R::TableRows>(), r.View<R::TableRows>(), g.View<R::FixedRows<8>, false>(), thermal.View(), .1, .5, 1, 1, a.View<R::FixedRows<1>>(), s.View<R::FixedRows<1>>());
+        K::LimitPhysicalStepRows(context, u.View<R::TableRows>(), r.View<R::TableRows>(), g.View<R::FixedRows<1>, false>(), thermal.View(), .1, .5, 1, 1, a.View<R::FixedRows<1>>(), s.View<R::FixedRows<1>>());
         REQUIRE(cudaStreamSynchronize(::DNDS::Runtime::CUDAStream(context)) == cudaSuccess);
     };
     launch();
@@ -267,7 +304,8 @@ TEST_CASE("CUDA physical-dt forecast ignores RANS bounds and reports invalid mea
 TEST_CASE("CUDA polynomial positivity matches CPU flow compression and independent RANS repair")
 {
     const auto device = R::Device::CUDA(0), host = R::Device::Host();
-    const auto context = R::ExecutionContext::CUDA(0);
+    CauchyTest::NonDefaultCUDAStream nonDefaultStream;
+    const auto context = nonDefaultStream.Context();
     for (const std::string model : {"none", "SA", "KOmegaSST"})
         for (const auto policy : {C::ReconstructionClippedReferencePolicy::FallbackToBase, C::ReconstructionClippedReferencePolicy::Backtracking})
         {

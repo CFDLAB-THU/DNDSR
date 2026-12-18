@@ -1,6 +1,6 @@
 ---
 name: cluster-run
-description: Prepare, submit, monitor, and record jobs on Slurm or another batch-scheduled cluster. Use when compilation or execution must obtain compute resources through a scheduler; use numerical-experiment instead for local or direct-SSH runs without a scheduler.
+description: Cross-compile DNDSR for a named cluster, check the target runtime, or prepare, submit and monitor scheduled jobs. Use numerical-experiment for local or direct-SSH numerical runs.
 ---
 
 # Cluster Run
@@ -26,15 +26,18 @@ when using the helper, follow its `.agents/skills/cluster-setup/SKILL.md` and
 Resolve the user-supplied canonical root independently for each login; two SSH
 aliases on the same hardware can have separate homes and Slurm associations.
 
-Use this skill when the machine requires `sbatch`, `srun`, `salloc`, or an
-equivalent scheduler. Use `numerical-experiment` for local or direct-SSH
+Use this skill for workstation cross-builds targeting a cluster, including
+build-only requests, and for `sbatch`, `srun`, `salloc`, or an equivalent
+scheduler. Use `numerical-experiment` for local or direct-SSH
 execution. For scheduled numerical experiments, use both skills: this skill
 owns cluster preparation and job lifecycle; `numerical-experiment` owns the
 scientific plan, runtime bounds, data placement, and result validation.
 
 ## Required Cluster Contract
 
-Before compiling or submitting, establish:
+Establish these facts as they become relevant. A build-only request needs
+the target, source, toolchain and build location. Resolve allocation and
+launch details before submission.
 
 - cluster SSH alias and scheduler;
 - the user-provided canonical DNDSR root, normally `~/<name>/DNDSR`, and its
@@ -119,6 +122,40 @@ or other external side effects by itself.
   matrix; do not create an extra pilot run. If it fails, diagnose and retry
   only that member before releasing the rest.
 
+## Workstation Cross-builds
+
+Use a workstation cross-build when the user authorizes it for the target
+and provides a storage root. Reuse an applicable location already supplied
+in the session. Keep source, private SDKs, sysroots, builds and receipts
+there. Build permission alone does not authorize submission.
+
+1. **Identify the target.** Read `cross-build/README.md` and the selected
+   `cluster-<ssh-alias>/README.md` in the helper. Match the login's CPU ABI,
+   compiler runtime, MPI, scientific libraries and, for GPU targets, CUDA
+   toolkit, SMs, NCCL and AmgX. Use existing receipts to find the compatible
+   source and build pair. Prefer reuse and ccache where supported.
+2. **Choose the artifact.** For new solver code, compile the requested
+   revision and link it. A single cubin tests device compilation. Relinking
+   captured archives retains the old kernels. If the target lacks a full
+   cross toolchain, use its permitted native build route or report the gap.
+3. **Refresh safely.** Preserve unique patches and the last usable binary.
+   Check the actual source, submodule pins, target library manifests and
+   build flags. Regenerate the graph after source-list changes. Rebuild
+   affected objects and repeat the CUDA device link. For exported commands
+   without dependency tracking, invalidate stale objects explicitly.
+4. **Verify deployment.** Inspect compile and link search paths for host
+   leakage, especially optional libraries and response files. Check the ELF
+   interpreter, GLIBC requirements and SM images. Verify the transferred
+   SHA-256 and run the helper's `cross-build/check-loader.sh` on the target
+   under the launch profile. Check the resolved MPI, HDF5, AmgX and NCCL
+   paths. Export relocated HDF5 plugins on every rank. Driver stubs belong
+   only in a driverless login's relocation check.
+5. **Record what passed.** Save revision, patches, target profile, dependency
+   versions, commands, hashes and validation results in the private root.
+   Distinguish compilation, login relocation and actual solver progress.
+   For authorized runs verify resource mapping and transport from the first
+   allocation. Report pending jobs as pending.
+
 ## Workflow
 
 1. Read [the cluster protocol](references/cluster_protocol.md). If the chosen
@@ -126,21 +163,22 @@ or other external side effects by itself.
 2. Bundle read-only discovery into one SSH call. Scheduler state and remote
    filesystems can be slow; avoid repeated Git status, recursive searches, and
    many short logins.
-3. Build and smoke-test the required target locally or on an authorized
-   direct-SSH runner at the desired source and config state before spending
-   cluster allocation time. Treat that evidence as the pilot when it covers
-   the production question; do not repeat it through the scheduler.
-4. Inspect the remote checkout once. By default, update the established remote
-   checkout rather than creating another clone. Never silently destroy dirty
-   work; follow the source-state decision tree in the protocol.
-5. Treat the canonical checkout as the owner of the cluster's one shared
+3. Validate the source and config locally or on an authorized direct-SSH
+   runner before spending cluster allocation time. For a foreign architecture
+   use a matching native build for config checks and verify the cross-built
+   executable on its target. Reuse applicable pilot evidence.
+4. For cross-builds, stage the verified executable and inputs under a unique
+   run path. Leave the remote checkout unchanged unless an update is needed
+   and authorized. For native builds, inspect the established remote checkout
+   once and follow the source-state decision tree in the protocol.
+5. For a native build, treat the canonical checkout as the owner of the cluster's one shared
    `venv/` and populated `external/` dependencies. Use the build directory
    paired with each source checkout, but do not create another venv or rebuild
    another private copy of externals for a standalone build/worktree. Link or
    reference the verified canonical resources as described in the protocol.
    Reuse existing build configuration and build only required targets unless
    reconfiguration is demonstrably necessary.
-6. Compile only where the cluster contract allows it. If compute allocation is
+6. For native builds, compile where the cluster contract allows it. If compute allocation is
    required, compile inside `srun` or `salloc`, never on the login node.
    Use the same profile environment for compilation and execution. Check the
    underlying compiler selected by both MPI wrappers: `CC=mpicc CXX=mpicxx`
@@ -163,6 +201,19 @@ or other external side effects by itself.
    status does not establish numerical correctness.
 9. Fetch compact logs, manifests, profiles, tables, and plots. Leave ordinary
    raw solver output in the configured remote data tree.
+
+## Forwarding a Running Job's Endpoint
+
+Use [scripts/slurm_ssh_forward.py](../../../scripts/slurm_ssh_forward.py)
+from the workstation when the service listens on a compute node's loopback
+address. Give it the login SSH alias, running Slurm job ID, service node and
+port, and a free port on the login and workstation. The two SSH listeners
+bind to loopback. The login relay verifies the allocation and closes both
+forwards when the job stops or moves, or when the workstation disconnects.
+For a detached tunnel, run it under a transient user service with
+`systemd-run --user --collect` where available.
+Use the site's configured SSH identities and trusted host keys. Keep HTTP
+credentials separate from the tunnel command and logs.
 
 ## Source-State Rule
 
@@ -198,7 +249,7 @@ Do not install the DNDSR package into that venv with `pip install .` or
    path, for example:
 
    ```bash
-   PYTHONPATH=<checkout>/python ~/<name>/DNDSR/venv/bin/python <script.py>
+   PYTHONPATH="${SOURCE_DIR:?}/python" "${CANONICAL_ROOT:?}/venv/bin/python" "${SCRIPT:?}"
    ```
 
 After changing commits or C++ binding sources, rebuild and reinstall the

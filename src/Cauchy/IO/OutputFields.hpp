@@ -5,6 +5,12 @@
 #include "Cauchy/Physics/EquationSystem.hpp"
 #include "DNDS/Runtime/Execution/EagerEngine.hpp"
 
+namespace DNDS::CFV
+{
+    class FiniteVolumePlan;
+    class FiniteVolumeRead;
+}
+
 namespace DNDS::Cauchy
 {
     /** @brief Immutable output-field preparation, independent of file writers.
@@ -23,10 +29,20 @@ namespace DNDS::Cauchy
         Runtime::Array<real> CopyToHost(Runtime::ExecutionContext, OutputStaging &) const;
         Runtime::Array<real> _values;
         Runtime::Array<NumericalStatus> _status;
+        static OutputFields SubmitImpl(Runtime::EagerEngine &, const Runtime::ExecutionStream &,
+                                       const EquationDofs &, const EquationSystem &,
+                                       std::optional<Physics::Chemistry::ChemicalWorkerPool>,
+                                       std::shared_ptr<CFV::FiniteVolumeRead>);
 
     public:
         static OutputFields Submit(Runtime::EagerEngine &, const Runtime::ExecutionStream &,
                                    const EquationDofs &, const EquationSystem &,
+                                   std::optional<Physics::Chemistry::ChemicalWorkerPool> workers = {});
+        /// Inactive rows retain raw state bytes for explicit output; derived
+        /// columns are zero, without thermodynamics or finite-state checks.
+        /// The metric read pins the activity through the producing lane.
+        static OutputFields Submit(Runtime::EagerEngine &, const Runtime::ExecutionStream &,
+                                   const CFV::FiniteVolumePlan &, const EquationDofs &, const EquationSystem &,
                                    std::optional<Physics::Chemistry::ChemicalWorkerPool> workers = {});
         Runtime::Device Device() const { return _values.GetDevice(); }
         /// Explicit I/O observation after the producer lane is drained. Checks

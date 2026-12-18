@@ -59,7 +59,7 @@ namespace DNDS::Geom
             const Elem::Element element{static_cast<Elem::ElemType>(type)};
             DNDS_check_throw_info(boundaryNodes.View().RowSize(row) == size_t(element.GetNumNodes()), "periodic boundary cone differs from its element type");
             std::vector<index> result;
-            for (auto node : boundaryNodes.View()[row])
+            for (auto node : boundaryNodes.BorrowRow(row))
             {
                 DNDS_check_throw_info(node >= 0 && size_t(node) < points.size(), "periodic boundary node is out of range");
                 result.push_back(node);
@@ -259,7 +259,7 @@ namespace DNDS::Geom
                                                     { return read.View().RowSize(row); }, [&](size_t row, auto target)
                                                     {
                 size_t slot = 0;
-                for (auto node : read.View()[row])
+                for (auto node : read.BorrowRow(row))
                 {
                     DNDS_check_throw_info(node >= 0 && size_t(node) < points.size(), "periodic cone node is out of range");
                     target[slot++] = compact[size_t(node)];
@@ -268,7 +268,7 @@ namespace DNDS::Geom
                                                              { return read.View().RowSize(row); }, [&](size_t row, auto target)
                                                              {
                 size_t slot = 0;
-                for (auto node : read.View()[row])
+                for (auto node : read.BorrowRow(row))
                     target[slot++] = NodePeriodicBits{labels[size_t(node)]}; }, {}, true);
         };
         remap(source.cellNodes, result.cellNodes, result.cellNodesPbi);

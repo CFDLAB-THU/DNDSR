@@ -89,7 +89,10 @@ namespace DNDS::Euler
         reader->SetASCIIPrecision(config.dataIOControl.nASCIIPrecision);
         reader->SetVTKFloatEncodeMode(config.dataIOControl.vtuFloatEncodeMode);
         mesh->SetHDF5OutSetting(config.dataIOControl.hdfChunkSize, config.dataIOControl.hdfDeflateLevel,
-                                config.dataIOControl.hdfCollOnData, config.dataIOControl.hdfCollOnMeta);
+                                config.dataIOControl.hdfCollOnData, config.dataIOControl.hdfCollOnMeta, config.dataIOControl.hdfBitshuffleLZ4);
+        if (config.dataIOControl.outBndData && config.dataIOControl.hdfBitshuffleLZ4)
+            meshBnd->SetHDF5OutSetting(config.dataIOControl.hdfChunkSize, config.dataIOControl.hdfDeflateLevel,
+                                       config.dataIOControl.hdfCollOnData, config.dataIOControl.hdfCollOnMeta, true);
         const int cDim = dim;
 
         ArrayDOFV<nVarsFixed> &uOut = mode == PrintDataTimeAverage ? uAveraged : u;

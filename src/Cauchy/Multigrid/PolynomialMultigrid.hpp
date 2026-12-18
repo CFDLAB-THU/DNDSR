@@ -9,7 +9,7 @@ namespace DNDS::Multigrid
 
 namespace DNDS::Cauchy
 {
-    class NonlinearSolveSetup;
+    struct NonlinearSolveSetup;
     class DomainExecutionContext;
     /// Same-cell FAS hierarchy: high-order VR -> direct-gradient O2 -> first
     /// order convection. All levels retain viscous gradients/physical BCs.
@@ -18,6 +18,9 @@ namespace DNDS::Cauchy
     /// Logical equation states support full or selected-component principal-
     /// system cycles through the same hierarchy and FAS recursion.
     /// Unselected means remain frozen; all finest residuals stay observable.
+    /// Static Cartesian holes retain their state/reference bytes at every
+    /// level. Their residuals and prolonged corrections are neutral and never
+    /// participate in arithmetic or frozen-component checks.
     /// Fine state/workspace remain bound. The hierarchy retains a copy of the
     /// finest solver's shared implementation; its original facade may move or
     /// expire. Each cycle reserves that session explicitly; original solver
@@ -39,6 +42,13 @@ namespace DNDS::Cauchy
         /// subsequent levels use mean convection with the same gradients for
         /// diffusion and sources. No mesh/state ownership is changed.
         static DomainSettings CoarseSettings(const DomainSettings &fine, index level);
+        /// Use the fine plan's retained geometry and exact solid publication
+        /// at every polynomial level. No separate mesh owner can drift from it.
+        PolynomialMultigrid(const FiniteVolume &fine, EquationDofs &state,
+                            NonlinearSolver &fineSolver, Runtime::EagerEngine &engine, Runtime::ExecutionStream stream,
+                            const DomainSettings &settings, std::optional<Physics::Chemistry::ChemicalWorkerPool> workers = std::nullopt);
+        PolynomialMultigrid(const FiniteVolume &fine, EquationDofs &state, NonlinearSolver &fineSolver,
+                            DomainExecutionContext context, const DomainSettings &settings);
         /// Preserve each physical allocation's layout and every block's
         /// component map on all levels; no packing. Coarse operators retain
         /// the same immutable equation and worker pool.

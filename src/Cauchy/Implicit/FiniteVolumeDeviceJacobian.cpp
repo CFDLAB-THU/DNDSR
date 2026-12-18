@@ -22,21 +22,44 @@ namespace DNDS::Cauchy
                 inputOwned.emplace(R::RowLayout::Dense(owned, components), device, "Cauchy/Jacobian/tiledInput");
                 inputGhost.emplace(R::RowLayout::Dense(all - owned, components), device, "Cauchy/Jacobian/tiledGhost");
             }
-            // Symbolic setup borrows the authoritative CPU topology in the same
-            // local numbering. Only sparse integer incidence routes are uploaded;
-            // centered geometry/periodic maps remain in the shared device stencil.
-            const auto symbolic = owner->mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux());
-            geometry = std::make_shared<JacobianGeometryStorage>(
-                stencil, owner->jacobianColumns->CopyColumns(), symbolic.HostView().CellFaceIncidences(),
-                !owner->hasRotatedFrames, context);
+            // Borrow the actual host numerical topology retained by the prepared
+            // domain. The authoritative incidence prefix is the only download:
+            // no metric, coordinate or rotation array is materialized here.
+            const auto offsets = owner->stencil.incidenceOffsets.To(R::Device::Host(), context);
+            const auto offsetRead = offsets.Read();
+            const auto prefix = offsetRead.View<R::FixedRows<1>>();
+            const auto columns = owner->jacobianColumns->CopyColumns();
+            owner->geometry.VisitSource([&](const auto &source)
+                                        {
+                using Source = std::decay_t<decltype(source)>;
+                if constexpr (std::is_same_v<Source, ssp<Geom::UnstructuredMesh>>)
+                {
+                    const auto symbolic = source->AcquireRead(Geom::MeshReadRequirements::CellFlux());
+                    geometry = std::make_shared<JacobianGeometryStorage>(stencil, columns,
+                        symbolic.HostView().CellFaceIncidences(), prefix, !owner->hasRotatedFrames, context);
+                }
+                else
+                {
+                    constexpr int dim = std::is_same_v<Source, CartesianDomainSource<2>> ? 2 : 3;
+                    const auto meshRead = source.space.Mesh().AcquireRead();
+                    const auto activeRead = source.solid.Faces().AcquireRead();
+                    const CartesianStencilTopologyView<dim> numerical{{meshRead.View(), activeRead.View()}};
+                    geometry = std::make_shared<JacobianGeometryStorage>(stencil, columns, numerical,
+                        prefix, !owner->hasRotatedFrames, context);
+                } });
             publicationGeometry = std::make_shared<FrozenJacobianOperator::Geometry>(owner->jacobianColumns, geometry, context);
             geometryRead.emplace(geometry->Read({device, nullptr}));
         }
         if (owner->equation.HasRANS())
         {
-            DNDS_check_throw_info(owner->wallDistance, "device RANS Jacobian requires prepared wall distances");
-            walls.emplace(owner->wallDistance->AcquireRead({device, nullptr}));
+            DNDS_check_throw_info(owner->metrics.WallDistance(), "device RANS Jacobian requires prepared wall distances");
+            walls.emplace(owner->metrics.WallDistance()->AcquireRead({device, nullptr}));
+            if (!owner->metrics.IsCartesian())
+                sourceLengths.emplace(owner->metrics.CellMaxLenScale().Read({device, nullptr}));
         }
+        if (owner->quadrature.source)
+            sourceGeometry.emplace(owner->metrics, nullptr, owner->settings.numerics.RHSIntegrationOrder(), false,
+                                   R::ExecutionContext{device, nullptr});
         const auto status = [&](index rows, const char *name)
         {
             R::Array<NumericalStatus> array(R::RowLayout::Dense(rows, 1), device);
@@ -92,35 +115,42 @@ namespace DNDS::Cauchy
 #endif
     }
     void FiniteVolume::Workspace::DeviceJacobianData::SubmitSource(Workspace &work, R::EagerEngine &engine, const R::ExecutionStream &stream,
-                                                                   const EquationDofs &state, R::Array<real> &diagonal, bool fullBlock, real scale)
+                                                                   const EquationDofs &state, R::Array<real> &diagonal, bool fullBlock, real scale, bool rowMajorBlocks)
     {
 #ifdef DNDS_USE_CUDA
-        if (!owner->equation.HasRANS())
+        if (!owner->quadrature.source)
             return;
         const int dim = owner->metrics.Dimension(), n = int(components);
-        const auto &gradient = work.meanGradients->fields.front().Owned();
+        const auto &gradient = owner->equation.HasRANS() ? work.meanGradients->fields.front().Owned() : owner->deviceEmpty;
         // The enclosing synchronous preparation retains this shared object
         // through its final drain. Numerical scopes are also captured explicitly.
         const auto pin = work.deviceJacobian;
-        R::SubmitArrays(engine, stream, [pin, n, dim, fullBlock, scale](R::ExecutionContext context, auto means, auto gradient, auto offsets, auto weights, auto lengths, auto output, auto status)
-                        {
-            CUDA::SourceRequest request;
+        R::SubmitArrays(engine, stream, [pin, n, dim, fullBlock, scale, rowMajorBlocks](R::ExecutionContext context, auto means, auto gradient, auto output, auto status)
+                        { pin->sourceGeometry->VisitTyped([&](const auto &geometry)
+                                                          {
+            CUDA::SourceRequestT<std::decay_t<decltype(geometry)>> request;
+            request.geometry = geometry;
+            request.constitutive = pin->owner->quadrature.constitutive;
+            request.forcing = pin->owner->settings.bodyForcing.KernelParameters();
             if (pin->owner->equation.IsACM())
                 request.acm = R::MetadataArrayView(pin->owner->deviceACMPhysics, context.device);
             else
                 request.parameters = R::MetadataArrayView(pin->owner->devicePhysics, context.device);
             request.means = means;
             for (int d = 0; d < dim; ++d) request.gradients[d] = {gradient, dim, d};
-            request.offsets = offsets; request.weights = weights; request.lengths = lengths;
-            const auto walls = pin->walls->View();
-            const auto mean = walls.cellMean;
-            const auto points = walls.cells;
-            request.wallMean = {mean.data, mean.offsets, mean.rows, mean.width, mean.stride, mean.sizes, mean.kind, mean.device};
-            request.wallPoints = {points.data, points.offsets, points.rows, points.width, points.stride, points.sizes, points.kind, points.device};
-            request.cells = pin->metric.View().cells; request.output = output; request.status = status;
+            if (pin->sourceLengths)
+                request.lengths = pin->sourceLengths->template View<R::FixedRows<1>>();
+            if (pin->walls)
+            {
+                const auto mean = pin->walls->View().cellMean;
+                request.wallMean = {mean.data, mean.offsets, mean.rows, mean.width, mean.stride, mean.sizes, mean.kind, mean.device};
+            }
+            request.output = output; request.status = status;
             request.components = n; request.dimension = dim; request.fullBlock = fullBlock; request.scale = scale;
+            request.cellInputs = true;
+            request.rowMajorBlocks = rowMajorBlocks;
             request.evaluation = CUDA::SourceEvaluation::MeanDestruction;
-            CUDA::AddRANSSources(context, request, R::RowSelectionShape::AllRows(means.RowCount())); }, R::ReadAs<R::TableRows>(state.CoupledField().Owned()), R::ReadAs<R::TableRows>(gradient), R::ReadAs<R::FixedRows<1>>(work.sourceOffsets), R::ReadAs<R::FixedRows<1>>(work.sourceWeights), R::ReadAs<R::FixedRows<1>>(owner->ransCellLength), R::ReadWriteAs<R::UniformTableRows>(diagonal), R::WriteAs<R::FixedRows<1>>(rowsStatus));
+            CUDA::AddVolumeSources(context, request, R::RowSelectionShape::AllRows(means.RowCount())); }); }, R::ReadAs<R::TableRows>(state.CoupledField().Owned()), R::ReadAs<R::TableRows>(gradient), R::ReadWriteAs<R::UniformTableRows>(diagonal), R::WriteAs<R::FixedRows<1>>(rowsStatus));
         AppendStatus(engine, stream, rowsStatus);
 #else
         (void)work;
@@ -130,6 +160,7 @@ namespace DNDS::Cauchy
         (void)diagonal;
         (void)fullBlock;
         (void)scale;
+        (void)rowMajorBlocks;
         DNDS_check_throw_info(false, "CUDA source Jacobian is not compiled");
 #endif
     }

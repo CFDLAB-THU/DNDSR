@@ -1,7 +1,8 @@
 #include "Cauchy/Implicit/CPU/FiniteVolumeJacobianKernels.hpp"
 #include "DNDS/Core/OMP.hpp"
 #include "Cauchy/Physics/PerfectGasCharacteristics.hpp"
-#include "Cauchy/Physics/RiemannPreparation.hpp"
+#include "Cauchy/Physics/PerfectGasCompute.hpp"
+#include "DNDS/Algebra/BlockIndex.hpp"
 namespace DNDS::Cauchy::CPU
 {
     using Matrix = Eigen::Matrix<real, 5, 5>;
@@ -24,7 +25,8 @@ namespace DNDS::Cauchy::CPU
             return result;
         }
     }
-    void EvaluateFlowJacobianBlock(const FlowJacobianView &snapshot, const PerfectGas &gas, index iRow, index iBlock, Eigen::Ref<Eigen::MatrixXd> output)
+    template <class Geometry>
+    void EvaluateFlowJacobianBlock(const FlowJacobianViewT<Geometry> &snapshot, const PerfectGas &gas, index iRow, index iBlock, Eigen::Ref<Eigen::MatrixXd> output)
     {
         output.setZero();
         for (const auto &record : snapshot.geometry.Points(iRow, iBlock))
@@ -65,7 +67,8 @@ namespace DNDS::Cauchy::CPU
                     if (!snapshot.active[j] || !snapshot.active[k])
                         output(j, k) = 0;
     }
-    void ApplyFlowJacobianBlock(const FlowJacobianView &snapshot, const PerfectGas &gas, index iRow, index iBlock, JacobianInput input, Eigen::Ref<Eigen::VectorXd> output)
+    template <class Geometry>
+    void ApplyFlowJacobianBlock(const FlowJacobianViewT<Geometry> &snapshot, const PerfectGas &gas, index iRow, index iBlock, JacobianInput input, Eigen::Ref<Eigen::VectorXd> output)
     {
         output.setZero();
         for (const auto &record : snapshot.geometry.Points(iRow, iBlock))
@@ -111,20 +114,22 @@ namespace DNDS::Cauchy::CPU
                     output[j] += factor * (derivative[j] - dissipation[j]);
         }
     }
-    void FreezeFlowJacobian(RHSFlowFieldView mean, RHSScalarView radius,
+    template <class Cells>
+    void FreezeFlowJacobian(Cells cells, RHSFlowFieldView mean, RHSScalarView radius,
                             Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::FixedRows<5>> frozenMean,
                             Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::TableRows> frozenRadius)
     {
         OMP::ForRows(0, frozenMean.RowCount(), [&](index iCell)
                      {
             for (int j = 0; j < 5; ++j)
-                frozenMean(iCell, j) = mean(iCell, j); });
+                frozenMean(iCell, j) = cells.IsActive(iCell) ? mean(iCell, j) : 0; });
         OMP::ForRows(0, frozenRadius.RowCount(), [&](index iFace)
                      {
             for (int j = 0; j < 2; ++j)
                 frozenRadius(iFace, j) = radius(iFace, j); });
     }
-    NumericalStatus PrepareCompressibleFluxJacobian(const FlowJacobianPreparation &request, const PerfectGas &gas, const Riemann::RiemannFlux &flux, Runtime::RowSelection rows) noexcept
+    template <class Stencil>
+    NumericalStatus PrepareCompressibleFluxJacobian(const FlowJacobianPreparationT<Stencil> &request, const PerfectGas &gas, const Riemann::RiemannFlux &flux, LocalRowSelection rows) noexcept
     {
         const auto &packet = request.packet;
         const auto &mean = request.mean;
@@ -150,10 +155,26 @@ namespace DNDS::Cauchy::CPU
         return OMP::ForRowsStatus(0, rows.RowCount(), [&](index slot) -> NumericalStatus
                                   {
             const index iCell = rows.RowAt(slot);
+            const index target = request.mapping.Row(iCell);
+            if (target < 0)
+                return {};
+            if (!request.stencil.IsActive(iCell))
+            {
+                for (index j = 0; j < (request.fullBlock ? 25 : 5); ++j)
+                    d(target, j) = request.fullBlock ? real(j / 5 == j % 5) : real(1);
+                if (blocks)
+                    for (index k = 0; k < blocks->BlockNumber(target); ++k) (*blocks)(target, k).setZero();
+                return {};
+            }
             const real inverseStep = inverseTau(iCell, 0);
             if (!(std::isfinite(inverseStep) && inverseStep >= 0))
                 return NumericalStatus{NumericalError::InvalidState, 1, iCell};
             Matrix own = Matrix::Identity() * (metric.GetCellVol(iCell) * (inverseStep + request.physicalMass));
+            if (request.sourcePrepared)
+                for (int row = 0; row < 5; ++row)
+                    for (int column = 0; column < 5; ++column)
+                        if (request.fullBlock || row == column)
+                            own(row, column) += d(target, request.fullBlock ? Algebra::DenseBlockEntry(row, column, 5, request.rowMajorBlocks) : row);
             if (frame.moving)
             {
                 if (request.fullBlock)
@@ -164,12 +185,14 @@ namespace DNDS::Cauchy::CPU
                     own.diagonal().array() += request.scale * metric.GetCellVol(iCell) * rotationBound;
             }
             if (blocks)
-                for (index j = 0; j < blocks->BlockNumber(iCell); ++j)
-                    (*blocks)(iCell, j).setZero();
+                for (index j = 0; j < blocks->BlockNumber(target); ++j)
+                    (*blocks)(target, j).setZero();
             const auto left = Load(mean, iCell);
             for (index entry = request.stencil.jacobianOffsets(iCell, 0); entry < request.stencil.jacobianOffsets(iCell + 1, 0); ++entry)
             {
                 const auto sample = FiniteVolumeDetail::ExpandSample(request.stencil.JacobianSample(iCell, entry), request.conditions);
+                if (request.mapping && sample.other == UnInitIndex && sample.boundary.kind == BoundaryKind::Interface)
+                    continue;
                 const auto iAux = sample.auxiliaryFace;
                 const Vector3 normal{sample.normal[0], sample.normal[1], sample.normal[2]}, point{sample.ownPoint[0], sample.ownPoint[1], sample.ownPoint[2]};
                 const auto gridVelocity = frame.GridVelocity(point);
@@ -207,7 +230,6 @@ namespace DNDS::Cauchy::CPU
                     if (!leftPrepared) return leftPrepared.status.At(iCell, sample.point);
                     if (!rightPrepared) return rightPrepared.status.At(iCell, sample.point);
                     const auto &leftData = leftPrepared.value, &rightData = rightPrepared.value;
-                    const auto model = PreparePerfectGasRiemann(gas, flux.Kind(), leftData, rightData, leftData, rightData, normal, gridVelocity);
                     auto settings = request.fluxSettings;
                     if (packet.cellWaveJump)
                     {
@@ -223,7 +245,8 @@ namespace DNDS::Cauchy::CPU
                             minimum = std::min(minimum, (*packet.cellPressureMinimum)(sample.other, 0));
                         settings.pressureStencilMin = std::min(settings.pressureStencilMin, minimum);
                     }
-                    const auto signals = flux.Evaluate(model.Input(leftData, rightData, normal, gridVelocity), settings);
+                    const auto signals = EvaluatePerfectGasRiemann(gas, flux.Kind(), leftData, rightData, leftData, rightData,
+                                                                    normal, gridVelocity, normal, settings);
                     if (request.magnitudes)
                     {
                         (*request.magnitudes)(entry, 0) = signals.contact;
@@ -262,8 +285,8 @@ namespace DNDS::Cauchy::CPU
                         own += other;
                     else if (blocks)
                     {
-                        DNDS_assert(sample.jacobianColumn != UnInitIndex);
-                        (*blocks)(iCell, sample.jacobianColumn) += other;
+                        DNDS_assert(sample.jacobianColumn >= 0);
+                        (*blocks)(target, request.mapping.Slot(iCell, sample.jacobianColumn)) += other;
                     }
                 }
             }
@@ -276,18 +299,45 @@ namespace DNDS::Cauchy::CPU
                         if (!active[j] || !active[k])
                             own(j, k) = j == k ? 1 : 0;
                 if (blocks)
-                    for (index entry = 0; entry < blocks->BlockNumber(iCell); ++entry)
+                    for (index entry = 0; entry < blocks->BlockNumber(target); ++entry)
                         for (int j = 0; j < 5; ++j)
                             for (int k = 0; k < 5; ++k)
                                 if (!active[j] || !active[k])
-                                    (*blocks)(iCell, entry)(j, k) = 0;
+                                    (*blocks)(target, entry)(j, k) = 0;
             }
             if (request.fullBlock)
                 for (int j = 0; j < 25; ++j)
-                    d(iCell, request.rowMajorBlocks ? (j % 5) * 5 + j / 5 : j) = own.data()[j];
+                    d(target, request.rowMajorBlocks ? (j % 5) * 5 + j / 5 : j) = own.data()[j];
             else
                 for (int j = 0; j < 5; ++j)
-                    d(iCell, j) = own(j, j);
+                    d(target, j) = own(j, j);
             return {}; });
     }
+    void FreezeFlowJacobian(RHSFlowFieldView mean, RHSScalarView radius,
+                            Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::FixedRows<5>> frozenMean,
+                            Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::TableRows> frozenRadius)
+    {
+        FreezeFlowJacobian(CellKernelDetail::SelectedRows{{}, frozenMean.RowCount()}, mean, radius, frozenMean, frozenRadius);
+    }
+    template void EvaluateFlowJacobianBlock(const FlowJacobianViewT<JacobianGeometryViewT<FiniteVolumeStencilView>> &snapshot, const PerfectGas &gas, index iRow, index iBlock, Eigen::Ref<Eigen::MatrixXd> output);
+    template void EvaluateFlowJacobianBlock(const FlowJacobianViewT<JacobianGeometryViewT<CartesianFiniteVolumeStencilView<2>>> &snapshot, const PerfectGas &gas, index iRow, index iBlock, Eigen::Ref<Eigen::MatrixXd> output);
+    template void EvaluateFlowJacobianBlock(const FlowJacobianViewT<JacobianGeometryViewT<CartesianFiniteVolumeStencilView<3>>> &snapshot, const PerfectGas &gas, index iRow, index iBlock, Eigen::Ref<Eigen::MatrixXd> output);
+    template void ApplyFlowJacobianBlock(const FlowJacobianViewT<JacobianGeometryViewT<FiniteVolumeStencilView>> &snapshot, const PerfectGas &gas, index iRow, index iBlock, JacobianInput input, Eigen::Ref<Eigen::VectorXd> output);
+    template void ApplyFlowJacobianBlock(const FlowJacobianViewT<JacobianGeometryViewT<CartesianFiniteVolumeStencilView<2>>> &snapshot, const PerfectGas &gas, index iRow, index iBlock, JacobianInput input, Eigen::Ref<Eigen::VectorXd> output);
+    template void ApplyFlowJacobianBlock(const FlowJacobianViewT<JacobianGeometryViewT<CartesianFiniteVolumeStencilView<3>>> &snapshot, const PerfectGas &gas, index iRow, index iBlock, JacobianInput input, Eigen::Ref<Eigen::VectorXd> output);
+    template void FreezeFlowJacobian(CFV::StoredFiniteVolumeCellView cells, RHSFlowFieldView mean, RHSScalarView radius,
+                                     Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::FixedRows<5>> frozenMean,
+                                     Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::TableRows> frozenRadius);
+    template void FreezeFlowJacobian(CFV::CartesianFiniteVolumeCellView<2> cells, RHSFlowFieldView mean, RHSScalarView radius,
+                                     Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::FixedRows<5>> frozenMean,
+                                     Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::TableRows> frozenRadius);
+    template void FreezeFlowJacobian(CFV::CartesianFiniteVolumeCellView<3> cells, RHSFlowFieldView mean, RHSScalarView radius,
+                                     Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::FixedRows<5>> frozenMean,
+                                     Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::TableRows> frozenRadius);
+    template void FreezeFlowJacobian(CellKernelDetail::SelectedRows cells, RHSFlowFieldView mean, RHSScalarView radius,
+                                     Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::FixedRows<5>> frozenMean,
+                                     Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::TableRows> frozenRadius);
+    template NumericalStatus PrepareCompressibleFluxJacobian(const FlowJacobianPreparationT<FiniteVolumeStencilView> &request, const PerfectGas &gas, const Riemann::RiemannFlux &flux, LocalRowSelection rows) noexcept;
+    template NumericalStatus PrepareCompressibleFluxJacobian(const FlowJacobianPreparationT<CartesianFiniteVolumeStencilView<2>> &request, const PerfectGas &gas, const Riemann::RiemannFlux &flux, LocalRowSelection rows) noexcept;
+    template NumericalStatus PrepareCompressibleFluxJacobian(const FlowJacobianPreparationT<CartesianFiniteVolumeStencilView<3>> &request, const PerfectGas &gas, const Riemann::RiemannFlux &flux, LocalRowSelection rows) noexcept;
 }

@@ -1,6 +1,7 @@
 #include "DNDS/Runtime/Execution/CUDAStream.hpp"
-#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#define DOCTEST_CONFIG_IMPLEMENT
 #include "doctest.h"
+#include "CUDATestStream.hpp"
 #include "CompactStencilFixture.hpp"
 #include "Cauchy/Discretization/CUDA/FiniteVolumeRHSKernels.hpp"
 #include "Cauchy/Discretization/CPU/FiniteVolumeRHSKernels.hpp"
@@ -45,8 +46,8 @@ namespace
         CauchyTest::CompactStencilFixture::Input geometry;
         R::Array<I> offsets = Rows<I>({0, 6, 10}), entries = Rows<I>({0, 2, 4, 8});
         R::Array<I> faceOffsets = Rows<I>({0, 2, 4, 6, 8});
-        R::Array<I> coreFaces = Rows<I>({3, 1, 0}), dependentFaces = Rows<I>({2});
-        R::Array<I> coreCells = Rows<I>({1}), dependentCells = Rows<I>({0});
+        R::Array<C::LocalIndex> coreFaces = Rows<C::LocalIndex>({3, 1, 0}), dependentFaces = Rows<C::LocalIndex>({2});
+        R::Array<C::LocalIndex> coreCells = Rows<C::LocalIndex>({1}), dependentCells = Rows<C::LocalIndex>({0});
         R::Array<real> cells, quadrature, wallMean = Rows<real>({.1, .2, .3});
         R::Array<real> wallFaces{R::RowLayout::Ragged({2, 2, 2, 2})};
         R::Array<C::PerfectGasBoundaryParameters> boundary;
@@ -83,11 +84,11 @@ namespace
                     s.face = s.auxiliaryFace = face;
                     s.point = face * 2 + iQ;
                     s.side = incidence == 3 ? 1 : 0;
-                    s.condition = incidence == 0 ? 1 : incidence == 4 ? 2
-                                                                      : 0;
+                    s.zoneSlot = incidence == 0 ? 1 : incidence == 4 ? 2
+                                                                     : 0;
                     s.boundaryPoint = incidence == 0 ? iQ : incidence == 4 ? 2 + iQ
                                                                            : DNDS::UnInitIndex;
-                    s.forceSlot = s.jacobianColumn = DNDS::UnInitIndex;
+                    s.jacobianColumn = DNDS::UnInitIndex;
                     s.rotation = periodic && face == 1 ? (s.side ? inverse : rotate) : identity;
                     s.changesFrame = periodic && face == 1;
                     s.normal = face == 0 ? C::Vector3{-1, 0, 0} : face == 1 ? C::Vector3{1, 0, 0}
@@ -141,10 +142,7 @@ namespace
             geometry.parameters.generators.rotation[1].map() << 0, -1, 0, 1, 0, 0, 0, 0, 1;
             geometry.parameters.generators.rotationCenter[1].map() = DNDS::Geom::tPoint{1, 0, 0};
             geometry.parameters.generators.translation[1].map().setZero();
-            geometry.routing = {{0, 1, 0, 0, DNDS::UnInitIndex},
-                                {1, 0, DNDS::UnInitIndex, DNDS::UnInitIndex, DNDS::UnInitIndex},
-                                {2, 0, DNDS::UnInitIndex, DNDS::UnInitIndex, DNDS::UnInitIndex},
-                                {3, 2, 1, 2, DNDS::UnInitIndex}};
+            geometry.routing = {{0, 1, 0, 0}, {1, 0}, {2, 0}, {3, 2, 1, 2}};
             geometry.coreCells = {1};
             geometry.dependentCells = {0};
             geometry.coreFaces = {3, 1, 0};
@@ -191,7 +189,8 @@ TEST_CASE("CUDA RHS parameter publication rejects species in the perfect-gas pro
 TEST_CASE("CUDA integrated RHS matches generic CPU with periodic halo wall and interface incidences")
 {
     const auto device = R::Device::CUDA(0), host = R::Device::Host();
-    const auto context = R::ExecutionContext::CUDA(0);
+    CauchyTest::NonDefaultCUDAStream nonDefaultStream;
+    const auto context = nonDefaultStream.Context();
     using Precision = DNDS::Math::ComputePrecision;
     // Exercise all five reduced-arithmetic combinations per scalar, including
     // the two coupled choices whose launch definitions live in separate TUs.
@@ -212,7 +211,12 @@ TEST_CASE("CUDA integrated RHS matches generic CPU with periodic halo wall and i
     };
     constexpr int firstSegmented = int(precisionCases.size());
     constexpr int experimentalVariants = firstSegmented + 11;
-    const auto experiments = [&](const std::string &model, int reconstruction)
+    constexpr int rotatedThread = experimentalVariants + 3;
+    constexpr int rotatedCTA = rotatedThread + 1;
+    constexpr int rotatedReducedDissipation = rotatedCTA + 1;
+    constexpr int rotatedReducedFlux = rotatedCTA + 2;
+    constexpr int sharedViscous = rotatedReducedFlux + 1;
+    const auto experiments = [&](int dimension, const std::string &model, int reconstruction)
     {
         std::vector<int> cases{0};
         if (model == "none" && reconstruction == 3)
@@ -228,17 +232,34 @@ TEST_CASE("CUDA integrated RHS matches generic CPU with periodic halo wall and i
             cases.push_back(experimentalVariants + 1);
             cases.push_back(experimentalVariants + 2);
         }
+        if ((model == "none" || model == "SA") && reconstruction == 3)
+        {
+            cases.push_back(rotatedThread);
+            cases.push_back(rotatedCTA);
+        }
+        if (model == "none" && reconstruction == 3)
+        {
+            cases.push_back(rotatedReducedDissipation);
+            cases.push_back(rotatedReducedFlux);
+        }
+        if (dimension == 3 && (model == "SA" || model == "KOmegaSST") &&
+            (reconstruction == 1 || reconstruction == 5))
+            cases.push_back(sharedViscous);
         return cases;
     };
     for (const int dimension : {2, 3})
         for (const std::string model : {"none", "SA", "KOmegaWilcox", "KOmegaSST"})
             for (const int reconstruction : {0, 1, 2, 3, 4, 5})
-                for (int experiment : experiments(model, reconstruction))
+                for (int experiment : experiments(dimension, model, reconstruction))
                 {
                     // Retain the canonical model/reconstruction matrix. Experimental
                     // policies add only one uncached P3 flow5 fixture per selection.
                     INFO("dimension=" << dimension << ", model=" << model << ", reconstruction=" << reconstruction << ", experiment=" << experiment);
-                    const auto arithmetic = precisionCases[experiment < firstSegmented ? experiment : 0];
+                    const int precisionCase = experiment < firstSegmented               ? experiment
+                                              : experiment == rotatedReducedDissipation ? 2
+                                              : experiment == rotatedReducedFlux        ? 3
+                                                                                        : 0;
+                    const auto arithmetic = precisionCases[precisionCase];
                     const bool fp32 = std::find(arithmetic.begin(), arithmetic.end(), Precision::FP32) != arithmetic.end();
                     const bool floatFloat = std::find(arithmetic.begin(), arithmetic.end(), Precision::FloatFloat) != arithmetic.end();
                     const real tolerance = fp32 ? 5e-5 : floatFloat ? 2e-10
@@ -275,6 +296,8 @@ TEST_CASE("CUDA integrated RHS matches generic CPU with periodic halo wall and i
                     controls.firstOrder = reconstruction == 0;
                     controls.viscous = true;
                     controls.distinctViscous = reconstruction != 0;
+                    if (experiment == sharedViscous)
+                        controls.distinctViscous = false;
                     controls.produceLow = width == 5;
                     controls.positivity = true;
                     controls.ransMeanFaceValues = experiment == experimentalVariants || experiment == experimentalVariants + 2;
@@ -316,14 +339,25 @@ TEST_CASE("CUDA integrated RHS matches generic CPU with periodic halo wall and i
                     // Two points per face exercise idle lanes and both fixed CTA
                     // reductions against the same independent CPU physics oracle.
                     controls.fluxPolicy.required = C::Riemann::RequiredInputs(controls.solver);
+                    const bool rotated = experiment >= rotatedThread;
+                    if (rotated)
+                    {
+                        controls.solver = C::Riemann::Solver::Roe_M9;
+                        controls.fluxPolicy.required = C::Riemann::RequiredInputs(controls.solver);
+                        controls.fluxPolicy.settings.rotation = {C::Riemann::RotationMode::VelocityJump, C::Riemann::Solver::Roe_M2};
+                        controls.mapping = experiment == rotatedCTA ? K::RHSFaceMapping::CTASegments : K::RHSFaceMapping::Thread;
+                    }
                     controls.fluxPolicy.noRsOnWall = reconstruction % 2;
+                    if (experiment == sharedViscous)
+                        controls.mapping = reconstruction == 1 ? K::RHSFaceMapping::Thread : K::RHSFaceMapping::CTASegments;
                     controls.fluxPolicy.noGRPOnWall = reconstruction == 2;
                     controls.useStencil = controls.fluxPolicy.transverseSignal = controls.fluxPolicy.pressureStencil = true;
                     controls.Validate();
                     std::vector<real> mean(3 * width), coef(3 * width * modes), viscous(coef.size()), prepared(3 * 2);
                     for (I iCell = 0; iCell < 3; ++iCell)
                     {
-                        const auto flow = equation.Gas().Conservative({1.2 + .02 * iCell, .2, .05, -.03, 1.1});
+                        const auto flow = equation.Gas().Conservative(
+                            {1.2 + .02 * iCell, .2 + (rotated ? .09 * iCell : 0), .05 - (rotated ? .04 * iCell : 0), -.03, 1.1});
                         const auto acoustic = equation.PrepareFluxState(flow);
                         prepared[2 * iCell] = acoustic.flow.pressure;
                         prepared[2 * iCell + 1] = acoustic.soundSpeed;
@@ -334,7 +368,8 @@ TEST_CASE("CUDA integrated RHS matches generic CPU with periodic halo wall and i
                             for (int m = 0; m < modes; ++m)
                             {
                                 coef[(iCell * width + j) * modes + m] = .001 * (iCell + 1) * (j + 1) / (m + 1);
-                                viscous[(iCell * width + j) * modes + m] = -.3 * coef[(iCell * width + j) * modes + m];
+                                viscous[(iCell * width + j) * modes + m] =
+                                    (controls.distinctViscous ? -.3 : 1) * coef[(iCell * width + j) * modes + m];
                             }
                         }
                     }
@@ -351,7 +386,7 @@ TEST_CASE("CUDA integrated RHS matches generic CPU with periodic halo wall and i
                     auto incoming = Rows(packet, width), meanAux = Rows(prepared, 2);
                     auto viscosity = Rows<real>({.1, .2, .3});
                     auto wave = Rows<real>({.03, .07}), waveg = Rows<real>({.09});
-                    auto pressure = Rows<real>({.7, .8}), pressureg = Rows<real>({.6});
+                    auto pressure = Rows<real>({.7, 1.1, .8, 1.2}, 2), pressureg = Rows<real>({.6, 1.0}, 2);
                     const auto polynomial = F::Math::TaylorBasis(dimension, degree).KernelParameters();
                     R::Array<real> moments(R::RowLayout::Dense(3, modes + 1)), cache(R::RowLayout::Dense(16, (dimension + 1) * modes));
                     {
@@ -434,7 +469,7 @@ TEST_CASE("CUDA integrated RHS matches generic CPU with periodic halo wall and i
                         request.faceValues = face.View<R::UniformTableRows>();
                         request.lowFaceValues = lowFace.View<R::UniformTableRows>();
                         request.wallFlux = force.View<R::FixedRows<3>>();
-                        request.wall.faces = wall.View<R::CSRRows, false>();
+                        request.wall.faces = {wall.View().data, request.metric.faceOffsets.data, request.metric.faceOffsets.rows - 1, R::Device::Host()};
                         request.wall.cellMean = wm.View<R::FixedRows<1>, false>();
                         request.thermal = thermal.View();
                         request.frame = frame;
@@ -457,8 +492,7 @@ TEST_CASE("CUDA integrated RHS matches generic CPU with periodic halo wall and i
                         request.time = controls.time;
                         C::BoundaryPointOperator bc(equation);
                         auto worker = equation.MakePointEvaluator({}, {true, true, true});
-                        const auto flux = C::Riemann::RiemannFlux::Resolve(controls.solver == C::Riemann::Solver::Roe_M1 ? "Roe_M1" : model == "SA" ? "Roe_M9"
-                                                                                                                                                    : "AUSMPWPlus");
+                        const auto flux = C::Riemann::RiemannFlux(controls.solver);
                         const auto status = C::CPU::EvaluateEquationFlux(request, equation, bc, flux, worker, own.View(), ghost.View(), result.View(), lowResult.View(), F::ReconstructionRegion::All);
                         CAPTURE(int(status.status.code));
                         CAPTURE(status.status.detail);
@@ -522,16 +556,18 @@ TEST_CASE("CUDA integrated RHS matches generic CPU with periodic halo wall and i
                         K::RHSGeometry geometry;
                         geometry.stencil = deviceStencil.View();
                         geometry.faceOffsets = geometry.stencil.metric.faceOffsets;
-                        geometry.cells = geometry.stencil.metric.cells;
+                        geometry.cellCent = geometry.stencil.metric.cellCent;
+                        geometry.cellBary = geometry.stencil.metric.cellBary;
                         geometry.quadrature = geometry.stencil.metric.quadrature;
                         geometry.conditions = conditions.View<R::FixedRows<1>>();
                         geometry.wallMean = wm.View<R::FixedRows<1>>();
-                        geometry.wallFaces = wall.View<R::CSRRows>();
+                        geometry.wallFaces = {wall.View().data, geometry.faceOffsets.data, geometry.faceOffsets.rows - 1, device};
                         geometry.hasWall = true;
                         geometry.hasBasis = reconstruction >= 2;
                         geometry.basis.cached = cached.View<R::TableRows, false>();
                         geometry.basis.moments = mom.View<R::TableRows, false>();
-                        geometry.basis.cells = geometry.cells;
+                        geometry.basis.cellCent = geometry.stencil.metric.cellCent;
+                        geometry.basis.cellScale = geometry.stencil.metric.cellScale;
                         geometry.basis.polynomial = polynomial;
                         geometry.basis.cachedDerivatives = reconstruction == 2 ? dimension + 1 : 0;
                         geometry.basis.availableDerivatives = dimension + 1;
@@ -612,7 +648,8 @@ TEST_CASE("CUDA integrated RHS matches generic CPU with periodic halo wall and i
 
 TEST_CASE("CUDA canonical ghost-left and self-periodic faces preserve owned signs and incidence frames")
 {
-    const auto context = R::ExecutionContext::CUDA(0);
+    CauchyTest::NonDefaultCUDAStream nonDefaultStream;
+    const auto context = nonDefaultStream.Context();
     const auto equation = C::EquationSystem::Resolve(C::EquationSettings{});
     const auto gas = equation.Gas();
     const auto rotate = [](C::FlowState state, bool inverse)
@@ -629,117 +666,152 @@ TEST_CASE("CUDA canonical ghost-left and self-periodic faces preserve owned sign
                             state[2] * velocity, state[3] * velocity, (state[4] + pressure) * velocity};
     };
     for (bool self : {false, true})
-    {
-        CAPTURE(self);
-        CauchyTest::CompactStencilFixture::Input input;
-        input.cellFaces = self ? std::vector<std::vector<I>>{{0, 0}} : std::vector<std::vector<I>>{{0}};
-        input.incidenceBits = self ? std::vector<std::vector<uint8_t>>{{0, 1}} : std::vector<std::vector<uint8_t>>{{0}};
-        input.faceCells = self ? std::vector<std::array<I, 2>>{{{0, 0}}} : std::vector<std::array<I, 2>>{{{1, 0}}};
-        input.faceOffsets = {0, 1};
-        input.cells = {1, 1, 0, 0, 1, 0, 0, 1};
-        if (!self)
-            input.cells.insert(input.cells.end(), {1, -1, 0, 0, -1, 0, 0, 1});
-        constexpr real area = .75;
-        input.faceMetrics = input.quadrature = {.25, .2, 0, 1, 0, 0, area};
-        input.codes = {4};
-        input.parameters.rotatedGenerators = 1;
-        input.parameters.generators.rotation[1].map() << 0, -1, 0, 1, 0, 0, 0, 0, 1;
-        input.parameters.generators.translation[1].map().setZero();
-        input.quadratureBoundaryValues = false;
-        input.coreCells = self ? std::vector<I>{0} : std::vector<I>{};
-        input.dependentCells = self ? std::vector<I>{} : std::vector<I>{0};
-        input.coreFaces = self ? std::vector<I>{0} : std::vector<I>{};
-        input.dependentFaces = self ? std::vector<I>{} : std::vector<I>{0};
-        CauchyTest::CompactStencilFixture hostGeometry(input), geometry(input, context);
-        const auto leftRecord = hostGeometry.View().RHSFaceSample(0, 0, 0);
-        CHECK(leftRecord.cell == (self ? 0 : 1)); // The canonical ghost stays on the left.
-        const auto rightRecord = hostGeometry.View().GradientSample(0, self ? 1 : 0);
-        CHECK(rightRecord.side == 1);
-        if (self)
+        for (bool modal : {false, true})
         {
-            CHECK(hostGeometry.View().topology.CellFaces(0).size() == 2);
-            CHECK(hostGeometry.View().GradientSample(0, 0).side == 0);
-        }
-        const auto owned = gas.Conservative({1.2, .3, -.2, .04, 1.1});
-        const auto remote = gas.Conservative({.9, -.1, .15, -.02, .8});
-        const auto left = self ? owned : remote;
-        const auto right = rotate(owned, false); // right stored -> canonical left
-        const auto fl = physicalFlux(left), fr = physicalFlux(right);
-        const real signal = std::max(std::abs(left[1] / left[0]) + std::sqrt(gas.gamma * gas.Pressure(left) / left[0]),
-                                     std::abs(right[1] / right[0]) + std::sqrt(gas.gamma * gas.Pressure(right) / right[0]));
-        C::FlowState flux{}, expected{};
-        for (int j = 0; j < 5; ++j)
-            flux[j] = .5 * (fl[j] + fr[j]) - .5 * signal * (right[j] - left[j]);
-        const auto rightFlux = rotate(flux, true); // canonical left -> stored right
-        for (int j = 0; j < 5; ++j)
-            expected[j] = area * (rightFlux[j] - (self ? flux[j] : 0));
-        auto means = Rows<real>({owned.begin(), owned.end()}, 5).To(context.device);
-        auto ghosts = Rows<real>(self ? std::vector<real>{} : std::vector<real>{remote.begin(), remote.end()}, 5).To(context.device);
-        auto selected = Rows<I>({0}).To(context.device), noRows = Rows<I>({}).To(context.device);
-        C::PerfectGasBoundaryParameters interior;
-        interior.kind = C::BoundaryKind::Interior;
-        auto conditions = Rows<C::PerfectGasBoundaryParameters>({interior}).To(context.device);
-        C::ThermalPolicy thermal(equation, 1e-12, 1e-12, 0, 1e-12);
-        K::RHSKernelParameters parameters;
-        parameters.physics = C::PerfectGasSpatialParameters::FromEquation(equation, 2);
-        parameters.thermal = thermal.View();
-        auto policy = Rows<K::RHSKernelParameters>({parameters}).To(context.device);
-        const auto meanRead = means.Read(context), ghostRead = ghosts.Read(context);
-        const auto conditionRead = conditions.Read(context);
-        const auto selectedRead = selected.Read(context), emptyRead = noRows.Read(context);
-        const auto policyRead = policy.Read(context);
-        K::RHSGeometry numerical;
-        numerical.stencil = geometry.View();
-        numerical.cells = numerical.stencil.metric.cells;
-        numerical.faceOffsets = numerical.stencil.metric.faceOffsets;
-        numerical.quadrature = numerical.stencil.metric.quadrature;
-        numerical.conditions = conditionRead.View<R::FixedRows<1>>();
-        K::RHSGeometryPublication publication(numerical, context);
-        K::RHSFields fields;
-        fields.mean = {meanRead.View<R::UniformTableRows>(), ghostRead.View<R::UniformTableRows>()};
-        K::RHSKernelControls controls;
-        controls.components = 5;
-        controls.dimension = 2;
-        controls.direct = controls.firstOrder = true;
-        controls.solver = C::Riemann::Solver::Rusanov;
-        controls.fluxPolicy.rusanov = true;
-        controls.fluxPolicy.required = C::Riemann::RequiredInputs(controls.solver);
-        const std::array<I, 1> pointCounts{1};
-        const auto packages = K::RHSFacePackages::Prepare(selected, {pointCounts.data(), 1}, controls, context);
-        R::Array<real> faces(R::RowLayout::Dense(1, 5), context.device), result(R::RowLayout::Dense(1, 5), context.device);
-        R::Array<DNDS::NumericalStatus> faceStatus(R::RowLayout::Dense(1, 1), context.device), cellStatus(R::RowLayout::Dense(1, 1), context.device);
-        R::Array<I> counts(R::RowLayout::Dense(1, 1), context.device);
-        {
-            auto out = faces.Write(context);
-            auto status = faceStatus.Write(context);
-            auto count = counts.Write(context);
-            K::RHSFaceOutputs outputs{out.View<R::TableRows>(), {}, {}, status.View<R::FixedRows<1>>(), count.View<R::FixedRows<1>>()};
-            auto core = fields;
-            core.mean.ghost = {};
-            // The core launch intentionally has no ghost allocation. For the
-            // right-owned case it is empty; dependent work sees the ghost.
-            K::EvaluateFluxFaces(context, publication, policyRead.View<R::FixedRows<1>>(), controls, core, outputs,
-                                 self ? selectedRead.View<R::FixedRows<1>>() : emptyRead.View<R::FixedRows<1>>(), false, packages.View());
+            CAPTURE(self);
+            CAPTURE(modal);
+            CauchyTest::CompactStencilFixture::Input input;
+            input.cellFaces = self ? std::vector<std::vector<I>>{{0, 0}} : std::vector<std::vector<I>>{{0}};
+            input.incidenceBits = self ? std::vector<std::vector<uint8_t>>{{0, 1}} : std::vector<std::vector<uint8_t>>{{0}};
+            input.faceCells = self ? std::vector<std::array<I, 2>>{{{0, 0}}} : std::vector<std::array<I, 2>>{{{1, 0}}};
+            input.faceOffsets = {0, 1};
+            input.cells = {1, 1, 0, 0, 1, 0, 0, 1};
             if (!self)
-                K::EvaluateFluxFaces(context, publication, policyRead.View<R::FixedRows<1>>(), controls, fields, outputs,
-                                     selectedRead.View<R::FixedRows<1>>(), true, packages.View());
-            REQUIRE(cudaStreamSynchronize(::DNDS::Runtime::CUDAStream(context)) == cudaSuccess);
+                input.cells.insert(input.cells.end(), {1, -1, 0, 0, -1, 0, 0, 1});
+            constexpr real area = .75;
+            input.faceMetrics = input.quadrature = {.25, .2, 0, 1, 0, 0, area};
+            input.codes = {4};
+            input.parameters.rotatedGenerators = 1;
+            input.parameters.generators.rotation[1].map() << 0, -1, 0, 1, 0, 0, 0, 0, 1;
+            input.parameters.generators.translation[1].map().setZero();
+            input.quadratureBoundaryValues = false;
+            input.coreCells = self ? std::vector<I>{0} : std::vector<I>{};
+            input.dependentCells = self ? std::vector<I>{} : std::vector<I>{0};
+            input.coreFaces = self ? std::vector<I>{0} : std::vector<I>{};
+            input.dependentFaces = self ? std::vector<I>{} : std::vector<I>{0};
+            CauchyTest::CompactStencilFixture hostGeometry(input), geometry(input, context);
+            const auto leftRecord = hostGeometry.View().RHSFaceSample(0, 0, 0);
+            CHECK(leftRecord.cell == (self ? 0 : 1)); // The canonical ghost stays on the left.
+            const auto rightRecord = hostGeometry.View().GradientSample(0, self ? 1 : 0);
+            CHECK(rightRecord.side == 1);
+            if (self)
+            {
+                CHECK(hostGeometry.View().topology.CellFaces(0).size() == 2);
+                CHECK(hostGeometry.View().GradientSample(0, 0).side == 0);
+            }
+            const auto owned = gas.Conservative({1.2, .3, -.2, .04, 1.1});
+            const auto remote = gas.Conservative({.9, -.1, .15, -.02, .8});
+            const auto left = self ? owned : remote;
+            const auto right = rotate(owned, false); // right stored -> canonical left
+            const auto fl = physicalFlux(left), fr = physicalFlux(right);
+            const real signal = std::max(std::abs(left[1] / left[0]) + std::sqrt(gas.gamma * gas.Pressure(left) / left[0]),
+                                         std::abs(right[1] / right[0]) + std::sqrt(gas.gamma * gas.Pressure(right) / right[0]));
+            C::FlowState flux{}, expected{};
+            for (int j = 0; j < 5; ++j)
+                flux[j] = .5 * (fl[j] + fr[j]) - .5 * signal * (right[j] - left[j]);
+            const auto rightFlux = rotate(flux, true); // canonical left -> stored right
+            for (int j = 0; j < 5; ++j)
+                expected[j] = area * (rightFlux[j] - (self ? flux[j] : 0));
+            auto means = Rows<real>({owned.begin(), owned.end()}, 5).To(context.device);
+            auto ghosts = Rows<real>(self ? std::vector<real>{} : std::vector<real>{remote.begin(), remote.end()}, 5).To(context.device);
+            // A zero P2 polynomial has the same independent constant-state flux,
+            // but exercises shared staging with ghost-left and equal parent IDs.
+            constexpr int modes = 5;
+            auto coefficients = Rows<real>(std::vector<real>(5 * modes, 0), 5 * modes).To(context.device);
+            auto ghostCoefficients = Rows<real>(std::vector<real>(self ? 0 : 5 * modes, 0), 5 * modes).To(context.device);
+            std::vector<real> moments((self ? 1 : 2) * (modes + 1), 0);
+            for (size_t i = 0; i < moments.size(); i += modes + 1)
+                moments[i] = 1;
+            auto cellMoments = Rows<real>(moments, modes + 1).To(context.device);
+            auto selected = Rows<C::LocalIndex>({0}).To(context.device), noRows = Rows<C::LocalIndex>({}).To(context.device);
+            C::PerfectGasBoundaryParameters interior;
+            interior.kind = C::BoundaryKind::Interior;
+            auto conditions = Rows<C::PerfectGasBoundaryParameters>({interior}).To(context.device);
+            C::ThermalPolicy thermal(equation, 1e-12, 1e-12, 0, 1e-12);
+            K::RHSKernelParameters parameters;
+            parameters.physics = C::PerfectGasSpatialParameters::FromEquation(equation, 2);
+            parameters.thermal = thermal.View();
+            auto policy = Rows<K::RHSKernelParameters>({parameters}).To(context.device);
+            const auto meanRead = means.Read(context), ghostRead = ghosts.Read(context);
+            const auto coefficientRead = coefficients.Read(context), ghostCoefficientRead = ghostCoefficients.Read(context);
+            const auto momentRead = cellMoments.Read(context);
+            const auto conditionRead = conditions.Read(context);
+            const auto selectedRead = selected.Read(context), emptyRead = noRows.Read(context);
+            const auto policyRead = policy.Read(context);
+            K::RHSGeometry numerical;
+            numerical.stencil = geometry.View();
+            numerical.cellCent = numerical.stencil.metric.cellCent;
+            numerical.cellBary = numerical.stencil.metric.cellBary;
+            numerical.faceOffsets = numerical.stencil.metric.faceOffsets;
+            numerical.quadrature = numerical.stencil.metric.quadrature;
+            numerical.conditions = conditionRead.View<R::FixedRows<1>>();
+            numerical.hasBasis = modal;
+            numerical.basis.moments = momentRead.View<R::TableRows, false>();
+            numerical.basis.cellCent = numerical.stencil.metric.cellCent;
+            numerical.basis.cellScale = numerical.stencil.metric.cellScale;
+            numerical.basis.polynomial = F::Math::TaylorBasis(2, 2).KernelParameters();
+            numerical.basis.availableDerivatives = 3;
+            K::RHSGeometryPublication publication(numerical, context);
+            K::RHSFields fields;
+            fields.mean = {meanRead.View<R::UniformTableRows>(), ghostRead.View<R::UniformTableRows>()};
+            if (modal)
+                fields.reconstruction = {coefficientRead.View<R::UniformTableRows>(), ghostCoefficientRead.View<R::UniformTableRows>()};
+            K::RHSKernelControls controls;
+            controls.components = 5;
+            controls.dimension = 2;
+            controls.direct = controls.firstOrder = !modal;
+            controls.modes = modal ? modes : 0;
+            controls.mapping = K::RHSFaceMapping::CTASegments;
+            controls.blockSize = 256;
+            controls.solver = C::Riemann::Solver::Rusanov;
+            controls.fluxPolicy.rusanov = true;
+            controls.fluxPolicy.required = C::Riemann::RequiredInputs(controls.solver);
+            const std::array<I, 1> pointCounts{1};
+            const auto packages = K::RHSFacePackages::Prepare(selected, {pointCounts.data(), 1}, controls, context);
+            R::Array<real> faces(R::RowLayout::Dense(1, 5), context.device), result(R::RowLayout::Dense(1, 5), context.device);
+            R::Array<DNDS::NumericalStatus> faceStatus(R::RowLayout::Dense(1, 1), context.device), cellStatus(R::RowLayout::Dense(1, 1), context.device);
+            R::Array<I> counts(R::RowLayout::Dense(1, 1), context.device);
+            {
+                auto out = faces.Write(context);
+                auto status = faceStatus.Write(context);
+                auto count = counts.Write(context);
+                K::RHSFaceOutputs outputs{out.View<R::TableRows>(), {}, {}, status.View<R::FixedRows<1>>(), count.View<R::FixedRows<1>>()};
+                auto core = fields;
+                core.mean.ghost = {};
+                core.reconstruction.ghost = {};
+                // The core launch intentionally has no ghost allocation. For the
+                // right-owned case it is empty; dependent work sees the ghost.
+                K::EvaluateFluxFaces(context, publication, policyRead.View<R::FixedRows<1>>(), controls, core, outputs,
+                                     self ? selectedRead.View<R::FixedRows<1>>() : emptyRead.View<R::FixedRows<1>>(), false, packages.View());
+                if (!self)
+                    K::EvaluateFluxFaces(context, publication, policyRead.View<R::FixedRows<1>>(), controls, fields, outputs,
+                                         selectedRead.View<R::FixedRows<1>>(), true, packages.View());
+                REQUIRE(cudaStreamSynchronize(::DNDS::Runtime::CUDAStream(context)) == cudaSuccess);
+            }
+            {
+                const auto face = faces.Read(context);
+                const auto status = faceStatus.Read(context);
+                auto out = result.Write(context);
+                auto error = cellStatus.Write(context);
+                K::GatherFluxCells(context, publication, face.View<R::TableRows>(), {}, status.View<R::FixedRows<1>>(),
+                                   out.View<R::TableRows>(), {}, error.View<R::FixedRows<1>>(), selectedRead.View<R::FixedRows<1>>(), false);
+                REQUIRE(cudaStreamSynchronize(::DNDS::Runtime::CUDAStream(context)) == cudaSuccess);
+            }
+            const auto downloaded = result.To(R::Device::Host());
+            const auto checked = cellStatus.To(R::Device::Host());
+            const auto values = downloaded.Read();
+            const auto status = checked.Read();
+            REQUIRE(bool(status.View()(0, 0)));
+            for (int j = 0; j < 5; ++j)
+                CHECK(values.View()(0, j) == doctest::Approx(expected[j]).epsilon(3e-12).scale(1));
         }
-        {
-            const auto face = faces.Read(context);
-            const auto status = faceStatus.Read(context);
-            auto out = result.Write(context);
-            auto error = cellStatus.Write(context);
-            K::GatherFluxCells(context, publication, face.View<R::TableRows>(), {}, status.View<R::FixedRows<1>>(),
-                               out.View<R::TableRows>(), {}, error.View<R::FixedRows<1>>(), selectedRead.View<R::FixedRows<1>>(), false);
-            REQUIRE(cudaStreamSynchronize(::DNDS::Runtime::CUDAStream(context)) == cudaSuccess);
-        }
-        const auto downloaded = result.To(R::Device::Host());
-        const auto checked = cellStatus.To(R::Device::Host());
-        const auto values = downloaded.Read();
-        const auto status = checked.Read();
-        REQUIRE(bool(status.View()(0, 0)));
-        for (int j = 0; j < 5; ++j)
-            CHECK(values.View()(0, j) == doctest::Approx(expected[j]).epsilon(3e-12).scale(1));
-    }
+}
+
+int main(int argc, char **argv)
+{
+    if (DNDS::MPI::Init_thread(&argc, &argv) != MPI_SUCCESS)
+        return 1;
+    const int result = doctest::Context(argc, argv).run();
+    DNDS::MPI::Finalize();
+    return result;
 }

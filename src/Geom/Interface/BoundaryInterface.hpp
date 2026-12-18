@@ -47,6 +47,7 @@ namespace DNDS::Geom
         index Size() const;
         BoundaryElementRecord Element(index iElement) const;
         const EntitySpace &Cells() const;
+        index OriginalCellId(index localCell) const;
         RigidPose Pose() const;
         /// Detached immutable reference-geometry snapshot. Generic geometric
         /// clients need no mesh/cell API. Validate this boundary adapter before
@@ -59,6 +60,8 @@ namespace DNDS::Geom
         index queryId, donorElement, donorBoundary, donorCell, donorOriginalId;
         tPoint reference, projectedPoint, donorPoint;
         real distance;
+        /// Original receiver query before optional surface projection.
+        tPoint queryPoint = tPoint::Zero();
     };
     /// Immutable single-rank point correspondence. Query order is preserved;
     /// ties use persistent boundary ID, independent of patch ordering. A new
@@ -87,6 +90,7 @@ namespace DNDS::Geom
         InterfacePointMatch geometry;
         int geometryRank = 0, donorRank = 0;
         index donorOwnedCell = 0;
+        index donorCellOriginalId = -1;
     };
     namespace Detail
     {
@@ -131,5 +135,6 @@ namespace DNDS::Geom
         const BoundaryPatch &Donor() const;
         bool HasLocalDonor() const;
         std::shared_ptr<Runtime::CommunicationContext> Context() const;
+        std::shared_ptr<const void> Publication() const { return _data; }
     };
 }

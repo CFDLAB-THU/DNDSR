@@ -1,3 +1,4 @@
+#include "DNDS/Core/IndexBounds.hpp"
 #include "DNDS/MPI/Failure.hpp"
 #include "Geom/Transition/NativeMeshAssembler.hpp"
 #include "Geom/Connectivity/AdjacencyRegistry.hpp"
@@ -25,7 +26,7 @@ namespace DNDS::Geom
         }
         void Agree(const MPIInfo &mpi, const NativeOwnedMeshData &owned, const std::string &signature)
         {
-            int length = int(signature.size());
+            int length = mpi.rank == 0 ? IndexBounds::Cast<int>(signature.size(), "Geom MPI schedule length", mpi.rank) : 0;
             MPI_Bcast(&length, 1, MPI_INT, 0, mpi.comm);
             std::string expected;
             owned.LocalStage(mpi, [&]
@@ -126,9 +127,15 @@ namespace DNDS::Geom
         return NativeMeshAssembler::Build(mpi, std::move(owned), recipe);
     }
 
-    NativeOwnedMeshData NativeMeshAssembler::CaptureOwned(const UnstructuredMeshState &source, const MPIInfo &mpi)
+    NativeOwnedMeshData NativeMeshAssembler::CaptureOwned(const UnstructuredMeshState &source, const MPIInfo &mpi,
+                                                          CaptureScope scope)
     {
         NativeOwnedMeshData result;
+        const bool primary = scope == CaptureScope::Primary;
+        const auto captureFamily = [primary](EntityKind kind)
+        {
+            return !primary || kind == EntityKind::Cell || kind == EntityKind::Node || kind == EntityKind::Bnd;
+        };
         const auto cell = source._spaces.find(EntityKind::Cell);
         if (cell != source._spaces.end())
             result.communication = cell->second.identity.Communication();
@@ -140,14 +147,34 @@ namespace DNDS::Geom
             result.retainedRead = std::make_shared<MeshReadAccess>(source.Snapshot(Runtime::Device::Host()).AcquireRead());
             result.identity = {source.MeshNamespace(), source.IdHighWater()};
             result.provenance = source.Provenance();
+            if (primary)
+            {
+                for (auto kind : {EntityKind::Face, EntityKind::Edge})
+                {
+                    result.identity.nextIds.erase(kind);
+                    if (result.provenance)
+                    {
+                        result.provenance->sourceIds.erase(kind);
+                        result.provenance->sourceKinds.erase(kind);
+                    }
+                }
+                if (result.provenance && result.provenance->sourceIds.empty())
+                    result.provenance.reset();
+            }
             if (result.provenance)
                 for (const auto &[kind, values] : result.provenance->sourceIds)
                     result.retainedProvenance.push_back(std::make_shared<Runtime::Array<index>::ReadLease>(values.Read()));
-            result.requirements = source.Requirements();
+            if (primary)
+                result.requirements.wallDistance = source.Requirements().wallDistance;
+            else
+                result.requirements = source.Requirements();
             result.audit = source.AuditOptions();
-            result.ghostSpec = source.GhostSpecification();
-            for (int part = 0; part < source.NLocalParts(); ++part)
-                result.localPartRanges.push_back(source.LocalPartRanges(part));
+            if (!primary)
+            {
+                result.ghostSpec = source.GhostSpecification();
+                for (int part = 0; part < source.NLocalParts(); ++part)
+                    result.localPartRanges.push_back(source.LocalPartRanges(part));
+            }
             result.dimension = snapshot.semantics.dim;
             result.periodic = snapshot.semantics.isPeriodic;
             result.periodicInfo = snapshot.semantics.periodicInfo;
@@ -171,30 +198,37 @@ namespace DNDS::Geom
                 return result;
             };
             for (size_t slot = 0; slot < snapshot.relations.size(); ++slot)
-                if (snapshot.relations[slot])
+                if (snapshot.relations[slot] &&
+                    (!primary || slot == size_t(MeshRelation::CellNodes) || slot == size_t(MeshRelation::BoundaryNodes)))
                 {
                     auto array = global(FacadeKey(slot), *snapshot.relations[slot], Adj_PointToLocal);
                     result.relations[slot] = std::move(array);
                 }
             result.cellCellsComplete = source.Requirements().inverse &&
                                        result.relations[size_t(MeshRelation::CellCells)].has_value();
-            for (const auto &[key, relation] : source._namedRelations)
-                result.namedRelations.emplace(key, global(key, relation.data.rows, relation.data.state));
+            if (!primary)
+                for (const auto &[key, relation] : source._namedRelations)
+                    result.namedRelations.emplace(key, global(key, relation.data.rows, relation.data.state));
             auto capture = [](auto &destination, const auto &pair) { if (pair) destination = pair->owned; };
             capture(result.coords, snapshot.coords);
             capture(result.nodeWallDist, snapshot.nodeWallDist);
             capture(result.cellInfo, snapshot.cellInfo);
             capture(result.bndInfo, snapshot.bndInfo);
-            capture(result.faceInfo, snapshot.faceInfo);
-            capture(result.edgeInfo, snapshot.edgeInfo);
             capture(result.cellNodesPbi, snapshot.cellNodesPbi);
             capture(result.bndNodesPbi, snapshot.bndNodesPbi);
-            capture(result.cellFacesPbi, snapshot.cellFacesPbi);
-            capture(result.faceNodesPbi, snapshot.faceNodesPbi);
-            capture(result.cellEdgesPbi, snapshot.cellEdgesPbi);
-            capture(result.edgeNodesPbi, snapshot.edgeNodesPbi);
+            if (!primary)
+            {
+                capture(result.faceInfo, snapshot.faceInfo);
+                capture(result.edgeInfo, snapshot.edgeInfo);
+                capture(result.cellFacesPbi, snapshot.cellFacesPbi);
+                capture(result.faceNodesPbi, snapshot.faceNodesPbi);
+                capture(result.cellEdgesPbi, snapshot.cellEdgesPbi);
+                capture(result.edgeNodesPbi, snapshot.edgeNodesPbi);
+            }
             for (const auto &[kind, family] : source._spaces)
             {
+                if (!captureFamily(kind))
+                    continue;
                 EntitySpace::CheckCommunicator(family.identity._mpi.comm, mpi.comm);
                 auto read = source._originalIds.at(kind).Read();
                 RArray ids(Runtime::RowLayout::Dense(size_t(family.owned), 1));
@@ -216,7 +250,8 @@ namespace DNDS::Geom
             DNDS_check_throw_info(inventory.size() <= size_t(INT_MAX), "native capture inventory exceeds MPI range"); });
         Agree(mpi, result, inventory);
         for (const auto &[kind, family] : source._spaces)
-            result.spaces.emplace(kind, family.identity.WithGhosts({}));
+            if (captureFamily(kind))
+                result.spaces.emplace(kind, family.identity.WithGhosts({}));
         return result;
     }
 
@@ -302,7 +337,7 @@ namespace DNDS::Geom
                 for (size_t row = 0; row < read.View().RowCount(); ++row)
                 {
                     DNDS_check_throw_info(read.View().RowSize(row) == shape.RowSize(row), "native assembly periodic cone slot count differs");
-                    for (auto value : read.View()[row]) DNDS_check_throw_info(uint8_t(value) < 8, "native assembly periodic frame bits exceed three groups");
+                    for (auto value : read.BorrowRow(row)) DNDS_check_throw_info(uint8_t(value) < 8, "native assembly periodic frame bits exceed three groups");
                 }
             };
             periodicCone(owned.cellNodesPbi, MeshRelation::CellNodes); periodicCone(owned.bndNodesPbi, MeshRelation::BoundaryNodes);
@@ -402,6 +437,7 @@ namespace DNDS::Geom
                     // numbering. Ownership membership is a range test, not an
                     // owner search/version lock for every cone incidence.
                     const auto &target = read.Target();
+                    if (target.NumOwned() == target.NumGlobal()) return;
                     const index firstOwned = target._global->ROffsets()[size_t(mpi.rank)];
                     const index endOwned = firstOwned + target.NumOwned();
                     const auto &knownRows = known[kind];
@@ -452,13 +488,24 @@ namespace DNDS::Geom
         std::map<LocalKey, Runtime::ArrayPair<index>> localized;
         auto localRows = [&](const MeshAdjacency &relation)
         {
-            auto read = relation.Read();
             const LocalKey key{reinterpret_cast<uintptr_t>(relation.Owned().SharedStorage().get()),
                                relation.Ghost() ? reinterpret_cast<uintptr_t>(relation.Ghost()->SharedStorage().get()) : 0,
                                relation.Source().Kind(), relation.Target().Kind()};
             auto found = localized.find(key);
             if (found != localized.end())
                 return found->second;
+            auto read = relation.Read();
+            DNDS_check_throw_info(relation.Ghost(), "published adjacency is missing ghost storage");
+            const auto &target = read.Target();
+            if (read.State() == Adj_PointToGlobal && target.NumOwned() == target.NumGlobal())
+            {
+                // The validated rank-offset map is the identity. The local
+                // publication can share the owned and ghost-shaped payloads
+                // while retaining its own relation descriptor and state.
+                Runtime::ArrayPair<index> result{relation.Owned(), *relation.Ghost()};
+                localized.emplace(key, result);
+                return result;
+            }
             // Conversion changes indices, not physical row storage. Named and
             // facade aliases retain the same preserved table/padded/CSR shape.
             auto converted = MeshAdjacency::Convert(read, Adj_PointToLocal);
@@ -509,8 +556,10 @@ namespace DNDS::Geom
         companion(data.edgeNodesPbi, owned.edgeNodesPbi, EntityKind::Edge, bits);
         std::map<EntityKind, RArray> ids;
         std::map<EntityKind, EntitySpace> spaces;
-        for (const auto &[kind, values] : owned.ids)
+        for (const auto &entry : owned.ids)
         {
+            const auto kind = entry.first;
+            const auto &values = entry.second;
             auto pair = Ghost(values, kind, publication, Runtime::ElementSchema::Arithmetic<index>());
             owned.LocalStage(mpi, [&]
                              {

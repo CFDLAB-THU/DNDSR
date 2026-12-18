@@ -20,6 +20,16 @@ namespace DNDS::CFV
         NativeStorage
     };
 
+    /// Host projected modal operator, independent of provider availability.
+    /// Block values are row-major, including one zero provider sentinel block.
+    /// The explicit sparse operator owns its buffers; it borrows no geometry.
+    struct ReconstructionAMGOperator
+    {
+        Runtime::Array<int> rowOffsets, columns;
+        Runtime::Array<real> values;
+        int modes = 0;
+    };
+
     struct ReconstructionAMGWorkspace
     {
         Runtime::Array<real> defect, packedDefect, packedCorrection;
@@ -45,17 +55,28 @@ namespace DNDS::CFV
         std::shared_ptr<Data> _data;
 
     public:
+        /// Export I-Aeff^+B from a host Cartesian sweep publication. Physical
+        /// boundaries use its shared finite palette and filtered inverse;
+        /// periodic self couplings have already been folded into Aeff. Holes
+        /// have identity rows and cannot appear in active off-diagonal columns.
+        /// The current provider profile requires one rank and local columns.
+        static ReconstructionAMGOperator ExportCartesianOperator(const VariationalReconstructionPlan &source);
         /** @brief Assemble the exact fixed-point matrix from a host VR plan.
          * @details Direct setup creates one row-major native modal matrix;
          * no second native GPU sweep representation is retained. Raw storage
          * is normalized with the existing filtered inverse, preserving free
          * modes. Matrix setup and hierarchy creation are synchronous. The
          * source must have sweep capability and a single-rank cell space.
+         * sharedResident optionally supplies the same placed reconstruction
+         * identity. Cartesian defect arithmetic retains that shared bank;
+         * otherwise Prepare places it once. No Cartesian per-incidence
+         * injection cache or additional sweep table is materialized.
          */
         static ReconstructionAMGPlan Prepare(const VariationalReconstructionPlan &source,
                                              Runtime::ExecutionContext context,
-                                             ReconstructionAMGStorage storage = ReconstructionAMGStorage::PublicUpload,
-                                             Algebra::AmgXSettings settings = {});
+                                             ReconstructionAMGStorage storage = ReconstructionAMGStorage::NativeStorage,
+                                             Algebra::AmgXSettings settings = {}, const FiniteVolumePlan *sharedMetrics = nullptr,
+                                             const VariationalReconstructionPlan *sharedResident = nullptr);
         ReconstructionAMGWorkspace BuildWorkspace(index components) const;
         ReconstructionBoundaryValues PlaceBoundaryValues(const ReconstructionBoundaryValues &) const;
         /** @brief One fixed zero-start AMG defect correction into distinct output.
@@ -66,6 +87,8 @@ namespace DNDS::CFV
          * workspace/provider is serially used by its caller. Input halos may
          * be stale because this profile accepts only local neighbor columns;
          * output ghosts are not refreshed. No convergence controller is added.
+         * Cartesian inactive defect rows are zero without inspecting input
+         * values, and inactive output rows retain their destination bytes.
          */
         void SubmitDefectCorrection(Runtime::EagerEngine &, const Runtime::ExecutionStream &,
                                     const FVField &mean, const FVField &input,

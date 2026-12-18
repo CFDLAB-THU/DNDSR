@@ -1,12 +1,56 @@
 # Runtime allocation diagnostics
 
-The Cauchy frontend enables tracking before mesh construction when
-`output.diagnostics.allocations=true`. `allocationWarmupSteps` defaults to one
-accepted step. Reports are `prefix-memory-R<rank>-S<step>.txt` and
-`prefix-memory-R<rank>-final.txt`, emitted at host output boundaries without a
+The Cauchy frontend enables tracking before mesh construction by default.
+Reports share a `memory/` subdirectory next to the other output files.
+For example, the output prefix `out/run` writes `out/memory/run-memory-R0-final.txt`.
+With the default `output.diagnostics.allocationWarmupSteps=-5`, the fifth
+completed nonlinear update writes `memory/prefix-memory-R<rank>-S<step>_<stage>_<iteration>.txt`.
+The count starts with the current run and carries across stages and steps.
+On ranks with multiple local domains, the first domain that reaches the count triggers the report.
+Use `-N` to select a different update count, including `-1` for the first update.
+This captures lazy reconstruction and linear-solver workspaces during long steady solves.
+Explicit stepping writes the working-set report at the first accepted step.
+Zero selects output initialization and positive values select an accepted step,
+using `memory/prefix-memory-R<rank>-S<step>.txt`. Final output also writes
+`memory/prefix-memory-R<rank>-final.txt`. Set `output.diagnostics.allocations=false`
+to disable these files. Automatic reports use existing host output boundaries without a
 new collective. These are process-local totals, so colocated domains share the
 same accounting. Injected meshes allocated before enabling tracking are not
 retroactively discovered; enable tracking before constructing them.
+
+To capture the live working set, select **Memory** in the hub's **On-Demand
+Snapshot** controls and choose **Iteration End** or **Step End**. Clear the two
+field-output checkboxes for a memory-only request. The equivalent authenticated
+solver request is `POST /api/v1/snapshot` with
+`{"memory":true,"applyAt":"iteration"}`. Each rank writes its own report with
+the boundary token and a `-live<request-id>.txt` suffix. Tracking must be
+enabled at startup. A live request leaves the automatic report schedule intact.
+
+For polynomial reconstruction, `Cauchy/reconstruction/warm` holds the
+iterative coefficient guess and `Cauchy/reconstruction/workspace` holds
+the sweep temporary and prepared boundary values. A separate observation
+workspace can have the same labels. `<domain>/reconstructionBackup`
+preserves the accepted coefficient guess while a trial step is in progress.
+
+With native AmgX storage, `Cauchy/linear/offDiagonal/values` and
+`Cauchy/linear/nativeAmgxValues` label the same finest-level allocation.
+It contains off-diagonal blocks followed by diagonal blocks. AmgX borrows
+those values. Automatic, final, and on-demand reports append an
+`AmgX memory accounting:` JSON record when the rank has a live AmgX provider.
+There is one allocator report per rank, with a separate entry for each live
+hierarchy. The record lists owned and borrowed numeric capacities, pattern,
+inverse, transfer, and workspace capacities by level. Borrowed values are
+already counted in the Runtime allocation registry. The hierarchy capacities
+and the allocator counters are overlapping views of provider memory.
+
+With Runtime allocation diagnostics enabled, Cauchy defaults
+`AMGX_TRACK_ALLOCATIONS` to `1` before the first AmgX resource. An explicit
+`AMGX_TRACK_ALLOCATIONS=0` leaves the allocator request counts unavailable.
+The report separates live allocation requests from unused capacity in AmgX's
+device and pinned host pools. Device-pool used bytes overlap live requests and
+include allocator padding. CUDA's default pool counters are process-wide.
+`DNDS_AMGX_FLOW_DIAGNOSTICS=1` still enables a separate log of provider setup,
+refresh, and apply. Snapshot queries add no device synchronization.
 
 Enable `Runtime::AllocationDiagnostics::Enable()` before solver setup. The
 process-local registry observes subsequent Buffer allocations/imports; it does
@@ -25,8 +69,15 @@ Runtime::AllocationDiagnostics::Snapshot().Dump(std::cout);
 `Array::Name` is an optional logical-storage label shared by aliases, including
 Python aliases. Naming does not change values, shape or generations. Diagnostic
 records keep all observed names for an allocation identity and count its
-capacity once. `DNDS_ALLOCATION_SITE()` captures the calling function/file/line;
-put it at the caller rather than in a default argument. Explicit `Array::To`
+capacity once. Put `DNDS_ALLOCATION_SITE()` at the caller to capture its file,
+function and line. The first use of each site registers immutable host strings
+under the registry lock, even with tracking disabled. The registry retains
+them through static teardown. Subsequent calls reuse the site by const
+reference. An explicit `AllocationSite` owns its input strings and treats
+null inputs as empty. The first nonempty site identifies the allocation.
+Rebuild host callers together after this change to the naming ABI.
+
+Explicit `Array::To`
 and `Clone` preserve a nonempty source label on the new allocation. Callers
 can then assign a new role; recorded aliases still count the capacity once.
 Other builders must name their newly allocated arrays explicitly.
@@ -86,6 +137,13 @@ bar, immediate hover/focus previews, keyboard navigation and exact identity
 details. Small entries are also accessible through the child list. The same
 export supports host/CUDA placement and setup comparisons without counting
 shared aliases twice.
+
+An **AmgX retained** tile supplements the Runtime capacity when provider
+counters are present. Its children show live device requests, unused private
+device pool capacity, and the used and unused pinned host pool. If request
+tracking is disabled, known used device pool capacity gives a lower bound.
+The detailed hierarchy panel still shows the borrowed fine matrix and other
+overlapping counters separately.
 
 Keep solver traces, compressed snapshot archives and generated HTML in the
 study/plan evidence repository, outside DNDSR's tracked source tree. DNDSR

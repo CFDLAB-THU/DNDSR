@@ -7,7 +7,7 @@ namespace DNDS::CFV::Detail
     namespace R = Runtime;
 
     bool TryEvaluateCachedOwnedTable(
-        R::ArrayView<const index, R::AccessBoundsChecks, R::FixedRows<1>> cells,
+        R::ArrayView<const LocalIndex, R::AccessBoundsChecks, R::FixedRows<1>> cells,
         R::ArrayView<const real, R::AccessBoundsChecks, R::TableRows> mean,
         R::ArrayView<const real, R::AccessBoundsChecks, R::TableRows> coefficients,
         R::ArrayView<const real, R::AccessBoundsChecks, R::TableRows> basis,

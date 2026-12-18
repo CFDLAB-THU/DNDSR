@@ -209,7 +209,8 @@ namespace DNDS::Cauchy::CPU
         return {limited, minimum};
     }
 
-    NumericalResult<std::pair<index, real>> LimitPhysicalStepRows(PPInput mean, PPInput rhs, CFV::FiniteVolumeHostView metric,
+    template <class Cells>
+    NumericalResult<std::pair<index, real>> LimitPhysicalStepRows(PPInput mean, PPInput rhs, Cells metric,
                                                                   ThermalView thermal, real dt, real relax, real scale, int compressionPower) noexcept
     {
         index limited = 0;
@@ -223,6 +224,8 @@ namespace DNDS::Cauchy::CPU
         };
         const auto evaluate = [&](index iCell) -> NumericalResult<real>
         {
+            if (!metric.IsActive(iCell))
+                return real(1);
             const Increment increment{rhs, iCell, dt * scale, metric.GetCellVol(iCell)};
             const ThermalAdmissibilityDetail::PointRow<decltype(mean)> row{mean, iCell};
             if (!(thermal.Admissible(row)))
@@ -271,4 +274,12 @@ namespace DNDS::Cauchy::CPU
             return failure;
         return std::pair<index, real>{limited, minimum};
     }
+    template NumericalResult<std::pair<index, real>> LimitPhysicalStepRows(PPInput mean, PPInput rhs, CFV::FiniteVolumeHostView metric,
+                                                                           ThermalView thermal, real dt, real relax, real scale, int compressionPower) noexcept;
+    template NumericalResult<std::pair<index, real>> LimitPhysicalStepRows(PPInput mean, PPInput rhs, CFV::StoredFiniteVolumeCellView metric,
+                                                                           ThermalView thermal, real dt, real relax, real scale, int compressionPower) noexcept;
+    template NumericalResult<std::pair<index, real>> LimitPhysicalStepRows(PPInput mean, PPInput rhs, CFV::CartesianFiniteVolumeCellView<2> metric,
+                                                                           ThermalView thermal, real dt, real relax, real scale, int compressionPower) noexcept;
+    template NumericalResult<std::pair<index, real>> LimitPhysicalStepRows(PPInput mean, PPInput rhs, CFV::CartesianFiniteVolumeCellView<3> metric,
+                                                                           ThermalView thermal, real dt, real relax, real scale, int compressionPower) noexcept;
 }

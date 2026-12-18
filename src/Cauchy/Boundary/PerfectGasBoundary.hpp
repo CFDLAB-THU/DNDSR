@@ -22,6 +22,7 @@ namespace DNDS::Cauchy
         FlowProfileParameters profile;
         std::array<real, 2> prescribedRANS{}, totalRANSPrimitive{};
         std::array<real, 5> totalCondition{};
+        WallFunctionKind wallFunction = WallFunctionKind::Resolved;
     };
     static_assert(std::is_trivially_copyable_v<PerfectGasBoundaryParameters>);
 
@@ -45,6 +46,19 @@ namespace DNDS::Cauchy
         for (int d = 0; d < 3; ++d)
             velocity[d] += condition.velocity[d];
         return velocity;
+    }
+
+    /// Reflect momentum about the wall velocity at fixed density and internal energy.
+    DNDS_DEVICE_CALLABLE inline FlowState ReflectWallVelocity(
+        FlowState state, const Vector3 &wallVelocity) noexcept
+    {
+        for (int d = 0; d < 3; ++d)
+        {
+            const real difference = state[0] * wallVelocity[d] - state[1 + d];
+            state[1 + d] += 2 * difference;
+            state[4] += 2 * wallVelocity[d] * difference;
+        }
+        return state;
     }
 
     /// Prescribed-in-reconstruction physical face or reflected exterior flow

@@ -43,12 +43,19 @@ namespace DNDS::Physics::RANS
         ModelKind kind = ModelKind::None;
         real viscosityReference = 1, turbulentPrandtl = .9, turbulentSchmidt = .9;
         real desScale = veryLargeReal;
-        int desMode = 1, saVersion = 0;
+        SAHybridMode desMode = SAHybridMode::IDDES;
+        int saVersion = 0;
         bool saRotationCorrection = true;
         SAConfig sa;
         KOmegaConfig kOmega;
         KOmegaSSTConfig sst;
         SSTProduction sstProduction = SSTProduction::FullStress;
+        SSTHybridMode sstHybridMode = SSTHybridMode::F2Shielded;
+
+        DNDS_DEVICE_CALLABLE bool UsesSSTHybridLength() const noexcept
+        {
+            return kind == ModelKind::KOmegaSST && sstHybridMode != SSTHybridMode::F2Shielded && desScale <= 100;
+        }
 
         DNDS_DEVICE_CALLABLE bool Supported() const noexcept
         {
@@ -60,6 +67,7 @@ namespace DNDS::Physics::RANS
             return kind == ModelKind::None ? 0 : kind == ModelKind::SA ? 1
                                                                        : 2;
         }
+        SADensityCorrection saDensityCorrection = SADensityCorrection::None;
     };
     static_assert(std::is_trivially_copyable_v<PointParameters>);
 }

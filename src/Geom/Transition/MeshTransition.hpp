@@ -67,6 +67,8 @@ namespace DNDS::Geom
         std::vector<bool> _bindingPrepared;
         bool _published = false;
         std::shared_ptr<const NativeMeshOutput> _output;
+        std::unordered_map<EntityKind, PermutationTransfer> _parentTransfers;
+        std::unordered_set<EntityKind> _recreated;
 
         explicit PreparedMeshTransition(MeshTransitionHandle &handle) : _destination(handle._slot) {}
 
@@ -88,6 +90,21 @@ namespace DNDS::Geom
         /// All validation and MPI agreement precede nonthrowing publication.
         /// A failed validation leaves the handle and every field unpublished.
         void Publish();
+        /// Borrow the staged facade and exact parent correspondences while
+        /// preparing independently owned solver data. These borrows are valid
+        /// only before publication; the source publication stays unchanged.
+        const std::shared_ptr<UnstructuredMesh> &SourceMesh() const;
+        const std::shared_ptr<UnstructuredMesh> &DestinationMesh() const;
+        /// Selected/reordered families only: an unchanged family can be absent.
+        /// Internal topology and ghost assembly still handle every family.
+        const std::unordered_map<EntityKind, PermutationTransfer> &ParentTransfers() const;
+        /// Authoritative owned-row route, including identity correspondence for
+        /// an untouched family. Collective setup; recreated families have no
+        /// correspondence and are rejected. The new ghost suffix is separate.
+        Runtime::RowTransferPlan ParentRows(EntityKind kind) const;
+        /// Recreated topology has new identities; an absent transfer alone can
+        /// also mean an unchanged family and must not imply reconstruction.
+        bool Recreated(EntityKind kind) const { return _recreated.count(kind) != 0; }
         /// Prepared output-only native payload, or null for Invalidate. It
         /// retains its own buffers after transition/source destruction.
         const std::shared_ptr<const NativeMeshOutput> &PreparedOutput() const { return _output; }

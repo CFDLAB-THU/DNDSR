@@ -449,15 +449,15 @@ namespace DNDS::EulerP
                 {
                     real uIncPoint = uScalarGrad[iVar + iVarS].father[iCell].dot(p);
                     uIIncMax[iVarS] = std::max(uIIncMax[iVarS], uIncPoint);
-                    uIIncMin[iVarS] = std::max(uIIncMin[iVarS], uIncPoint);
+                    uIIncMin[iVarS] = std::min(uIIncMin[iVarS], uIncPoint);
                 }
                 if (iCellOther != UnInitIndex)
                 {
                     for (int iVarS = 0; iVarS < nCur; iVarS++)
                     {
-                        real uIncPoint = uScalar[iVar + iVarS](iCellOther);
-                        uOtherMax[iVarS] = std::max(uIIncMax[iVarS], uIncPoint);
-                        uOtherMin[iVarS] = std::min(uIIncMin[iVarS], uIncPoint);
+                        real uOtherVal = uScalar[iVar + iVarS](iCellOther);
+                        uOtherMax[iVarS] = std::max(uOtherMax[iVarS], uOtherVal);
+                        uOtherMin[iVarS] = std::min(uOtherMin[iVarS], uOtherVal);
                     }
                 }
             }
@@ -774,13 +774,14 @@ namespace DNDS::EulerP
         real volL = fv.GetCellVol(iCellL);
         real volR = volL;
         real vnL = U123(uL).dot(nFace) / uL[0];
-        real vnR = U123(uR).dot(nFace) / uR[0];
+        real vnR = vnL;
         real aL = aCell(iCellL);
         real aR = aL;
         real muFace = muCell(iCellL);
         if (iCellR != UnInitIndex)
         {
             uR = u[iCellR];
+            vnR = U123(uR).dot(nFace) / uR[0];
             aR = aCell(iCellR);
             muFace = 0.5 * (muFace + muCell(iCellR));
             volR = fv.GetCellVol(iCellR);
@@ -793,10 +794,9 @@ namespace DNDS::EulerP
         faceLamVisEst(iFace) = nuVis * fv.GetFaceArea(iFace) *
                                (1. / volL + 1. / volR);
 
-        //! need to verify this
         deltaLamFace(iFace) = std::max({std::abs(vnL - aL - vnR + aR),
                                         std::abs(vnL - vnR),
-                                        std::abs(vnL - aL - vnR + aR)});
+                                        std::abs(vnL + aL - vnR - aR)});
     }
 
     // only for intellisense hint
@@ -956,11 +956,11 @@ namespace DNDS::EulerP
 
             for (int iVarS = 0; iVarS < nVarsScalar; iVarS++)
             {
-                uScalarFL[iVarS](iFace) = uScalarGrad[iVarS][iCellL].dot(xrel_L);
+                uScalarFL[iVarS](iFace) = uScalar[iVarS](iCellL) + uScalarGrad[iVarS][iCellL].dot(xrel_L);
                 uScalarGradFF[iVarS][iFace] = uScalarGrad[iVarS][iCellL];
                 if (iCellR != UnInitIndex)
                 {
-                    uScalarFR[iVarS](iFace) = uScalarGrad[iVarS][iCellL].dot(xrel_L);
+                    uScalarFR[iVarS](iFace) = uScalar[iVarS](iCellR) + uScalarGrad[iVarS][iCellR].dot(xrel_R);
                     uScalarGradFF[iVarS][iFace].noalias() += uScalarGrad[iVarS][iCellR];
                     uScalarGradFF[iVarS][iFace] *= 0.5;
                     uScalarGradFF[iVarS][iFace].noalias() += faceNorm * (uScalarFR[iVarS](iFace) - uScalarFL[iVarS](iFace)) * (1. / faceLScale);

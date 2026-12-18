@@ -31,8 +31,8 @@ namespace DNDS::Cauchy
         EquationDofs source;
         AuxiliaryValues buffers;
         std::optional<Physics::Chemistry::ChemicalWorkerPool> workers;
-        CFV::FiniteVolumeRead geometry;
         FiniteVolumeStencilStorage::ReadAccess stencilRead;
+        CellSourceRateView sourceRate;
         std::optional<EquationDofs::ReadScope> owned;
         std::optional<EquationDofs::ReadScope> complete;
         std::optional<MeanGradients> gradients;
@@ -43,6 +43,7 @@ namespace DNDS::Cauchy
         R::MetadataBuffer<RHSFieldView> gradientViews;
         R::MetadataBuffer<EquationBlockLocation> locations;
         std::optional<WallDistanceRead> walls;
+        std::optional<R::Array<real>::ReadLease> cellLength;
         WallDistanceView wallValues;
         std::optional<DerivedFields::ReadScope> derivedOwned, derivedGhost;
         std::array<std::optional<R::Array<real>::WriteLease>, 8> writes;
@@ -78,10 +79,18 @@ namespace DNDS::Cauchy
         State(const FiniteVolume &plan, const EquationDofs &state, const AuxiliaryValues &output, real atTime,
               std::optional<Physics::Chemistry::ChemicalWorkerPool> pool, AuxiliaryInputs inputs)
             : owner(plan), data(plan._data), source(state.NumericAlias()), buffers(output), workers(std::move(pool)),
-              geometry(data->metrics.AcquireRead()), stencilRead(data->stencil.Read()),
+              stencilRead(data->stencil.Read()),
               independent(data->equation.HasMixture() ? data->equation.Mixture().SpeciesNumber() - 1 : 0),
               time(atTime), frame(data->motion.At(time)), boundaryPending(inputs.deferBoundary)
         {
+            if (buffers.cellSpectralSum && data->settings.bodyForcing.enabled)
+            {
+                sourceRate = {stencilRead.SolidRecords(), data->settings.bodyForcing.KernelParameters().rate};
+                sourceRate.ValidateDevice(data->metrics.Device(), data->metrics.NumCellProc());
+            }
+            for (const auto *field : {&buffers.derivedOwned, &buffers.derivedGhost})
+                if (*field)
+                    (*field)->ValidateFor(data->metrics);
             if (inputs.meanGradients)
             {
                 gradients = *inputs.meanGradients;
@@ -91,12 +100,15 @@ namespace DNDS::Cauchy
             {
                 boundary = *inputs.boundary;
             }
-            if (data->equation.HasRANS() && data->equation.RANS().ComponentNumber() == 2)
+            const bool des = data->fluxPolicy.UsesDESDissipation() && bool(buffers.cellTurbulentViscosity);
+            if (des || (data->equation.HasRANS() && data->equation.RANS().ComponentNumber() == 2))
             {
-                DNDS_check_throw_info(gradients, "two-equation auxiliary transport requires explicit mean gradients");
-                walls.emplace(data->wallDistance->AcquireRead());
+                DNDS_check_throw_info(gradients && data->metrics.WallDistance(), "RANS auxiliary transport or DES shielding requires mean gradients and wall distance");
+                walls.emplace(data->metrics.WallDistance()->AcquireRead());
                 wallValues = walls->HostView();
             }
+            if (des && !data->metrics.IsCartesian())
+                cellLength.emplace(data->metrics.CellMaxLenScale().Read());
             index first = 0;
             locations = R::MetadataBuffer<EquationBlockLocation>::Generate(source.BlockNumber(),
                                                                            [&](index iBlock)
@@ -218,21 +230,23 @@ namespace DNDS::Cauchy
                 RefreshDerivedFields(source, data->equation, *field, true);
             (ghost ? derivedGhost : derivedOwned).emplace(field->ReadCurrent(source, data->equation));
         }
-        CPU::AuxiliaryKernelRequest KernelInput(
-            SpanView<const EquationBlockReadView> blocks, SpanView<const RHSFieldView> gradient,
+        template <class Stencil>
+        CPU::AuxiliaryKernelRequestT<Stencil> KernelInput(
+            const Stencil &stencil, SpanView<const EquationBlockReadView> blocks, SpanView<const RHSFieldView> gradient,
             const std::array<RHSOutputView, 8> &outputs, RHSOutputView privateFaces,
             std::optional<MeanThermodynamicView> derived, RHSScalarView packet) const
         {
-            CPU::AuxiliaryKernelRequest request;
-            request.stencil = stencilRead.View();
-            request.metric = geometry.HostView();
+            CPU::AuxiliaryKernelRequestT<Stencil> request;
+            request.stencil = stencil;
             request.blocks = blocks;
             request.gradients = gradient;
             request.locations = locations.HostView();
             request.vectorStarts = vectorStarts.HostView();
             request.conditions = {data->boundaryConditions.data(), index(data->boundaryConditions.size())};
             request.wall = wallValues;
-            request.hasWall = bool(walls);
+            if (cellLength)
+                request.cellLength = cellLength->View<R::FixedRows<1>>();
+            request.hasWall = data->equation.HasRANS() && data->equation.RANS().ComponentNumber() == 2;
             request.derived = derived;
             const auto arrays = EquationAuxiliaryArrays(buffers);
             for (int k = 0; k < 8; ++k)
@@ -249,17 +263,20 @@ namespace DNDS::Cauchy
             request.dimension = data->metrics.Dimension();
             request.independentSpecies = independent;
             request.time = time;
+            request.sourceRate = sourceRate;
             return request;
         }
-        CPU::AuxiliaryKernelRequest ImmediateInput(SpanView<const EquationBlockReadView> blocks) const
+        void RunImmediate(SpanView<const EquationBlockReadView> blocks, Part part) const
         {
             std::optional<MeanThermodynamicView> derived;
             if (buffers._derivedThermodynamics)
                 derived.emplace(MeanThermodynamicView::Derived(*derivedOwned,
                                                                derivedGhost ? OptionalRef<const DerivedFields::ReadScope>(*derivedGhost) : OptionalRef<const DerivedFields::ReadScope>{}));
-            return KernelInput(blocks, gradientViews.HostView(), values, scratch, derived, incoming);
+            stencilRead.VisitTyped([&](const auto &stencil)
+                                   { Run(KernelInput(stencil, blocks, gradientViews.HostView(), values, scratch, derived, incoming), part); });
         }
-        void Run(const CPU::AuxiliaryKernelRequest &request, Part part) const
+        template <class Stencil>
+        void Run(const CPU::AuxiliaryKernelRequestT<Stencil> &request, Part part) const
         {
             auto kernelWorkers = MakeKernelWorkers();
             const SpanView<CPU::AuxiliaryWorkerScratch> evaluator{kernelWorkers.data(), index(kernelWorkers.size())};
@@ -286,7 +303,7 @@ namespace DNDS::Cauchy
             started = true;
             RefreshDerived(false);
             const auto blocks = EquationFVDetail::BlockViews(source, *owned);
-            Run(ImmediateInput(blocks.HostView()), Part::Independent);
+            RunImmediate(blocks.HostView(), Part::Independent);
             independentDone = true;
         }
         void BindBoundary(const BoundaryInputs &input)
@@ -318,7 +335,7 @@ namespace DNDS::Cauchy
             if (!independentDone)
                 RefreshDerived(false);
             const auto blocks = EquationFVDetail::BlockViews(source, *owned);
-            Run(ImmediateInput(blocks.HostView()), independentDone ? Part::InterfaceCore : Part::Core);
+            RunImmediate(blocks.HostView(), independentDone ? Part::InterfaceCore : Part::Core);
             phase = 1;
         }
         void Dependent()
@@ -336,7 +353,7 @@ namespace DNDS::Cauchy
             }
             RefreshDerived(true);
             const auto blocks = EquationFVDetail::BlockViews(source, *complete);
-            Run(ImmediateInput(blocks.HostView()), Part::Dependent);
+            RunImmediate(blocks.HostView(), Part::Dependent);
             phase = 2;
         }
         void Submit(R::EagerEngine &engine, const R::ExecutionStream &stream, Part part)
@@ -465,11 +482,14 @@ namespace DNDS::Cauchy
                                                      slots->derivedGhost >= 0 ? reads[slots->derivedGhost] : RHSScalarView{}},
                                         slots->derivedColumns, slots->derivedWidth);
                     }
-                    const auto request = self->KernelInput({blocks.data(), index(blocks.size())},
+                    self->stencilRead.VisitTyped([&](const auto &stencil)
+                    {
+                    const auto request = self->KernelInput(stencil, {blocks.data(), index(blocks.size())},
                         {gradients.data(), index(gradients.size())}, outputs,
                         slots->scratch >= 0 ? writes[slots->scratch] : RHSOutputView{}, derived,
                         slots->packet >= 0 ? reads[slots->packet] : RHSScalarView{});
                     self->Run(request, part);
+                    });
                     self->completed.fetch_add(1, std::memory_order_release); }, std::move(reads), std::move(writes));
             ++issued;
             // Replace output stamps after each accepted write reservation; the

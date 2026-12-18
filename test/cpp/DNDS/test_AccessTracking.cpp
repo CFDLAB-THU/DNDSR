@@ -39,8 +39,10 @@ TEST_CASE("Backend rejection rolls back aliases without holding the ledger acros
     R::AccessTrackingContext context;
     const auto a = context.NewLane(), b = context.NewLane();
     auto buffer = R::Buffer::Allocate(8);
+    const auto before = context.Record(a, [] {});
     CHECK_THROWS(context.Submit(a, {{buffer, R::AccessMode::Write}}, [](auto)
                                 { throw std::runtime_error("backend rejected"); }));
+    CHECK(context.Record(a, [] {})->prefixes == before->prefixes);
     context.Submit(b, {{buffer, R::AccessMode::Read}, {buffer, R::AccessMode::Write}}, [](auto use)
                    { use.Complete(); });
     auto other = R::Buffer::Allocate(8);
@@ -49,10 +51,43 @@ TEST_CASE("Backend rejection rolls back aliases without holding the ledger acros
                    {
         context.Submit(b, {{other, R::AccessMode::Write}}, [](auto nested) { nested.Complete(); });
         use.Complete(); });
+    CHECK(context.Record(a, [] {})->prefixes.at(a) == 1);
     CHECK_THROWS(context.Submit(a, {{buffer, R::AccessMode::Write}}, [&](auto)
                                 { context.Record(a, [] {}); }));
     context.Submit(b, {{buffer, R::AccessMode::Write}}, [](auto use)
                    { use.Complete(); });
+}
+TEST_CASE("A rejected wait or agreement leaves the stream frontier and reservations unchanged")
+{
+    R::AccessTrackingContext context;
+    const auto a = context.NewLane(), b = context.NewLane();
+    auto buffer = R::Buffer::Allocate(8);
+    const auto before = context.Record(b, [] {});
+    R::AccessTrackingContext::Submission pending;
+    context.Submit(a, {{buffer, R::AccessMode::Write}, {buffer, R::AccessMode::Read}}, [&](auto use)
+                   { pending = use; });
+    const auto ready = context.Record(a, [] {});
+    CHECK_THROWS(context.WaitFor(b, ready, []
+                                 { throw std::runtime_error("wait rejected"); }));
+    CHECK(context.Record(b, [] {})->prefixes == before->prefixes);
+    CHECK_THROWS(context.Submit(b, {{buffer, R::AccessMode::Read}}, [](auto) {}));
+    context.WaitFor(b, ready, [] {});
+    const auto imported = context.Record(b, [] {});
+    CHECK(imported->Covers(a, 1));
+    CHECK_FALSE(imported->Covers(a, 2));
+    bool accepted = false;
+    CHECK_THROWS(context.Submit(b, {{buffer, R::AccessMode::Write}}, [&](auto)
+                                { accepted = true; }, [](bool)
+                                { throw std::runtime_error("agreement rejected"); }));
+    CHECK_FALSE(accepted);
+    CHECK(context.Record(b, [] {})->prefixes == imported->prefixes);
+    context.Submit(b, {{buffer, R::AccessMode::Read}}, [](auto use)
+                   { use.Complete(); });
+    pending.Complete();
+    R::ScheduledBufferAccess dead(R::Buffer::Allocate(8), R::AccessMode::Read);
+    CHECK_THROWS(context.Submit(a, {dead}, [](auto) {}));
+    context.RetireLane(b);
+    CHECK_THROWS(context.Record(b, [] {}));
 }
 TEST_CASE("Explicit cross-context events prevent independent alias authority")
 {

@@ -1,7 +1,12 @@
 #include "Cauchy/Config/SimulationConfig.hpp"
+#include "Cauchy/Implicit/UpdatePolicy.hpp"
+#include "Geom/Geometry/AnalyticRegion.hpp"
 
+#include "Cauchy/IO/HDFOutputCompression.hpp"
+#include "DNDS/Config/JsonPointer.hpp"
 #include "DNDS/Config/JsonSchema.hpp"
 #include "DNDS/MPI/Failure.hpp"
+#include "Solver/TimeIntegration/DITRCoefficients.hpp"
 #include <set>
 #include <numeric>
 #include <optional>
@@ -10,13 +15,124 @@ namespace DNDS::Cauchy
 {
     namespace
     {
-        std::string Escape(std::string text)
+        std::string RankLinearIncompatibility(const std::vector<DomainConfig> &domains, const TimeSettings &time,
+                                              const Json &root, const std::optional<std::string> &cadence)
         {
-            std::string result;
-            for (char c : text)
-                result += c == '~' ? "~0" : c == '/' ? "~1"
-                                                     : std::string(1, c);
-            return result;
+            if (domains.size() < 2 || (!time.steady && time.method == "ssprk3"))
+                return "rankLocal requires an implicit multidomain solve";
+            if (cadence && *cadence != "nonlinearIteration")
+                return "rankLocal requires interface refresh at each nonlinear iteration";
+            const auto &first = root["domains"][0]["settings"];
+            const bool movingTree = root.contains("treeOverset") && root.at("treeOverset").value("motionInterval", 0.) > 0;
+            for (size_t i = 0; i < domains.size(); ++i)
+            {
+                const auto &s = domains[i].settings;
+                const auto &resolved = root["domains"][i]["settings"];
+                const auto &impl = s.implicit;
+                const auto &method = impl.linear.method;
+                if ((method != "ilu" && method != "sgs" && method != "jacobi") ||
+                    impl.diagonal != "block" || impl.jacobianAction != "assembled" ||
+                    impl.multigrid.levels || impl.sgs.exchangeBetweenSweeps ||
+                    (method == "jacobi" && impl.linear.jacobiLocalSweeps != 1))
+                    return "rankLocal requires assembled block ILU, SGS or Jacobi with remote values frozen per sweep";
+                if (!UpdatePolicyRegistry::SupportsRankLinear(impl.updatePolicy, !time.steady && time.method == "ditr"))
+                    return "rankLocal requires a compatible nonlinear update policy";
+                if (!movingTree && (s.motion.angularVelocity != Vector3{} || s.motion.translationVelocity != Vector3{}))
+                    return "rankLocal requires supported motion";
+                for (auto key : {"linear", "sgs", "ilu", "iterations"})
+                    if (resolved["implicit"][key] != first["implicit"][key])
+                        return "rankLocal linear controls or iteration limits differ on " + domains[i].placement.name;
+                auto equation = resolved["equation"], reference = first["equation"];
+                equation.erase("acmPressureMean");
+                reference.erase("acmPressureMean");
+                if (equation != reference)
+                    return "rankLocal requires a common equation and component schema";
+            }
+            return {};
+        }
+
+        bool SupportsMovingStep(const TimeSettings &time)
+        {
+            return !time.steady && (time.method == "bdf1" || time.method == "trapz" || time.method == "ditr" ||
+                                    time.method == "esdirk2" || time.method == "esdirk3" || time.method == "esdirk4");
+        }
+
+        void ValidateForegroundMotion(const TreeForegroundSettings &body, const MeshSettings &mesh, bool moving)
+        {
+            if (!body.sizeRegions.empty() || !body.sizingExclusions.empty())
+            {
+                const auto &cart = mesh.cartesian;
+                const real floor = std::max(cart.minimumSide, std::ldexp(cart.side, -cart.maximumLevel));
+                DNDS_check_throw_info(moving, "following BG sizing needs a moving overset interval");
+                for (const auto &region : body.sizeRegions)
+                {
+                    DNDS_check_throw_info(std::isfinite(region.size) && region.size >= floor && region.size <= cart.baseSize,
+                                          "following size must respect the BG minimum and base size");
+                    (void)region.region.Build(mesh.dimension);
+                }
+                for (const auto &region : body.sizingExclusions)
+                    (void)region.Build(mesh.dimension);
+            }
+            DNDS_check_throw_info(!moving || (std::isfinite(body.displacement) && body.displacement >= 0 &&
+                                              std::isfinite(body.motionRadius) && body.motionRadius > 0),
+                                  "moving overset needs a nonnegative travel budget and a positive motionRadius for each FG");
+        }
+
+        void ValidateImmersedWall(const DomainSettings &s)
+        {
+            const auto &wall = s.immersedWall;
+            DNDS_check_throw_info(s.equation.system == "incompressibleACM" && s.equation.transport == "Newtonian" &&
+                                      s.equation.viscosity > 0 && s.equation.source == "none" && s.equation.rans.model == "none" &&
+                                      s.numerics.reconstruction == "gradient" && s.numerics.gradient == "greenGauss" &&
+                                      s.numerics.P1Limiter() == "none" && !s.numerics.firstOrderConvection,
+                                  "immersed wall requires laminar Newtonian ACM and unlimited direct Green-Gauss P1");
+            const auto &cart = s.mesh.cartesian;
+            const bool analytic = cart.wall.file.empty();
+            DNDS_check_throw_info(analytic ? !cart.solids.empty() : cart.solids.empty() && cart.wall.bodies.size() == 1,
+                                  "immersed wall requires analytical disks/spheres or one convex CGNS body");
+            DNDS_check_throw_info(std::isfinite(wall.followBand) && wall.followBand >= 0 &&
+                                      (!wall.followBand || (analytic && cart.wallResolution > 0 &&
+                                                            cart.wallResolution <= cart.baseSize && wall.followBand >= 2 * cart.wallResolution)),
+                                  "immersed followBand requires analytic bodies and at least two wallResolution widths");
+            if (wall.followBand)
+                for (const auto &region : cart.sizeRegions)
+                    DNDS_check_throw_info(region.size >= cart.wallResolution, "wallResolution must be the finest moving size request");
+            DNDS_check_throw_info(wall.bodies.empty() ? cart.solids.size() <= 1 : (analytic && wall.bodies.size() == cart.solids.size() && wall.motion.center == Vector3{} && wall.motion.translationVelocity == Vector3{} && wall.motion.angularVelocity == Vector3{} && !wall.motion.trajectory),
+                                  "provide either one immersed motion or an explicit table covering every analytical body");
+            std::set<int> zones;
+            const auto requireZone = [&](int zone)
+            {
+                const auto found = s.boundaries.find(std::to_string(zone));
+                DNDS_check_throw_info(zones.insert(zone).second && found != s.boundaries.end() &&
+                                          found->second.kind == "noSlipWall" && found->second.velocity == Vector3{} &&
+                                          found->second.wallFunction == "resolved",
+                                      "each immersed body needs a unique resolved noSlipWall zone without another velocity");
+                for (int a = 0; a < 2 * s.mesh.dimension; ++a)
+                    DNDS_check_throw_info(cart.periodicAxes[a / 2] || cart.boundaryZones[a] != zone,
+                                          "immersed wall zone cannot be shared with a Cartesian root side");
+            };
+            if (!analytic)
+                requireZone(cart.wall.bodies.front().zone);
+            for (const auto &solid : cart.solids)
+            {
+                DNDS_check_throw_info(solid.region.kind == "sphere", "analytical immersed walls must be disks or spheres");
+                requireZone(solid.zone);
+                wall.Motion(solid.id).Validate(s.mesh.dimension);
+            }
+            DNDS_check_throw_info(wall.maximumTravelFraction > 0 && wall.maximumTravelFraction <= .5,
+                                  "immersed wall maximumTravelFraction must be in (0,0.5]");
+            // IBM enforces each algebraic equation on its own stage
+            // support. The full-rate sequential sweep guard applies to
+            // fitted overset motion only. The tableau must still be nonsingular.
+            wall.motion.Validate(s.mesh.dimension);
+        }
+
+        void RequireContractiveMotionSweep(const DITRTimeSettings &ditr)
+        {
+            ditr.Validate();
+            const ODE::DITRCoefficients coefficients(ditr.fraction, ditr.variant == "U2R1" ? ODE::DITRVariant::U2R1 : ODE::DITRVariant::U2R2);
+            DNDS_check_throw_info(std::abs(coefficients.AlgebraicSweepFactor(ditr.theta)) < 1,
+                                  "moving ACM DITR requires a contractive algebraic stage sweep. Increase theta or change the intermediate fraction");
         }
         void Allowed(const Json &value, std::initializer_list<const char *> allowed, const std::string &path)
         {
@@ -29,16 +145,73 @@ namespace DNDS::Cauchy
         {
             if ((value.is_object() || value.is_array()) && !value.empty())
                 for (const auto &[key, child] : value.items())
-                    Origin(child, path + "/" + Escape(key), source, origins);
+                    Origin(child, path + "/" + Config::JsonPointer::EscapeToken(key), source, origins);
             else
                 origins[path] = source;
+        }
+        // Dynamic array entries have no exemplar in an empty schema-default
+        // vector. Complete their typed object defaults before deserialization,
+        // retaining explicit leaves and their original configuration provenance.
+        void CompleteObjectDefaults(Json &value, const Json &defaults, const std::string &path, Origins &origins)
+        {
+            DNDS_check_throw_info(value.is_object(), "Cauchy configuration object required at " + path);
+            if (!defaults.empty())
+                origins.erase(path);
+            for (const auto &[key, child] : defaults.items())
+            {
+                const auto childPath = path + "/" + Config::JsonPointer::EscapeToken(key);
+                if (!value.contains(key))
+                {
+                    value[key] = child;
+                    Origin(child, childPath, "schema default", origins);
+                }
+                else if (child.is_object() && value[key].is_object())
+                    CompleteObjectDefaults(value[key], child, childPath, origins);
+            }
+        }
+        void CompleteArrayDefaults(Json &value, const Json &elementDefaults, const std::string &path, Origins &origins)
+        {
+            DNDS_check_throw_info(value.is_array(), "Cauchy configuration array required at " + path);
+            for (size_t i = 0; i < value.size(); ++i)
+                CompleteObjectDefaults(value[i], elementDefaults, path + "/" + std::to_string(i), origins);
+        }
+        void CompleteDomainEntryDefaults(Json &settings, const std::string &path, Origins &origins)
+        {
+            CompleteArrayDefaults(settings.at("implicit").at("convergenceConditions"), ResidualCondition{},
+                                  path + "/implicit/convergenceConditions", origins);
+            for (auto &[zone, condition] : settings.at("boundaries").items())
+                CompleteObjectDefaults(condition, BoundarySettings{}, path + "/boundaries/" + Config::JsonPointer::EscapeToken(zone), origins);
+            CompleteArrayDefaults(settings.at("numerics").at("wallModel").at("search").at("regions"), WallRayRegion{},
+                                  path + "/numerics/wallModel/search/regions", origins);
+            CompleteArrayDefaults(settings.at("immersedWall").at("bodies"), ImmersedBodyMotion{},
+                                  path + "/immersedWall/bodies", origins);
+            auto &cartesian = settings.at("mesh").at("cartesian");
+            const auto base = path + "/mesh/cartesian";
+            CompleteArrayDefaults(cartesian.at("sizeRegions"), CartesianSizeRegionSettings{}, base + "/sizeRegions", origins);
+            CompleteArrayDefaults(cartesian.at("sizingExclusions"), CartesianRegionSettings{}, base + "/sizingExclusions", origins);
+            CompleteArrayDefaults(cartesian.at("solids"), CartesianSolidRegionSettings{}, base + "/solids", origins);
+            auto &bodies = cartesian.at("wall").at("bodies");
+            CompleteArrayDefaults(bodies, CartesianWallBodySettings{}, base + "/wall/bodies", origins);
+            for (size_t i = 0; i < bodies.size(); ++i)
+                CompleteArrayDefaults(bodies[i].at("patches"), CartesianWallSelectorSettings{},
+                                      base + "/wall/bodies/" + std::to_string(i) + "/patches", origins);
+        }
+        std::string CanonicalInputKey(const std::string &path, const std::string &key)
+        {
+            constexpr std::string_view suffix = "/numerics/riemann";
+            for (const auto &[legacy, current] : RiemannSettings::pressureInputAliases)
+                if (key == legacy && path.size() >= suffix.size() && path.compare(path.size() - suffix.size(), suffix.size(), suffix) == 0)
+                    return current;
+            return key;
         }
         void Merge(Json &target, const Json &patch, const std::string &path, const std::string &source, Origins &origins)
         {
             if (patch.is_object() && target.is_object())
             {
                 const std::string limitedVRPath = "/numerics/limitedVR";
-                if (path.size() >= limitedVRPath.size() && path.compare(path.size() - limitedVRPath.size(), limitedVRPath.size(), limitedVRPath) == 0 && patch.contains("variant"))
+                const bool limitedVR = path.size() >= limitedVRPath.size() &&
+                                       path.compare(path.size() - limitedVRPath.size(), limitedVRPath.size(), limitedVRPath) == 0;
+                if (limitedVR && patch.contains("variant"))
                 {
                     // Like an input preset, a variant selects explicit defaults
                     // for this layer; fields beside it then override them and a
@@ -48,11 +221,26 @@ namespace DNDS::Cauchy
                 }
                 if (!patch.empty())
                     origins.erase(path);
-                for (const auto &[key, child] : patch.items())
+                for (const auto &[inputKey, child] : patch.items())
                 {
+                    const auto key = CanonicalInputKey(path, inputKey);
+                    if (key != inputKey)
+                    {
+                        const auto value = RiemannSettings::LegacyPressureValue(inputKey, child);
+                        DNDS_check_throw_info(!patch.contains(key) || value == patch.at(key), "conflicting pressure settings at " + path + "/" + key);
+                        Merge(target[key], value, path + "/" + Config::JsonPointer::EscapeToken(key), source, origins);
+                        continue;
+                    }
                     if (!target.contains(key))
                         target[key] = child.is_object() ? Json::object() : Json();
-                    Merge(target[key], child, path + "/" + Escape(key), source, origins);
+                    Merge(target[key], child, path + "/" + Config::JsonPointer::EscapeToken(key), source, origins);
+                }
+                if (limitedVR)
+                {
+                    if (patch.contains("retention") && !patch.contains("contactExtremumRetention"))
+                        Merge(target["contactExtremumRetention"], patch["retention"], path + "/contactExtremumRetention", source, origins);
+                    if (patch.contains("extremumThreshold") && !patch.contains("contactExtremumThreshold"))
+                        Merge(target["contactExtremumThreshold"], patch["extremumThreshold"], path + "/contactExtremumThreshold", source, origins);
                 }
             }
             else
@@ -67,10 +255,29 @@ namespace DNDS::Cauchy
             }
         }
     }
+    Json RiemannSettings::LegacyPressureValue(std::string_view key, const Json &value)
+    {
+        if (key != "pressureLLFBlend")
+            return value;
+        DNDS_check_throw_info(value.is_boolean(), "legacy pressureLLFBlend requires a boolean");
+        return Json(value.get<bool>() ? Riemann::PressureBlendFlux::LLF : Riemann::PressureBlendFlux::None);
+    }
+    void RiemannSettings::NormalizePressureAliases(Json &riemann)
+    {
+        for (const auto &[legacy, current] : pressureInputAliases)
+            if (riemann.contains(legacy))
+            {
+                auto value = LegacyPressureValue(legacy, riemann.at(legacy));
+                DNDS_check_throw_info(!riemann.contains(current) || riemann.at(current) == value, "checkpoint pressure settings conflict");
+                riemann.erase(legacy);
+                riemann[current] = std::move(value);
+            }
+    }
     SimulationConfig SimulationConfig::Resolve(const Json &input, int size, const std::vector<ConfigOverride> &overrides)
     {
         DNDS_check_throw_info(size > 0, "invalid simulation size");
-        Config::ValidatePartialJsonSchema(input, InputSchema());
+        const auto inputSchema = InputSchema();
+        Config::ValidatePartialJsonSchema(input, inputSchema);
         DNDS_check_throw_info(input.value("schemaVersion", 1) == 1, "unsupported Cauchy schema version");
         const auto supplied = [&](const char *section, const char *field)
         {
@@ -93,11 +300,11 @@ namespace DNDS::Cauchy
                               "specify only time.tEnd or deprecated time.finalTime");
         DNDS_check_throw_info(!(supplied("output", "checkpointInterval") && activeDeprecatedAlias("output", "interval")),
                               "specify only output.checkpointInterval or deprecated output.interval");
-        const auto schema = DomainSettings::schema();
+        const auto &schema = inputSchema.at("properties").at("defaults");
         const auto profiles = input.value("profiles", Json::object());
         DNDS_check_throw_info(profiles.is_object(), "Cauchy profiles must be named objects");
         for (const auto &[name, patch] : profiles.items())
-            Config::ValidatePartialJsonSchema(patch, schema, "/profiles/" + Escape(name));
+            Config::ValidatePartialJsonSchema(patch, schema, "/profiles/" + Config::JsonPointer::EscapeToken(name));
         const auto defaults = input.value("defaults", Json::object());
         Config::ValidatePartialJsonSchema(defaults, schema, "/defaults");
         std::vector<int> allRanks(size);
@@ -105,8 +312,10 @@ namespace DNDS::Cauchy
         const auto domains = input.value("domains", Json::array({Json{{"name", "fluid"}, {"ranks", allRanks}}}));
         DNDS_check_throw_info(domains.is_array() && !domains.empty(), "Cauchy needs at least one domain");
         auto data = std::make_shared<Data>();
-        data->root = Json{{"schemaVersion", 1}, {"domains", Json::array()}, {"time", TimeSettings{}}, {"output", OutputSettings{}}};
+        data->root = Json{{"schemaVersion", 1}, {"domains", Json::array()}, {"time", TimeSettings{}}, {"output", OutputSettings{}}, {"restart", RestartSettings{}}};
+        data->root["linearCoupling"] = input.value("linearCoupling", "auto");
         Origin(data->root, "", "schema default", data->provenance);
+        Origin(data->root["linearCoupling"], "/linearCoupling", input.contains("linearCoupling") ? "solver override" : "default", data->provenance);
         data->provenance.erase("/domains");
         for (index i = 0; i < index(domains.size()); ++i)
         {
@@ -125,36 +334,30 @@ namespace DNDS::Cauchy
             const auto patch = source.value("overrides", Json::object());
             Config::ValidatePartialJsonSchema(patch, schema, path + "/overrides");
             Merge(settings, patch, path + "/settings", "domain override", data->provenance);
-            // Map entries are partial conditions too. Fill defaults without
-            // overwriting the per-leaf origin of explicitly supplied values.
-            for (auto &[zone, condition] : settings["boundaries"].items())
-            {
-                const Json original = condition;
-                condition = BoundarySettings{};
-                for (const auto &[key, value] : condition.items())
-                    if (!original.contains(key))
-                        Origin(value, path + "/settings/boundaries/" + Escape(zone) + "/" + key, "schema default", data->provenance);
-                condition.update(original);
-                // A map value is a partial object, including nested profile
-                // sections. Resolve their defaults just like root sections.
-                if (original.contains("profile"))
-                {
-                    Json profile = FlowProfileSettings{};
-                    for (const auto &[key, value] : profile.items())
-                        if (!original["profile"].contains(key))
-                            Origin(value, path + "/settings/boundaries/" + Escape(zone) + "/profile/" + key, "schema default", data->provenance);
-                    profile.update(original["profile"]);
-                    condition["profile"] = std::move(profile);
-                }
-            }
+            CompleteDomainEntryDefaults(settings, path + "/settings", data->provenance);
             Json resolved{{"name", source.at("name")}, {"ranks", source.value("ranks", allRanks)}, {"settings", std::move(settings)}};
             Origin(resolved["name"], path + "/name", "domain descriptor", data->provenance);
             Origin(resolved["ranks"], path + "/ranks", "domain descriptor", data->provenance);
             data->root["domains"].push_back(std::move(resolved));
         }
-        for (const auto *section : {"time", "output"})
+        for (const auto *section : {"time", "output", "restart"})
             if (input.contains(section))
                 Merge(data->root[section], input[section], std::string("/") + section, "solver override", data->provenance);
+        if (input.contains("treeOverset"))
+        {
+            auto &group = data->root["treeOverset"];
+            group = TreeOversetSettings{};
+            Origin(group, "/treeOverset", "schema default", data->provenance);
+            Merge(group, input.at("treeOverset"), "/treeOverset", "solver override", data->provenance);
+            CompleteArrayDefaults(group.at("foreground"), TreeForegroundSettings{}, "/treeOverset/foreground", data->provenance);
+            for (size_t i = 0; i < group.at("foreground").size(); ++i)
+            {
+                auto &body = group.at("foreground")[i];
+                const std::string path = "/treeOverset/foreground/" + std::to_string(i);
+                CompleteArrayDefaults(body.at("sizeRegions"), CartesianSizeRegionSettings{}, path + "/sizeRegions", data->provenance);
+                CompleteArrayDefaults(body.at("sizingExclusions"), CartesianRegionSettings{}, path + "/sizingExclusions", data->provenance);
+            }
+        }
         if (input.contains("interfaces"))
         {
             DNDS_check_throw_info(input["interfaces"].is_array(), "interfaces must be an array of directed connections");
@@ -170,18 +373,71 @@ namespace DNDS::Cauchy
         }
         for (const auto &override : overrides)
         {
-            const Json::json_pointer pointer(override.pointer);
+            Json::json_pointer pointer(override.pointer);
+            const auto *value = &override.value;
+            Json canonicalValue;
+            if (!pointer.empty())
+            {
+                const auto parent = pointer.parent_pointer();
+                const auto key = CanonicalInputKey(parent.to_string(), pointer.back());
+                if (key != pointer.back())
+                {
+                    canonicalValue = RiemannSettings::LegacyPressureValue(pointer.back(), *value);
+                    value = &canonicalValue;
+                    pointer = parent / key;
+                }
+            }
             DNDS_check_throw_info(!override.pointer.empty() && data->root.contains(pointer), "CLI override must target an existing resolved key: " + override.pointer);
-            Merge(data->root[pointer], override.value, override.pointer, "CLI " + override.pointer, data->provenance);
+            Merge(data->root[pointer], *value, pointer.to_string(), "CLI " + override.pointer, data->provenance);
         }
         DNDS_check_throw_info(data->root["schemaVersion"] == 1, "unsupported resolved schema version");
+        const auto coupling = data->root.at("linearCoupling").get<std::string>();
+        DNDS_check_throw_info(coupling == "auto" || coupling == "perDomain" || coupling == "rankLocal", "unknown linearCoupling");
         DNDS_check_throw_info(data->root["domains"].is_array() && !data->root["domains"].empty(), "resolved Cauchy configuration has no domains");
+        const auto defaultCompressionChunk = [&](Json &settings, const std::string &path, const std::string &stem)
+        {
+            const auto field = stem + "ChunkSize";
+            const auto key = path + "/" + field;
+            const auto filter = settings.at(stem + "Compression").get<std::string>();
+            const auto compression = ConfiguredHDFCompression(settings.at(stem + "DeflateLevel").get<int>(),
+                                                              settings.at(stem + "BitshuffleLZ4").get<bool>(), filter,
+                                                              settings.at(stem + "CompressionLevel").get<int>());
+            if (compression.Valid() && (compression.Enabled() || filter == "auto") && data->provenance.at(key) == "schema default")
+            {
+                settings[field] = Serializer::HDF5Compression::defaultChunkSize;
+                data->provenance[key] = "HDF5 compression requested";
+            }
+        };
         std::map<std::string, index> domainIndices;
         for (index iDomain = 0; iDomain < index(data->root["domains"].size()); ++iDomain)
         {
             auto &resolved = data->root["domains"][iDomain];
             Allowed(resolved, {"name", "ranks", "settings"}, "/domains");
             Config::ValidatePartialJsonSchema(resolved.at("settings"), schema, "/domains/settings");
+            // CLI map merges and array replacements can introduce partial entries.
+            CompleteDomainEntryDefaults(resolved["settings"], "/domains/" + std::to_string(iDomain) + "/settings", data->provenance);
+            auto &numerics = resolved["settings"]["numerics"];
+            const auto p1Path = "/domains/" + std::to_string(iDomain) + "/settings/numerics/p1Limiter";
+            const auto limiterPath = "/domains/" + std::to_string(iDomain) + "/settings/numerics/limiter";
+            const auto inheritP1 = [&](const Json &limiter)
+            {
+                auto &origin = data->provenance.at(p1Path);
+                DNDS_check_throw_info(origin == "schema default" || numerics["p1Limiter"] == limiter,
+                                      "conflicting P1 limiter settings for domain " + resolved["name"].get<std::string>());
+                numerics["p1Limiter"] = limiter;
+                origin = "legacy P1 limiter";
+            };
+            // A resolved P1 configuration can contain the neutral high-order
+            // selector alongside its independent, explicit P1 choice.
+            if (numerics["reconstruction"] == "gradient" && data->provenance.at(limiterPath) != "schema default" &&
+                (numerics["limiter"] != "none" || data->provenance.at(p1Path) == "schema default"))
+                inheritP1(numerics["limiter"]);
+            if (NumericsSettings::IsP1OnlyLimiter(numerics["limiter"].get<std::string>()) &&
+                numerics["reconstruction"] == "variational" && numerics["ransP1Overlay"] == true)
+                inheritP1(numerics["limiter"]);
+            const auto &referenceLimiter = numerics["limitedVR"]["o2ReferenceLimiter"];
+            if (numerics["limiter"] == "LVR" && referenceLimiter != "")
+                inheritP1(referenceLimiter);
             // Coarse levels are dynamic map entries, so root defaults cannot
             // supply their omitted count/solver fields. Expand after CLI patches
             // as well; the solver patch itself stays partial for inheritance.
@@ -191,7 +447,7 @@ namespace DNDS::Cauchy
                 level = MultigridLevelSettings{};
                 for (const auto &[key, value] : level.items())
                     if (!original.contains(key))
-                        Origin(value, "/domains/" + std::to_string(iDomain) + "/settings/implicit/multigrid/coarseLevelSettings/" + Escape(name) + "/" + key,
+                        Origin(value, "/domains/" + std::to_string(iDomain) + "/settings/implicit/multigrid/coarseLevelSettings/" + Config::JsonPointer::EscapeToken(name) + "/" + key,
                                "schema default", data->provenance);
                 level.update(original);
             }
@@ -211,13 +467,33 @@ namespace DNDS::Cauchy
                     resolved["settings"]["numerics"]["viscousGradient"] = "polynomial";
                     data->provenance[gradientKey] = "ACM mechanical gradients";
                 }
-                if (data->provenance.at(base + "rejectUnconvergedStages") == "schema default")
+                const auto acmDefault = [&](const std::string &name, real value)
                 {
-                    implicit["rejectUnconvergedStages"] = true;
-                    data->provenance[base + "rejectUnconvergedStages"] = "ACM constrained stage";
-                }
+                    if (data->provenance.at(base + name) == "schema default")
+                    {
+                        implicit[name] = value;
+                        data->provenance[base + name] = "ACM convergence defaults";
+                    }
+                };
+                acmDefault("absoluteTolerance", 0);
+                // Preserve an explicitly requested absolute-only rate check.
+                acmDefault("algebraicRateTolerance", 0);
+                if (implicit["algebraicRateTolerance"] == 0)
+                    acmDefault("algebraicRateRelativeTolerance", .1);
             }
+            defaultCompressionChunk(resolved["settings"]["mesh"], "/domains/" + std::to_string(iDomain) + "/settings/mesh", "hdf");
             DomainConfig domain{{resolved.at("name").get<std::string>(), resolved.at("ranks").get<std::vector<int>>()}, resolved.at("settings").get<DomainSettings>()};
+            auto &settings = domain.settings;
+            settings.motion.BindExpression(settings.mesh.dimension);
+            auto &immersed = settings.immersedWall;
+            immersed.motion.BindExpression(settings.mesh.dimension);
+            for (auto &body : immersed.bodies)
+                body.motion.BindExpression(settings.mesh.dimension);
+            DNDS_check_throw_info(immersed.enabled || (!immersed.motion.trajectory &&
+                                                       std::none_of(immersed.bodies.begin(), immersed.bodies.end(),
+                                                                    [](const auto &body)
+                                                                    { return bool(body.motion.trajectory); })),
+                                  "immersed expressions require immersedWall.enabled");
             const bool requestedCoreFirst = domain.settings.numerics.cfv.coreFirst;
             domain.settings = ResolveSweepOrdering(std::move(domain.settings));
             if (requestedCoreFirst != domain.settings.numerics.cfv.coreFirst)
@@ -226,14 +502,35 @@ namespace DNDS::Cauchy
                 data->provenance["/domains/" + std::to_string(iDomain) + "/settings/numerics/cfv/coreFirst"] = "Cauchy SOR logical ordering";
             }
             DNDS_check_throw_info(domainIndices.emplace(domain.placement.name, iDomain).second, "duplicate Cauchy domain name");
+            DNDS_check_throw_info(data->root["domains"].size() == 1 || domain.settings.execution.device == "cpu",
+                                  "multidomain Cauchy requires CPU kernels on every domain, including " + domain.placement.name);
             ValidateDomain(domain, size);
             ResolvedExecutionPlan::Resolve(domain);
+            resolved["settings"]["equation"]["rans"]["desMode"] = domain.settings.equation.rans.desMode;
+            numerics["riemann"]["dissipationMode"] = domain.settings.numerics.riemann.dissipationMode;
             data->domains.push_back(std::move(domain));
         }
         Config::ValidatePartialJsonSchema(data->root["time"], TimeSettings::schema(), "/time");
+        Config::ValidatePartialJsonSchema(data->root["restart"], RestartSettings::schema(), "/restart");
         Config::ValidatePartialJsonSchema(data->root["output"], OutputSettings::schema(), "/output");
+        defaultCompressionChunk(data->root["output"], "/output", "hdf");
+        defaultCompressionChunk(data->root["output"], "/output", "checkpointHdf");
         data->time = data->root["time"].get<TimeSettings>();
         data->output = data->root["output"].get<OutputSettings>();
+        data->output.statistics.Validate(data->time.steady);
+        for (auto &domain : data->domains)
+        {
+            domain.settings.checkpointFullMesh = data->output.checkpointFullMesh;
+            domain.settings.restartCheckCoordinates = data->output.restartCheckCoordinates;
+            domain.settings.visualizationSharedMesh = data->output.visualizationSharedMesh;
+            domain.settings.visualizationIncludeHoles = data->output.visualizationIncludeHoles;
+            domain.settings.visualizationChunkSize = data->output.hdfChunkSize;
+            domain.settings.visualizationBitshuffleLZ4 = data->output.hdfBitshuffleLZ4;
+            domain.settings.visualizationCompression = data->output.hdfCompression;
+            domain.settings.visualizationCompressionLevel = data->output.hdfCompressionLevel;
+            domain.settings.boundaryFacialFluxes = data->output.boundaryFacialFluxes;
+            domain.settings.statistics = data->output.statistics;
+        }
         if (data->time.finalTime >= 0)
         {
             DNDS_check_throw_info(data->time.tEnd == 0 || data->time.tEnd == data->time.finalTime,
@@ -277,6 +574,8 @@ namespace DNDS::Cauchy
             DNDS_check_throw_info(receivers.emplace(connection.receiver, connection.receiverZone).second, "interface receiver zone has multiple incoming connections");
             const index donor = domainIndices.at(connection.donor);
             const index receiver = domainIndices.at(connection.receiver);
+            if (data->domains[donor].settings.equation.system == "incompressibleACM")
+                data->domains[donor].settings.connectedPressure = data->domains[receiver].settings.connectedPressure = true;
             // Packets carry code-unit state. Check the full resolved material
             // and scaling contract before allocating either domain's mesh.
             const auto &domains = data->root.at("domains");
@@ -296,9 +595,132 @@ namespace DNDS::Cauchy
             DNDS_check_throw_info(condition != boundaries.end() && condition->second.kind == "interface", "receiver zone must have an interface boundary condition");
             data->interfaces.push_back(std::move(connection));
         }
+        // Resolve once from global settings, including on ranks with no local
+        // domain. An explicit request must never silently lose donor blocks.
+        if (coupling != "perDomain")
+        {
+            const auto reason = RankLinearIncompatibility(data->domains, data->time, data->root, interfaceCadence);
+            DNDS_check_throw_info(coupling != "rankLocal" || reason.empty(), reason);
+            const bool connected = data->root.contains("treeOverset") || !data->interfaces.empty();
+            const bool rankLocal = reason.empty() && (connected || coupling == "rankLocal");
+            if (coupling == "auto")
+            {
+                data->root["linearCoupling"] = rankLocal ? "rankLocal" : "perDomain";
+                data->provenance["/linearCoupling"] = rankLocal ? "automatic rank-local interface correction"
+                                                                : (reason.empty() ? "independent domains" : reason);
+            }
+            for (auto &domain : data->domains)
+                domain.settings.rankLocalLinear = rankLocal;
+        }
+        if (data->root.contains("treeOverset"))
+        {
+            const auto &group = data->treeOverset.emplace(data->root.at("treeOverset").get<TreeOversetSettings>());
+            DNDS_check_throw_info(domainIndices.count(group.background), "unknown treeOverset background domain " + group.background);
+            const auto bg = domainIndices.at(group.background);
+            auto &background = data->domains.at(bg);
+            const bool joint = group.placement == "weightedSFC";
+            DNDS_check_throw_info(group.transferOrder >= 1 && group.transferOrder <= 5, "invalid TreeOverset transfer order");
+            DNDS_check_throw_info(group.backgroundMinActiveIntervals >= 0, "negative treeOverset background lifetime");
+            DNDS_check_throw_info(!group.foreground.empty() && background.settings.mesh.kind == "cartesian" &&
+                                      (joint || (group.placement == "retain" && !group.forceCuts)) &&
+                                      (group.foregroundPolicy == "A" || group.foregroundPolicy == "B") &&
+                                      group.interfaceZone > 0 && group.exposedWallZone >= 0 && group.interfaceZone != group.exposedWallZone,
+                                  "treeOverset requires a Cartesian background, foregrounds and valid placement, policy and zones");
+            for (real value : {group.clearance, group.overlap, group.loadTolerance, group.localityTolerance})
+                DNDS_check_throw_info(std::isfinite(value) && value >= 0, "invalid treeOverset margin or tolerance");
+            DNDS_check_throw_info(!joint || background.placement.ranks.size() == size_t(size),
+                                  "weightedSFC requires the supplied common communicator on every mesh");
+            DNDS_check_throw_info(!interfaceCadence || *interfaceCadence == "nonlinearIteration",
+                                  "overset and surface connections require a common nonlinearIteration cadence");
+            const auto &startup = group.initialRate;
+            DNDS_check_throw_info(startup.traceSweeps > 0 && startup.outerIterations > 0 && startup.krylovIterations > 0 &&
+                                      startup.subspace > 0 && startup.subspace <= startup.krylovIterations &&
+                                      (startup.mode == "check" || startup.mode == "pressure" ||
+                                       startup.mode == "coupled" || startup.mode == "pressureThenCoupled"),
+                                  "invalid overset initial-rate policy or iteration counts");
+            for (real value : {startup.velocityScale, startup.maxPressure, startup.maxVelocity, startup.maxMomentumRate})
+                DNDS_check_throw_info(std::isfinite(value) && value > 0, "invalid overset initial-rate limit");
+            const bool moving = group.motionInterval > 0;
+            DNDS_check_throw_info(!startup.checkEndpoint || (moving && background.settings.equation.system == "incompressibleACM"),
+                                  "overset endpoint continuity checks require moving ACM");
+            if (moving && background.settings.equation.system == "incompressibleACM" && data->time.method == "ditr")
+                RequireContractiveMotionSweep(data->time.ditr);
+            DNDS_check_throw_info((group.foregroundPolicy == "B" || (!group.suppressCompetition && !group.nextGapError)) &&
+                                      (!group.nextGapError || (std::isfinite(*group.nextGapError) && *group.nextGapError >= 0)),
+                                  "competition requires policy B and a finite nonnegative gap error when supplied");
+            DNDS_check_throw_info(std::isfinite(group.motionInterval) && group.motionInterval >= 0,
+                                  "invalid overset motion interval");
+            DNDS_check_throw_info(!moving || (SupportsMovingStep(data->time) &&
+                                              group.foregroundPolicy == "B" && !group.exposedWallZone && data->interfaces.empty() &&
+                                              data->domains.size() == group.foreground.size() + 1 && !data->output.statistics.enabled),
+                                  "moving overset requires a single fitted B group, a one-step implicit method and no fixed-mesh statistics");
+            auto reference = Json(background.settings.equation);
+            reference.erase("acmPressureMean");
+            const auto admit = [&](index d, const std::vector<int> &zones)
+            {
+                auto &domain = data->domains.at(d);
+                auto &settings = domain.settings;
+                auto equation = Json(settings.equation);
+                settings.connectedPressure = settings.equation.system == "incompressibleACM";
+                settings.movingOverset = moving;
+                equation.erase("acmPressureMean");
+                DNDS_check_throw_info(equation == reference && settings.mesh.dimension == background.settings.mesh.dimension &&
+                                          ((d != bg && moving) || (!settings.motion.trajectory && settings.motion.angularVelocity == Vector3{} && settings.motion.translationVelocity == Vector3{})) &&
+                                          !settings.implicit.multigrid.levels && !settings.bodyForcing.enabled,
+                                      "treeOverset requires fixed BG, admissible FG motion and a common equation, units and dimension");
+                DNDS_check_throw_info(!joint || domain.placement.ranks == background.placement.ranks,
+                                      "weightedSFC requires identical ordered rank groups");
+                for (int zone : zones)
+                {
+                    DNDS_check_throw_info(zone > 0 && receivers.emplace(domain.placement.name, zone).second, "duplicate treeOverset receiver zone");
+                    const auto key = std::to_string(zone);
+                    auto [it, inserted] = settings.boundaries.try_emplace(key);
+                    if (inserted)
+                    {
+                        it->second.kind = "interface";
+                        auto &value = data->root["domains"][d]["settings"]["boundaries"][key];
+                        value = it->second;
+                        Origin(value, "/domains/" + std::to_string(d) + "/settings/boundaries/" + key, "treeOverset receiver", data->provenance);
+                    }
+                    DNDS_check_throw_info(it->second.kind == "interface", "treeOverset receiver conflicts with a physical BC");
+                }
+            };
+            admit(bg, {group.interfaceZone});
+            const auto requireWall = [&](index domain, int zone)
+            {
+                const auto &conditions = data->domains.at(domain).settings.boundaries;
+                const auto it = conditions.find(std::to_string(zone));
+                DNDS_check_throw_info(zone > 0 && it != conditions.end() && (it->second.kind == "slipWall" || it->second.kind == "noSlipWall"),
+                                      "treeOverset wall needs a positive zone with a wall condition");
+            };
+            if (group.exposedWallZone)
+                requireWall(bg, group.exposedWallZone);
+            std::set<index> members{bg};
+            for (const auto &body : group.foreground)
+            {
+                DNDS_check_throw_info(domainIndices.count(body.domain), "unknown treeOverset foreground domain " + body.domain);
+                const auto d = domainIndices.at(body.domain);
+                ValidateForegroundMotion(body, background.settings.mesh, moving);
+                DNDS_check_throw_info(members.insert(d).second && data->domains[d].settings.mesh.kind == "unstructured" &&
+                                          (!body.wallZones.empty() || group.foreground.size() == 1) && !body.farZones.empty() &&
+                                          std::isfinite(body.nodalDistanceError) && body.nodalDistanceError >= 0,
+                                      "treeOverset requires distinct unstructured foregrounds with far zones and wall zones for competition");
+                for (real x : body.solidPoint)
+                    DNDS_check_throw_info(std::isfinite(x), "invalid interior solid point");
+                for (int wall : body.wallZones)
+                    requireWall(d, wall);
+                admit(d, body.farZones);
+            }
+        }
         for (const auto &domain : data->domains)
+        {
+            DNDS_check_throw_info(!domain.settings.motion.trajectory ||
+                                      (data->treeOverset && data->treeOverset->motionInterval > 0 &&
+                                       domain.placement.name != data->treeOverset->background),
+                                  "domain motion expressions require a moving overset foreground");
             for (const auto &[zone, condition] : domain.settings.boundaries)
                 DNDS_check_throw_info(condition.kind != "interface" || receivers.count({domain.placement.name, std::stoi(zone)}), "interface boundary has no incoming connection");
+        }
         const std::vector<std::string> timeMethods{"ssprk3", "bdf1", "bdf2", "trapz", "esdirk2", "esdirk3", "esdirk4", "ditr"};
         DNDS_check_throw_info(std::find(timeMethods.begin(), timeMethods.end(), data->time.method) != timeMethods.end() && std::isfinite(data->time.dt) && data->time.dt > 0 && data->time.steps >= 0 &&
                                   std::isfinite(data->time.tEnd) && data->time.tEnd >= 0 && data->time.finalTime == -1 && std::isfinite(data->time.cfl) && data->time.cfl >= 0 &&
@@ -306,12 +728,20 @@ namespace DNDS::Cauchy
                               "Cauchy requires an available time method, positive dt and nonnegative steps");
         DNDS_check_throw_info(std::isfinite(data->time.steadyTolerance) && data->time.steadyTolerance >= 0 && data->time.steadyMinSteps >= 0, "invalid steady stopping controls");
         data->time.ditr.Validate();
+        DNDS_check_throw_info(!data->time.ditr.confirmations || data->time.method == "ditr",
+                              "DITR confirmations require the ditr time method");
         data->time.positivity.Validate();
         data->time.ValidateSourceIntegration();
         if (data->time.sourceSplitting == "strang")
+        {
             DNDS_check_throw_info(std::any_of(data->domains.begin(), data->domains.end(), [](const auto &domain)
                                               { return domain.settings.equation.source == "chemical"; }),
                                   "Strang source splitting requires a configured chemical source");
+            DNDS_check_throw_info(data->time.method != "bdf2",
+                                  "Strang source splitting only supports single-step time methods (multistep BDF2 is forbidden)");
+            DNDS_check_throw_info(!data->time.steady,
+                                  "Strang source splitting is incompatible with steady BDF1 mode");
+        }
         if (data->time.steady)
         {
             if (data->time.positivity.enabled)
@@ -356,9 +786,19 @@ namespace DNDS::Cauchy
                                   (data->output.consoleBold == "auto" || data->output.consoleBold == "always" || data->output.consoleBold == "never") &&
                                   std::find(diagnosticLevels.begin(), diagnosticLevels.end(), data->output.diagnostics.level) != diagnosticLevels.end() &&
                                   data->output.diagnostics.maxBytes > 0 && data->output.diagnostics.rotatedFiles > 0 &&
-                                  data->output.diagnostics.allocationWarmupSteps >= 0 && !data->output.prefix.empty(),
+                                  !data->output.prefix.empty() &&
+                                  !data->output.control.host.empty() &&
+                                  data->output.control.port >= 0 && data->output.control.port <= 65535 &&
+                                  data->output.control.portScanCount >= 1,
                               "invalid Cauchy output controls");
-        DNDS_check_throw_info(data->output.hdfDeflateLevel >= 0 && data->output.hdfDeflateLevel <= 9, "Cauchy output hdfDeflateLevel must be in [0,9]");
+        const auto vtkCompression = ConfiguredHDFCompression(data->output.hdfDeflateLevel, data->output.hdfBitshuffleLZ4,
+                                                             data->output.hdfCompression, data->output.hdfCompressionLevel);
+        const auto checkpointCompression = ConfiguredHDFCompression(data->output.checkpointHdfDeflateLevel, data->output.checkpointHdfBitshuffleLZ4,
+                                                                    data->output.checkpointHdfCompression, data->output.checkpointHdfCompressionLevel);
+        DNDS_check_throw_info(vtkCompression.Valid() && checkpointCompression.Valid() &&
+                                  data->output.hdfChunkSize >= 0 && (!vtkCompression.Enabled() || data->output.hdfChunkSize > 0) &&
+                                  data->output.checkpointHdfChunkSize >= 0 && (!checkpointCompression.Enabled() || data->output.checkpointHdfChunkSize > 0),
+                              "Cauchy HDF output requires a valid filter and level and a positive chunk size when compressed");
         const auto internalVisualization = data->output.implicit.visualizationInterval < 0
                                                ? data->output.implicit.checkpointInterval
                                                : data->output.implicit.visualizationInterval;
@@ -379,11 +819,72 @@ namespace DNDS::Cauchy
         const bool selectedInternalVisualization = hasInternalSnapshots(data->output.visualizationSnapshots, "output.visualizationSnapshots");
         const bool internalCheckpointEnabled = data->output.implicit.checkpointInterval > 0 || selectedInternalCheckpoint;
         const bool internalVisualizationEnabled = internalVisualization > 0 || selectedInternalVisualization;
+        for (const auto &domain : data->domains)
+        {
+            const auto &s = domain.settings;
+            if (!s.immersedWall.enabled)
+                continue;
+            DNDS_check_throw_info(data->domains.size() == 1 && domain.placement.ranks.size() == size_t(size) &&
+                                      !data->treeOverset && data->interfaces.empty() && s.mesh.kind == "cartesian" &&
+                                      s.execution.device == "cpu" && !s.bodyForcing.enabled && !s.implicit.multigrid.levels &&
+                                      s.motion.angularVelocity == Vector3{} && s.motion.translationVelocity == Vector3{},
+                                  "immersed wall requires a single stationary CPU Cartesian tree on all assigned ranks without overset, FAS or body forcing");
+            DNDS_check_throw_info(SupportsMovingStep(data->time) &&
+                                      !internalCheckpointEnabled && !internalVisualizationEnabled && !s.statistics.enabled,
+                                  "immersed wall requires single-step implicit evolution and accepted-step output without fixed-mask statistics");
+            ValidateImmersedWall(s);
+        }
         DNDS_check_throw_info(!internalCheckpointEnabled || data->domains.size() == 1,
                               "exact internal checkpoints currently require one domain");
         DNDS_check_throw_info((!internalCheckpointEnabled && !internalVisualizationEnabled) ||
                                   data->time.steady || data->time.method != "ssprk3",
                               "internal-iteration output requires an implicit method");
+        return SimulationConfig(std::move(data));
+    }
+    SimulationConfig SimulationConfig::WithImmersedTrajectory(std::shared_ptr<const PrescribedTrajectory> trajectory) const
+    {
+        DNDS_check_throw_info(trajectory && Domains().size() == 1 && Domains().front().settings.immersedWall.enabled,
+                              "prescribed immersed motion requires an enabled immersed domain");
+        auto data = std::make_shared<Data>(*_data);
+        auto &s = data->domains.front().settings;
+        DNDS_check_throw_info(s.immersedWall.bodies.empty(), "a body ID is required with an immersed motion table");
+        DNDS_check_throw_info(s.immersedWall.motion.exprtk.exprs.empty(), "immersed trajectory already supplied by ExprTk");
+        s.immersedWall.motion.trajectory = std::move(trajectory);
+        s.immersedWall.motion.Validate(s.mesh.dimension);
+        return SimulationConfig(std::move(data));
+    }
+
+    SimulationConfig SimulationConfig::WithImmersedTrajectory(index body, std::shared_ptr<const PrescribedTrajectory> trajectory) const
+    {
+        DNDS_check_throw_info(trajectory && Domains().size() == 1 && Domains().front().settings.immersedWall.enabled,
+                              "prescribed immersed motion requires an enabled immersed domain");
+        auto data = std::make_shared<Data>(*_data);
+        auto &s = data->domains.front().settings;
+        for (auto &entry : s.immersedWall.bodies)
+            if (entry.body == body)
+            {
+                DNDS_check_throw_info(entry.motion.exprtk.exprs.empty(), "immersed trajectory already supplied by ExprTk");
+                entry.motion.trajectory = std::move(trajectory);
+                entry.motion.Validate(s.mesh.dimension);
+                return SimulationConfig(std::move(data));
+            }
+        DNDS_check_throw_info(false, "unknown immersed motion table ID");
+        return *this;
+    }
+
+    SimulationConfig SimulationConfig::WithTrajectory(const std::string &foreground,
+                                                      std::shared_ptr<const PrescribedTrajectory> trajectory) const
+    {
+        DNDS_check_throw_info(trajectory && TreeOverset() && TreeOverset()->motionInterval > 0 &&
+                                  foreground != TreeOverset()->background,
+                              "a prescribed trajectory needs a moving FG");
+        auto data = std::make_shared<Data>(*_data);
+        auto found = std::find_if(data->domains.begin(), data->domains.end(), [&](const auto &domain)
+                                  { return domain.placement.name == foreground; });
+        DNDS_check_throw_info(found != data->domains.end(), "unknown prescribed foreground");
+        DNDS_check_throw_info(found->settings.motion.exprtk.exprs.empty(), "FG trajectory already supplied by ExprTk");
+        found->settings.motion.trajectory = std::move(trajectory);
+        found->settings.motion.Validate(found->settings.mesh.dimension);
         return SimulationConfig(std::move(data));
     }
     std::vector<DomainRankGroup> SimulationConfig::RankGroups() const

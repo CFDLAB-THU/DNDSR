@@ -2,6 +2,7 @@
 #include "DNDS/Runtime/Storage/BufferAlias.hpp"
 #include "DNDS/Runtime/Execution/CUDAStream.hpp"
 #include "DNDS/Runtime/Storage/AllocationResource.hpp"
+#include "DNDS/Device/CUDADeviceScope.hpp"
 #ifdef DNDS_USE_SYCL
 #    include "DNDS/Runtime/Execution/SYCLExecution.hpp"
 #endif
@@ -38,22 +39,7 @@ namespace DNDS::Runtime
             DNDS_check_throw_info(status == cudaSuccess, cudaGetErrorString(status));
         }
 
-        class DeviceScope
-        {
-            int _previous = -1;
-
-        public:
-            explicit DeviceScope(int ordinal)
-            {
-                CheckCUDA(cudaGetDevice(&_previous));
-                CheckCUDA(cudaSetDevice(ordinal));
-            }
-            ~DeviceScope()
-            {
-                if (cudaSetDevice(_previous) != cudaSuccess)
-                    std::terminate();
-            }
-        };
+        using DeviceScope = DNDS::Device::CUDADeviceScope;
 
         void ValidateStream(ExecutionContext context)
         {
@@ -218,7 +204,7 @@ namespace DNDS::Runtime
             Device GetDevice() const noexcept override { return _device; }
             bool CanReleaseOrdered(ExecutionContext context) const noexcept override
             {
-                return context.device == _device && (!context.stream || (context.stream->GetDevice() == _device && !context.stream->IsRetired())) &&
+                return context.device == _device && (!context.stream || context.stream->IsActiveOn(_device)) &&
                        (_device == Device::Host() || _orderedCUDA || !_bytes);
             }
             void Release(const ExecutionContext *context) noexcept override
@@ -326,6 +312,11 @@ namespace DNDS::Runtime
         }
 #endif
     };
+
+    bool Allocator::AddressAligned(const std::shared_ptr<void> &owner, size_t alignment) noexcept
+    {
+        return reinterpret_cast<uintptr_t>(owner.get()) % alignment == 0;
+    }
 
     void ExecutionContext::Synchronize() const
     {
@@ -589,7 +580,7 @@ namespace DNDS::Runtime
     size_t Buffer::Bytes() const { return _state ? _bytes : 0; }
     Device Buffer::GetDevice() const { return _state ? _state->device : Device::Host(); }
     uint64_t Buffer::Identity() const { return _state ? _state->identity : 0; }
-    void Buffer::SetDiagnosticName(const std::string &name, AllocationSite site) const
+    void Buffer::SetDiagnosticName(const std::string &name, const AllocationSite &site) const
     {
         DNDS_check_throw_info(_state, "cannot name an unallocated buffer");
         Detail::NameAllocation(_state->identity, name, site);
@@ -1000,7 +991,25 @@ namespace DNDS::Runtime
 
     void CopyOperation::Wait()
     {
-        _source.Wait();
-        _destination.Wait();
+        std::exception_ptr first;
+        try
+        {
+            _source.Wait();
+        }
+        catch (...)
+        {
+            first = std::current_exception();
+        }
+        try
+        {
+            _destination.Wait();
+        }
+        catch (...)
+        {
+            if (!first)
+                first = std::current_exception();
+        }
+        if (first)
+            std::rethrow_exception(first);
     }
 }

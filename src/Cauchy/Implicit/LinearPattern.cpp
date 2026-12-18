@@ -1,23 +1,24 @@
 #include "Cauchy/Implicit/LinearPattern.hpp"
+#include "DNDS/Core/IndexBounds.hpp"
 #include <climits>
 
 namespace DNDS::Cauchy
 {
     namespace
     {
-        Runtime::Array<index> Publish(const std::vector<index> &values, const char *name)
+        Runtime::Array<LocalIndex> Publish(const std::vector<index> &values, const char *name)
         {
-            Runtime::Array<index> result(Runtime::RowLayout::Dense(values.size(), 1));
+            Runtime::Array<LocalIndex> result(Runtime::RowLayout::Dense(values.size(), 1));
             {
                 auto write = result.Write();
                 const auto view = write.View<Runtime::FixedRows<1>>();
                 for (index iRow = 0; iRow < index(values.size()); ++iRow)
-                    view(iRow, 0) = values[iRow];
+                    view(iRow, 0) = IndexBounds::Cast<LocalIndex>(values[iRow], name);
             }
             result.SetName(name, DNDS_ALLOCATION_SITE());
             return result;
         }
-        std::vector<index> Copy(const Runtime::Array<index> &values)
+        std::vector<index> Copy(const Runtime::Array<LocalIndex> &values)
         {
             const auto host = values.GetDevice() == Runtime::Device::Host() ? values : values.To(Runtime::Device::Host());
             const auto read = host.Read();
@@ -42,15 +43,10 @@ namespace DNDS::Cauchy
                               "invalid linear native index storage");
         if (indices == LinearIndexStorage::Int32)
         {
-            DNDS_check_throw_info(columns.size() <= size_t(INT_MAX), "int32 linear row count overflow");
-            index entries = 0;
+            IndexBounds::Cast<int>(columns.size(), "Cauchy int32 linear rows");
+            int entries = 0;
             for (const auto &row : columns)
-            {
-                DNDS_check_throw_info(row.size() <= size_t(INT_MAX - entries), "int32 linear entry count overflow");
-                entries += index(row.size());
-                for (const auto column : row)
-                    DNDS_check_throw_info(column >= 0 && column <= INT_MAX, "int32 linear column overflow");
-            }
+                entries = IndexBounds::Add<int>(entries, row.size(), "Cauchy int32 linear CSR offsets");
             _offsets32.emplace(Runtime::RowLayout::Dense(columns.size() + 1, 1));
             _columns32.emplace(Runtime::RowLayout::Dense(entries, 1));
             _offsets32->SetName("Cauchy/linear/pattern/rowOffsets32", DNDS_ALLOCATION_SITE());
@@ -62,7 +58,10 @@ namespace DNDS::Cauchy
             {
                 o(iRow, 0) = int(next);
                 for (const auto column : columns[iRow])
-                    c(next++, 0) = int(column);
+                {
+                    DNDS_check_throw_info(column >= 0, "negative Cauchy linear CSR column");
+                    c(next++, 0) = IndexBounds::Cast<int>(column, "Cauchy int32 linear CSR columns");
+                }
             }
             o(index(columns.size()), 0) = int(next);
             return;
@@ -77,7 +76,10 @@ namespace DNDS::Cauchy
         const auto view = write.View<Runtime::CSRRows>();
         for (index iRow = 0; iRow < index(columns.size()); ++iRow)
             for (index j = 0; j < index(columns[iRow].size()); ++j)
+            {
+                DNDS_check_throw_info(columns[iRow][j] >= 0, "negative Cauchy linear CSR column");
                 view(iRow, j) = columns[iRow][j];
+            }
     }
     LinearPatternStorage LinearPatternStorage::Placed(Runtime::Device device, Runtime::ExecutionContext context) const
     {

@@ -1,5 +1,6 @@
 #include "Cauchy/Config/LinearProvider.hpp"
 #include "Cauchy/Implicit/LinearSolver.hpp"
+#include "Cauchy/Implicit/IterationChecks.hpp"
 #include "Cauchy/Config/CUDAKernelDefaults.hpp"
 #include "DNDS/Diagnostics/Timeline.hpp"
 #include "Cauchy/Implicit/LinearSolverAlgebra.hpp"
@@ -216,10 +217,13 @@ namespace DNDS::Cauchy
             MPIInfo mpi;
             LinearSolveSettings settings;
             LinearExecution execution;
+            NumericalReductions collectives{execution.reductions.value_or(NumericalReductions(mpi.comm))};
             std::unique_ptr<R::EagerEngine> standaloneEngine;
             R::ExecutionStream compute, communication;
             AlgebraAdapter algebra;
             std::unique_ptr<A::LocalProductWorkspace> reductions;
+            std::vector<std::shared_ptr<const R::GlobalReductionBinding>> productSums;
+            std::shared_ptr<const R::GlobalReductionBinding> finiteMinimum;
             std::unique_ptr<LocalAMGPreconditioner> localAMG;
             std::unique_ptr<CPUAMG> cpuAMG;
             std::unique_ptr<GMRES> gmres;
@@ -336,6 +340,15 @@ namespace DNDS::Cauchy
                 if (prototype.Device() != R::Device::Host())
                     reductions = std::make_unique<A::LocalProductWorkspace>(index(prototype.Space().OwnedRows()), Ops::Width(prototype),
                                                                             settings.subspace + 1, prototype.Device());
+                if (reductions)
+                {
+                    auto values = reductions->Results();
+                    const int prefixes = settings.method == "gmres" ? settings.subspace + 1 : int(settings.stopping != "fixedCount");
+                    for (int count = 1; count <= prefixes; ++count)
+                        productSums.push_back(collectives.BindInPlace<real>(values.Storage(), 0, count, R::Reduction::Sum));
+                    if (execution.collectiveChecks)
+                        finiteMinimum = collectives.BindInPlace<real>(values.Storage(), 0, 1, R::Reduction::Min);
+                }
                 if (settings.method == "gmres")
                     gmres = std::make_unique<GMRES>(prototype, settings.subspace, algebra);
                 else
@@ -346,12 +359,14 @@ namespace DNDS::Cauchy
                 if (UsesAMG(settings))
                 {
                     Algebra::AmgXSettings amgx;
-                    amgx.robustACMInverse = settings.robustACMInverse;
                     amgx.aggregateSize = settings.amgxAggregateSize;
+                    amgx.maxLevels = settings.amgMaxLevels;
+                    // Every Cauchy mean/pMG AMG owner must retain the custom
+                    // inverse/fallback registered by LocalAMG's adapter.
                     localAMG = std::make_unique<LocalAMGPreconditioner>(*problem, amgx);
                 }
                 else if (UsesCPUAMG(settings))
-                    cpuAMG = std::make_unique<CPUAMG>(*problem, settings.amgxAggregateSize);
+                    cpuAMG = std::make_unique<CPUAMG>(*problem, settings.amgxAggregateSize, settings.amgMaxLevels);
                 else if (!UsesILU(settings))
                     problem->PrepareDiagonalInverse(compute.Context(), settings.cudaDiagonalInverse == "guardedLU"
                                                                            ? CUDADiagonalInverse::GuardedLU
@@ -363,11 +378,24 @@ namespace DNDS::Cauchy
                 RunLocalStage(mpi, execution.collectiveChecks,
                               std::forward<F>(run), "linear local phase failed");
             }
+            LinearWork work;
+            LinearWork Work() const
+            {
+                auto result = work;
+                result.rows = problem->Space().OwnedRows();
+                result.haloRows = problem->Space().GhostRows();
+                result.matrixBytes = problem->Diagonal().Layout().Elements() * sizeof(real);
+                if (problem->HasAssembledOffDiagonal())
+                    result.matrixBytes += problem->OffDiagonal().Values().Layout().Elements() * sizeof(real);
+                result.iluBytes = problem->ILUValueBytes();
+                return result;
+            }
             Input &Halo(Field &field)
             {
                 const auto found = std::find_if(inputs.begin(), inputs.end(), [&](const auto &input)
                                                 { return Ops::SameStorage(input.field, field); });
                 DNDS_check_throw_info(found != inputs.end(), "linear operator input has no prepared halo binding");
+                work.incrementBytes += problem->Space().GhostRows() * problem->Components() * sizeof(real);
                 return *found;
             }
             void Apply(Field &input, Field &output)
@@ -421,10 +449,10 @@ namespace DNDS::Cauchy
                 Stage([&]
                       { schedule.Join(); });
             }
-            void JacobiSweep(const Field &rhs, Field &input, Field &output, bool knownZero)
+            void JacobiSweep(const Field &rhs, Field &input, Field &output, bool knownZero, bool pendingInverse = false)
             {
                 const TimelineScope timeline("Cauchy/Linear/JacobiSweep");
-                const LinearKernelOptions options{settings.cudaJacobiMapping == "componentGroup"};
+                const LinearKernelOptions options{settings.cudaJacobiMapping == "componentGroup", pendingInverse};
                 auto &first = settings.jacobiLocalSweeps == 2 ? forward : output;
                 auto engine = compute.LockEngine();
                 OperatorSchedule schedule(engine, compute, communication, execution.overlap);
@@ -566,7 +594,7 @@ namespace DNDS::Cauchy
                 // then queue the small-matrix/coefficient-update phase behind
                 // their completion, instead of exposing this host vector.
                 const LinearProfile::Scope timing(profile, LinearProfile::Products);
-                std::vector<real> local, global(probes.size());
+                std::vector<real> local;
                 Stage([&]
                       {
                     auto engine = compute.LockEngine();
@@ -578,6 +606,7 @@ namespace DNDS::Cauchy
                             reductions->SubmitProduct(engine, compute, Ops::Owned(x), Ops::Owned(*probes[i]), i);
                         }
                         engine.Synchronize();
+                        productSums.at(probes.size() - 1)->Submit(engine, compute).WaitHost();
                         local = reductions->ReadResults(index(probes.size()), compute.Context());
                     }
                     else
@@ -585,10 +614,9 @@ namespace DNDS::Cauchy
                         engine.Synchronize();
                         local = Ops::LocalProducts(x, probes, inverseComponentScales);
                     } });
-                MPI::AllreduceInto<MPI::Reduction::Sum>(
-                    MPI::ContiguousView<const real>{local.data(), local.size()},
-                    MPI::ContiguousView<real>{global.data(), global.size()}, mpi.comm);
-                return global;
+                if (!reductions)
+                    collectives.template Reduce<R::Reduction::Sum>(SpanView<real>{local.data(), index(local.size())});
+                return local;
             }
             bool Finite(const Field &x) const
             {
@@ -601,6 +629,8 @@ namespace DNDS::Cauchy
                     {
                         reductions->SubmitFinite(engine, compute, Ops::Owned(x));
                         engine.Synchronize();
+                        if (finiteMinimum)
+                            finiteMinimum->Submit(engine, compute).WaitHost();
                         valid = reductions->ReadResults(1, compute.Context())[0] == 1;
                     }
                     else
@@ -608,8 +638,10 @@ namespace DNDS::Cauchy
                         engine.Synchronize();
                         valid = Ops::LocalFinite(x);
                     } });
+                if (finiteMinimum)
+                    return valid;
                 if (execution.collectiveChecks)
-                    valid = MPI::AllreduceValue<MPI::Reduction::Min>(valid, mpi.comm);
+                    valid = collectives.template Value<R::Reduction::Min>(valid);
                 else if (!valid)
                 {
                     // Unchecked production execution cannot return a local
@@ -627,7 +659,7 @@ namespace DNDS::Cauchy
             const Field &Solution() const { return gmres ? gmres->Solution() : *solution; }
             Linear::LinearIterationReport Solve(
                 const Field &rhs, OptionalRef<const Field> initialGuess,
-                const std::vector<real> &componentScales)
+                const std::vector<real> &componentScales, OptionalRef<IterationChecks> checks = {})
             {
                 const TimelineScope timeline("Cauchy/Linear/Solve");
                 struct FinishProfile
@@ -656,7 +688,9 @@ namespace DNDS::Cauchy
             if (reductions) reductions->SetInverseScales(inverseComponentScales, compute.Context());
             data.problem->Validate(); rhs.Validate();
             Ops::CheckCompatible(data.old, rhs);
-            CheckIdle(rhs, false);
+            DNDS_check_throw_info(!checks || (data.settings.method == "jacobi" && data.settings.stopping == "fixedCount" && !initialGuess),
+                                  "queued linear checks require a fixed zero-start Jacobi solve");
+            if (!checks) CheckIdle(rhs, false);
             Ops::VisitFields(rhs, [&](const auto &field)
             {
                 DNDS_check_throw_info(!A::Detail::Overlaps(field.Owned().Storage(), data.problem->Diagonal().Storage()) &&
@@ -671,11 +705,14 @@ namespace DNDS::Cauchy
             for (const auto &input : data.inputs)
             {
                 input.field.Validate();
-                CheckIdle(input.field, true);
+                if (!checks) CheckIdle(input.field, true);
                 Ops::RequireDistinct(rhs, input.field);
             }
-            diagonal.emplace(data.problem->Diagonal().Read(data.compute.Context()));
-            offDiagonal.emplace(data.problem->ReadOffDiagonal(data.compute.Context()));
+            if (!checks)
+            {
+                diagonal.emplace(data.problem->Diagonal().Read(data.compute.Context()));
+                offDiagonal.emplace(data.problem->ReadOffDiagonal(data.compute.Context()));
+            }
             if (data.localAMG)
             {
                 auto engine = data.compute.LockEngine();
@@ -706,8 +743,19 @@ namespace DNDS::Cauchy
                 // Numerical preparation observation, shared by inline/worker
                 // and device execution. The Krylov loop never consumes an
                 // unobserved inverse; only compact status crosses from CUDA.
-                engine.Synchronize();
-                data.problem->ObserveDiagonalInverse();
+                if (checks)
+                {
+                    data.problem->QueueInverseCheck(data.compute, *checks);
+                    checks->PublishAfterObservation([matrix = data.problem] { matrix->ObserveDiagonalInverse(); });
+                }
+                else
+                {
+                    engine.Synchronize();
+                    data.problem->ObserveDiagonalInverse();
+                }
+            }
+            {
+                auto engine = data.compute.LockEngine();
                 data.problem->ResetQueuedActionStatus(engine, data.compute);
             } });
                 try
@@ -718,8 +766,11 @@ namespace DNDS::Cauchy
                         // each evaluated action. Failed device rows cannot be
                         // hidden by a later successful kernel or finite scratch.
                         auto engine = data.compute.LockEngine();
-                        data.problem->CheckQueuedActions(engine, data.compute);
-                        engine.Synchronize();
+                        data.problem->CheckQueuedActions(engine, data.compute, checks);
+                        if (!checks)
+                            engine.Synchronize();
+                        ++data.work.solves;
+                        data.work.iterations += report.iterations;
                         data.profile.RecordSolve(data.mpi.rank, data.settings, report);
                         return report;
                     };
@@ -801,7 +852,7 @@ namespace DNDS::Cauchy
                             while (report.iterations < data.settings.maxIterations)
                             {
                                 data.JacobiSweep(rhs, current.get(), destination.get(),
-                                                 !initialGuess && report.iterations == 0);
+                                                 !initialGuess && report.iterations == 0, bool(checks));
                                 std::swap(current, destination);
                                 report.jacobiSweeps += data.settings.jacobiLocalSweeps;
                                 report.jacobiInputExchanges += bool(initialGuess) || report.iterations != 0;
@@ -823,7 +874,25 @@ namespace DNDS::Cauchy
                         if (!initialGuess && report.iterations == 0)
                             data.Stage([&]
                                        { algebra.Fill(x, 0); }); // Return a real zero answer if no sweep ran.
-                        report.usable = data.Finite(x);
+                        if (checks)
+                        {
+                            auto engine = data.compute.LockEngine();
+                            if (data.reductions)
+                            {
+                                data.reductions->SubmitFinite(engine, data.compute, Ops::Owned(x));
+                                checks->CaptureFinite(IterationPhase::Linear, data.reductions->Results());
+                            }
+                            else
+                                Ops::VisitFields(x, [&](const auto &field)
+                                                 {
+                                    auto status = std::make_shared<NumericalStatus>();
+                                    R::SubmitArrays(engine, data.compute, [status](auto, auto rows)
+                                        { *status = CPU::RequireFiniteRows(rows, rows.Width()); }, R::Read(field.Owned()));
+                                    checks->CaptureHost(IterationPhase::Linear, [status] { return *status; }); });
+                            report.usable = true; // Provisional until IterationChecks::Observe.
+                        }
+                        else
+                            report.usable = data.Finite(x);
                         report.stop = report.usable ? Linear::LinearStop::FixedCount : Linear::LinearStop::NonFinite;
                         return finish(report); // Residual diagnostics stay unevaluated (NaN).
                     }
@@ -897,14 +966,16 @@ namespace DNDS::Cauchy
                                       (settings.stopping == "residual" || (settings.stopping == "fixedCount" && settings.method != "gmres")) &&
                                       KnownLinearProvider(settings.preconditioner) && settings.maxIterations >= 0 && settings.residualCheckInterval > 0 &&
                                       settings.subspace > 0 && settings.subspace < INT_MAX && settings.sgsSweeps > 0 && settings.iluFill >= -1 && settings.iluFill <= 5 &&
-                                      settings.iluPreconditionerCorrections > 0 &&
+                                      settings.iluPreconditionerCorrections > 0 && settings.amgMaxLevels >= 1 &&
                                       settings.jacobiLocalSweeps >= 1 && settings.jacobiLocalSweeps <= 2 &&
                                       settings.diagonalInverseRefinement >= 0 && settings.diagonalInverseRefinement <= 3 &&
                                       (settings.cudaDiagonalInverse == "batchedSVD" || settings.cudaDiagonalInverse == "guardedLU") &&
                                       (settings.cudaJacobiMapping == "thread" || settings.cudaJacobiMapping == "componentGroup") &&
                                       (prototype.Device() == R::Device::Host() || settings.cudaJacobiMapping == "thread" || problem->HasAssembledOffDiagonal()) &&
                                       (!settings.diagonalInverseRefinement || (!UsesILU(settings) && !UsesAMG(settings) && !UsesCPUAMG(settings) && problem->DiagonalMode() == DiagonalStorage::Block)) &&
-                                      (settings.iluOrdering == "natural" || settings.iluOrdering == "rcm") &&
+                                      (settings.iluOrdering == "natural" || settings.iluOrdering == "rcm" ||
+                                       settings.iluOrdering == "boostRcm" || settings.iluOrdering == "boostMmd" ||
+                                       settings.iluOrdering == "metis") &&
                                       std::isfinite(settings.relativeTolerance) && settings.relativeTolerance >= 0 &&
                                       std::isfinite(settings.absoluteTolerance) && settings.absoluteTolerance >= 0,
                                   "invalid linear solver controls");
@@ -921,7 +992,12 @@ namespace DNDS::Cauchy
                                                                                                                               : 0,
                                                    settings.maxIterations, settings.subspace,
                                                    settings.sgsSweeps, settings.iluFill, settings.iluCoreFirst, settings.exchangeBetweenSweeps,
-                                                   execution.overlap, execution.collectiveChecks, problem->Components(), int(problem->OffDiagonalMode()), settings.stopping == "fixedCount", settings.iluOrdering == "rcm", settings.iluPreconditionerCorrections, settings.jacobiLocalSweeps, settings.residualCheckInterval, int(prototype.Device().space), settings.diagonalInverseRefinement, settings.cudaDiagonalInverse == "guardedLU", settings.cudaJacobiMapping == "componentGroup", settings.amgxAggregateSize, settings.robustACMInverse};
+                                                   execution.overlap, execution.collectiveChecks, problem->Components(), int(problem->OffDiagonalMode()), settings.stopping == "fixedCount",
+                                                   settings.iluOrdering == "rcm" ? 1 : settings.iluOrdering == "boostRcm" ? 2
+                                                                                   : settings.iluOrdering == "boostMmd"   ? 3
+                                                                                   : settings.iluOrdering == "metis"      ? 4
+                                                                                                                          : 0,
+                                                   settings.iluPreconditionerCorrections, settings.jacobiLocalSweeps, settings.residualCheckInterval, int(prototype.Device().space), settings.diagonalInverseRefinement, settings.cudaDiagonalInverse == "guardedLU", settings.cudaJacobiMapping == "componentGroup", settings.amgxAggregateSize, settings.amgMaxLevels};
             auto lowest = integers, highest = integers;
             const std::array<real, 2> tolerances{settings.relativeTolerance, settings.absoluteTolerance};
             auto lowTolerance = tolerances, highTolerance = tolerances;
@@ -991,6 +1067,8 @@ namespace DNDS::Cauchy
         DNDS_check_throw_info(_data, "linear solver was moved");
         return _data->Solution();
     }
+    LinearWork LinearSolver::Work() const { return _data->Work(); }
+    LinearWork DofLinearSolver::Work() const { return _data->Work(); }
     Linear::LinearIterationReport LinearSolver::Solve(
         const Field &rhs, OptionalRef<const Field> initialGuess,
         const std::vector<real> &componentScales)
@@ -1001,10 +1079,29 @@ namespace DNDS::Cauchy
     }
     Linear::LinearIterationReport DofLinearSolver::Solve(
         const EquationDofs &rhs, OptionalRef<const EquationDofs> initialGuess,
-        const std::vector<real> &componentScales)
+        const std::vector<real> &componentScales, OptionalRef<IterationChecks> checks)
     {
         DNDS_check_throw_info(_data, "linear solver was moved");
         auto session = _data->session.Acquire();
-        return _data->Solve(rhs, initialGuess, componentScales);
+        return _data->Solve(rhs, initialGuess, componentScales, checks);
+    }
+    static void UpdateSolveLimits(LinearSolveSettings &settings, index maxIterations, real relativeTolerance, real absoluteTolerance)
+    {
+        DNDS_check_throw_info(maxIterations >= 1 && std::isfinite(relativeTolerance) && relativeTolerance >= 0 &&
+                                  std::isfinite(absoluteTolerance) && absoluteTolerance >= 0,
+                              "invalid live linear solver tolerances");
+        settings.maxIterations = maxIterations;
+        settings.relativeTolerance = relativeTolerance;
+        settings.absoluteTolerance = absoluteTolerance;
+    }
+    void LinearSolver::UpdateTolerances(index maxIterations, real relativeTolerance, real absoluteTolerance)
+    {
+        DNDS_check_throw_info(_data, "linear solver was moved");
+        UpdateSolveLimits(_data->settings, maxIterations, relativeTolerance, absoluteTolerance);
+    }
+    void DofLinearSolver::UpdateTolerances(index maxIterations, real relativeTolerance, real absoluteTolerance)
+    {
+        DNDS_check_throw_info(_data, "linear solver was moved");
+        UpdateSolveLimits(_data->settings, maxIterations, relativeTolerance, absoluteTolerance);
     }
 }

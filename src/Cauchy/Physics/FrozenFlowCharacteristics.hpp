@@ -17,12 +17,13 @@ namespace DNDS::Cauchy
      * The caller supplies consistent face values. The perfect-gas adapter
      * supplies its historical Roe state; the mixture adapter supplies an
      * approximate averaged limiter state. No EOS call or matrix inversion is
-     * performed. The historical ill-conditioned-basis identity fallback is
-     * preserved, separately from optional diagnostic validation in CFV.
+     * performed. Non-finite coefficients retain a componentwise fallback.
+     * The historical LR/RL identity-residual fallback is opt-in; normal
+     * production skips both matrix products unless checkInverse is requested.
      */
     DNDS_DEVICE_CALLABLE inline NumericalResult<FlowCharacteristics> TryFrozenFlowCharacteristics(
         const Vector3 &flowVelocity, real enthalpy, real soundSquared, real beta,
-        real contactEnergy, const Vector3 &faceNormal) noexcept
+        real contactEnergy, const Vector3 &faceNormal, bool checkInverse = false) noexcept
     {
         const Eigen::Vector3d velocity{flowVelocity[0], flowVelocity[1], flowVelocity[2]};
         const Eigen::Vector3d normal{faceNormal[0], faceNormal[1], faceNormal[2]};
@@ -36,6 +37,8 @@ namespace DNDS::Cauchy
         FlowCharacteristics result{};
         result.soundSpeed = sound;
         result.velocity = flowVelocity;
+        result.enthalpy = enthalpy;
+        result.normalVelocity = un;
         auto &r = result.inverse;
         r[0] = r[15] = r[20] = 1;
         r[4] = contactEnergy;
@@ -64,23 +67,26 @@ namespace DNDS::Cauchy
             result.forward[5 * column + 3] = .5 * (dp / soundSquared + acoustic);
             result.forward[5 * column + 4] = .5 * (dp / soundSquared - acoustic);
         }
-        real errors[2]{}, norms[2]{};
         bool valid = true;
         for (int j = 0; j < 25; ++j)
             valid &= std::isfinite(result.forward[j]) && std::isfinite(r[j]);
-        for (int direction = 0; direction < 2; ++direction)
-            for (int i = 0; i < 5; ++i)
-                for (int j = 0; j < 5; ++j)
-                {
-                    real value = 0;
-                    for (int k = 0; k < 5; ++k)
-                        value += direction ? r[i + 5 * k] * result.forward[k + 5 * j] : result.forward[i + 5 * k] * r[k + 5 * j];
-                    norms[direction] += value * value;
-                    value -= i == j;
-                    errors[direction] += value * value;
-                }
-        for (int d = 0; d < 2; ++d)
-            valid &= std::isfinite(errors[d]) && std::isfinite(norms[d]) && errors[d] <= 1e-22 * std::min(real(5), norms[d]);
+        if (checkInverse && valid)
+        {
+            real errors[2]{}, norms[2]{};
+            for (int direction = 0; direction < 2; ++direction)
+                for (int i = 0; i < 5; ++i)
+                    for (int j = 0; j < 5; ++j)
+                    {
+                        real value = 0;
+                        for (int k = 0; k < 5; ++k)
+                            value += direction ? r[i + 5 * k] * result.forward[k + 5 * j] : result.forward[i + 5 * k] * r[k + 5 * j];
+                        norms[direction] += value * value;
+                        value -= i == j;
+                        errors[direction] += value * value;
+                    }
+            for (int d = 0; d < 2; ++d)
+                valid &= std::isfinite(errors[d]) && std::isfinite(norms[d]) && errors[d] <= 1e-22 * std::min(real(5), norms[d]);
+        }
         if (!valid)
         {
             for (int j = 0; j < 25; ++j)
@@ -100,7 +106,7 @@ namespace DNDS::Cauchy
     DNDS_DEVICE_CALLABLE inline NumericalResult<FlowCharacteristics> TryCachedMeanCharacteristics(
         const FlowState &left, const FlowState &right,
         const CharacteristicThermodynamics &leftThermo, const CharacteristicThermodynamics &rightThermo,
-        const Vector3 &faceNormal) noexcept
+        const Vector3 &faceNormal, bool checkInverse = false) noexcept
     {
         if (!(std::isfinite(left[0]) && left[0] > 0 && std::isfinite(right[0]) && right[0] > 0))
             return NumericalStatus{NumericalError::InvalidState, 1};
@@ -117,6 +123,6 @@ namespace DNDS::Cauchy
         const real h = wl * leftThermo.totalEnthalpy + wr * rightThermo.totalEnthalpy;
         const real a2 = wl * leftThermo.soundSpeed * leftThermo.soundSpeed + wr * rightThermo.soundSpeed * rightThermo.soundSpeed;
         const real beta = wl * leftThermo.pressureInternalEnergyDerivative + wr * rightThermo.pressureInternalEnergyDerivative;
-        return TryFrozenFlowCharacteristics(velocity, h, a2, beta, h - a2 / beta, faceNormal);
+        return TryFrozenFlowCharacteristics(velocity, h, a2, beta, h - a2 / beta, faceNormal, checkInverse);
     }
 }

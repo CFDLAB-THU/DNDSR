@@ -81,6 +81,11 @@ namespace DNDS::Cauchy::Bindings
         {
             g.Get().FinishInterfaces();
         }, Released{})
+            .def("observe_all",
+                 [](const PythonGroup &g)
+        {
+            g.Get().ObserveAll();
+        }, Released{})
             .def("observe",
                  [](const PythonGroup &g, size_t domain)
         {
@@ -95,6 +100,16 @@ namespace DNDS::Cauchy::Bindings
                  [](const PythonGroup &g, size_t domain, int stage)
         {
             g.Domain(domain).AdvanceStage(stage);
+        }, Released{})
+            .def("agree_terminal",
+                 [](const PythonGroup &g)
+        {
+            return g.Get().AgreeTerminal();
+        }, Released{})
+            .def("publish_iteration",
+                 [](const PythonGroup &g, bool terminal)
+        {
+            g.Get().PublishIteration(terminal);
         }, Released{})
             .def("finish_iteration", [](const PythonGroup &g)
         {

@@ -1,4 +1,6 @@
 #pragma once
+#include "CFV/Plans/QuadratureLayout.hpp"
+#include "Cauchy/Config/LocalRows.hpp"
 #include "Cauchy/Discretization/EquationPhysicsProfile.hpp"
 #include "Cauchy/Discretization/CUDA/FiniteVolumeRHSFacePackages.hpp"
 
@@ -12,43 +14,56 @@
 #include "Cauchy/Physics/ThermalAdmissibility.hpp"
 #include "CFV/Plans/FiniteVolumePlan.hpp"
 #include "DNDS/Math/ComputeScalar.hpp"
+#include "Cauchy/Discretization/StencilBasisTraits.hpp"
 
 namespace DNDS::Cauchy::CUDA
 {
     using RHSInput = Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::TableRows>;
     using RHSOutput = Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::TableRows>;
     using RHSField = Runtime::PairReadView<real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows>;
-    using RHSIndices = Runtime::RowSelection;
+    using RHSIndices = LocalRowSelection;
     using RHSStatus = Runtime::ArrayView<NumericalStatus, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>;
 
     /// Immutable borrowed numerical geometry; no field values, physics workers
     /// or callback registry. Optional basis/wall views are absent when unused.
     /// The publishing operator retains the underlying metric, stencil and
     /// cache read scopes through every launch using this descriptor.
-    struct RHSGeometry
+    template <class Stencil>
+    struct RHSGeometryT
     {
-        FiniteVolumeStencilView stencil;
-        Runtime::ArrayView<const index, false, Runtime::FixedRows<1>> faceOffsets;
-        Runtime::ArrayView<const real, false, Runtime::FixedRows<8>> cells;
+        Stencil stencil;
+        Runtime::ArrayView<const CFV::LocalIndex, false, Runtime::FixedRows<1>> faceOffsets;
+        Runtime::ArrayView<const real, false, Runtime::FixedRows<3>> cellCent;
+        Runtime::ArrayView<const real, false, Runtime::FixedRows<3>> cellBary;
         Runtime::ArrayView<const real, false, Runtime::FixedRows<7>> quadrature;
-        CFV::ReconstructionPointBasisView basis;
+        typename StencilBasisTraits<Stencil>::PointBasis basis;
         Runtime::ArrayView<const PerfectGasBoundaryParameters, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> conditions;
         Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> wallMean;
-        Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::CSRRows> wallFaces;
+        CFV::SampledScalarRows<const real> wallFaces;
         bool hasBasis = false, hasWall = false;
         Runtime::ArrayView<const ACM::SpatialParameters, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> acm;
         Runtime::ArrayView<const ACM::BoundaryParameters, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> acmBC;
         void ValidateDevice(Runtime::Device device) const;
+        DNDS_DEVICE_CALLABLE index FaceBegin(index face) const { return stencil.metric.FaceQuadratureBegin(face); }
+        DNDS_DEVICE_CALLABLE index FaceEnd(index face) const { return stencil.metric.FaceQuadratureEnd(face); }
+        DNDS_DEVICE_CALLABLE real FaceWeight(index point) const { return stencil.metric.GetFaceWeight(point); }
+        DNDS_DEVICE_CALLABLE Geom::tPoint CellCenter(index cell) const { return stencil.metric.GetCellCent(cell); }
+        DNDS_DEVICE_CALLABLE Geom::tPoint CellBarycenter(index cell) const { return stencil.metric.GetCellBary(cell); }
+        DNDS_DEVICE_CALLABLE index LocalCells() const { return stencil.metric.NumCellProc(); }
         DNDS_DEVICE_CALLABLE FiniteVolumeDetail::SampleRecord FaceSample(index iAux, index iPoint) const
         {
-            return stencil.RHSFaceSample(stencil.stencilFaces(iAux, 0), 0, iPoint);
+            const index face = stencil.stencilFaces(iAux, 0);
+            return stencil.RHSFaceSample(face, stencil.EvaluationSide(face), iPoint);
         }
         DNDS_DEVICE_CALLABLE FiniteVolumeDetail::SampleRecord FaceAnchor(index iAux) const
         {
             const index face = stencil.stencilFaces(iAux, 0);
-            return FaceSample(iAux, faceOffsets(face, 0));
+            return FaceSample(iAux, FaceBegin(face));
         }
     };
+    using RHSGeometry = RHSGeometryT<FiniteVolumeStencilView>;
+    template <int dim>
+    using CartesianRHSGeometry = RHSGeometryT<CartesianFiniteVolumeStencilView<dim>>;
 
     /** Small immutable device publication of a large borrowed descriptor.
      * Construct during workspace setup, after all referenced arrays are placed.
@@ -64,10 +79,48 @@ namespace DNDS::Cauchy::CUDA
 
     public:
         RHSGeometryPublication(RHSGeometry geometry, Runtime::ExecutionContext context);
+        template <int dim>
+        RHSGeometryPublication(CartesianRHSGeometry<dim> geometry, Runtime::ExecutionContext context);
         const RHSGeometry &HostDescriptor() const;
         Runtime::ArrayView<const RHSGeometry, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> View() const;
         Runtime::Device Device() const;
         int MultiprocessorCount() const;
+        int CartesianDimension() const;
+        template <int dim>
+        const CartesianRHSGeometry<dim> &CartesianHostDescriptor() const;
+        template <int dim>
+        Runtime::ArrayView<const CartesianRHSGeometry<dim>, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> CartesianView() const;
+        /// Dispatch once at the launch boundary. Stored and arithmetic meshes
+        /// share the same physics kernels, staging, reductions and selectors.
+        template <class F>
+        decltype(auto) VisitView(F &&visitor) const
+        {
+            if (CartesianDimension() == 2)
+                return std::forward<F>(visitor)(CartesianView<2>());
+            if (CartesianDimension() == 3)
+                return std::forward<F>(visitor)(CartesianView<3>());
+            return std::forward<F>(visitor)(View());
+        }
+        template <int dimension, class F>
+        decltype(auto) VisitDimensionView(F &&visitor) const
+        {
+            static_assert(dimension == 2 || dimension == 3);
+            if (CartesianDimension())
+            {
+                DNDS_check_throw_info(CartesianDimension() == dimension, "RHS static shape and Cartesian publication dimension differ");
+                return std::forward<F>(visitor)(CartesianView<dimension>());
+            }
+            return std::forward<F>(visitor)(View());
+        }
+        template <class F>
+        decltype(auto) VisitHostDescriptor(F &&visitor) const
+        {
+            if (CartesianDimension() == 2)
+                return std::forward<F>(visitor)(CartesianHostDescriptor<2>());
+            if (CartesianDimension() == 3)
+                return std::forward<F>(visitor)(CartesianHostDescriptor<3>());
+            return std::forward<F>(visitor)(HostDescriptor());
+        }
     };
 
     struct RHSKernelParameters
@@ -149,6 +202,8 @@ namespace DNDS::Cauchy::CUDA
         Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Policy> high, low;
         Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::FixedRows<3>> wallForce;
         RHSStatus status;
+        /// One count per face for compressible fallback; optional for ACM,
+        /// which publishes zeros if the caller requests this output.
         Runtime::ArrayView<index, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> fallbackCounts;
     };
     using RHSFaceOutputs = RHSFaceOutputsT<>;

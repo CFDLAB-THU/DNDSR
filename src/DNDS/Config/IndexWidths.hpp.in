@@ -1,0 +1,19 @@
+#pragma once
+
+#include <cstdint>
+
+// Public ABI choices shared by host, CUDA and out-of-tree consumers.
+#define DNDS_CAUCHY_LOCAL_IDX_WIDTH @DNDS_CAUCHY_LOCAL_IDX_WIDTH@
+#define DNDS_CFV_LOCAL_IDX_WIDTH @DNDS_CFV_LOCAL_IDX_WIDTH@
+#define DNDS_CAUCHY_LINEAR_IDX_WIDTH @DNDS_CAUCHY_LINEAR_IDX_WIDTH@
+
+namespace DNDS::Cauchy
+{
+    using LocalIndex = std::int@DNDS_CAUCHY_LOCAL_IDX_WIDTH@_t;
+    using DefaultLinearIndex = std::int@DNDS_CAUCHY_LINEAR_IDX_WIDTH@_t;
+}
+
+namespace DNDS::CFV
+{
+    using LocalIndex = std::int@DNDS_CFV_LOCAL_IDX_WIDTH@_t;
+}

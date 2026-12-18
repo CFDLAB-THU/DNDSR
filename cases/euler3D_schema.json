@@ -1,9 +1,11 @@
 {
     "type": "object",
+    "additionalProperties": false,
     "description": "DNDSR euler3D configuration",
     "properties": {
         "timeMarchControl": {
             "type": "object",
+            "additionalProperties": false,
             "description": "Time marching settings",
             "properties": {
                 "dtImplicit": {
@@ -147,6 +149,7 @@
         },
         "implicitReconstructionControl": {
             "type": "object",
+            "additionalProperties": false,
             "description": "Implicit reconstruction settings",
             "properties": {
                 "useExplicit": {
@@ -252,6 +255,7 @@
                 },
                 "reconstructionMask": {
                     "type": "object",
+                    "additionalProperties": false,
                     "description": "Solver-owned static first-order cell mask, built once during setup; expression OR boundary incidence; masked reconstruction is zero",
                     "properties": {
                         "expression": {
@@ -275,6 +279,7 @@
         },
         "outputControl": {
             "type": "object",
+            "additionalProperties": false,
             "description": "Output settings",
             "properties": {
                 "nConsoleCheck": {
@@ -447,6 +452,7 @@
         },
         "implicitCFLControl": {
             "type": "object",
+            "additionalProperties": false,
             "description": "Implicit CFL settings",
             "properties": {
                 "CFL": {
@@ -500,6 +506,7 @@
         },
         "convergenceControl": {
             "type": "object",
+            "additionalProperties": false,
             "description": "Convergence monitoring settings",
             "properties": {
                 "nTimeStepInternal": {
@@ -567,6 +574,7 @@
         },
         "dataIOControl": {
             "type": "object",
+            "additionalProperties": false,
             "description": "Data I/O and restart settings",
             "properties": {
                 "uniqueStamps": {
@@ -648,6 +656,16 @@
                     "type": "integer",
                     "default": 0,
                     "description": "Reorder cells: 0=natural, 1=reorder"
+                },
+                "meshAuditPersistentIdentity": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Native source-mesh identity diagnostics during setup; disable only for producer-validated input"
+                },
+                "meshAuditClosure": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Native source-mesh cell-face reciprocity diagnostics during setup; required ghost/index checks remain enabled"
                 },
                 "meshBuildWallDist": {
                     "type": "integer",
@@ -769,6 +787,11 @@
                     "minimum": 0.0,
                     "maximum": 9.0
                 },
+                "hdfBitshuffleLZ4": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Use Bitshuffle + LZ4 for VTKHDF. Requires a positive hdfChunkSize and hdfDeflateLevel=0"
+                },
                 "hdfCollOnMeta": {
                     "type": "boolean",
                     "default": true,
@@ -822,6 +845,7 @@
                 },
                 "restartWriter": {
                     "type": "object",
+                    "additionalProperties": false,
                     "description": "Restart file serializer settings",
                     "properties": {
                         "type": {
@@ -836,9 +860,32 @@
                         "hdfDeflateLevel": {
                             "type": "integer",
                             "default": 0,
-                            "description": "HDF5 deflate compression level",
+                            "description": "Legacy deflate level, with 0 leaving filter selection to hdfCompression",
                             "minimum": 0.0,
                             "maximum": 9.0
+                        },
+                        "hdfBitshuffleLZ4": {
+                            "type": "boolean",
+                            "default": false,
+                            "description": "Use the Bitshuffle + LZ4 HDF5 filter. Requires a positive hdfChunkSize and hdfDeflateLevel=0"
+                        },
+                        "hdfCompression": {
+                            "type": "string",
+                            "default": "none",
+                            "description": "HDF5 filter. Explicit filters require a positive hdfChunkSize and inactive legacy filter settings",
+                            "enum": [
+                                "none",
+                                "deflate",
+                                "bitshuffleLZ4",
+                                "zstd"
+                            ]
+                        },
+                        "hdfCompressionLevel": {
+                            "type": "integer",
+                            "default": 1,
+                            "description": "Level for a named deflate (1..9) or Zstandard (1..22) filter",
+                            "minimum": 1.0,
+                            "maximum": 22.0
                         },
                         "hdfChunkSize": {
                             "type": "integer",
@@ -872,6 +919,7 @@
                 },
                 "meshPartitionedWriter": {
                     "type": "object",
+                    "additionalProperties": false,
                     "description": "Partitioned mesh serializer settings",
                     "properties": {
                         "type": {
@@ -886,9 +934,32 @@
                         "hdfDeflateLevel": {
                             "type": "integer",
                             "default": 0,
-                            "description": "HDF5 deflate compression level",
+                            "description": "Legacy deflate level, with 0 leaving filter selection to hdfCompression",
                             "minimum": 0.0,
                             "maximum": 9.0
+                        },
+                        "hdfBitshuffleLZ4": {
+                            "type": "boolean",
+                            "default": false,
+                            "description": "Use the Bitshuffle + LZ4 HDF5 filter. Requires a positive hdfChunkSize and hdfDeflateLevel=0"
+                        },
+                        "hdfCompression": {
+                            "type": "string",
+                            "default": "none",
+                            "description": "HDF5 filter. Explicit filters require a positive hdfChunkSize and inactive legacy filter settings",
+                            "enum": [
+                                "none",
+                                "deflate",
+                                "bitshuffleLZ4",
+                                "zstd"
+                            ]
+                        },
+                        "hdfCompressionLevel": {
+                            "type": "integer",
+                            "default": 1,
+                            "description": "Level for a named deflate (1..9) or Zstandard (1..22) filter",
+                            "minimum": 1.0,
+                            "maximum": 22.0
                         },
                         "hdfChunkSize": {
                             "type": "integer",
@@ -933,6 +1004,7 @@
         },
         "boundaryDefinition": {
             "type": "object",
+            "additionalProperties": false,
             "description": "Periodic boundary geometry",
             "properties": {
                 "PeriodicTranslation1": {
@@ -1026,6 +1098,7 @@
         },
         "limiterControl": {
             "type": "object",
+            "additionalProperties": false,
             "description": "Slope limiter settings",
             "properties": {
                 "useLimiter": {
@@ -1080,6 +1153,7 @@
                 },
                 "limitedVR": {
                     "type": "object",
+                    "additionalProperties": false,
                     "description": "Limited variational reconstruction settings",
                     "properties": {
                         "pressureJumpStart": {
@@ -1349,6 +1423,7 @@
         },
         "linearSolverControl": {
             "type": "object",
+            "additionalProperties": false,
             "description": "Linear solver settings",
             "properties": {
                 "jacobiCode": {
@@ -1439,6 +1514,7 @@
                     "description": "Per-level coarse grid linear solver settings",
                     "additionalProperties": {
                         "type": "object",
+                        "additionalProperties": false,
                         "properties": {
                             "jacobiCode": {
                                 "type": "integer",
@@ -1500,6 +1576,7 @@
                 },
                 "directPrecControl": {
                     "type": "object",
+                    "additionalProperties": false,
                     "description": "Direct preconditioner settings",
                     "properties": {
                         "useDirectPrec": {
@@ -1523,6 +1600,7 @@
         },
         "timeAverageControl": {
             "type": "object",
+            "additionalProperties": false,
             "description": "Time averaging settings",
             "properties": {
                 "enabled": {
@@ -1534,6 +1612,7 @@
         },
         "others": {
             "type": "object",
+            "additionalProperties": false,
             "description": "Miscellaneous settings",
             "properties": {
                 "nFreezePassiveInner": {
@@ -1554,6 +1633,7 @@
                 },
                 "recMatrixWriter": {
                     "type": "object",
+                    "additionalProperties": false,
                     "description": "Serializer for reconstruction matrix output",
                     "properties": {
                         "type": {
@@ -1568,9 +1648,32 @@
                         "hdfDeflateLevel": {
                             "type": "integer",
                             "default": 0,
-                            "description": "HDF5 deflate compression level",
+                            "description": "Legacy deflate level, with 0 leaving filter selection to hdfCompression",
                             "minimum": 0.0,
                             "maximum": 9.0
+                        },
+                        "hdfBitshuffleLZ4": {
+                            "type": "boolean",
+                            "default": false,
+                            "description": "Use the Bitshuffle + LZ4 HDF5 filter. Requires a positive hdfChunkSize and hdfDeflateLevel=0"
+                        },
+                        "hdfCompression": {
+                            "type": "string",
+                            "default": "none",
+                            "description": "HDF5 filter. Explicit filters require a positive hdfChunkSize and inactive legacy filter settings",
+                            "enum": [
+                                "none",
+                                "deflate",
+                                "bitshuffleLZ4",
+                                "zstd"
+                            ]
+                        },
+                        "hdfCompressionLevel": {
+                            "type": "integer",
+                            "default": 1,
+                            "description": "Level for a named deflate (1..9) or Zstandard (1..22) filter",
+                            "minimum": 1.0,
+                            "maximum": 22.0
                         },
                         "hdfChunkSize": {
                             "type": "integer",
@@ -1606,6 +1709,7 @@
         },
         "restartState": {
             "type": "object",
+            "additionalProperties": false,
             "description": "Restart checkpoint state",
             "properties": {
                 "iStep": {
@@ -1644,6 +1748,7 @@
         },
         "eulerSettings": {
             "type": "object",
+            "additionalProperties": false,
             "description": "Euler evaluator physics settings",
             "properties": {
                 "useScalarJacobian": {
@@ -1674,7 +1779,7 @@
                 "direct2ndRecMethod": {
                     "type": "integer",
                     "default": 1,
-                    "description": "Direct 2nd-order reconstruction method"
+                    "description": "Gradient reconstruction: 1=Green-Gauss (interior weighting from subs2ndOrderGGScheme), 11=GGMP, 2=least squares; boundary values use post-BC left/right face averages"
                 },
                 "specialBuiltinInitializer": {
                     "type": "integer",
@@ -1691,6 +1796,11 @@
                     "default": 1.0,
                     "description": "uRec beta compression power"
                 },
+                "uRecClippedReferencePolicy": {
+                    "type": "string",
+                    "default": "fallbackToBase",
+                    "description": "Clipped-composition reconstruction energy policy: fallbackToBase or backtracking"
+                },
                 "forceVolURecBeta": {
                     "type": "boolean",
                     "default": true,
@@ -1703,6 +1813,7 @@
                 },
                 "SAConfig": {
                     "type": "object",
+                    "additionalProperties": false,
                     "description": "Spalart-Allmaras model options and source limits",
                     "properties": {
                         "productionLimit": {
@@ -1720,6 +1831,7 @@
                 },
                 "KOmegaConfig": {
                     "type": "object",
+                    "additionalProperties": false,
                     "description": "Wilcox k-omega kernel settings",
                     "properties": {
                         "turbulentViscosityLimit": {
@@ -1738,6 +1850,7 @@
                 },
                 "KOmegaSSTConfig": {
                     "type": "object",
+                    "additionalProperties": false,
                     "description": "Menter k-omega SST kernel settings",
                     "properties": {
                         "turbulentViscosityLimit": {
@@ -1748,14 +1861,20 @@
                         },
                         "productionLimit": {
                             "type": "number",
-                            "default": 20.0,
+                            "default": 10.0,
                             "description": "SST production limit multiplier",
                             "minimum": 0.0
+                        },
+                        "implicitAdditionalSinks": {
+                            "type": "boolean",
+                            "default": false,
+                            "description": "Add nonnegative frozen-coefficient SST source sink derivatives to the implicit diagonal; does not change the RHS"
                         }
                     }
                 },
                 "RKEConfig": {
                     "type": "object",
+                    "additionalProperties": false,
                     "description": "Realizable k-epsilon kernel settings",
                     "properties": {
                         "turbulentViscosityLimit": {
@@ -1932,12 +2051,12 @@
                 "ransSource2nd": {
                     "type": "integer",
                     "default": 0,
-                    "description": "RANS source 2nd-order"
+                    "description": "Use legacy unweighted arithmetic-mean Green-Gauss for RANS source gradient columns, with immutable cell means and post-BC face averages; reconstructed states/quadrature are retained; direct-FV uses its prepared gradient instead"
                 },
                 "source2nd": {
                     "type": "integer",
                     "default": 0,
-                    "description": "Source term 2nd-order"
+                    "description": "Use legacy unweighted arithmetic-mean Green-Gauss for all source gradient columns, with immutable cell means and post-BC face averages; reconstructed states/quadrature are retained; direct-FV uses its prepared gradient instead"
                 },
                 "usePrimGradInVisFlux": {
                     "type": "integer",
@@ -1947,7 +2066,7 @@
                 "useSourceGradFixGG": {
                     "type": "integer",
                     "default": 0,
-                    "description": "Use source gradient fix for Green-Gauss"
+                    "description": "Correct reconstructed source gradients by integrated face-average-minus-pre-BC-polynomial-trace jumps, including fixUL changes to the left face state"
                 },
                 "nCentralSmoothStep": {
                     "type": "integer",
@@ -1967,6 +2086,7 @@
                 },
                 "reactorStepSettings": {
                     "type": "object",
+                    "additionalProperties": false,
                     "description": "Cantera reactor settings for direct source substeps",
                     "properties": {
                         "rtol": {
@@ -1996,6 +2116,7 @@
                 },
                 "reactiveSplitIndicator": {
                     "type": "object",
+                    "additionalProperties": false,
                     "description": "Dimensionless RRI selector: chi=0 is coupled and chi=1 is Strang",
                     "properties": {
                         "indicatorMode": {
@@ -2171,6 +2292,7 @@
                 },
                 "frameConstRotation": {
                     "type": "object",
+                    "additionalProperties": false,
                     "description": "Constant-rotation reference frame settings",
                     "properties": {
                         "enabled": {
@@ -2205,6 +2327,7 @@
                 },
                 "cLDriverSettings": {
                     "type": "object",
+                    "additionalProperties": false,
                     "description": "CL driver settings",
                     "properties": {
                         "AOAInit": {
@@ -2375,6 +2498,7 @@
                     "description": "Box region initializers",
                     "items": {
                         "type": "object",
+                        "additionalProperties": false,
                         "properties": {
                             "x0": {
                                 "type": "number",
@@ -2463,6 +2587,7 @@
                     "description": "Plane region initializers",
                     "items": {
                         "type": "object",
+                        "additionalProperties": false,
                         "properties": {
                             "a": {
                                 "type": "number",
@@ -2541,6 +2666,7 @@
                     "description": "Exprtk expression initializers",
                     "items": {
                         "type": "object",
+                        "additionalProperties": false,
                         "properties": {
                             "exprs": {
                                 "type": "array",
@@ -2568,6 +2694,7 @@
                 },
                 "idealGasProperty": {
                     "type": "object",
+                    "additionalProperties": false,
                     "description": "Ideal gas thermodynamic properties",
                     "properties": {
                         "gamma": {
@@ -2649,6 +2776,7 @@
                 },
                 "reactiveFlow": {
                     "type": "object",
+                    "additionalProperties": false,
                     "properties": {
                         "enabled": {
                             "type": "boolean",
@@ -2711,6 +2839,7 @@
         },
         "vfvSettings": {
             "type": "object",
+            "additionalProperties": false,
             "description": "Variational reconstruction settings",
             "properties": {
                 "maxOrder": {
@@ -2723,6 +2852,12 @@
                     "type": "integer",
                     "default": 1,
                     "description": "Global integration degree",
+                    "minimum": 0.0
+                },
+                "geometryOrder": {
+                    "type": "integer",
+                    "default": 0,
+                    "description": "Integration degree for cell volume and barycenter (0 => INT_ORDER_MAX)",
                     "minimum": 0.0
                 },
                 "ignoreMeshGeometryDeficiency": {
@@ -2764,7 +2899,7 @@
                 },
                 "SORInstead": {
                     "type": "boolean",
-                    "default": true,
+                    "default": false,
                     "description": "Use SOR instead of relaxed Jacobi"
                 },
                 "smoothThreshold": {
@@ -2801,12 +2936,13 @@
                 },
                 "svdTolerance": {
                     "type": "number",
-                    "default": 0.0,
+                    "default": 1e-13,
                     "description": "SVD tolerance for reconstruction",
                     "minimum": 0.0
                 },
                 "baseSettings": {
                     "type": "object",
+                    "additionalProperties": false,
                     "description": "Basis function settings",
                     "properties": {
                         "localOrientation": {
@@ -2823,6 +2959,7 @@
                 },
                 "functionalSettings": {
                     "type": "object",
+                    "additionalProperties": false,
                     "description": "Functional/weight settings",
                     "properties": {
                         "scaleType": {

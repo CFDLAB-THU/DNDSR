@@ -27,6 +27,7 @@ namespace DNDS::Cauchy
     class PreparedCheckpoint
     {
         friend class Domain;
+        void AttachStatistics(Json metadata, Runtime::Array<real> values);
         struct InternalFields
         {
             size_t ownedEquations = 0;

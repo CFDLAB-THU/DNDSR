@@ -63,6 +63,24 @@ namespace DNDS::Cauchy
     {
         if (!(index(point.size()) == _components))
             return NumericalStatus{NumericalError::InvalidState, 1, -1};
+        if (condition.immersed)
+        {
+            if (!_equation.IsACM() || _components != 4 || !interfaceValues.data || interfaceRow < 0 ||
+                interfaceRow >= interfaceValues.RowCount() || interfaceValues.Width() != 4)
+                return NumericalStatus{NumericalError::InvalidState, 4, -1};
+            // At the full face, sample the extension directly for Green–
+            // Gauss and the viscous penalty. Only velocity is Dirichlet.
+            // Reflecting the fitted pressure too would put the extrapolation
+            // error into ACM's dissipative continuity flux and overprescribe
+            // the wall. Use the one-sided reconstructed pressure there.
+            const bool exterior = stateKind == BoundaryPointStateKind::ExteriorState;
+            for (int j = 0; j < (exterior ? 3 : 4); ++j)
+            {
+                const real trace = interfaceValues(interfaceRow, j);
+                point[j] = exterior ? 2 * trace - point[j] : trace;
+            }
+            return {};
+        }
         if (condition.kind == BoundaryKind::Interface)
         {
             if (!(
@@ -71,7 +89,9 @@ namespace DNDS::Cauchy
                     interfaceValues.Width() == _components))
                 return NumericalStatus{NumericalError::InvalidState, 2, -1};
             for (index j = 0; j < _components; ++j)
-                point[size_t(j)] = interfaceValues(interfaceRow, j);
+                point[size_t(j)] = stateKind == BoundaryPointStateKind::ViscousPenaltyTrace
+                                       ? .5 * (point[size_t(j)] + interfaceValues(interfaceRow, j))
+                                       : interfaceValues(interfaceRow, j);
             return {};
         }
 
@@ -95,7 +115,9 @@ namespace DNDS::Cauchy
             if (!ACM::ExteriorAt(params, kind, point, condition, normal, location, frame.KernelParameters(), exterior, int(_components), omega))
                 return {NumericalError::UnsupportedRequest};
             for (int j = 0; j < _components; ++j)
-                point[j] = stateKind == BoundaryPointStateKind::ExteriorState ? exterior[j] : 0.5 * (point[j] + exterior[j]);
+                point[j] = stateKind == BoundaryPointStateKind::ExteriorState
+                               ? exterior[j]
+                               : ACM::PenaltyFaceValue(kind, point[j], exterior[j]);
             return {};
         }
         FlowState inside{};

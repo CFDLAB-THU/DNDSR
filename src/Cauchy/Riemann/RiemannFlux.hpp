@@ -51,8 +51,45 @@ namespace DNDS::Cauchy::Riemann
         HLLEP_V1,
         AUSMPWPlus,
         AUSMPlusUp,
-        AUSMPlusUp2
+        AUSMPlusUp2,
+        HLL,
+        HLLE
     };
+
+    enum class DissipationMode
+    {
+        Unknown = -1,
+        FullUpwind = 0,
+        Constant = 1,
+        DES = 2
+    };
+
+    enum class PressureBlendFlux
+    {
+        Unknown = -1,
+        None,
+        LLF,
+        HLLE,
+        HLL
+    };
+
+    enum class RotationMode
+    {
+        None,
+        VelocityJump,
+        FaceNormal
+    };
+    struct Rotation
+    {
+        RotationMode mode = RotationMode::None;
+        Solver secondary = Solver::Rusanov;
+        DNDS_DEVICE_CALLABLE bool Enabled() const noexcept { return mode != RotationMode::None; }
+    };
+
+    DNDS_DEVICE_CALLABLE constexpr bool IsAUSM(Solver solver)
+    {
+        return solver >= Solver::AUSMPWPlus && solver <= Solver::AUSMPlusUp2;
+    }
 
     /// Pure scheme metadata, shared by host preparation and device point code.
     DNDS_DEVICE_CALLABLE constexpr Requirements RequiredInputs(Solver solver)
@@ -60,8 +97,9 @@ namespace DNDS::Cauchy::Riemann
         const bool roe = solver >= Solver::Roe && solver <= Solver::Roe_M9;
         const bool linearization = (roe && solver != Solver::Roe_M2) ||
                                    solver == Solver::HLLEP || solver == Solver::HLLEP_V1 || solver == Solver::HLLC;
-        return {true, true, linearization, solver != Solver::Rusanov, linearization,
-                solver == Solver::HLLC, solver >= Solver::AUSMPWPlus};
+        const bool twoWave = solver == Solver::HLL || solver == Solver::HLLE;
+        return {true, true, linearization, solver != Solver::Rusanov && !twoWave, linearization,
+                solver == Solver::HLLC || solver == Solver::HLLE, IsAUSM(solver)};
     }
 
     /// Equation-prepared Roe linearization. contactProjection is a row of its
@@ -110,6 +148,7 @@ namespace DNDS::Cauchy::Riemann
     {
         FlowStateT<Scalar> flux;
         Scalar acousticMinus, contact, acousticPlus;
+        bool rotated = false;
     };
     using FluxResult = FluxResultT<real>;
     template <class Scalar>
@@ -117,6 +156,8 @@ namespace DNDS::Cauchy::Riemann
     {
         Scalar dLambda = 0, fixScale = 1, incrementScale = 1;
         Scalar referenceMach = Scalar(.1), pressureStencilMin = DNDS::Math::ScalarMaxFinite<Scalar>();
+        Rotation rotation{};
+        Scalar dissipationScale = 1;
     };
     using FluxSettings = FluxSettingsT<real>;
 
@@ -178,9 +219,9 @@ namespace DNDS::Cauchy::Riemann
     class RiemannFlux
     {
         Solver _solver;
-        explicit RiemannFlux(Solver solver) : _solver(solver) {}
 
     public:
+        explicit RiemannFlux(Solver solver) noexcept : _solver(solver) {}
         static RiemannFlux Resolve(const std::string &name);
         static bool Available(const std::string &name);
         DNDS_DEVICE_CALLABLE Solver Kind() const { return _solver; }

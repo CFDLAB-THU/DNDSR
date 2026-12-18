@@ -1,4 +1,5 @@
 #pragma once
+#include "Cauchy/Config/LocalRows.hpp"
 
 #include "DNDS/Core/RowRanges.hpp"
 
@@ -23,7 +24,7 @@ namespace DNDS::Cauchy::CPU
     {
         OffDiagonalView blocks;
         LinearPatternView pattern;
-        Runtime::RowSelection rows;
+        LocalRowSelection rows;
         LinearDiagonalRows diagonal;
         index components;
         bool fullDiagonal;
@@ -50,6 +51,6 @@ namespace DNDS::Cauchy::CPU
     void UpperSGSRows(const LinearBlockInput &, LinearDofRead rhs, LinearDofRead old, LinearDofRead forward, LinearDofRead ghost, LinearDofWrite output, bool zeroStart);
     /// Fill the rank-local ILU template before the generic LU factorizer runs.
     void FillLinearFactor(LinearDiagonalRows diagonal, OffDiagonalView blocks, Algebra::BlockMatrixView<real> factor,
-                          LinearColumnsView sourceBlocks,
+                          Runtime::ArrayView<const LocalIndex, Runtime::AccessBoundsChecks, Runtime::CSRRows> sourceBlocks,
                           index components, bool fullDiagonal, bool rowMajorBlocks = false);
 }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Cauchy/Physics/EquationSystem.hpp"
+#include "DNDS/Config/IndexWidths.hpp"
 #include "Cauchy/State/EquationDofs.hpp"
 #include "Cauchy/Core/StateEpoch.hpp"
 #include "Geom/Spatial/ElementGeometry.hpp"
@@ -21,7 +22,7 @@ namespace DNDS::Cauchy
     /// face center. This is prepared geometry, validated by its FiniteVolume.
     struct BoundaryPoint
     {
-        index cell, face, quadrature;
+        LocalIndex cell, face, quadrature;
         int zone;
         Vector3 point, normal;
         bool interface;
@@ -32,16 +33,20 @@ namespace DNDS::Cauchy
     /// is this record's ordinal in the boundary-face registry.
     struct BoundaryFaceRange
     {
-        index face = UnInitIndex;
-        index quadratureBegin = 0;
-        index quadratureCount = 0;
+        LocalIndex face = -1;
+        LocalIndex quadratureBegin = 0;
+        LocalIndex quadratureCount = 0;
         bool interface = false;
+        LocalIndex cell = -1;
+        int zone = 0;
     };
     /// One completed inter-domain matching/sampling source retained by a
     /// boundary publication. Poses are exact values for this physical stage;
     /// routeGeneration changes whenever matching is rebuilt. routeOwner pins
     /// the distributed match, return route and donor geometry snapshot after
-    /// the controller returns. Payload arrays remain owned by BoundaryInputs.
+    /// the controller returns. After same-geometry redistribution, a frozen
+    /// trace retains only its origin identity; routes and donors are rebuilt
+    /// at the next configured refresh. Payload arrays belong to BoundaryInputs.
     struct BoundaryInterfaceSource
     {
         index donorDomain = -1, receiverDomain = -1;
@@ -76,6 +81,14 @@ namespace DNDS::Cauchy
     {
     private:
         friend class FiniteVolume;
+        friend class InterfaceCoupling;
+        // Dimensionless auxiliary values are kept out of the equation schema.
+        // Packet owners alone may update these arrays before publication.
+        struct Shields
+        {
+            Runtime::Array<real> quadrature, centers;
+        };
+        std::optional<Shields> _shields;
         EquationDofs _quadrature;
         EquationDofs _faceCenters;
         EquationPropertyKey _property;
@@ -94,6 +107,7 @@ namespace DNDS::Cauchy
             StateEpoch epoch;
             std::vector<uint64_t> versions, shapes, faceVersions, faceShapes;
             std::vector<BoundaryInterfaceSource> sources;
+            std::array<uint64_t, 2> shieldVersions{};
         };
         struct PublicationSlot
         {
@@ -114,6 +128,11 @@ namespace DNDS::Cauchy
               _property(std::move(property)), _admissibility(std::move(admissibility)) {}
 
     public:
+        const Runtime::Array<real> *InterfaceShield(bool quadrature) const
+        {
+            return _shields ? (quadrature ? &_shields->quadrature : &_shields->centers) : nullptr;
+        }
+        bool IsPublished() const { return bool(Published()); }
         /// O(1) identity of a completed publication, preserved by packet alias.
         /// This does not test live payload versions: ValidateBoundaryInputs
         /// separately rejects a write or shape edit after publication.
@@ -154,4 +173,7 @@ namespace DNDS::Cauchy
             return publication->sources;
         }
     };
+    /// Transaction-local deduplication of frozen packet publications. The cache
+    /// is released after redistribution; it never becomes another field owner.
+    using BoundaryMigrationCache = std::vector<std::pair<BoundaryInputs, BoundaryInputs>>;
 }

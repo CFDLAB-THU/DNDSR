@@ -1,5 +1,6 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest.h"
+#include "UnsafeMathComparison.hpp"
 #include "Cauchy/Physics/PerfectGas.hpp"
 #include "Cauchy/Physics/PerfectGasViscousFlux.hpp"
 #include "Cauchy/Physics/PerfectGasCompute.hpp"
@@ -13,6 +14,7 @@
 #include "Cauchy/Physics/ReconstructionPositivity.hpp"
 #include "Cauchy/Physics/ThermalAdmissibility.hpp"
 #include "Cauchy/Physics/EquationSystem.hpp"
+#include "Cauchy/Physics/CompactGradientCharacteristics.hpp"
 #include "Cauchy/Physics/ViscousFlux.hpp"
 #include "Cauchy/Discretization/ViscousFlux.hpp"
 #include "Euler/Gas.hpp"
@@ -433,16 +435,30 @@ TEST_CASE("Thermal PP uses an internal-energy temperature bound including shifte
     tooFast[1] += .1;
     CHECK(C::AdmissibleFraction(nearlyCold, tooFast, tinyTemperature) == 0);
 }
-TEST_CASE("Cold mean limiter characteristics retain a reliable inverse without altering physical sound speed")
+TEST_CASE("Cold mean limiter characteristics retain finite analytic waves without identity fallback")
 {
     const auto equation = C::EquationSystem::Resolve(C::EquationSettings{});
     const auto state = equation.Gas().Conservative({1, 1, .2, .1, 1e-10});
     const auto physical = equation.PrepareFluxState(state);
     const auto basis = equation.PrepareCharacteristics(state, state, {1, 0, 0});
     const Eigen::Map<const Eigen::Matrix<double, 5, 5>> l(basis.forward.data()), r(basis.inverse.data());
-    CHECK((l * r).isApprox(Eigen::Matrix<double, 5, 5>::Identity(), 1e-7));
-    CHECK(basis.componentwiseFallback);
+    CHECK(l.allFinite());
+    CHECK(r.allFinite());
+    CHECK_FALSE(basis.componentwiseFallback);
+    CHECK(r(0, 0) == 1);
+    CHECK(r(1, 0) == 1);
+    CHECK(l(0, 4) == doctest::Approx(-.4 / (basis.soundSpeed * basis.soundSpeed)));
     CHECK(physical.soundSpeed * physical.soundSpeed == doctest::Approx(1.4 * equation.Gas().Pressure(state)).epsilon(1e-12));
+    const auto checked = C::TryPerfectGasCharacteristics(equation.Gas(), state, state, {1, 0, 0}, true);
+    REQUIRE(checked);
+    CHECK(checked.value.componentwiseFallback);
+    for (int j = 0; j < 25; ++j)
+    {
+        CHECK(checked.value.forward[j] == double(j % 6 == 0));
+        CHECK(checked.value.inverse[j] == double(j % 6 == 0));
+    }
+    const auto compact = C::CompactGradientCharacteristics::Prepare({1, 0, 0}, checked.value);
+    CHECK(compact.value[14] == 0);
 }
 TEST_CASE("Perfect-gas characteristic matrices match independent Euler analytic matrices in rotated frames")
 {
@@ -478,6 +494,128 @@ TEST_CASE("Perfect-gas characteristic matrices match independent Euler analytic 
             CHECK(r.col(iWave).isApprox(eulerR.col(permutation[iWave]), 2e-13));
         }
     }
+}
+TEST_CASE("Compact gradient characteristics reproduce the independent dense action and nonfinite fallback")
+{
+    const C::PerfectGas gas{};
+    for (const double pressure : {1e-10, .01, 1., 100.})
+        for (const Eigen::Vector3d n : {Eigen::Vector3d::UnitX().eval(), Eigen::Vector3d{1, -2, 3}.normalized().eval()})
+        {
+            const auto left = gas.Conservative({.7, .4, -.2, .1, pressure});
+            const auto right = gas.Conservative({1.6, -.3, .1, .2, pressure * 1.3});
+            const auto dense = C::TryPerfectGasCharacteristics(gas, left, right, {n[0], n[1], n[2]});
+            REQUIRE(dense);
+            const auto compact = C::CompactGradientCharacteristics::Prepare({n[0], n[1], n[2]}, dense.value);
+            const Eigen::Map<const Eigen::Matrix<double, 5, 5>> l(dense.value.forward.data()), r(dense.value.inverse.data());
+            for (int column = 0; column < 6; ++column)
+            {
+                Eigen::Matrix<double, 5, 1> v;
+                for (int j = 0; j < 5; ++j)
+                    v[j] = column < 5 ? double(column == j) : (j - 2.) * .137;
+                double waves[5], restored[5], inverse[5];
+                compact.Forward(v.data(), waves);
+                compact.Inverse(waves, restored);
+                compact.Inverse(v.data(), inverse);
+                const Eigen::Matrix<double, 5, 1> forwardOracle = l * v, inverseOracle = r * v;
+                for (int j = 0; j < 5; ++j)
+                {
+                    CHECK(waves[j] == doctest::Approx(forwardOracle[j]).epsilon(3e-12).scale(1));
+                    CHECK(inverse[j] == doctest::Approx(inverseOracle[j]).epsilon(3e-12).scale(1));
+                    CHECK(restored[j] == doctest::Approx(v[j]).epsilon(1e-10).scale(1));
+                }
+            }
+        }
+    // Valid positive thermal inputs can still overflow coefficient assembly.
+    // This retains the finite-coefficient fallback, without a matrix product.
+    const auto dense = C::TryFrozenFlowCharacteristics({0, 0, 0}, 1,
+                                                       std::numeric_limits<double>::min(), 100, 0, {1, 0, 0});
+    REQUIRE(dense);
+    REQUIRE(dense.value.componentwiseFallback);
+    const auto compact = C::CompactGradientCharacteristics::Prepare({1, 0, 0}, dense.value);
+    const double v[5]{1, -.2, .4, -.7, .3};
+    double output[5];
+    compact.Forward(v, output);
+    for (int j = 0; j < 5; ++j)
+        CHECK(output[j] == v[j]);
+    compact.Inverse(v, output);
+    for (int j = 0; j < 5; ++j)
+        CHECK(output[j] == v[j]);
+}
+TEST_CASE("Inline compact preparation matches the dense-derived tuple and preserves optional fallback")
+{
+    C::PerfectGas gas;
+    for (const double gamma : {1.4, 5. / 3.})
+        for (const double speed : {.1, 1., 100.})
+            for (const Eigen::Vector3d n : {Eigen::Vector3d::UnitX().eval(), Eigen::Vector3d::UnitY().eval(), Eigen::Vector3d{1, -2, 3}.normalized().eval()})
+            {
+                gas.gamma = gamma;
+                const C::Vector3 normal{n[0], n[1], n[2]};
+                const auto left = gas.Conservative({.7, .4 * speed, -.2 * speed, .1 * speed, .13});
+                const auto right = gas.Conservative({1.6, -.3 * speed, .1 * speed, .2 * speed, .8});
+                const auto dense = C::TryPerfectGasCharacteristics(gas, left, right, normal);
+                const auto direct = C::CompactGradientCharacteristics::TryPrepare(gas, left, right, normal);
+                REQUIRE(dense);
+                REQUIRE(direct);
+                const auto derived = C::CompactGradientCharacteristics::Prepare(normal, dense.value);
+                for (int j = 0; j < C::CompactGradientCharacteristics::Width; ++j)
+                    CHECK(direct.value.value[j] == doctest::Approx(derived.value[j]).epsilon(2e-14).scale(1));
+                const double input[5]{.31, -.27, .17, .09, -.53};
+                double waves[5], back[5], denseWaves[5], denseBack[5];
+                direct.value.Forward(input, waves);
+                direct.value.Inverse(input, back);
+                derived.Forward(input, denseWaves);
+                derived.Inverse(input, denseBack);
+                for (int j = 0; j < 5; ++j)
+                {
+                    CHECK(waves[j] == doctest::Approx(denseWaves[j]).epsilon(3e-13).scale(1));
+                    CHECK(back[j] == doctest::Approx(denseBack[j]).epsilon(3e-13).scale(1));
+                }
+                const auto denseChecked = C::TryPerfectGasCharacteristics(gas, left, right, normal, true);
+                const auto directChecked = C::CompactGradientCharacteristics::TryPrepare(gas, left, right, normal, true);
+                REQUIRE(denseChecked);
+                REQUIRE(directChecked);
+                const auto derivedChecked = C::CompactGradientCharacteristics::Prepare(normal, denseChecked.value);
+                for (int j = 0; j < C::CompactGradientCharacteristics::Width; ++j)
+                    CHECK(CauchyTest::EqualWithUnsafeMath(directChecked.value.value[j], derivedChecked.value[j]));
+            }
+
+    gas.gamma = 1.4;
+    const auto cold = gas.Conservative({1, 1, .2, .1, 1e-10});
+    const auto unchecked = C::CompactGradientCharacteristics::TryPrepare(gas, cold, cold, {1, 0, 0});
+    const auto checked = C::CompactGradientCharacteristics::TryPrepare(gas, cold, cold, {1, 0, 0}, true);
+    REQUIRE(unchecked);
+    REQUIRE(checked);
+    CHECK(unchecked.value.value[14] > 0);
+    CHECK(checked.value.value[14] == 0);
+
+    // Admissible states can have a finite Roe tuple but an overflowing
+    // acoustic energy coefficient H+a*u_n. The compact producer checks this
+    // combination even though it never stores a dense inverse matrix.
+    const C::FlowState hot{.25, .25 * std::sqrt(1.4e308), 0, 0, 3e307};
+    const auto denseHot = C::TryPerfectGasCharacteristics(gas, hot, hot, {1, 0, 0});
+    const auto directHot = C::CompactGradientCharacteristics::TryPrepare(gas, hot, hot, {1, 0, 0});
+    REQUIRE(denseHot);
+    REQUIRE(directHot);
+    CHECK(denseHot.value.componentwiseFallback);
+    CHECK(directHot.value.value[14] == 0);
+
+#ifndef DNDS_TEST_UNSAFE_MATH_OPT
+    // The subnormal thermal input is an IEEE test, not a valid oracle for
+    // toolchains that permit reciprocal reassociation or flush subnormals.
+    const C::FlowState tiny{1, 0, 0, 0, 1e-320};
+    const auto directTiny = C::CompactGradientCharacteristics::TryPrepare(gas, tiny, tiny, {1, 0, 0});
+    REQUIRE(directTiny);
+    CHECK(directTiny.value.value[14] == 0);
+    const double input[5]{1, -.2, .4, -.7, .3};
+    double output[5];
+    directTiny.value.Forward(input, output);
+    for (int j = 0; j < 5; ++j)
+        CHECK(output[j] == input[j]);
+#endif
+
+    CHECK_FALSE(C::CompactGradientCharacteristics::TryPrepare(gas, cold, cold, {2, 0, 0}));
+    CHECK_FALSE(C::CompactGradientCharacteristics::TryPrepare(gas, {0, 0, 0, 0, 1}, cold, {1, 0, 0}));
+    CHECK_FALSE(C::CompactGradientCharacteristics::TryPrepare(gas, {1, 2, 0, 0, 1}, cold, {1, 0, 0}));
 }
 TEST_CASE("Cached generic characteristics preserve caloric energy offsets and the frozen EOS Jacobian")
 {
@@ -709,7 +847,9 @@ TEST_CASE("Boundary values and exterior states implement slip no-slip and therma
     CHECK(face.pressure == doctest::Approx(7));
     CHECK(face.density == doctest::Approx(7 / (2 * .8)));
     const auto outside = gas.Primitive(wall.Exterior(gas, state, normal));
-    CHECK(outside.velocity == C::Vector3{-2, 4, -5.4});
+    const C::Vector3 expectedOutside{-2, 4, -5.4};
+    for (int d = 0; d < 3; ++d)
+        CHECK(CauchyTest::EqualWithUnsafeMath(outside.velocity[d], expectedOutside[d]));
     CHECK(outside.density == doctest::Approx(7 / (2 * .8)));
     CHECK(outside.temperature == doctest::Approx(.8));
     C::BoundarySettings config;

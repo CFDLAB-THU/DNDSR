@@ -27,6 +27,10 @@
 #ROOT .leaf-record ul {margin:0; padding-left:1.2em}
 #ROOT .provenance {margin-top:1em; color:var(--muted-foreground)}
 #ROOT .provenance details {margin-top:.5em}
+#ROOT .amgx-accounting {margin-top:.75em}
+#ROOT .amgx-table {overflow-x:auto; margin-bottom:.65em}
+#ROOT .amgx-table table {border-collapse:collapse; white-space:nowrap}
+#ROOT .amgx-table th, #ROOT .amgx-table td {padding:.3em .5em; text-align:right; border-bottom:1px solid var(--border)}
 #ROOT .source-path {overflow-wrap:anywhere; margin-top:.4em}
 #ROOT .warning {color:var(--destructive); margin:.5em 0}
 #ROOT .warning:empty {display:none}

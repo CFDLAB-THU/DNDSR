@@ -380,7 +380,10 @@ jobs:
       # ------------------------------------------------------------------
       - name: Build selected test and Python targets
         run: |
-          cmake --build build --target ci_tests --parallel "$(nproc)"
+          cmake --build build --target ci_tests cauchy_solver --parallel "$(nproc)"
+
+      - name: Check generated Cauchy schema
+        run: bash cases/update_schemas.sh build --check cauchy
 
       - name: Show ccache stats
         if: needs.resolve.outputs.use-ccache == 'true'

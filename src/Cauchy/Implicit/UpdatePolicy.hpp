@@ -6,6 +6,7 @@
 namespace DNDS::Cauchy
 {
     struct NonlinearSolveGroup;
+    struct DomainLinearRows;
     /// Method-declared contract checked before an update policy is used. A
     /// policy cannot silently change the number/order of coupled unknowns or
     /// observe a residual at another point in the nonlinear iteration.
@@ -25,6 +26,8 @@ namespace DNDS::Cauchy
             NonlinearDetail::ResidualObservation::BeforeUpdate;
         bool methodStoppingResidual = false;
         int schemaVersion = 1;
+        /// Custom policies must use the group's correction helpers to opt in.
+        bool supportsRankLinear = false;
 
         void Validate(const UpdatePolicyRequirements &requirements) const;
         Json Metadata() const;
@@ -50,9 +53,14 @@ namespace DNDS::Cauchy
         /// Optional opaque owner for solver/session exclusion tickets and
         /// method scratch borrowed by callbacks above.
         std::shared_ptr<void> lifetime;
-        /// Optional independent constraint/tolerance ratio, updated by measure.
-        /// A ratio greater than one keeps a coupled nonlinear solve active.
-        std::function<real()> constraintTargetRatio;
+        /// Already reduced stage continuity RMS values, updated by measure.
+        /// Single-stage operators leave the second slot zero.
+        std::function<std::array<real, 2>()> algebraicRateRMS;
+        std::function<DomainLinearRows(NonlinearIterationReport &, bool)> prepareLinear;
+        /// DITR prepares one equation on each domain, solves all local rows,
+        /// then evaluates the new rates before moving to the other stage.
+        std::function<DomainLinearRows(int, NonlinearIterationReport &, bool)> prepareCoupledLinear;
+        std::function<void(int, NonlinearIterationReport &, bool)> finishCoupledLinear;
         void Validate(const UpdatePolicyDescriptor &descriptor) const;
     };
 
@@ -84,5 +92,6 @@ namespace DNDS::Cauchy
             const std::string &name,
             const UpdatePolicyRequirements &requirements);
         static std::vector<std::string> Names();
+        static bool SupportsRankLinear(const std::string &name, bool ditr);
     };
 }

@@ -6,6 +6,7 @@
 #include "DNDS/Algebra/DofHalo.hpp"
 #include "DNDS/Runtime/Execution/SessionAccess.hpp"
 #include "Cauchy/Discretization/BoundaryForceReduction.hpp"
+#include "Cauchy/Discretization/BoundaryFluxReduction.hpp"
 
 #include <chrono>
 #include <atomic>
@@ -15,6 +16,7 @@
 
 namespace DNDS::Cauchy
 {
+    class ImmersedTrace;
     namespace R = Runtime;
     namespace FiniteVolumeDetail
     {
@@ -112,7 +114,7 @@ namespace DNDS::Cauchy
                 if (!work)
                     return;
                 work->profileSeconds[phase] += std::chrono::duration<real>(Clock::now() - start).count();
-                const int rank = work->owner->mesh->getMPI().rank;
+                const int rank = MPIInfo(work->owner->metrics.Communicator()).rank;
                 if (++work->profileCalls[phase] % 32 == 0 && phase == TotalPhase && (!rank || work->profileAllRanks))
                 {
                     const auto record = Json{{"rank", rank}, {"owned_cells", work->owner->metrics.NumCell()}, {"meanOnly", work->meanOnly}, {"reconstruction", work->owner->settings.numerics.reconstruction}, {"firstOrderConvection", work->owner->settings.numerics.firstOrderConvection}, {"phase_timing", work->owner->metrics.Device() == Runtime::Device::Host() ? "cpu_lane_intervals" : "host_total_only"}, {"phases", {"boundary", "gradient", "vr", "pp", "rhs", "sampling", "source", "evaluate"}}, {"seconds", work->profileSeconds}, {"calls", work->profileCalls}}.dump();
@@ -122,7 +124,12 @@ namespace DNDS::Cauchy
         };
         const bool meanOnly;
         const bool captureBoundaryFlux;
+        struct HostWallColumns;
+        std::shared_ptr<HostWallColumns> hostWallColumns;
+        void PrepareHostWallColumns();
+
         mutable std::optional<BoundaryForceReduction> boundaryForceReduction;
+        mutable std::optional<BoundaryFluxReduction> boundaryFluxReduction;
         index componentNumber = 0, physicalFieldNumber = 0;
         std::vector<Field> fields;
         EquationDofs boundary;
@@ -136,7 +143,7 @@ namespace DNDS::Cauchy
         std::vector<CFV::FVField> directGradients, directViscousGradients;
         /// Unfiltered explicit P1 keeps the GradientPlan publication directly;
         /// no gradient-to-modal-to-gradient round trip or coefficient halo.
-        bool nativeDirectGradient = false;
+        bool nativeDirectGradient = false, prepareP1 = false;
         std::vector<R::TransferBinding> directGradientHalo, directGradientInputHalo,
             directViscousGradientHalo;
         /// Legacy-compatible primitive-gradient viscosity is prepared inside
@@ -162,6 +169,7 @@ namespace DNDS::Cauchy
         struct ReconstructionNormStorage
         {
             R::Array<real> partial, result;
+            std::shared_ptr<const R::GlobalReductionBinding> global;
         };
         std::optional<ReconstructionNormStorage> reconstructionNorm;
         struct CharacteristicSubmission
@@ -170,6 +178,7 @@ namespace DNDS::Cauchy
             std::atomic<bool> completed{false};
             bool published = false;
             std::shared_ptr<CharacteristicDeviceStorage> device;
+            std::optional<R::Array<index>> inlineCount;
             uint64_t resultEpoch = 0;
         };
         std::optional<R::TransferBinding> primitiveGradientHalo;
@@ -195,7 +204,8 @@ namespace DNDS::Cauchy
         struct DirectGradientPublication
         {
             std::optional<ArrayPublication> mean, input, output;
-            R::VersionStamp geometry;
+            std::optional<PreparedDomainGeometry> geometry;
+            std::optional<CFV::FiniteVolumePlan> numericalDomain;
             std::optional<PacketPublication> boundary;
             real time = std::numeric_limits<real>::quiet_NaN();
             std::string reconstruction, gradient, limiter;
@@ -260,6 +270,15 @@ namespace DNDS::Cauchy
         std::array<index, 2> faceFallbacks{};
         std::optional<CFV::FaceCharacteristicTransform> flowCharacteristic;
         std::optional<CFV::GradientFaceCharacteristicTransform> gradientFlowCharacteristic;
+        /// Compact perfect-gas face states for gradient WBAP, independent of
+        /// optional dense modal transforms. Never aliases a dense matrix table.
+        std::optional<R::Array<real>> gradientFlowCompact;
+        /// CUDA WBAP prepares its compact basis inside the consumer, without
+        /// a per-face characteristic payload. Dense modal consumers remain separate.
+        bool inlineGradientCharacteristics = false;
+        R::Array<real> characteristicEmpty;
+        R::Array<int> characteristicFlagsEmpty;
+        R::Array<NumericalStatus> characteristicStatusEmpty;
         index flowCharacteristicField = -1;
         index characteristicFallbacks = 0;
         std::optional<Physics::Chemistry::ChemicalWorkerPool> workers;
@@ -267,16 +286,16 @@ namespace DNDS::Cauchy
         /// their allocation/publication identity; each evaluation pins the
         /// numeric rows through its final dependent consumer.
         std::optional<BoundaryInputs> incoming;
+        std::shared_ptr<ImmersedTrace> immersed;
         /// Operator-owned packed auxiliary channels needed by flux profiles
         /// whose RHS cannot be evaluated from one face pair alone. Ordinary
         /// fluxes avoid this allocation and their existing fused path.
         std::optional<AuxiliaryValues> rhsAuxiliary;
+        std::optional<R::Array<real>> rhsTurbulence;
         R::MetadataBuffer<index> logicalFirst, vectorStarts;
         R::MetadataBuffer<index> logicalField, logicalComponent;
         index flowFirst = -1, speciesFirst = -1, ransFirst = -1;
-        R::Array<index> sourceOffsets{R::RowLayout::Dense(0, 1)};
-        R::Array<real> sourceWeights;
-        std::optional<CFV::PolynomialSamplingPlan> sourceSampling;
+        const CFV::CellPolynomialSampling *sourceSampling = nullptr;
         /// Per-area viscous traction on a no-slip wall from the last full RHS.
         /// Its sign uses n outward from the fluid. Other boundary rows are zero.
         R::Array<real> boundaryMomentumFlux;
@@ -288,6 +307,10 @@ namespace DNDS::Cauchy
         /// a second finite-volume frontend or a second reconstruction pass.
         std::optional<EquationDofs> lowOrderResidual;
         std::optional<R::Array<real>> lowOrderFaceFlux;
+        bool observeSpatialResidual = false;
+        std::optional<EquationDofs> lastSpatialResidual;
+        std::vector<ArrayPublication> lastSpatialRows;
+        void PublishSpatialObservation(const EquationDofs &residual);
         bool boundaryMomentumCurrent = false, boundaryFacialFluxCurrent = false;
         std::optional<MeanGradients> meanGradients;
         bool chemical;
@@ -405,7 +428,8 @@ namespace DNDS::Cauchy
         /// CPU leaves report during execution; CUDA summaries are inspected
         /// only after the caller's final drain. Neither method waits implicitly.
         void BeginNumericalStatus(R::EagerEngine &, const R::ExecutionStream &, bool withRHS);
-        void CheckNumericalStatus(bool withRHS);
+        void CheckNumericalStatus(bool withRHS, bool captured = false);
+        void CaptureDeviceRHSStatus(IterationChecks &, bool source);
         void ValidateSourceDerivative(const R::Array<real> &, const EquationDofs &, const EquationDofs &,
                                       const ReconstructionState &, const R::EagerEngine &) const;
         void StagePreparedStatus(R::EagerEngine &, const R::ExecutionStream &);
@@ -418,6 +442,14 @@ namespace DNDS::Cauchy
         /// this entry nor CFV hides halo communication or host observation.
         void SubmitPrimitiveGradients(R::EagerEngine &, const R::ExecutionStream &, const EquationDofs &, CFV::ReconstructionRegion);
         void BuildCharacteristicStorage();
+        struct InlineCharacteristicStorage
+        {
+            R::Array<NumericalStatus> status, partial, result, empty;
+            R::Array<int> flags;
+            R::Array<index> countPartial, count;
+        };
+        std::optional<InlineCharacteristicStorage> inlineCharacteristicStorage;
+        std::shared_ptr<CharacteristicSubmission> FinalizeInlineCharacteristics(R::EagerEngine &, const R::ExecutionStream &);
         /// Mean-based flow-five producer; scalar extension equations remain
         /// untouched. CPU consumes inline gas or declared cached mixture
         /// properties, CUDA evaluates perfect-gas thermodynamics inline.
@@ -431,13 +463,21 @@ namespace DNDS::Cauchy
         /// Queue owned reconstruction update/reference norms, with a bounded
         /// reusable device reduction. Observe only at a requested stopping
         /// interval; the global reduction remains outside the async segment.
+        void PrepareReconstructionNorm();
         void SubmitReconstructionNorm(R::EagerEngine &, const R::ExecutionStream &, const EquationDofs &current);
         std::array<real, 2> ReadReconstructionNorm() const;
-        void SubmitDeviceGradientLimiter(R::EagerEngine &, const R::ExecutionStream &, const EquationDofs &, bool barth, CFV::ReconstructionRegion);
+        void SubmitDeviceGradientLimiter(R::EagerEngine &, const R::ExecutionStream &, const EquationDofs &, bool barth, bool inPlace, CFV::ReconstructionRegion);
         void SubmitDeviceGradientPositivity(R::EagerEngine &, const R::ExecutionStream &, const EquationDofs &);
+        /// Fused CUDA flow5+SA WBAP_Barth/PP route; other layouts use the staged
+        /// operators. No raw-gradient production or halo is fused into it.
+        bool SupportsFusedGradient(const EquationDofs &) const;
+        void PrepareGradientStatistics(index partials);
+        void PrepareFusedGradientStatistics();
+        void SubmitFusedGradient(R::EagerEngine &, const R::ExecutionStream &, const EquationDofs &, CFV::ReconstructionRegion);
+        void SubmitMatrixFreeGradient(R::EagerEngine &, const R::ExecutionStream &, const EquationDofs &, CFV::ReconstructionRegion);
         /// Unsplit common direct-gradient limiter. Input/output and scratch
         /// accesses are reserved at submission; equation dispatch stays local.
-        void SubmitGradientLimiter(R::EagerEngine &, const R::ExecutionStream &, const EquationDofs &, bool barth);
+        void SubmitGradientLimiter(R::EagerEngine &, const R::ExecutionStream &, const EquationDofs &, bool barth, bool inPlace = false);
         struct GradientPositivitySubmission
         {
             index limited = 0;
@@ -459,7 +499,7 @@ namespace DNDS::Cauchy
         /// Record CPU results or device scalar reductions. Publish after the
         /// enclosing drain and numerical-status check, before reusing scratch.
         std::shared_ptr<GradientPositivitySubmission> SubmitGradientPositivity(
-            R::EagerEngine &, const R::ExecutionStream &, const EquationDofs &);
+            R::EagerEngine &, const R::ExecutionStream &, const EquationDofs &, bool alreadyPrepared = false);
         void PublishGradientPositivity(const std::shared_ptr<GradientPositivitySubmission> &);
         /// Device branch of the boundary operator; called by the common
         /// spatial schedule, never from a numerical leaf. No host wait.
@@ -479,12 +519,16 @@ namespace DNDS::Cauchy
                              OptionalRef<const R::Array<real>> incoming = {});
         struct RHSSubmission
         {
+            NumericalStatus fluxStatus{}, sourceStatus{};
             std::optional<RHSKernelDiagnostics> fixedDiagnostics;
             index faceFallbacks = 0;
             CFV::ReconstructionRegion region = CFV::ReconstructionRegion::All;
             std::atomic<bool> completed{false};
             bool published = false; ///< Controller-only publication guard.
         };
+        void SubmitHostWallColumns(R::EagerEngine &, const R::ExecutionStream &, const EquationDofs &state,
+                                   EquationDofs &residual, R::Array<real> &faceValues, CFV::ReconstructionRegion region,
+                                   std::shared_ptr<const RHSSubmission> canonical = {});
         /// Backend-local flux dispatch with submission-time Array operands.
         /// CPU returns retained diagnostics to publish after the enclosing
         /// segment drains. CUDA uses the workspace's device status segment and
@@ -496,11 +540,12 @@ namespace DNDS::Cauchy
             CFV::ReconstructionRegion, real time, std::shared_ptr<PointEvaluator> evaluator = {},
             OptionalRef<const AuxiliaryValues> auxiliary = {},
             OptionalRef<R::Array<real>> faceOutput = {},
-            OptionalRef<const R::Array<real>> incoming = {});
+            OptionalRef<const R::Array<real>> incoming = {},
+            const R::Array<real> *incomingShield = nullptr);
         /// Publish one CPU region's diagnostics after successful execution.
         /// Empty CUDA records are harmless; CheckDeviceFluxStatus is the
         /// device segment's numerical-failure observation boundary.
-        void PublishRHS(const std::shared_ptr<RHSSubmission> &);
+        void PublishRHS(const std::shared_ptr<RHSSubmission> &, bool statusCaptured = false);
         void ApplyFixedFlowRHS(const EquationDofs &state, EquationDofs &result,
                                CFV::ReconstructionRegion region, real time,
                                OptionalRef<const AuxiliaryValues> auxiliary,
@@ -535,11 +580,11 @@ namespace DNDS::Cauchy
         void SubmitVolumeSource(R::EagerEngine &, const R::ExecutionStream &,
                                 const EquationDofs &, EquationDofs &result, real time, CFV::ReconstructionRegion region,
                                 std::shared_ptr<PointEvaluator> evaluator = {},
-                                OptionalRef<EquationDofs> lowOrder = {}, OptionalRef<R::Array<real>> sourceDerivative = {});
+                                OptionalRef<EquationDofs> lowOrder = {}, OptionalRef<R::Array<real>> sourceDerivative = {}, std::shared_ptr<RHSSubmission> submission = {});
         bool AddMeanSourceJacobian(
             const EquationDofs &state, const R::Array<real>::WriteLease &diagonal,
             DiagonalStorage storage, real scale, PointEvaluator &evaluator,
-            OptionalRef<const EquationFVDetail::MeanLinearizationOutput> linearization = {}, bool rowMajorBlocks = false) const;
+            OptionalRef<const EquationFVDetail::MeanLinearizationOutput> linearization = {}, bool rowMajorBlocks = false, OptionalRef<IterationChecks> checks = {}) const;
         void PrepareVolumeSource(const EquationDofs &state,
                                  OptionalRef<EquationDofs> result,
                                  PointEvaluator &evaluator, real time = 0,

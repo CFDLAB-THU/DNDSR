@@ -1,6 +1,7 @@
 #pragma once
 #include "DNDS/Runtime/Array/ArrayView.hpp"
 #include "DNDS/Core/Span.hpp"
+#include "DNDS/Config/IndexWidths.hpp"
 #include <array>
 
 namespace DNDS::Cauchy
@@ -9,7 +10,7 @@ namespace DNDS::Cauchy
     /// validates row bounds and uniqueness before parallel numerical execution.
     struct InterfacePacketRow
     {
-        index row = 0;
+        LocalIndex row = 0;
         bool faceCenter = false;
     };
 

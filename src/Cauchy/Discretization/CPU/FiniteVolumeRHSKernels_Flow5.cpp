@@ -3,7 +3,9 @@
 #include "Cauchy/Discretization/CPU/FiniteVolumeSampleKernels.hpp"
 #include "CFV/CPU/ReconstructionBasisKernels.hpp"
 #include "Cauchy/Discretization/ViscousFlux.hpp"
-#include "Cauchy/Riemann/RiemannFluxMath.hpp"
+#include "Cauchy/Physics/PerfectGasCompute.hpp"
+#include "Cauchy/Boundary/PerfectGasBoundary.hpp"
+#include "Cauchy/Discretization/PressureFluxBlend.hpp"
 #include <cstdio>
 #include <cstdlib>
 
@@ -29,7 +31,8 @@ namespace DNDS::Cauchy::CPU
 
     }
 
-    NumericalStatus EvaluateFlowFlux(const FlowRHSRequest &request, const EquationSystem &equation,
+    template <class Stencil>
+    NumericalStatus EvaluateFlowFlux(const FlowRHSRequestT<Stencil> &request, const EquationSystem &equation,
                                      const Riemann::RiemannFlux &fluxOperator, const RHSReadViews &input,
                                      const RHSWriteViews &output, CFV::ReconstructionRegion region,
                                      FlowRHSWorkerBuffers workers) noexcept
@@ -125,7 +128,7 @@ namespace DNDS::Cauchy::CPU
         }
         if (usePressure)
         {
-            if (const auto status = checkField(pressureInput, 1); !status)
+            if (const auto status = checkField(pressureInput, 2); !status)
                 return status;
         }
         if (!(result.RowCount() == request.ownedCells && result.Width() == 5))
@@ -139,8 +142,8 @@ namespace DNDS::Cauchy::CPU
         if (hasThermo)
             if (!(thermo.Width() == 3 && thermo.RowCount() >= (needGhost ? request.allCells : request.ownedCells)))
                 return NumericalStatus{NumericalError::InvalidState, 11, -1};
-        if (!(!request.useStencil ||
-              ((!fluxPolicy.transverseSignal || useWave) && (!fluxPolicy.pressureStencil || usePressure))))
+        if ((request.useStencil && fluxPolicy.transverseSignal && !useWave) ||
+            (fluxPolicy.NeedsPressureBounds(request.useStencil) && !usePressure))
             return NumericalStatus{NumericalError::InvalidState, 12, -1};
         auto compute = [&](index iCell, RHSKernelDiagnostics &diagnostics) -> NumericalStatus
         {
@@ -185,8 +188,8 @@ namespace DNDS::Cauchy::CPU
                         else if (!direct && !input.meanOnly && !request.firstOrder)
                         {
                             CFV::Math::SmallMatrix basisScratch;
-                            const auto basis = CFV::CPU::EvaluateFaceBasis(*request.basis, sample.face, parent == 0 ? sample.side : 1 - sample.side,
-                                                                           sample.point, polynomialViscosity ? 1 : 0, basisScratch);
+                            const auto basis = EvaluateStencilFaceBasis(request.stencil, *request.basis, sample.face, parent == 0 ? sample.side : 1 - sample.side,
+                                                                        sample.point, polynomialViscosity ? 1 : 0, basisScratch);
                             const auto row = coefficient[cell];
                             const auto viscousRow = polynomialViscosity ? viscousCoefficient[cell] : decltype(viscousCoefficient[cell]){};
                             for (int component = 0; component < 5; ++component)
@@ -243,19 +246,24 @@ namespace DNDS::Cauchy::CPU
                         if (!exterior)
                             return exterior.status.At(iCell, sample.point);
                         right = exterior.value;
-                        viscousRight = right;
                         rightGradient = left.gradient;
                     }
                     const Vector3 normal{sample.normal[0], sample.normal[1], sample.normal[2]};
                     const Vector3 point{sample.ownPoint[0], sample.ownPoint[1], sample.ownPoint[2]};
                     const bool wallFluxState = noRsOnWall && !internal && boundaryKind == BoundaryKind::NoSlipWall;
+                    const bool mirrorIsothermal = fluxPolicy.isothermalWallInviscidMirror && !wallFluxState &&
+                                                  !internal && boundaryKind == BoundaryKind::NoSlipWall && sample.boundary.isothermal;
+                    const Vector3 wallVelocity = mirrorIsothermal
+                                                     ? sample.boundary.WallVelocityAt(point, OptionalRef<const RigidFrame>(frame))
+                                                     : Vector3{};
                     const auto convectiveLeftResult = wallFluxState ? FiniteVolumeDetail::BoundaryFaceValue(sample, gas, left.state, request.time, frame, incoming)
                                                                     : NumericalResult<FlowState>{left.state};
                     if (!convectiveLeftResult)
                         return convectiveLeftResult.status.At(iCell, sample.point);
                     const auto &convectiveLeft = convectiveLeftResult.value;
                     const auto convectiveRight = wallFluxState ? convectiveLeft : right;
-                    const auto leftFlux = equation.PrepareFluxState(convectiveLeft), rightFlux = equation.PrepareFluxState(convectiveRight);
+                    const auto leftFlux = equation.PrepareFluxState(mirrorIsothermal ? ReflectWallVelocity(right, wallVelocity) : convectiveLeft);
+                    const auto rightFlux = equation.PrepareFluxState(convectiveRight);
                     const auto gridVelocity = frame.GridVelocity(point);
                     const auto leftMean = Load(mean, iCell);
                     const auto otherMean = internal ? Load(mean, sample.other) : FlowState{};
@@ -264,9 +272,12 @@ namespace DNDS::Cauchy::CPU
                     if (!rightMeanResult)
                         return rightMeanResult.status.At(iCell, sample.point);
                     const auto &rightMean = rightMeanResult.value;
-                    const auto leftMeanData = hasThermo ? Riemann::AcousticState{{leftMean, thermo(iCell, 0)}, thermo(iCell, 1)} : equation.PrepareFluxState(leftMean);
+                    const auto leftMeanData = mirrorIsothermal ? equation.PrepareFluxState(ReflectWallVelocity(rightMean, wallVelocity))
+                                              : hasThermo      ? Riemann::AcousticState{{leftMean, thermo(iCell, 0)}, thermo(iCell, 1)}
+                                                               : equation.PrepareFluxState(leftMean);
                     const auto rightMeanData = !internal || !hasThermo ? equation.PrepareFluxState(rightMean) : Riemann::AcousticState{{rightMean, thermo(sample.other, 0)}, thermo(sample.other, 1)};
                     auto fluxSettings = baseFluxSettings;
+                    fluxSettings.dissipationScale = fluxPolicy.dissipationCoefficient;
                     if (useWave)
                     {
                         real jump = waveInput(iCell, 0);
@@ -274,15 +285,15 @@ namespace DNDS::Cauchy::CPU
                             jump = std::max(jump, waveInput(sample.other, 0));
                         fluxSettings.dLambda = std::max(fluxSettings.dLambda, jump);
                     }
-                    if (usePressure)
-                    {
-                        real minimum = pressureInput(iCell, 0);
-                        if (internal)
-                            minimum = std::min(minimum, pressureInput(sample.other, 0));
-                        fluxSettings.pressureStencilMin = std::min(fluxSettings.pressureStencilMin, minimum);
-                    }
-                    const auto preparedFlux = PreparePerfectGasRiemann(gas, fluxOperator.Kind(), leftFlux, rightFlux, leftMeanData, rightMeanData, normal, gridVelocity);
-                    auto flux = Riemann::Math::Evaluate(fluxOperator.Kind(), preparedFlux.Input(leftFlux, rightFlux, normal, gridVelocity), fluxSettings).flux;
+                    const real shockWeight = fluxPolicy.NeedsPressureBounds(request.useStencil)
+                                                 ? FiniteVolumeDetail::ApplyFacePressureStencil(fluxPolicy, request.useStencil, pressureInput, iCell, sample.other, fluxSettings)
+                                                 : 0;
+                    const auto faceNormal = fluxSettings.rotation.Enabled() ? request.stencil.FluxFaceNormal(iFace, side) : normal;
+                    auto flux = EvaluatePerfectGasRiemann(gas, fluxOperator.Kind(), leftFlux, rightFlux, leftMeanData, rightMeanData,
+                                                          normal, gridVelocity, faceNormal, fluxSettings)
+                                    .flux;
+                    FiniteVolumeDetail::BlendFlowToShockFlux(flux, fluxPolicy.pressureBlendFlux, shockWeight,
+                                                             leftFlux, rightFlux, normal, gridVelocity, gas.gamma);
                     FlowState lowFlux{};
                     if (produceLow)
                         lowFlux = wallFluxState ? Riemann::Rusanov(leftFlux, rightFlux, normal, gridVelocity) : Riemann::Rusanov(leftMeanData, rightMeanData, normal, gridVelocity);
@@ -296,7 +307,22 @@ namespace DNDS::Cauchy::CPU
                             return NumericalStatus{NumericalError::InvalidState, 13, iCell, sample.point};
                         const bool wall = !internal && boundaryKind == BoundaryKind::NoSlipWall;
                         const real inverseDistance = wall && noGRPOnWall ? 0 : 1 / sample.viscousDistance;
-                        const auto diffusion = PolynomialViscousFlux(equation, convectiveLeft, rightLinearization, left.viscousState, viscousRight,
+                        FlowState viscousLeft = left.viscousState;
+                        if (!internal && inverseDistance != 0)
+                        {
+                            if (distinctViscousState && wall && !ThermallyAdmissible(viscousLeft, thermalBounds))
+                                viscousLeft = left.state;
+                            auto trace = FiniteVolumeDetail::BoundaryGradientValue(sample, gas, viscousLeft, request.time, frame, incoming);
+                            if (!trace && distinctViscousState && wall && Physics::AllowsMeanFallback(trace.status))
+                            {
+                                viscousLeft = left.state;
+                                trace = FiniteVolumeDetail::BoundaryGradientValue(sample, gas, viscousLeft, request.time, frame, incoming);
+                            }
+                            if (!trace)
+                                return trace.status.At(iCell, sample.point);
+                            viscousRight = trace.value;
+                        }
+                        const auto diffusion = PolynomialViscousFlux(equation, convectiveLeft, rightLinearization, viscousLeft, viscousRight,
                                                                      left.gradient, rightGradient, normal, inverseDistance, wall && !sample.boundary.isothermal);
                         for (int component = 0; component < 5; ++component)
                         {
@@ -363,17 +389,17 @@ namespace DNDS::Cauchy::CPU
                             lowFlux[component] -= viscous[component];
                         }
                     }
-                    if (sample.forceSlot != UnInitIndex)
+                    if (!internal && (sample.boundary.kind == BoundaryKind::SlipWall || sample.boundary.kind == BoundaryKind::NoSlipWall))
                         for (int d = 0; d < 3; ++d)
-                            diagnostics.AddBoundaryForce(sample.forceSlot, d, weight * flux[1 + d]);
+                            diagnostics.AddBoundaryForce(sample.zoneSlot, d, weight * flux[1 + d]);
                     if (output.boundaryMomentum.RowCount() && sample.boundaryPoint != UnInitIndex)
                         for (int d = 0; d < 3; ++d)
                             output.boundaryMomentum(sample.boundaryPoint, d) = weight * flux[1 + d];
                     FlowState canonical{};
                     if (recordFace)
                     {
-                        canonical = sample.side == 0 || !sample.changesFrame ? flux : RotateState(flux, sample.rotation.transpose());
-                        if (sample.side != 0)
+                        canonical = !request.stencil.IsOppositeEvaluation(sample.face, sample.side) || !sample.changesFrame ? flux : RotateState(flux, sample.rotation.transpose());
+                        if (request.stencil.IsOppositeEvaluation(sample.face, sample.side))
                             for (auto &value : canonical)
                                 value = -value;
                     }
@@ -395,13 +421,22 @@ namespace DNDS::Cauchy::CPU
             }
             return {};
         };
+        if (region != CFV::ReconstructionRegion::HaloDependent)
+        {
+            const auto holes = request.stencil.inactiveCells;
+            for (index row = 0; row < holes.RowCount(); ++row)
+                for (int j = 0; j < 5; ++j)
+                {
+                    result(holes(row, 0), j) = 0;
+                    if (produceLow)
+                        lowOutput(holes(row, 0), j) = 0;
+                }
+        }
         const auto rows = request.stencil.RHSRows(region, false, request.ownedCells);
         const index count = rows.RowCount();
-        // Optional face diagnostics currently revisit a shared face from both
-        // parents. Keep their established serial publication until the common
-        // face-owned flux/gather path replaces it; never race those writes.
-        const index threads = writeFace && !output.boundaryFacesOnly ? 1 : std::min<index>(OMP::DistributedThreads(), std::max<index>(1, count));
-        if (workers.diagnostics.size() < threads || workers.status.size() < threads)
+        // The operator sizes the team and its disjoint scratch together.
+        const index threads = workers.diagnostics.size();
+        if (threads < 1 || workers.status.size() < threads || (writeFace && !output.boundaryFacesOnly && threads != 1))
             return NumericalStatus{NumericalError::InvalidState, 40, -1};
         return rows.Visit([&](auto cellAt) -> NumericalStatus
                           {
@@ -435,7 +470,8 @@ namespace DNDS::Cauchy::CPU
             return {}; });
     }
 
-    NumericalStatus AddFlowRotationSource(const FlowRHSRequest &request, const RHSReadViews &input,
+    template <class Stencil>
+    NumericalStatus AddFlowRotationSource(const FlowRHSRequestT<Stencil> &request, const RHSReadViews &input,
                                           const RHSWriteViews &output, CFV::ReconstructionRegion region) noexcept
     {
         if (!(std::isfinite(request.time)))
@@ -470,4 +506,11 @@ namespace DNDS::Cauchy::CPU
                                   { compute(cellAt(iRow)); }); });
         return {};
     }
+    template NumericalStatus EvaluateFlowFlux(const FlowRHSRequestT<FiniteVolumeStencilView> &, const EquationSystem &, const Riemann::RiemannFlux &, const RHSReadViews &, const RHSWriteViews &, CFV::ReconstructionRegion, FlowRHSWorkerBuffers) noexcept;
+    template NumericalStatus AddFlowRotationSource(const FlowRHSRequestT<FiniteVolumeStencilView> &, const RHSReadViews &, const RHSWriteViews &, CFV::ReconstructionRegion) noexcept;
+    template NumericalStatus EvaluateFlowFlux(const FlowRHSRequestT<CartesianFiniteVolumeStencilView<2>> &, const EquationSystem &, const Riemann::RiemannFlux &, const RHSReadViews &, const RHSWriteViews &, CFV::ReconstructionRegion, FlowRHSWorkerBuffers) noexcept;
+    template NumericalStatus AddFlowRotationSource(const FlowRHSRequestT<CartesianFiniteVolumeStencilView<2>> &, const RHSReadViews &, const RHSWriteViews &, CFV::ReconstructionRegion) noexcept;
+    template NumericalStatus EvaluateFlowFlux(const FlowRHSRequestT<CartesianFiniteVolumeStencilView<3>> &, const EquationSystem &, const Riemann::RiemannFlux &, const RHSReadViews &, const RHSWriteViews &, CFV::ReconstructionRegion, FlowRHSWorkerBuffers) noexcept;
+    template NumericalStatus AddFlowRotationSource(const FlowRHSRequestT<CartesianFiniteVolumeStencilView<3>> &, const RHSReadViews &, const RHSWriteViews &, CFV::ReconstructionRegion) noexcept;
+
 }

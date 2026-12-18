@@ -34,7 +34,14 @@ commands on cold metadata unless a concrete question requires them.
 
 ## Local Gate Before Cluster Work
 
-Before a cluster compile or run:
+For an authorized [workstation cross-build](../SKILL.md#workstation-cross-builds),
+use the approved target-specific build directory. Check the config with a
+matching native executable when the workstation cannot run the target ELF.
+Use the destination loader check for the staged binary. A build-only request
+ends with the requested validation and receipt. The remote source decision
+tree applies only if a checkout change is needed.
+
+For a native cluster build or run:
 
 1. Check out the desired source locally without discarding unrelated work.
 2. Build the exact required target in the normal local build directory.

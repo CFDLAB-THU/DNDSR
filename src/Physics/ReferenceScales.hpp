@@ -1,8 +1,9 @@
 #pragma once
 
-#include "DNDS/Core/Defines.hpp"
-#include <array>
-#include <utility>
+#include "DNDS/Core/Types.hpp"
+#include "DNDS/Core/Errors.hpp"
+#include <cmath>
+#include <string>
 
 namespace DNDS::Physics
 {
@@ -12,11 +13,12 @@ namespace DNDS::Physics
     struct ReferenceScales
     {
         real rho0 = 1, U0 = 1, L0 = 1, T0 = 1;
-        void Validate(const std::string &prefix = "ReferenceScales") const
+        void Validate(const std::string &prefix = DefaultLabel()) const
         {
-            const std::array<std::pair<const char *, real>, 4> scales{{{"rho0", rho0}, {"U0", U0}, {"L0", L0}, {"T0", T0}}};
-            for (const auto &[name, value] : scales)
-                DNDS_check_throw_info(std::isfinite(value) && value > 0, prefix + "." + name + " must be finite and > 0");
+            DNDS_check_throw_info(std::isfinite(rho0) && rho0 > 0, prefix + ".rho0 must be finite and > 0");
+            DNDS_check_throw_info(std::isfinite(U0) && U0 > 0, prefix + ".U0 must be finite and > 0");
+            DNDS_check_throw_info(std::isfinite(L0) && L0 > 0, prefix + ".L0 must be finite and > 0");
+            DNDS_check_throw_info(std::isfinite(T0) && T0 > 0, prefix + ".T0 must be finite and > 0");
         }
         real Pressure() const { return rho0 * U0 * U0; }
         real Time() const { return L0 / U0; }
@@ -28,5 +30,12 @@ namespace DNDS::Physics
         real SourceRate() const { return rho0 * U0 / L0; }
         real Momentum() const { return rho0 * U0; }
         real EnergyFlux() const { return rho0 * U0 * U0 * U0; }
+
+    private:
+        static const std::string &DefaultLabel()
+        {
+            static const std::string label = "ReferenceScales";
+            return label;
+        }
     };
 }

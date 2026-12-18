@@ -410,7 +410,7 @@ namespace DNDS::ODE
             index NDOF, Finit &&finit = [](TDATA &) {}, FinitDtau &&finitDtau = [](TDTAU &) {},
             index k = 2) : DOF(NDOF), cnPrev(0), prevStart(k - 2), kBDF(k)
         {
-            assert(k > 0 && k <= 4);
+            DNDS_assert(k > 0 && k <= 4);
 
             xPrevs.resize(k - 1);
             dtPrevs.resize(k - 1);
@@ -439,7 +439,7 @@ namespace DNDS::ODE
             index kCurrent = cnPrev + 1;
             index prevSiz = kBDF - 1;
             for (index iPrev = 0; iPrev < cnPrev; iPrev++)
-                assert(prevSiz && std::abs(dtPrevs[mod(iPrev + prevStart, prevSiz)] - dt) < dt * 1e-8);
+                DNDS_assert(prevSiz && std::abs(dtPrevs[mod(iPrev + prevStart, prevSiz)] - dt) < dt * 1e-8);
 
             xLast = x;
             // x = xLast;
@@ -511,7 +511,7 @@ namespace DNDS::ODE
             index kCurrent = cnPrev + 1;
             index prevSiz = kBDF - 1;
             for (index iPrev = 0; iPrev < cnPrev; iPrev++)
-                assert(prevSiz && std::abs(dtPrevs[mod(iPrev + prevStart, prevSiz)] - dt) < dt * 1e-8);
+                DNDS_assert(prevSiz && std::abs(dtPrevs[mod(iPrev + prevStart, prevSiz)] - dt) < dt * 1e-8);
 
             xLast = x;
             // x = xLast;
@@ -557,7 +557,7 @@ namespace DNDS::ODE
                 rhs.addTo(xLast, 1 / dt);
                 resOther = rhs;
                 rhs.addTo(x, -1. / dt);
-                rhs.addTo(rhs, BDFCoefs(kCurrent - 1, 0));
+                rhs.addTo(rhsbuf[0], BDFCoefs(kCurrent - 1, 0));
                 fsolve(x, rhs, resOther, dTau, dt, BDFCoefs(kCurrent - 1, 0), xinc, iter, 1.0, 0);
                 //* xinc = (I/dtau-A*alphaDiag)\rhs
 
@@ -603,6 +603,7 @@ namespace DNDS::ODE
         virtual ~ImplicitBDFDualTimeStep() = default;
 
         bool IsMultistep() const override { return kBDF > 1; }
+        void ResetFreshStart() override { cnPrev = 0; }
     };
 
     template <class TDATA, class TDTAU>
@@ -655,7 +656,7 @@ namespace DNDS::ODE
             index NDOF, Finit &&finit = [](TDATA &) {}, FinitDtau &&finitDtau = [](TDTAU &) {},
             index k = 2) : DOF(NDOF), cnPrev(0), prevStart(k - 2), kBDF(k)
         {
-            assert(k > 0 && k <= 4);
+            DNDS_assert(k > 0 && k <= 4);
 
             xPrevs.resize(k - 1);
             dtPrevs.resize(k - 1);
@@ -838,7 +839,7 @@ namespace DNDS::ODE
             {
                 fdt(x, dTau, BDFCoefs(0), 0);
 
-                frhs(rhs, x, dTau, iter, 1.0, 0);
+                frhs(rhsbuf[0], x, dTau, iter, 1.0, 0);
 
                 xBase.setConstant(0.0);
                 xBase.addTo(xLast, (BDFCoefs(1) - 0) / dt); // 0 because xBase includes xLast/dt part
@@ -922,6 +923,7 @@ namespace DNDS::ODE
         virtual ~ImplicitVBDFDualTimeStep() = default;
 
         bool IsMultistep() const override { return kBDF > 1; }
+        void ResetFreshStart() override { cnPrev = 0; }
     };
 
     /*******************************************************************************************/
@@ -1048,7 +1050,7 @@ namespace DNDS::ODE
             real alpha = alphaHM3;
             int mask = maskHM3;
             maskHM3Exe = mask;
-            assert(alpha > 0 && alpha < 1);
+            DNDS_assert(alpha > 0 && alpha < 1);
             cInter.setZero();
             switch (mask)
             {
@@ -1146,6 +1148,7 @@ namespace DNDS::ODE
                     rhsFull.addTo(x, -1. / dt);
                     rhsFull += rhsbuf[1];
                     fsolve(x, rhsFull, resOther, dTau, dt, 1.0, xinc, iter, 1.0, 0);
+                    fincrement(x, xinc, 1.0, 0);
                 }
                 else
                 {
@@ -1509,7 +1512,7 @@ namespace DNDS::ODE
             // MPI::Barrier(MPI_COMM_WORLD);
             // std::cout << "fucked" << std::endl;
 
-            frhs(rhs, x, dTau, 1, 0.5, 0);
+            frhs(rhs, x, dTau, 1, 0.0, 0);
             rhsbuf[0] = rhs;
             if (localDtStepping)
                 rhs *= dTau;
@@ -1519,7 +1522,7 @@ namespace DNDS::ODE
             // x += rhs;
             fincrement(x, rhs, 1.0, 0);
 
-            frhs(rhs, x, dTau, 1, 1, 0);
+            frhs(rhs, x, dTau, 1, 1.0, 0);
             rhsbuf[1] = rhs;
             if (localDtStepping)
                 rhs *= dTau;
@@ -1530,7 +1533,7 @@ namespace DNDS::ODE
             // x.addTo(rhs, 0.25);
             fincrement(x, rhs, 0.25, 0);
 
-            frhs(rhs, x, dTau, 1, 0.25, 0);
+            frhs(rhs, x, dTau, 1, 0.5, 0);
             rhsbuf[2] = rhs;
             if (localDtStepping)
                 rhs *= dTau;
@@ -1544,7 +1547,7 @@ namespace DNDS::ODE
 
         virtual TDATA &getLatestRHS() override
         {
-            return rhsbuf[0];
+            return rhsbuf[2];
         }
 
         TDATA &getRHS(int i) override

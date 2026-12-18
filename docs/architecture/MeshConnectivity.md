@@ -17,12 +17,36 @@ or missing intermediate rows throw without fetching data. Physical boundary
 sentinels contribute no input. The producer must publish complete rows: a short
 but otherwise valid row cannot reveal an accidentally omitted incidence.
 
-The immutable lists retain entity order and topology/distribution/layout/interface
-stamps. They do not block mutation. Call `Validate()` and retain the normal mesh
+The overload `Build(outputs, dependencies, retainedState, validateRetained)`
+accepts an `EntitySpace` and explicit `DependencyRows`, independent of the mesh
+implementation. Each input family shares the output mesh identity and supplies
+one vector of local input indices per owned output. Different sibling entity
+kinds are permitted. Duplicates do not affect classification; negative sentinels,
+out-of-range inputs, different mesh identities and missing rows are rejected.
+The producer supplies the complete dependencies of the actual operator: a
+Cartesian face-neighbor list certifies that face stencil only, not a node-star
+or wider VR stencil. Empty ranks and empty dependency lists are valid.
+
+Explicit rows are consumed during rank-local CPU setup and are not retained.
+The result stores `O(owned outputs + input families)` classification/descriptor
+data and retains the supplied immutable producer state, whose storage is charged
+separately. Construction scans each supplied incidence once and communicates
+nothing. The mandatory validation callback checks the producer's publication
+or generations locally; it must not communicate. The caller coordinates setup
+failure across ranks and holds the usual read leases during execution. Use
+`ValidateFor(expectedOutputs)` to reject a different canonical order even when
+row counts match. Keeping an older immutable publication alive is valid; it
+does not make that partition applicable to a replacement publication.
+
+The adjacency-path lists retain entity order and topology/distribution/layout/interface
+stamps; explicit dependencies additionally retain the producer's validator.
+They do not block mutation. Call `Validate()` and retain the normal mesh
 and field read scopes through computation; topology classification cannot prove
 the caller's actual kernel I/O, freshness of BC values or safety of writes to
 owned rows that are active direct MPI sends. Pure geometry changes preserve the
-work sets. No per-element generation checks are needed in the numerical loop.
+adjacency-path work sets; an explicit producer may declare geometry-dependent
+stencils through its validator. No per-element generation checks are needed in
+the numerical loop.
 
 The ordinary `Cell2Cell(Node)` facade shares the node-star composition’s
 owned and ghost rows. Transitions retain the composition’s ordering by current

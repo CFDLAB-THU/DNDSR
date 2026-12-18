@@ -1,4 +1,3 @@
-#define DOCTEST_CONFIG_IMPLEMENT
 #include "doctest.h"
 #include "NativeMeshOverlapFixture.hpp"
 #include "Geom/Unstructured/UnstructuredMeshSnapshot.hpp"
@@ -27,6 +26,22 @@ TEST_CASE("Canonical incidence projection shares host rows and guards source num
         CHECK(projected.cellFaces.ghost.data == canonical.cellFaces.ghost.data);
         CHECK(projected.faceCells.owned.data == canonical.faceCells.owned.data);
         CHECK(projected.faceInfo.owned.data == canonical.faceInfo.owned.data);
+        REQUIRE(projected.cellFaceNeighbors.owned.RowCount() == canonical.cellFaces.owned.RowCount());
+        const auto flat = projection.SharedOwnedNeighbors();
+        REQUIRE(flat);
+        const auto flatRead = flat->Read();
+        CHECK(flatRead.View().data == projected.cellFaceNeighbors.owned.data);
+        const auto packed = projection.PackedOwnedNeighbors(flat->RowCount());
+        CHECK(packed.Read().View().data == flatRead.View().data);
+        DNDS::index entry = 0;
+        for (DNDS::index cell = 0; cell < canonical.cellFaces.owned.RowCount(); ++cell)
+            for (DNDS::rowsize slot = 0; slot < canonical.CellFaces(cell).size(); ++slot)
+            {
+                const auto face = canonical.CellFaces(cell)[slot];
+                CHECK(projected.CellFaceOther(cell, face, slot) == canonical.CellFaceOther(cell, face, slot));
+                CHECK(flatRead.View()(entry++, 0) == canonical.CellFaceOther(cell, face, slot));
+                CHECK(projected.CellIsFaceBack(cell, face, slot) == canonical.CellIsFaceBack(cell, face, slot));
+            }
         CHECK_FALSE(fixture.mesh->versions.CanMutate());
     }
     CHECK(fixture.mesh->versions.CanMutate());
@@ -112,14 +127,4 @@ TEST_CASE("Detached snapshot publication retains validation and explicit placeme
     CHECK_THROWS(copy.AcquireRead());
     CHECK_THROWS(copy.To(R::Device::Host()));
     CHECK(moved.AcquireRead().HostView().NumCell() == first.HostView().NumCell());
-}
-
-int main(int argc, char **argv)
-{
-    // Native row kernels may create OMP/CPU workers even with controller MPI.
-    if (DNDS::MPI::Init_thread(&argc, &argv) != MPI_SUCCESS)
-        return 1;
-    const auto result = doctest::Context(argc, argv).run();
-    DNDS::MPI::Finalize();
-    return result;
 }

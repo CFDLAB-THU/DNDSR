@@ -18,7 +18,8 @@ not require the reconstruction linear-system tables.
 | Inverse diagnostics | `inverseConditions`, global inverse summary |
 | Sampling, always available | cell moments and geometry/topology descriptors |
 
-`settings.cacheDiffBase` and its derivative order independently select cached
+Cartesian quadrature uses [fixed shared tables](QuadratureBasis.md#cartesian-reference-tables).
+On unstructured meshes `settings.cacheDiffBase` and its derivative order independently select cached
 face-basis values. They do not imply any matrix capability. Omitted numerical
 tables are not allocated, including on empty ranks. Face-system preparation
 scratch also omits unused blocks: a sweep without WBAP does not construct the

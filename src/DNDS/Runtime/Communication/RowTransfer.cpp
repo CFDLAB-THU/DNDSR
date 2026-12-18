@@ -1,4 +1,5 @@
 #include "DNDS/Runtime/Communication/RowTransfer_Route.hpp"
+#include "DNDS/Core/IndexBounds.hpp"
 #include "DNDS/Runtime/Storage/BufferAlias.hpp"
 #include "DNDS/Runtime/Communication/DevicePacking.hpp"
 #include "DNDS/Runtime/Communication/TransferAccess.hpp"
@@ -67,12 +68,13 @@ namespace DNDS::Runtime
             // No payload staging is introduced for ordinary copies.
             auto append = [&](index offset, index count)
             {
+                // Bound the selected byte range, including the end used for merging.
+                if (count)
+                    IndexBounds::Multiply<MPI_Aint>(IndexBounds::Add<index>(offset, count, "MPI transfer segment end"),
+                                                    extent, "MPI transfer byte extent");
                 while (count)
                 {
                     const auto n = int(std::min(count, index(INT_MAX)));
-                    DNDS_check_throw_info(offset >= 0 && size_t(offset) <=
-                                                             size_t(std::numeric_limits<MPI_Aint>::max()) / extent,
-                                          "MPI displacement overflow");
                     const auto displacement = MPI_Aint(size_t(offset) * extent);
                     if (!lengths.empty() && n <= INT_MAX - lengths.back() &&
                         displacement - displacements.back() == MPI_Aint(lengths.back()) * MPI_Aint(extent))
@@ -92,14 +94,14 @@ namespace DNDS::Runtime
                 else
                     for (index iComp = 0; iComp < layout.RowSize(iRow); ++iComp)
                         append(layout.ElementOffset(iRow, iComp), 1);
-            DNDS_check_throw_info(lengths.size() <= INT_MAX, "MPI datatype has too many segments");
+            const int blockCount = IndexBounds::Cast<int>(lengths.size(), "MPI hindexed block count");
             segments += lengths.size();
             // Empty peers share one committed zero-payload type per plan. A
             // sparse halo must not compile three identical types per idle rank.
             if (lengths.empty() && emptyType)
                 return emptyType;
             auto type = std::make_shared<Datatype>();
-            MPI_Type_create_hindexed(int(lengths.size()), lengths.data(), displacements.data(), schema.Type(), &type->value);
+            MPI_Type_create_hindexed(blockCount, lengths.data(), displacements.data(), schema.Type(), &type->value);
             MPI_Type_commit(&type->value);
             if (lengths.empty())
                 emptyType = type;
@@ -581,7 +583,6 @@ namespace DNDS::Runtime
         bool started = false, destinationReady = false;
         bool sendsStarted = false, unpackStarted = false, packingSubmitted = false;
         Completion packedReady, unpackReady;
-        std::exception_ptr error;
         AccessTrackingContext::Submission checked;
         std::shared_ptr<const AccessOrder> order;
         bool Prepare(bool scheduled, bool checkedAccess, bool callerValid);
@@ -813,23 +814,63 @@ namespace DNDS::Runtime
         return StartManaged(stream, true, callerValid, false);
     }
     TransferOperation TransferBinding::StartManaged(const ExecutionStream &stream, bool checked,
-                                                    bool callerValid, bool observeProducer) const
+                                                    bool callerValid, bool observeProducer,
+                                                    EagerEngine *emptyEngine) const
     {
         DNDS_check_throw_info(_state, "managed MPI begin requires an MPI binding; native providers use Enqueue");
-        auto managed = std::make_shared<TransferOperation::ManagedState>();
+        const bool emptyDirect = emptyEngine && HasEmptyDirectPayload();
+        auto managed = emptyDirect ? std::shared_ptr<TransferOperation::ManagedState>{}
+                                   : std::make_shared<TransferOperation::ManagedState>();
         bool valid = callerValid;
+        bool idle = true;
         ExecutionContext context;
         try
         {
-            stream.RegisterProgress(managed); // Before preparing/packing/posting.
+            if (!emptyDirect)
+                stream.RegisterProgress(managed); // Before preparing/packing/posting.
             context = stream.Context();
-            if (observeProducer && !checked && context.device == Device::Host())
+            if (emptyDirect)
+            {
+                std::lock_guard<std::mutex> lock(_state->mutex);
+                idle = !_state->active;
+            }
+            else if (observeProducer && !checked && context.device == Device::Host())
                 stream.Record().WaitHost();
         }
         catch (...)
         {
             MPI::AbortIfSolverFailure("managed MPI registration failed");
             valid = false; // Fold into the existing launch preflight, no new allreduce.
+        }
+        if (emptyDirect)
+        {
+            // A locally empty participant still enters the exact preflight
+            // sequence of its nonempty peers without reserving buffers or
+            // requiring a CPU-visible producer prefix.
+            if (checked)
+            {
+                _state->Preflight(valid && idle && bool(stream._tracking),
+                                  "checked MPI stream preflight failed on a rank");
+                _state->Preflight(true, "unordered checked MPI access on a rank");
+            }
+            const auto placed = [&](const Buffer &buffer)
+            { return buffer.GetDevice() == Device::Host() || buffer.GetDevice() == context.device; };
+            _state->Preflight(valid && idle && _state->plan->route.Valid() &&
+                                  placed(_state->source) && placed(_state->destination),
+                              "transfer access/stream preflight failed on a rank");
+            auto retained = _state;
+            try
+            {
+                emptyEngine->Submit(stream, [retained](ExecutionContext) {});
+                TransferOperation result;
+                result._nativeCompletion = std::make_shared<StreamEvent>(stream.Record());
+                return result;
+            }
+            catch (...)
+            {
+                MPI::AbortIfSolverFailure("empty MPI transfer submission failed");
+                throw;
+            }
         }
         try
         {
@@ -1052,58 +1093,12 @@ namespace DNDS::Runtime
     {
         return _state && !_provider && _state->emptyDirectPayload;
     }
-    TransferOperation TransferBinding::SubmitEmpty(EagerEngine &engine, const ExecutionStream &stream,
-                                                   bool callerValid) const
-    {
-        // A locally empty participant still enters exactly the preflights of
-        // its nonempty peers. No payload is read/written, so reserve no buffers
-        // and require no CPU-visible producer prefix. Stream ordering alone
-        // carries the halo publication dependency, for every backend/rank count.
-        bool idle;
-        {
-            std::lock_guard<std::mutex> lock(_state->mutex);
-            idle = !_state->active;
-        }
-        if (engine.ChecksAccess())
-        {
-            _state->Preflight(callerValid && idle && bool(stream._tracking),
-                              "checked MPI stream preflight failed on a rank");
-            // Nonempty checked peers next enter AccessTracking::Submit's
-            // unconditional agreement callback, before payload preparation.
-            // This route declares no payload accesses, but must participate in
-            // that same middle agreement to preserve collective ordering.
-            _state->Preflight(true, "unordered checked MPI access on a rank");
-        }
-        const auto context = stream.Context();
-        const auto placed = [&](const Buffer &buffer)
-        { return buffer.GetDevice() == Device::Host() || buffer.GetDevice() == context.device; };
-        _state->Preflight(callerValid && idle && _state->plan->route.Valid() &&
-                              placed(_state->source) && placed(_state->destination),
-                          "transfer access/stream preflight failed on a rank");
-        auto retained = _state;
-        try
-        {
-            // No mutable requests/workspace are touched, so repeated ordered
-            // empty publications may queue on this binding. A real active Begin
-            // still fails the checks above. Retain MPI/context/plan owners until
-            // native completion even when the public operation is discarded.
-            engine.Submit(stream, [retained](ExecutionContext) {});
-            TransferOperation result;
-            result._nativeCompletion = std::make_shared<StreamEvent>(stream.Record());
-            return result;
-        }
-        catch (...)
-        {
-            MPI::AbortIfSolverFailure("empty MPI transfer submission failed");
-            throw;
-        }
-    }
     TransferOperation TransferBinding::SubmitReady(EagerEngine &engine, const ExecutionStream &communication,
                                                    bool callerValid) const
     {
         DNDS_check_throw_info(engine.Owns(communication), "transfer stream belongs to another runtime");
         if (HasEmptyDirectPayload())
-            return SubmitEmpty(engine, communication, callerValid);
+            return StartManaged(communication, engine.ChecksAccess(), callerValid, false, &engine);
         if (!_provider)
             return engine.ChecksAccess() ? BeginReadyChecked(communication, callerValid)
                                          : BeginReadyScheduled(communication, callerValid);
@@ -1117,14 +1112,28 @@ namespace DNDS::Runtime
                                                    StreamEvent producer, bool callerValid) const
     {
         DNDS_check_throw_info(engine.Owns(communication), "transfer stream belongs to another runtime");
-        if (!_provider && !HasEmptyDirectPayload())
+        try
         {
-            // Portable MPI posting needs the producer visible to its controller.
-            // Do not enqueue a CPU waiter that would occupy a worker or call MPI
-            // from a thread forbidden by the initialized MPI thread level.
-            producer.WaitHost();
+            if (!_provider)
+            {
+                // Portable MPI posting (and empty-payload CUDA communication
+                // lanes waiting on non-CUDA producers) needs the producer
+                // visible on the host before WaitFor / collective Preflight.
+                if (!HasEmptyDirectPayload() ||
+                    (communication.Context().device.space == MemorySpace::CUDA && !producer.Ready()))
+                {
+                    producer.WaitHost();
+                }
+            }
+            communication.WaitFor(std::move(producer));
         }
-        communication.WaitFor(std::move(producer));
+        catch (...)
+        {
+            MPI::AbortIfSolverFailure("transfer producer wait failed");
+            if (_provider)
+                throw;
+            callerValid = false;
+        }
         return SubmitReady(engine, communication, callerValid);
     }
     void TransferOperation::EnqueueWait(const ExecutionStream &consumer) const
@@ -1177,7 +1186,7 @@ namespace DNDS::Runtime
         {
             try
             {
-                if (!_managed && !_nativeCompletion)
+                if (!_managed && !_nativeCompletion && (!_provider || !_provider->Finished()))
                     Wait();
             }
             catch (...)
@@ -1194,7 +1203,7 @@ namespace DNDS::Runtime
     }
     TransferOperation::~TransferOperation()
     {
-        if (_managed || _nativeCompletion)
+        if (_managed || _nativeCompletion || (_provider && _provider->Finished()))
             return; // Runtime inventory, not handle scope, owns retirement.
         // Waiting while unwinding a rank-local exception can strand this rank
         // before the application reaches its fatal handler: a peer may never
@@ -1280,8 +1289,6 @@ namespace DNDS::Runtime
     }
     bool TransferOperation::CompleteDestination(bool wait)
     {
-        if (_state && _state->error)
-            std::rethrow_exception(_state->error);
         if (!_state || !_state->started || _state->destinationReady)
             return true;
         if (!PostPackedSends(wait))
@@ -1391,8 +1398,6 @@ namespace DNDS::Runtime
             _provider->Wait();
             return;
         }
-        if (_state && _state->error)
-            std::rethrow_exception(_state->error);
         if (!_state || !_state->started)
             return;
         WaitDestinationReady();
@@ -1417,8 +1422,6 @@ namespace DNDS::Runtime
             std::lock_guard<std::mutex> lock(b.mutex);
             b.active = false;
         }
-        if (s.error)
-            std::rethrow_exception(s.error);
     }
     bool TransferOperation::Test()
     {
@@ -1430,8 +1433,6 @@ namespace DNDS::Runtime
             return _worker->Test();
         if (_provider)
             return _provider->Test();
-        if (_state && _state->error)
-            std::rethrow_exception(_state->error);
         if (!_state || !_state->started)
             return true;
         auto &b = *_state->binding;

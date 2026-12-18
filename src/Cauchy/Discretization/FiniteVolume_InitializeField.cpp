@@ -6,6 +6,7 @@
 #include "DNDS/Core/OMP.hpp"
 #include "DNDS/MPI/CollectiveStage.hpp"
 #include "Geom/Quadratures/Quadrature.hpp"
+#include "CFV/Plans/CellQuadratureRead.hpp"
 
 namespace DNDS::Cauchy
 {
@@ -39,11 +40,12 @@ namespace DNDS::Cauchy
         // Setup-only programmable input evaluation belongs at the checked
         // operator boundary. Exprtk and physical-input conversion may reject
         // user data; these exceptions must never escape a noexcept CPU kernel.
+        template <class Quadrature>
         NumericalStatus InitializeProgrammedField(
-            Geom::UnstructuredMeshView mesh,
+            Quadrature quadrature,
             Algebra::DofComponentView<real> rows, const RigidFrame &frame,
             std::vector<std::unique_ptr<InitialFieldEvaluator>> &evaluators,
-            int integrationOrder, const std::vector<index> &vectorOffsets)
+            const std::vector<index> &vectorOffsets)
         {
             DNDS_check_throw_info(!evaluators.empty(),
                                   "programmed initialization requires a CPU worker");
@@ -68,32 +70,25 @@ namespace DNDS::Cauchy
                                              {
                                                  for (; iCell < end; ++iCell)
                                                  {
+                                                     if (!quadrature.IsActive(iCell))
+                                                         continue;
                                                      for (index j = 0; j < width; ++j)
                                                          background[size_t(j)] = rows(iCell, j);
                                                      if (frame.moving)
                                                          RotateInputVectors(background, vectorOffsets, [&](const Vector3 &v)
                                                                             { return frame.WorldVector(v); });
                                                      std::fill(average.begin(), average.end(), 0);
-                                                     Geom::tSmallCoords coords;
-                                                     mesh.GetCoordsOnCell(iCell, coords);
-                                                     const auto element = mesh.GetCellElement(iCell);
-                                                     const Geom::Elem::Quadrature quadrature(element, integrationOrder);
                                                      real volume = 0;
-                                                     for (int iQ = 0; iQ < quadrature.GetNumPoints(); ++iQ)
+                                                     for (index iQ = quadrature.Begin(iCell); iQ < quadrature.End(iCell); ++iQ)
                                                      {
-                                                         const auto &shape = Geom::Elem::GetCachedShapeAtQuadrature(
-                                                             element.type, integrationOrder, iQ);
-                                                         const Geom::tPoint point =
-                                                             Geom::Elem::PPhysicsCoordD01Nj(coords, shape);
-                                                         const real jacobian = Geom::Elem::CellJacobianDet(
-                                                             mesh.Dimension(), coords, shape);
-                                                         if (!(std::isfinite(jacobian) && jacobian > 0))
+                                                         const auto point = quadrature.GetPoint(iQ);
+                                                         const real weight = quadrature.GetWeight(iQ);
+                                                         if (!(std::isfinite(weight) && weight > 0))
                                                          {
                                                              status[size_t(iWorker)] = {
                                                                  NumericalError::InvalidState, 1, iCell};
                                                              return;
                                                          }
-                                                         const real weight = jacobian * quadrature.GetWeight(iQ);
                                                          const auto value = evaluator.Evaluate(
                                                              frame.WorldPoint({point[0], point[1], point[2]}),
                                                              0, iCell, background);
@@ -155,6 +150,8 @@ namespace DNDS::Cauchy
             const auto frame = _data->motion.At(0);
             if (frame.moving)
                 RotateInputVectors(local, InputVectorOffsets(state.Schema()), [&](const Vector3 &v) { return frame.LocalVector(v); });
+            if (Metrics().IsCartesian())
+                DNDS_check_throw_info(PrepareAdmissibility().View().Admissible(local), "Cartesian initialization baseline is inadmissible");
             auto output = state.WriteOwned();
             index offset = 0;
             for (const auto &block : _data->equation.Schema().blocks)
@@ -174,8 +171,9 @@ namespace DNDS::Cauchy
             state.RequireSchema(_data->equation.Schema());
             _data->equation.ResolveKernelProfile(state.Device());
             DNDS_check_throw_info(state.Space().Same(Metrics().Space()), "initial field row space differs from mesh");
-            const auto geometry = _data->mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux());
-            const auto mesh = geometry.HostView();
+            const int order = _data->settings.initialField.integrationOrder;
+            const auto metrics = Metrics().WithCellQuadratures({{order, false, true, true}});
+            const auto quadrature = metrics.AcquireVolumeQuadratureRead(order);
             const auto frame = _data->motion.At(0);
             auto output = state.WriteOwned();
             const auto layout = output.ComponentLayout();
@@ -201,10 +199,8 @@ namespace DNDS::Cauchy
                     _data->equation.HasMixture()
                         ? std::move(leases[size_t(iWorker)])
                         : Physics::Chemistry::ChemicalWorkerPool::Lease{}));
-            RequireNumericalSuccess(
-                InitializeProgrammedField(
-                    mesh, layout.View(), frame, evaluators,
-                    _data->settings.initialField.integrationOrder, InputVectorOffsets(state.Schema())),
+            RequireNumericalSuccess(quadrature.VisitTyped([&](auto points) {
+                return InitializeProgrammedField(points, layout.View(), frame, evaluators, InputVectorOffsets(state.Schema())); }),
                 "InitializeProgrammedField"); });
     }
 }

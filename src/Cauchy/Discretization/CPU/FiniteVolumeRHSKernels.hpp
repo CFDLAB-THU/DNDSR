@@ -13,16 +13,18 @@
 #include "Cauchy/Boundary/BoundaryPointOperator.hpp"
 #include "Cauchy/Discretization/CPU/FiniteVolumePointKernels.hpp"
 #include "Cauchy/Physics/ViscousFlux.hpp"
+#include "Cauchy/Discretization/StencilBasisTraits.hpp"
 
 namespace DNDS::Cauchy::CPU
 {
     /// Geometry, flags and explicit operands of the fixed-size flow5 leaf.
     /// No FiniteVolume/Workspace owner or access acquisition crosses this boundary.
-    struct FlowRHSRequest
+    template <class Stencil>
+    struct FlowRHSRequestT
     {
-        FiniteVolumeStencilView stencil;
-        CFV::FiniteVolumeHostView metric;
-        std::optional<CFV::ReconstructionBasisEvaluationView> basis;
+        Stencil stencil;
+        decltype(std::declval<Stencil>().metric) metric;
+        std::optional<typename StencilBasisTraits<Stencil>::HostFaceBasis> basis;
         SpanView<const BoundaryCondition> conditions;
         FiniteVolumeDetail::FluxKernelPolicy fluxPolicy;
         ThermalBounds thermalBounds;
@@ -33,6 +35,8 @@ namespace DNDS::Cauchy::CPU
         bool polynomialViscosity = false, hasLocalInterfaceRows = false, useStencil = false;
         real time = 0;
     };
+    using FlowRHSRequest = FlowRHSRequestT<FiniteVolumeStencilView>;
+
     /// Small host worker scratch, allocated/reset by the C++ operator wrapper.
     /// One disjoint slot per worker, merged after this kernel returns. Field
     /// outputs remain explicit Array views; numerical loops acquire no leases.
@@ -41,20 +45,23 @@ namespace DNDS::Cauchy::CPU
         SpanView<RHSKernelDiagnostics> diagnostics;
         SpanView<NumericalStatus> status;
     };
-    NumericalStatus EvaluateFlowFlux(const FlowRHSRequest &, const EquationSystem &,
+    template <class Stencil>
+    NumericalStatus EvaluateFlowFlux(const FlowRHSRequestT<Stencil> &, const EquationSystem &,
                                      const Riemann::RiemannFlux &, const RHSReadViews &,
                                      const RHSWriteViews &, CFV::ReconstructionRegion,
                                      FlowRHSWorkerBuffers) noexcept;
-    NumericalStatus AddFlowRotationSource(const FlowRHSRequest &, const RHSReadViews &,
+    template <class Stencil>
+    NumericalStatus AddFlowRotationSource(const FlowRHSRequestT<Stencil> &, const RHSReadViews &,
                                           const RHSWriteViews &, CFV::ReconstructionRegion) noexcept;
 
     /// Layout-independent equation leaf input. Per-equation descriptor tables
     /// are small immutable metadata; mesh-sized fields are explicit Array views.
-    struct EquationRHSRequest
+    template <class Stencil>
+    struct EquationRHSRequestT
     {
-        FiniteVolumeStencilView stencil;
-        CFV::FiniteVolumeHostView metric;
-        std::optional<CFV::ReconstructionBasisEvaluationView> basis;
+        Stencil stencil;
+        decltype(std::declval<Stencil>().metric) metric;
+        std::optional<typename StencilBasisTraits<Stencil>::HostFaceBasis> basis;
         SpanView<const BoundaryCondition> conditions;
         SpanView<const EquationBlockReadView> meanBlocks, recBlocks, viscousRecBlocks;
         SpanView<const EquationBlockLocation> directLocations;
@@ -64,7 +71,7 @@ namespace DNDS::Cauchy::CPU
         std::optional<RHSScalarView> preparedMean;
         RHSFieldView waveJump, pressureMinimum, primitiveGradientValues;
         CellCenterViscosityView centerViscosity;
-        RHSScalarView incoming;
+        RHSScalarView incoming, interfaceShield;
         RHSOutputView faceValues, lowFaceValues;
         Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::FixedRows<3>> wallFlux;
         bool captureBoundaryFlux = false, genericFluxOracle = false;
@@ -80,6 +87,8 @@ namespace DNDS::Cauchy::CPU
         bool useStencil = false, preparedWaveJump = false, preparedPressureMinimum = false, produceLow = false;
         real time = 0;
     };
+    using EquationRHSRequest = EquationRHSRequestT<FiniteVolumeStencilView>;
+
     /// Point-local dynamic storage allocated once by the operator. Face output
     /// and cell output fields remain explicit views in EquationRHSRequest.
     struct EquationRHSPointScratch
@@ -103,14 +112,16 @@ namespace DNDS::Cauchy::CPU
     };
     /// Two independent passes separated by the OMP join: face evaluation first,
     /// then cell gather. Mutable physics and scratch are exclusive per slot.
-    NumericalResult<index> EvaluateEquationFlux(const EquationRHSRequest &, const EquationSystem &,
+    template <class Stencil>
+    NumericalResult<index> EvaluateEquationFlux(const EquationRHSRequestT<Stencil> &, const EquationSystem &,
                                                 const BoundaryPointOperator &, const Riemann::RiemannFlux &,
                                                 SpanView<EquationRHSWorkerScratch>, EquationLayoutView<const real>,
                                                 EquationLayoutView<const real>, EquationLayoutView<real>,
                                                 EquationLayoutView<real>, CFV::ReconstructionRegion) noexcept;
     /// Resolve the compact generated catalog or the layout-generic CPU body at entry.
     /// Returns local fallback count; the facade publishes diagnostics afterward.
-    NumericalResult<index> EvaluateEquationFlux(const EquationRHSRequest &, const EquationSystem &,
+    template <class Stencil>
+    NumericalResult<index> EvaluateEquationFlux(const EquationRHSRequestT<Stencil> &, const EquationSystem &,
                                                 const BoundaryPointOperator &, const Riemann::RiemannFlux &,
                                                 PointEvaluator &, EquationLayoutView<const real>,
                                                 EquationLayoutView<const real>, EquationLayoutView<real>,

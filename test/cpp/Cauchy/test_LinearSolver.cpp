@@ -45,10 +45,10 @@ namespace
         std::vector<std::vector<DNDS::index>> Columns() const override { return declaredColumns; }
         DNDS::index RowNumber() const override { return DNDS::index(declaredColumns.size()); }
         DNDS::index BlockNumber(DNDS::index iRow) const override { return DNDS::index(declaredColumns[iRow].size()); }
-        DNDS::SpanView<const DNDS::index> ColumnRow(DNDS::index iRow) const override
+        DNDS::Cauchy::LinearColumnsView::Row ColumnRow(DNDS::index iRow) const override
         {
             const auto &row = declaredColumns[iRow];
-            return {row.data(), DNDS::index(row.size())};
+            return DNDS::Cauchy::LinearColumnsView::Row::Borrow(row.data(), row.size());
         }
         void EvaluateBlock(DNDS::index iRow, DNDS::index iBlock, Eigen::Ref<Eigen::MatrixXd> output) const override
         {
@@ -100,11 +100,12 @@ namespace
             receive[(rank + size - 1) % size] = {0, 1};
             return R::RowTransferPlan::Known(communication, 4, 2, send, receive);
         }
-        Fixture(int layout = 0, bool evaluated = false, bool useAMG = false)
+        Fixture(int layout = 0, bool evaluated = false, bool useAMG = false, C::LinearMatrixOptions matrixOptions = {})
             : communication(std::make_shared<R::CommunicationContext>(MPI_COMM_WORLD)),
               space(communication, 4, 2, "coupled linear solver oracle"), route(Route(communication, rank, size)),
               problem(std::make_shared<C::LinearProblemContext>(space, 5, columns, std::vector<DNDS::index>{1, 0}, C::DiagonalStorage::Block,
-                                                                evaluated ? C::OffDiagonalStorage::SemiMatrixFree : C::OffDiagonalStorage::Assembled)),
+                                                                evaluated ? C::OffDiagonalStorage::SemiMatrixFree : C::OffDiagonalStorage::Assembled,
+                                                                R::Device::Host(), C::LinearSweepPartitions{}, matrixOptions)),
               rhs(space, layout == 0 ? R::RowLayout::Dense(0, 5, 8) : layout == 1 ? R::RowLayout::ColMajor(0, 5, {8, 1})
                                                                                   : R::RowLayout::TiledColMajor(0, 5, 32))
         {
@@ -118,7 +119,7 @@ namespace
                 {
                     const auto block = Diagonal(iCell);
                     for (int j = 0; j < 25; ++j)
-                        diagonal.View()(iCell, j) = block.data()[j];
+                        diagonal.View()(iCell, j) = problem->RowMajorBlocks() ? block(j / 5, j % 5) : block.data()[j];
                     for (DNDS::index k = 0; k < DNDS::index(columns[iCell].size()); ++k)
                         if (off)
                             off->View()(iCell, k) = Off(iCell, columns[iCell][k]);
@@ -822,11 +823,26 @@ int main(int argc, char **argv)
     return result;
 }
 
-TEST_CASE("CPU AMG preserves distributed action and CPU column-major blocks")
+TEST_CASE("CPU AMG preserves distributed action with packed or shared principal blocks")
 {
+    C::LinearMatrixOptions matrixOptions;
+    SUBCASE("pack column-major fine blocks") {}
+    SUBCASE("share row-major fine blocks")
+    {
+        matrixOptions.amgxNativeStorage = matrixOptions.rowMajorBlocks = true;
+    }
     for (int layout = 0; layout < 3; ++layout)
     {
-        Fixture fixture(layout, false, true);
+        Fixture fixture(layout, false, true, matrixOptions);
+        if (matrixOptions.amgxNativeStorage)
+        {
+            REQUIRE(fixture.problem->NativeCPUAMGOffDiagonal());
+            const auto &principal = *fixture.problem->NativeCPUAMGOffDiagonal();
+            CHECK(principal.RowCount() == 6);
+            CHECK(fixture.problem->OffDiagonal().Values().RowCount() == 6 + 2); // Two ghost edges.
+            const auto blockBytes = 25 * sizeof(DNDS::real);
+            CHECK(principal.Storage().SameRange(fixture.problem->OffDiagonal().Values().Storage().Subspan(2 * blockBytes, 6 * blockBytes)));
+        }
         C::LinearSolveSettings settings;
         settings.method = "amg";
         settings.maxIterations = 80;
@@ -845,7 +861,7 @@ TEST_CASE("CPU AMG preserves distributed action and CPU column-major blocks")
                 {
                     const auto block = Diagonal(i);
                     for (int j = 0; j < 25; ++j)
-                        diagonal.View()(i, j) = block.data()[j];
+                        diagonal.View()(i, j) = fixture.problem->RowMajorBlocks() ? block(j / 5, j % 5) : block.data()[j];
                 }
             }
             const auto report = solver.Solve(fixture.rhs);
@@ -891,4 +907,26 @@ TEST_CASE("One CPU AMG correction follows logical block order in a permuted equa
     for (DNDS::index i = 0; i < 4; ++i)
         for (int j = 0; j < 5; ++j)
             CHECK(layout.View()(i, j) == doctest::Approx(expected.At(i, j)).epsilon(1e-13));
+}
+
+TEST_CASE("LinearSolver accepts all five G14 ILU orderings and converges")
+{
+    Fixture fixture(1, false, true);
+    const auto bind = [&](Field &field)
+    { return fixture.Bind(field); };
+    for (const char *ordering : {"natural", "rcm", "boostRcm", "boostMmd", "metis"})
+    {
+        CAPTURE(ordering);
+        C::LinearSolveSettings settings;
+        settings.method = "gmres";
+        settings.preconditioner = "ilu";
+        settings.iluOrdering = ordering;
+        settings.iluFill = 0;
+        settings.maxIterations = 20;
+        settings.relativeTolerance = 1e-10;
+        C::LinearSolver solver(fixture.problem, fixture.rhs, bind, settings);
+        const auto result = solver.Solve(fixture.rhs);
+        REQUIRE(result.usable);
+        CHECK(result.converged);
+    }
 }

@@ -21,6 +21,7 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 
 [test_DistributedInterfaceSampling.cpp](../../test/cpp/CFV/test_DistributedInterfaceSampling.cpp)
 
+- Volume donor routes preserve wide identities and evaluate CFV in the retained physical reference frame
 - Distributed polynomial sampling evaluates on cell owners and returns query order
 - Warped quad interface projects offset queries before distributed polynomial sampling
 - Coupling participants without a donor mesh sample a reversed donor subgroup in query order
@@ -45,6 +46,7 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - Three-dimensional FV reproduces cubic cell-average polynomials on tetrahedron and hexahedron with empty ranks
 - SVD removes unconstrained modes and invalid settings fail collectively
 - Two-buffer SOR preserves its MPI input and split automatically selects core-first order
+- Curved O2 mesh metrics, geometryOrder, CellMax alignment, and quadratic VR recovery
 
 ## `cfv_test_gradient_plan`
 
@@ -63,6 +65,7 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - Weighted P1 gradients use the curved triangular boundary sample locations
 - Gradient core phases exclude active MPI ghost writes across table layouts
 - Physical-gradient WBAP is direct, characteristic-optional, and split-equivalent
+- GradientPlan evaluates and limits non-[4..7] component counts (scalar C=1 and reactive C=9)
 
 ## `cfv_test_limited_vr`
 
@@ -76,6 +79,7 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 
 - Native v2/v3 gates preserve legacy thresholds, contact response and expansion admission
 - Supported extremum seeds preserve incidence counts, retention and boundary exclusion
+- Weak LVR rejects matched pressure slopes and preserves the stage update policy
 - LVR neighbor rounds cross rank boundaries with synchronous Cartesian distance and saturation oracles
 - Distributed v2/v3 correction seeds distinguish mean contact support, transverse equality and history
 - A-weighted limited VR preserves generic components, relaxation and split SOR semantics
@@ -122,6 +126,8 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - FWBAP_L2_Biway_PolynomialOrth: no NaN
 - Limiter ordering: FMINMOD output <= FWBAP output for same-sign
 - All limiters handle near-zero inputs without NaN
+- WBAPScalar extreme scale ratios and zero neighbors avoid Inf/Inf NaN
+- FWBAP_L2_Multiway_Polynomial<3> handles 3D polynomial row counts without NaN
 
 ## `cfv_test_reconstruction3d`
 
@@ -149,6 +155,8 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 
 [test_ReconstructionCUDA.cu](../../test/cpp/CFV/test_ReconstructionCUDA.cu)
 
+- CUDA mirrored gradient and modal WBAP agree with a real CPU donor
+- Resident VR migration exports numerical blocks without full FV residency
 - Queued FV gradients and linear-mode projection share CPU and CUDA incidence semantics
 - Queued polynomial sampling covers cached and direct derivatives on owned and ghost rows
 - Shared quadrature CUDA placement reuses face allocation and retains queued scatter inputs
@@ -185,12 +193,20 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 |---|---|
 | 0 | `cfv_reconstruction_math` |
 
+[SmallFilteredInverseFixture.cpp](../../test/cpp/CFV/SmallFilteredInverseFixture.cpp)
+
+
 [test_ReconstructionMath.cpp](../../test/cpp/CFV/test_ReconstructionMath.cpp)
 
 - Compute scalar Taylor contexts preserve derivatives across explicit arithmetic choices
 - Prepared Taylor points preserve nonunit-scale physical derivatives and zero-mean modes
 - Taylor derivative pullback preserves Frobenius tensor norms through degree three
 - Central isotropic weight schemes preserve configured legacy formulas
+
+[test_SmallFilteredInverse.cpp](../../test/cpp/CFV/test_SmallFilteredInverse.cpp)
+
+- Bounded filtered inverse matches independent SVD for square rectangular and tiny spectra
+- Bounded filtered inverse rejects invalid or unresolved results and admits valid retry
 
 ## `cfv_test_reconstruction_overlap`
 
@@ -205,6 +221,7 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - Jacobi and WBAP core work overlaps real direct MPI and preserves unsplit results
 - Core-first SOR uses a separate frozen send snapshot during split execution
 - One-cell OpenMP SOR blocks reduce to Jacobi with frozen cross-block reads
+- CPU raw VR retains only selected matrix precision across a split sweep
 - CFV split operators share eager ordering across inline and worker CPU launchers
 - Queued CPU reconstruction and WBAP retain operands through chained publications
 - CPU FV reconstruction limiter and linear actions agree across mixed DOF physical layouts
@@ -219,6 +236,7 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 
 - Checked prefixes reject missing stale and incomplete fan-in dependencies
 - Backend rejection rolls back aliases without holding the ledger across work
+- A rejected wait or agreement leaves the stream frontier and reservations unchanged
 - Explicit cross-context events prevent independent alias authority
 - CPU worker checks submission before completion and preserves real event execution
 - Checked release consumes aliases only after an explicit fan-in
@@ -261,7 +279,9 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 
 [test_BoundaryInputs.cpp](../../test/cpp/Cauchy/test_BoundaryInputs.cpp)
 
+- Equilibrium SA and SST wall functions recover independent wall-unit profiles
 - Analytic boundary numerical failures return status through both equation entries
+- Viscous penalty uses the stationary wall velocity and midpoints supplied interface rows
 - DMR bottom producer resolves prescribed and reflecting pieces in world coordinates
 - VR wall target selection preserves the selected physical boundary equation
 - Total inlet resolves physical vector input and applies static density to SA
@@ -280,9 +300,13 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 
 [test_Checkpoint.cpp](../../test/cpp/Cauchy/test_Checkpoint.cpp)
 
+- Checkpoint staging excludes competing trial writers until commit or abandonment
+- Accepted boundary output excludes active and rolled back trials and records the actual SSPRK stage
+- Modeled-wall exact restart preserves the projected time input independently of accepted means
 - Accepted domain snapshots pin one immutable mean generation
 - Prepared checkpoint owns its fields metadata and communicator beyond the domain
-- Detached host snapshots retain accepted values after the domain mutates
+- Full native mesh is recoverable and coordinate validation can be disabled independently
+- Shared VTK mesh reuses topology after coordinate motion and points across static dumps
 - Asynchronous HDF output snapshots survive foreground field mutation and MPI
 - Boundary snapshot writes native zones and suppresses viscous slip-wall flux
 - Boundary snapshot follows the face owner when the boundary record is remote
@@ -291,8 +315,12 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - Mixture BDF2 restart restores species history and warm reconstruction transactionally
 - Physical Strang source composes with transport and preserves retry and restart history semantics
 - Mixture visualization shares volume species fields with adjacent boundary cells
+- Cauchy HDF5 filters write readable checkpoint and VTKHDF data
+- Managed restart selects SA controls before setup and preserves all six fields
 - Configured RANS BDF2 restores all fields across layouts and rejects changed model metadata
+- Legacy numerical defaults remain mandatory for exact internal restart
 - Older viscous archives retain primitive gradients and reject a silent polynomial method change
+- Resume compares active pressure blending across legacy and named selections
 - Older physical-boundary archives omit inactive composition without invalidating restart
 - Checkpoint changes MPI partition and polynomial degree using persistent cell IDs with cold reconstruction
 - ACM BDF2 restart preserves the pressure gauge and differential history
@@ -302,8 +330,12 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - Restart dt growth reads the accepted scalar and supports files predating it
 - CGNS checkpoint remains physical across independently built MPI partitions
 - Rigid motion restart retains absolute-state convention and BDF history
-- Means-only restart selects the steady trial or the accepted transient state
+- Internal checkpoint scope selects current stage means or exact restart payloads
 - Exact internal checkpoints resume BDF DIRK and DITR nonlinear iterations
+- A stop queued on one rank checkpoints the accepted step or steady correction
+- Temporal statistics match independent clipped time and density weights across restart
+- Boundary-only statistics preserve the same face fluxes without volume moments
+- Temporal statistics preserve signed shear reversal and missing face coverage
 
 ## `dnds_test_cauchy_config`
 
@@ -313,7 +345,19 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 
 [test_Config.cpp](../../test/cpp/Cauchy/test_Config.cpp)
 
+- Boundary map overrides complete new zones and preserve existing provenance
+- RANS wall functions are selected per viscous SA or SST wall
+- Cartesian dynamic config entries expand nested typed defaults with CLI provenance
+- Output and partition archives configure independent chunking and compression
+- Cauchy case accepts an editor schema reference
+- Gradient characteristics default to automatic with inverse fallback opt-in
+- The WBAP boundary selector resolves kinds and sparse zone overrides
+- Restart rules respect token boundaries, escaping and protected subtrees
+- Restart policies select normalized controls before setup
+- Restart selection preserves legacy missing controls without changing new input defaults
 - Automatic CUDA policies select measured A100 kernels and preserve explicit overrides
+- SA P2 Q3 CUDA defaults preserve unsupported profiles and explicit launch choices
+- Supported GPU names select the same VR and RHS presets as the A100
 - CUDA RHS launch selection respects measured profiles and explicit values
 - Mesh preprocessing is explicit and validates a positive uniform scale
 - Programmed initialization preserves order six by default and validates overrides
@@ -328,7 +372,11 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - MPI fail-fast launch validation is an explicit execution choice
 - DITR inherits common controls and only supplied compatibility fields override them
 - Chemical source splitting is explicit and keeps Euler reactor defaults
+- Pressure blend selections preserve legacy config layers and CLI overrides
+- Cauchy HDF output resolves Bitshuffle LZ4 without changing gzip defaults
+- Named HDF5 filters default to level one while unselected files are contiguous
 - Configured RANS exposes Euler DES and QCR controls without a unit-length substitution
+- Rotated Riemann settings resolve an independent secondary solver and reject unused selections
 - Halo freshness audits are opt-in and the collective check switch overrides them
 - Interface capability checks admit coordinated DITR and honor the steady BDF1 override
 - Polynomial viscous reconstruction is explicit and retains the previous primitive default
@@ -361,13 +409,23 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 
 [test_DomainCUDA.cpp](../../test/cpp/Cauchy/test_DomainCUDA.cpp)
 
+- CUDA candidate publication honors the earliest failed update on its lane
 - ACM device correction matches CPU on flow4 and mechanical SA and SST
+- CUDA wall projection honors selected SST columns and read-only split flow
 - ACM CUDA exports zero tangential slip-wall flux and nonzero no-slip shear
+- CUDA temporal statistics match CPU cell and wall moments after detached capture
+- Per-boundary flux and tangential force integration matches between CPU and CUDA
 - ACM polynomial CUDA face mappings match the host on a rotational seam
 - Automatic A100 kernels advance raw P3 flow with frozen explicit reference selectors
 - Device domains advance nonuniform implicit flow through single grid and pMG with restart
 - Domain reconstruction selection runs quantized maps and shared or direct quadrature with FP64 evolving fields
 - Asynchronous CUDA output freezes the accepted epoch before a new device write
+
+[test_TimeFASCUDA.cu](../../test/cpp/Cauchy/test_TimeFASCUDA.cu)
+
+- Resident equation checkpoint copies preserve padded layout and distributed row remapping
+- Method-owned stage history uses instance-bound algebra on every execution backend
+- Selected FAS algebra and cross-space transfer preserve frozen components
 
 ## `dnds_test_cauchy_equation_dofs`
 
@@ -415,6 +473,7 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - Attached RANS leaves mixture thermal bounds and chemical Jacobian columns unchanged
 - Mixture source point matches the Euler source and all conservative derivative columns
 - Mixture physical ALE flux derivatives include composition energy and all conservative columns
+- Rotated mixture interface differentiates energy, turbulence and every independent species
 - Owned chemical sources honor separate layouts, stale temperature guesses and ghost independence
 - Mixture primitive and conservative gradients include composition energy and all kinetic terms
 - Mixture viscous transport matches Euler heat and species enthalpy flux with effective coefficients
@@ -461,6 +520,29 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - Coupled mixture nonlinear stage recovers a manufactured target through separate or permuted arrays
 - Production equation nonlinear stages advance a distributed reacting FV state toward Cantera
 
+## `dnds_test_cauchy_immersed_wall`
+
+| Level | CTest registrations |
+|---|---|
+| 0 | `dnds_cauchy_immersed_wall_np2` |
+| 1 | `dnds_cauchy_immersed_wall_np1` |
+| 2 | `dnds_cauchy_immersed_wall_np4`, `dnds_cauchy_immersed_wall_np8` |
+
+[test_ImmersedWall.cpp](../../test/cpp/Cauchy/test_ImmersedWall.cpp)
+
+- immersed BDF1 coflow crosses centers both ways and resumes full-tree history
+- an unanchored immersed domain keeps its pressure gauge across changed roles
+- immersed 3D coflow preserves the uniform state on a graded octree
+- rejected immersed step retains accepted fluid and permits retry
+- immersed mechanical trace pins velocity without imposing a second pressure datum
+- stage kinematics include angular and centripetal acceleration
+- immersed temporal methods handle translating geometry and check initial rates
+- independent disks carry their zones through adaptive motion and restart
+- each physical stage publishes its own center mask and only the required cross-stage rows
+- immersed body IDs, zones, travel, and adaptive rollback are guarded
+- a returning wall has temporary equations even with identical endpoint masks
+- immersed settings fail closed and trajectory guard is collective
+
 ## `dnds_test_cauchy_implicit_domain`
 
 | Level | CTest registrations |
@@ -476,12 +558,15 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - ACM BDF observes continuity separately from named momentum convergence
 - Production DITR controller uses common limits unless an override is supplied
 - Native physical implicit methods preserve uniform periodic flow and transactional commit
+- ESDIRK residual maxima follow the configured scope and reset for each step
 - P3 implicit periodic transport conserves flow and discard restores the VR warm guess
+- Default trial borrows the reconstruction and a discarded step cold-starts it
 - Steady BDF1 infinite-dt mode removes a nonconstant residual without advancing physical time
 - Capped steady stages advance by default and reject only with explicit control
 - Strict implicit acceptance requires settled VR in addition to a loose mean target
 - DITR coupled cap advances by default and rejects only with explicit control
 - Rotating physical domains retain a uniform inertial flow with explicit and implicit stage times
+- Cauchy implicit integrators achieve expected temporal convergence order
 
 ## `dnds_test_cauchy_jacobian`
 
@@ -496,11 +581,13 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - ACM temporal Jacobian distinguishes pressure pseudo mass from differential physical mass
 - ACM Euler scalar wall mode adds only the prepared spectral diagonal
 - Scheme A characteristic action reproduces the differentiated mechanical flux
+- ACM passive scalar columns agree with full flux differences and analytic convection diffusion
 - Rotational periodic ACM matrix differentiates the production face residual in stored axes
 - Six-component frozen face leaves retain EOS coupling and additive matrix and strided product semantics
 - Integrated approximate Jacobian matches frozen-spectral flux differences on periodic and physical boundaries
 - Frozen physical semi-matrix-free blocks agree with assembled action, split SGS and local ILU
 - Selected physical Jacobians are principal matrices after periodic frame transformation
+- RANS viscous and noSlipWall Jacobian has finite coupled blocks and positive destruction diagonal
 
 ## `dnds_test_cauchy_linear`
 
@@ -512,6 +599,7 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 
 [test_LinearProblem.cpp](../../test/cpp/Cauchy/test_LinearProblem.cpp)
 
+- Linear CSR width and rank-local traversal width are independent
 - Optional inverse refinement repairs the SST action and preserves truncated subspaces
 - Native linear action overlaps direct MPI with core and preserves frozen local SGS semantics
 - SGS mesh subpartitions freeze cross-block reads in ordinary and zero-start split sweeps
@@ -522,6 +610,7 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - Common block inverse widths preserve a dense solve and guarded fallback
 - Staged SGS retains numeric allocations and row metadata after original owners expire
 - Queued linear actions retain expired owners and reject a submitted stale inverse
+- LinearProblemContext rejects unsorted columns and ILU supports all 5 ordering modes
 
 ## `dnds_test_cauchy_linear_solver`
 
@@ -546,19 +635,26 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - Fixed-count zero-start ILU overwrites dirty solution and handles zero corrections
 - Fixed-count final finite check agrees on a rank-local nonfinite update
 - Evaluated block publication validates row identity, column ordinals and active read scopes
-- CPU AMG preserves distributed action and CPU column-major blocks
+- CPU AMG preserves distributed action with packed or shared principal blocks
 - One CPU AMG correction follows logical block order in a permuted equation field
+- LinearSolver accepts all five G14 ILU orderings and converges
 
 ## `dnds_test_cauchy_multidomain`
 
 | Level | CTest registrations |
 |---|---|
 | 0 | `dnds_cauchy_multidomain_np4` |
-| 2 | `dnds_cauchy_acm_interface_cuda`, `dnds_cauchy_multidomain_np1`, `dnds_cauchy_multidomain_np2`, `dnds_cauchy_multidomain_np8` |
+| 2 | `dnds_cauchy_multidomain_np1`, `dnds_cauchy_multidomain_np2`, `dnds_cauchy_multidomain_np8` |
 
 [test_Multidomain.cpp](../../test/cpp/Cauchy/test_Multidomain.cpp)
 
+- Local domain validation preserves rank order and permits overlap between groups
 - Multi-domain BDF2 restart reserves every domain and redistributes by persistent IDs
+- Directed rank assembly matches frozen flux differences and manual lagged corrections
+- ACM defaults select relative pressure, velocity and continuity and allow capped solves
+- Automatic linear coupling preserves explicit choices and requires a compatible interface
+- DITR couples directed surface rows on colocated and disjoint ranks
+- Rank-local correction uses static interface rows on shared and disjoint groups
 - Moving ACM disk follows the pressure datum of the connected outer domain through restart
 - Moving ACM disk shares one pressure shift across a closed interface
 - Coordinated domains retain single-domain time equations and atomic publication
@@ -566,6 +662,9 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - P0 and physical-gradient P1 publish complete multidomain traces without modal storage
 - DITR freezes distinct rotating midpoint and endpoint interface packets
 - Split flow and SA fields cross a rotating interface as one equation packet
+- Coupled redistribution preserves frozen interface rounds and nonlinear cadence
+- Directed pressure information must reach every island from an outlet
+- Two closed surface components retain independent pressure targets
 
 ## `dnds_test_cauchy_polynomial_multigrid`
 
@@ -598,6 +697,11 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 
 [test_RANSFiniteVolume.cpp](../../test/cpp/Cauchy/test_RANSFiniteVolume.cpp)
 
+- First-cell Allmaras-Knopp projection constrains only SST omega
+- Matrix-free gradient WBAP keeps dense tables only for modal consumers
+- Flow dissipation and pressure flux blending leave RANS convection unchanged
+- Hybrid RANS dissipation prepares the cell shield and averages it symmetrically
+- Full-width LVR applies the shared P1 target to SA across grouping and overlap
 - Barth RANS overlay keeps face values fixed when selecting unlimited viscous slopes
 - Centered SST source Jacobian is independent of the VR polynomial
 - Finite-volume admissibility includes the prepared RANS mean policy
@@ -605,6 +709,11 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - Characteristic WBAP transforms only flow5 across combined and segmented equation storage
 - Ordered six-component assembled faces match permuted storage and direct actions
 - Explicit RANS repairs scalars separately from the uncompressed flow5 update
+- A modeled cold wall supplies the wall-law shear and heat to the conservative face flux
+- Selected wall corrections honor logical SA and SST columns and split flow read leases
+- A selected pMG cycle changes momentum without reprojecting frozen wall SA
+- ESDIRK3 updates modeled wall targets without changing accepted means during a trial
+- CPU Fu wall RHS preserves native-ray donor exchange and area-scaled fluxes
 - RANS wall force uses the completed RHS momentum flux with the physical pressure sign
 - RANS FV integrates quadrature sources and their positive implicit destruction diagonal
 - Zero-SA wall convection retains the interior SA viscous jump
@@ -622,6 +731,7 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - RANS nonlinear stages recover a manufactured viscous source balance
 - SA cached corrections retain pre-RHS auxiliary publication across CPU launchers
 - P0 jump-only face viscosity retains physical gradients in the SA volume source
+- Active RANS + Cantera reacting FV evaluates nonzero chemical and turbulence sources with finite Jacobian
 
 ## `dnds_test_cauchy_riemann`
 
@@ -636,6 +746,7 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - Energy-origin shifts and oriented reversal preserve the supplied Euler flux convention
 - Every flux accepts external thermodynamics and transforms covariantly under energy-origin changes
 - Shared Riemann formulas support explicit kernel-local arithmetic types
+- FP32 RiemannRotation avoids underflow and stagnant divide-by-zero
 
 ## `dnds_test_cauchy_riemann_legacy`
 
@@ -645,9 +756,12 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 
 [test_RiemannLegacy.cpp](../../test/cpp/Cauchy/test_RiemannLegacy.cpp)
 
+- HLL and HLLE use face wave bounds and recover both supersonic limits
 - Scalar convection uses the caller's fixed dissipation independently of flow flux
 - Every Cauchy Riemann selection matches legacy perfect gas facial and mean state behavior
 - Every selected flux exposes explicit common-input requirements and missing data errors
+- Rotated M9/M2 combines Euler fluxes along the selected axes
+- Velocity-jump rotation blends the secondary axis on a logarithmic interval
 - All Euler fluxes satisfy stationary face consistency and reversal independently of legacy
 
 ## `dnds_test_cauchy_state_input`
@@ -658,12 +772,51 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 
 [test_StateInput.cpp](../../test/cpp/Cauchy/test_StateInput.cpp)
 
+- Physical input tags preserve units, dimensionless directions and scalar scaling
 - ACM velocity and relative pressure use independent physical scales
 - Perfect gas molecular laws preserve Euler scaling and all property consumers
 - Tagged physical state conversions preserve Euler variants and distinct RANS scales
 - Initial boundary and reference adapters share conversion without density fallback
 - Mixture state inputs match Euler total and sensible energies with nonunit scales
 - Spatial state overrides preserve precedence plane sign and physical expression seeds
+
+## `dnds_test_cauchy_static_overset`
+
+| Level | CTest registrations |
+|---|---|
+| 0 | `dnds_cauchy_static_overset_np2` |
+| 1 | `dnds_cauchy_static_overset_np1` |
+| 2 | `dnds_cauchy_static_overset_np4`, `dnds_cauchy_static_overset_np8` |
+
+[MovingOversetCases.cpp](../../test/cpp/Cauchy/MovingOversetCases.cpp)
+
+- Stationary overset transfers at the accepted clock and rebuilds the common implicit system
+- Stationary VR remap preserves a compatible seed and reconstructs on changed supports
+- Moving DITR uses both rank-local donor graphs and rebuilds them on the next assembly
+- Moving BDF1 rebinds donors, rejects interval overruns and reassembles at accepted time
+- Moving assembly validates travel, history and external absolute kinematics
+- Moving free pressure keeps its implicit datum at AMR and on the new donor graph
+- Moving restart restores accepted AMR, BG lifetime, interval phase and new rank ownership
+- Moving initial ACM rate checks reject bad remaps before publication
+- Moving ACM screens the DITR pressure sweep separately from invertibility
+- Moving BDF1 can reject a refreshed endpoint without publishing trial fields or routes
+- Relative ACM continuity allows a finite capped DITR step and preserves its diagnostics
+- Moving compatible ACM flow passes the explicit-start gate without pressure repair
+- Moving directed blocks differentiate the donor state in its own axes
+- Moving DITR reconstructs accepted traces after loading transformed material geometry exactly once
+- Moving numerical rejection preserves the accepted addresses and supports a shorter retry
+- Moving fitted three-dimensional shell crosses a periodic face-edge balanced tree
+- Stationary repeated AMR and migration retain uniform fluid at one physical clock
+
+[test_StaticOverset.cpp](../../test/cpp/Cauchy/test_StaticOverset.cpp)
+
+- Static overset preserves active receivers across retained and weighted placements
+- Static overset gas kernels agree across activity and halo schedules
+- Static overset assembles one rank-local gas system through implicit stages
+- Static overset matches a three-dimensional shell across split Cartesian patches
+- Tree overset fills optional settings before validating distance competition
+- Static overset rejects unresolved walls and invalid joint placement collectively
+- Closed FG and BG pressure uses the active background volume and survives checkpoint remapping
 
 ## `dnds_test_cauchy_viscous_flux`
 
@@ -771,6 +924,7 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 | Level | CTest registrations |
 |---|---|
 | 0 | `dnds_runtime_array` |
+| 1 | `dnds_borrowed_view_lifetimes` |
 
 [test_RuntimeArray.cpp](../../test/cpp/DNDS/test_RuntimeArray.cpp)
 
@@ -778,6 +932,7 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - Native setup failures are emitted after all row workers join
 - Reader ingress and distributed row teams retain independent policies
 - Array mutation epochs cover aliases and canceled reservations without claiming completion
+- Allocation names own transient site text and keep the first nonempty provenance
 - Allocation diagnostics count shared capacity once and do not retain arrays
 - Whole-array residency survives projections without changing row access
 - Scheduled operands publish placement in borrowed whole-array views
@@ -1116,10 +1271,6 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - PhysicsProperties scaleRansCons round-trip
 - PhysicsProperties StateValueOrigin round-trip single-species
 - PhysicsProperties StateValueOrigin round-trip multi-species Cantera
-- PhysicsProperties cons code-phys linearity and range
-- PhysicsProperties prim code-phys linearity and range
-- PhysicsProperties RANS scale linearity with multiple scales
-- PhysicsProperties default-RANS nRANSVars=0 cons and prim helpers
 - PhysicsProperties reference derived scales
 - StateValue JSON round-trip
 
@@ -1161,6 +1312,7 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - SA DES lengths: coefficient placement, shielding and disabled scale
 - GetSource_SA: DES modes and ft2 switch agree with analytic sources in 2D/3D
 - shared SA: explicit frame vorticity matches corrected velocity gradients
+- CLDriver: Update stays finite when lastAOA equals AOA
 
 ## `euler_test_riemann_solvers`
 
@@ -1195,6 +1347,7 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - Roe eigenvalue output: lam0 < lam123 < lam4 for subsonic
 - Roe consistency: diagonal normal
 - EulerP Roe entropy threshold uses total speed and preserves orientation and rotation
+- Euler HLLC ALE moving-mesh consistency and PVRS shock sign
 
 ## `euler_test_rotating_frame`
 
@@ -1365,13 +1518,87 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - Native interpolation matches repeated canonical IDs after XOR permutes frame order
 - Independent setup expansions preserve row order and join failures
 
-## `geom_test_native_mesh_periodic_import`
+[test_NativeMeshScenarios.cpp](../../test/cpp/Geom/test_NativeMeshScenarios.cpp)
+
+- High valence all-remote owned node has exact closure and SUM gather scatter
+- Node cell node and node edge node have independent Hex8 bridge closure
+- Physical periodic face variants traverse direct any all exact ordered definitions
+- Unrelated remote components do not grow rank0 traversal C++ scratch
+
+[test_NativeRelationConversion.cpp](../../test/cpp/Geom/test_NativeRelationConversion.cpp)
+
+- Native conversion preserves owned and ghost shape slots and unavailable negative encodings
+- Local relation validation checks ghost bounds global ordering and ghost source self incidences
+- Retained relation validation follows its read scope and fresh reads validate changed values
+- Native conversion preserves dense stride and logical padded CSR rows on empty owners
+- Native current numbering conversion survives local reorder redistribution reclosure and empty owners
+- Periodic conversion keeps repeated canonical IDs ordered frames and distinct persistent IDs
+
+[test_NativeRelationRegistry.cpp](../../test/cpp/Geom/test_NativeRelationRegistry.cpp)
+
+- Generic adjacency ghost routes and named publications preserve storage including empty ghosts
+- Empty table and padded adjacency publications retain distinct storage families
+- Adjacency registry comparison preserves wire identity without serialization
+- Named native relation variants retain exact definitions arrays and canonical orders
+- Native mesh registration retains named inverse and selection variants beside facade adapters
+- Mathematical inverse definitions never alias legacy physical slots
+- Named native relation publication rejects invalid rank-local state and collective definition mismatch
+- Duplicate facade definitions require identical decoded ordered slots
+- Named relation access rejects stale publication epochs
+- Sorted native relation order uses globals across owned and ghost local indices
+- Native removeSelf descriptor rejects self incidences
+- Adjacency scan cache follows alias writes and retains read authority
+
+## `geom_test_native_geometry`
 
 | Level | CTest registrations |
 |---|---|
-| 0 | `geom_native_mesh_periodic_import_np2` |
-| 1 | `geom_native_mesh_periodic_import_np1` |
-| 2 | `geom_native_mesh_periodic_import_np4`, `geom_native_mesh_periodic_import_np8` |
+| 0 | `geom_native_geometry_np2` |
+| 1 | `geom_native_geometry_np1` |
+| 2 | `geom_native_geometry_np4`, `geom_native_geometry_np8` |
+
+[test_NativeMeshSmoothing.cpp](../../test/cpp/Geom/test_NativeMeshSmoothing.cpp)
+
+- Native smoothing Hermite boundary oracle and detached local RBF
+- Native smoothing no-op and collective callback/options failure retry
+- Native global RBF and elasticity preserve exact boundary constraints
+- Native 3D smoothing preserves independent octahedral Hermite geometry after redistribution
+- Native periodic flat smoothing retains exact physical images in all three solvers
+- Native facade smoothing stages work, rejects readers and stale caches, then retries atomically
+- Retired compact support smoother rejects explicitly without mutating native source
+
+[test_NativeMeshWallDist.cpp](../../test/cpp/Geom/test_NativeMeshWallDist.cpp)
+
+- Disabled-preflight wall distance keeps the analytic remote-wall result
+- Native wall distance uses remote boundary selection and retains geometry identity
+- Wall distance rejects a rank without native authority collectively
+- Wall vectors rebuilt after near-plane cleanup use the final shape and configured selector
+- Native curved wall preserves method conventions and remote midpoint zeros
+- Wall distance rejects an unpublished mesh collectively
+
+## `geom_test_native_periodic`
+
+| Level | CTest registrations |
+|---|---|
+| 0 | `geom_native_periodic_np2` |
+| 1 | `geom_native_periodic_np1` |
+| 2 | `geom_native_periodic_np4`, `geom_native_periodic_np8` |
+
+[test_NativeMeshPeriodic.cpp](../../test/cpp/Geom/test_NativeMeshPeriodic.cpp)
+
+- Native periodic strip constructs exact self incidences and preserves them through archive and redistribution
+- Native periodic primary rejects invalid image metadata collectively and retains valid input
+- Exact periodic frame matching handles repeated IDs whose XOR changes sorted order
+- Periodic frame matching agrees with independent full image search
+- One-cell doubly periodic native torus retains two distinct self faces
+- Partitioned native periodic cells distinguish internal physical and periodic faces
+- Quadratic native periodic topology keeps image-distinct spans and rejects cracked midside nodes
+- Native periodic construction retains a rigid rotation in physical cell images
+- Native periodic elevation bisection and external extraction preserve physical geometry and ancestry
+- One-cell periodic elevation separates tangent spans with repeated canonical IDs
+- Three-dimensional periodic refinement preserves exact volume persistent images and ancestry across redistribution and restart
+- Periodic parent-face flags use the published owner frame across ranks
+- NativePeriodicFacialMatch handles repeated canonical vertex IDs across XOR frames
 
 [test_NativeMeshPeriodicImport.cpp](../../test/cpp/Geom/test_NativeMeshPeriodicImport.cpp)
 
@@ -1381,13 +1608,23 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - Native periodic canonicalization uses rigid rotations and labels all original node occurrences
 - Native periodic CGNS import builds directly on a nonzero reader and retains frames through transition and archive
 
-## `geom_test_native_mesh_transition`
+## `geom_test_native_transition`
 
 | Level | CTest registrations |
 |---|---|
-| 0 | `geom_native_mesh_transition_np2` |
-| 1 | `geom_native_mesh_transition_np1` |
-| 2 | `geom_native_mesh_transition_np4`, `geom_native_mesh_transition_np8` |
+| 0 | `geom_native_transition_np2` |
+| 1 | `geom_native_transition_np1` |
+| 2 | `geom_native_transition_np4`, `geom_native_transition_np8` |
+
+[test_NativeMeshLocalReorder.cpp](../../test/cpp/Geom/test_NativeMeshLocalReorder.cpp)
+
+- Native local reorder shares permutation semantics and preserves current identity payloads
+- Native facade local reorder validates inputs and publishes only after readers release
+- Primary local reorder matches full facial graph permutation and final partition graph
+- Overlap order groups all node-star core cells before dependent workers
+- Periodic primary local reorder uses frame-aware facial adjacency
+- Local cell reorder accepts padded combined IDs and retains noncell payload after source release
+- Shared local partition helper handles disconnected empty and singleton face graphs
 
 [test_NativeMeshTransition.cpp](../../test/cpp/Geom/test_NativeMeshTransition.cpp)
 
@@ -1403,23 +1640,14 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - Owned primary reorder retains IDs and cones when other ranks own no cells
 - Canonical and named adjacency storage survives capture assembly migration and local conversion
 - Sender partition ordering preserves strided companions through gather and reverse scatter
+- PreparedMeshTransition localPermutations reorders companion EntityField rows
 
-## `geom_test_native_mesh_wall_dist`
+[test_NativeTransitionRebuild.cpp](../../test/cpp/Geom/test_NativeTransitionRebuild.cpp)
 
-| Level | CTest registrations |
-|---|---|
-| 0 | `geom_native_mesh_wall_dist_np2` |
-| 1 | `geom_native_mesh_wall_dist_np1` |
-| 2 | `geom_native_mesh_wall_dist_np4`, `geom_native_mesh_wall_dist_np8` |
-
-[test_NativeMeshWallDist.cpp](../../test/cpp/Geom/test_NativeMeshWallDist.cpp)
-
-- Disabled-preflight wall distance keeps the analytic remote-wall result
-- Native wall distance uses remote boundary selection and retains geometry identity
-- Wall distance rejects a rank without native authority collectively
-- Wall vectors rebuilt after near-plane cleanup use the final shape and configured selector
-- Native curved wall preserves method conventions and remote midpoint zeros
-- Wall distance rejects an unpublished mesh collectively
+- Native-only repeated face/edge reconstruction reserves IDs and stages exact retained output
+- Native transition reconstruction retains surviving derived ancestry through archive
+- Face-only periodic reconstruction preserves retained Edge IDs and every ordered frame slot
+- Generated native ID floors agree collectively and never modify retained family high-water marks
 
 ## `geom_test_quadrature`
 
@@ -1466,12 +1694,15 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 
 - A reused aggregation hierarchy matches a dense two-level block cycle
 - Block Jacobi preserves resolvable modes with a structural zero diagonal
+- AggregationAMG builds at least 3 levels and reduces residual across V-cycles, including zero-weight edges
 
 ## `solver_test_direct`
 
 | Level | CTest registrations |
 |---|---|
-| 0 | `solver_direct` |
+| 0 | `solver_direct_np2` |
+| 1 | `solver_direct_np1` |
+| 2 | `solver_direct_np4`, `solver_direct_np8` |
 
 [test_Direct.cpp](../../test/cpp/Solver/test_Direct.cpp)
 
@@ -1495,6 +1726,7 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - Native block LU solves strided DOFs and rejects stale matrices and aliases
 - Native block LU supports empty owners and counts guarded inverse fallback
 - Native triangular phases retain owners and advance independent local parts
+- Direct empty localPartStarts defaults to 1 partition and BlockInverse catches post-unscale overflow
 
 ## `solver_test_fas`
 
@@ -1515,7 +1747,9 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 
 | Level | CTest registrations |
 |---|---|
-| 0 | `solver_field_gmres` |
+| 0 | `solver_field_gmres_np2` |
+| 1 | `solver_field_gmres_np1` |
+| 2 | `solver_field_gmres_np4`, `solver_field_gmres_np8` |
 
 [test_FieldGMRES.cpp](../../test/cpp/Solver/test_FieldGMRES.cpp)
 
@@ -1533,6 +1767,7 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 
 - Time methods own only their relevant history and stage buffers
 - DITR transformed algebraic rate equations have independent midpoint and endpoint rows
+- U2R1 at one third recovers the two-stage Radau IIA rows
 - Public DITR method preserves Euler one-correction sequence and I plus H stopping
 - Public normalized BDF sources exclude the current unknown and use accepted step ratios
 - Native implicit time methods converge with independent nonautonomous exact stages
@@ -1548,6 +1783,717 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - Time facade reserves DITR publication while the external controller owns convergence
 - Time facade restores DITR coupled state at a completed iteration boundary
 
+## `cfv_test_cartesian_bank_capabilities`
+
+| Level | CTest registrations |
+|---|---|
+| 1 | `cfv_cartesian_bank_capabilities_np1`, `cfv_cartesian_bank_capabilities_np2` |
+| 2 | `cfv_cartesian_bank_capabilities_np4`, `cfv_cartesian_bank_capabilities_np8` |
+
+[CartesianPolynomialFixture.cpp](../../test/cpp/CFV/CartesianPolynomialFixture.cpp)
+
+
+[test_CartesianBankCapabilities.cpp](../../test/cpp/CFV/test_CartesianBankCapabilities.cpp)
+
+- Cartesian bank independently selects every operator-capability combination
+- Cartesian raw-only preparation never forms an unrepresentable inverse
+- Cartesian capability-specific storage scales with classes and levels instead of cell count
+- Cartesian raw-only bank validates physical scales without an SVD
+
+## `cfv_test_cartesian_finite_volume`
+
+| Level | CTest registrations |
+|---|---|
+| 1 | `cfv_cartesian_finite_volume_np1`, `cfv_cartesian_finite_volume_np2` |
+| 2 | `cfv_cartesian_finite_volume_np4`, `cfv_cartesian_finite_volume_np8` |
+
+[test_CartesianFiniteVolume.cpp](../../test/cpp/CFV/test_CartesianFiniteVolume.cpp)
+
+- Cartesian FV arithmetic rules preserve box moments and hanging-face conservation
+- FV facade preserves unstructured typed reads and stored metric getters
+- Cartesian FV admits arithmetic facilities and rejects unsupported profiles collectively
+- Cartesian FV rejects rank-disagreeing quadrature or mirror policy and permits a consistent retry
+- Cartesian FV rejects underflowing mapped rules before publishing a plan
+
+## `cfv_test_cartesian_finite_volume_cuda`
+
+| Level | CTest registrations |
+|---|---|
+| 1 | `cfv_cartesian_finite_volume_cuda_np1`, `cfv_cartesian_finite_volume_cuda_np2` |
+
+[test_CartesianFiniteVolume_CUDA.cu](../../test/cpp/CFV/test_CartesianFiniteVolume_CUDA.cu)
+
+- Cartesian FV CUDA arithmetic matches analytic moments and retained placement
+
+## `cfv_test_cartesian_functionals`
+
+| Level | CTest registrations |
+|---|---|
+| 1 | `cfv_cartesian_functionals_np1`, `cfv_cartesian_functionals_np2` |
+| 2 | `cfv_cartesian_functionals_np4`, `cfv_cartesian_functionals_np8` |
+
+[CartesianFunctionalCases.cpp](../../test/cpp/CFV/CartesianFunctionalCases.cpp)
+
+- Cartesian functional families match independent physical integration
+- Cartesian biased SD weighting preserves level dependent absolute cutoffs and raw actions
+- Cartesian shared boundary injection uses active coarse wall geometry and finite zone zero policy
+- Cartesian SD shared storage depends on represented classes and levels rather than cells
+- Cartesian functional preparation rejects invalid and overflowing weights collectively and recovers
+- Cartesian finite joint SD weights survive compensated factor overflow and underflow
+
+[CartesianFunctionalFixture.cpp](../../test/cpp/CFV/CartesianFunctionalFixture.cpp)
+
+
+[CartesianFunctionalPairedCases.cpp](../../test/cpp/CFV/CartesianFunctionalPairedCases.cpp)
+
+- Cartesian functional operators agree physically with real rotated unstructured active boxes
+
+[CartesianGradientFixture.cpp](../../test/cpp/CFV/CartesianGradientFixture.cpp)
+
+
+[CartesianPeriodicCases.cpp](../../test/cpp/CFV/CartesianPeriodicCases.cpp)
+
+- Cartesian periodic raw inverse sweep cache and modal limiter match independent image quadrature
+- Cartesian P3 periodic Jacobi panels preserve component order, split execution and failed commits
+- Cartesian periodic gradient methods use translated donor centers including self images
+
+[CartesianPeriodicNumerics.cpp](../../test/cpp/CFV/CartesianPeriodicNumerics.cpp)
+
+
+[CartesianPeriodicPairedCases.cpp](../../test/cpp/CFV/CartesianPeriodicPairedCases.cpp)
+
+- Cartesian periodic operators pair genuine Quad4 and Hex8 tori including self and repeated neighbors
+
+[CartesianPolynomialFixture.cpp](../../test/cpp/CFV/CartesianPolynomialFixture.cpp)
+
+
+[CartesianReconstructionAMGExportCases.cpp](../../test/cpp/CFV/CartesianReconstructionAMGExportCases.cpp)
+
+- Cartesian AMG host export and defect match independent physical quadrature with solid holes
+- Cartesian AMG periodic projection folds self images once and accumulates repeated donors
+- Cartesian AMG projected action pairs full-rank genuine Quad4 and Hex8 periodic meshes
+- Cartesian AMG export rejects unsupported publications and remains detached from owner lifetime
+
+[CartesianReconstructionAMGFixture.cpp](../../test/cpp/CFV/CartesianReconstructionAMGFixture.cpp)
+
+
+[CartesianSolidNumericsFixture.cpp](../../test/cpp/CFV/CartesianSolidNumericsFixture.cpp)
+
+
+[test_CartesianFunctionals.cpp](../../test/cpp/CFV/test_CartesianFunctionals.cpp)
+
+
+## `cfv_test_cartesian_functionals_cuda`
+
+| Level | CTest registrations |
+|---|---|
+| 1 | `cfv_cartesian_functionals_cuda_np1`, `cfv_cartesian_functionals_cuda_np2` |
+
+[CartesianFunctionalCases.cpp](../../test/cpp/CFV/CartesianFunctionalCases.cpp)
+
+- Cartesian functional families match independent physical integration
+- Cartesian biased SD weighting preserves level dependent absolute cutoffs and raw actions
+- Cartesian shared boundary injection uses active coarse wall geometry and finite zone zero policy
+- Cartesian SD shared storage depends on represented classes and levels rather than cells
+- Cartesian functional preparation rejects invalid and overflowing weights collectively and recovers
+- Cartesian finite joint SD weights survive compensated factor overflow and underflow
+
+[CartesianFunctionalFixture.cpp](../../test/cpp/CFV/CartesianFunctionalFixture.cpp)
+
+
+[CartesianFunctionalPairedCases.cpp](../../test/cpp/CFV/CartesianFunctionalPairedCases.cpp)
+
+- Cartesian functional operators agree physically with real rotated unstructured active boxes
+
+[CartesianGradientFixture.cpp](../../test/cpp/CFV/CartesianGradientFixture.cpp)
+
+
+[CartesianPeriodicCases.cpp](../../test/cpp/CFV/CartesianPeriodicCases.cpp)
+
+- Cartesian periodic raw inverse sweep cache and modal limiter match independent image quadrature
+- Cartesian P3 periodic Jacobi panels preserve component order, split execution and failed commits
+- Cartesian periodic gradient methods use translated donor centers including self images
+
+[CartesianPeriodicNumerics.cpp](../../test/cpp/CFV/CartesianPeriodicNumerics.cpp)
+
+
+[CartesianPeriodicPairedCases.cpp](../../test/cpp/CFV/CartesianPeriodicPairedCases.cpp)
+
+- Cartesian periodic operators pair genuine Quad4 and Hex8 tori including self and repeated neighbors
+
+[CartesianPolynomialFixture.cpp](../../test/cpp/CFV/CartesianPolynomialFixture.cpp)
+
+
+[CartesianSolidNumericsFixture.cpp](../../test/cpp/CFV/CartesianSolidNumericsFixture.cpp)
+
+
+[test_CartesianFunctionals_CUDA.cu](../../test/cpp/CFV/test_CartesianFunctionals_CUDA.cu)
+
+
+## `cfv_test_cartesian_gradient`
+
+| Level | CTest registrations |
+|---|---|
+| 1 | `cfv_cartesian_gradient_np1`, `cfv_cartesian_gradient_np2` |
+| 2 | `cfv_cartesian_gradient_np4`, `cfv_cartesian_gradient_np8` |
+
+[CartesianGradientCases.cpp](../../test/cpp/CFV/CartesianGradientCases.cpp)
+
+- Cartesian gradients match independent physical GG LS GGMP and Barth assembly
+- Cartesian physical gradients convert root modal subsets and ghost rows
+- Cartesian CUDA gradient conversion accepts CPU reconstruction metadata
+- Cartesian gradient WBAP preserves physical reflections characteristics and general widths
+- Cartesian gradient cutoffs scale consistently and repeated cells share operator tables
+- Cartesian gradient placement rejects incompatible publications and controls before mutation
+- Cartesian device gradient validation remains sticky after repaired inputs until a fresh workspace
+
+[CartesianGradientFixture.cpp](../../test/cpp/CFV/CartesianGradientFixture.cpp)
+
+
+[test_CartesianGradient.cpp](../../test/cpp/CFV/test_CartesianGradient.cpp)
+
+
+## `cfv_test_cartesian_gradient_cuda`
+
+| Level | CTest registrations |
+|---|---|
+| 1 | `cfv_cartesian_gradient_cuda_np1` |
+
+[CartesianGradientCases.cpp](../../test/cpp/CFV/CartesianGradientCases.cpp)
+
+- Cartesian gradients match independent physical GG LS GGMP and Barth assembly
+- Cartesian physical gradients convert root modal subsets and ghost rows
+- Cartesian CUDA gradient conversion accepts CPU reconstruction metadata
+- Cartesian gradient WBAP preserves physical reflections characteristics and general widths
+- Cartesian gradient cutoffs scale consistently and repeated cells share operator tables
+- Cartesian gradient placement rejects incompatible publications and controls before mutation
+- Cartesian device gradient validation remains sticky after repaired inputs until a fresh workspace
+
+[CartesianGradientFixture.cpp](../../test/cpp/CFV/CartesianGradientFixture.cpp)
+
+
+[test_CartesianGradient_CUDA.cu](../../test/cpp/CFV/test_CartesianGradient_CUDA.cu)
+
+
+## `cfv_test_cartesian_limited_sweep`
+
+| Level | CTest registrations |
+|---|---|
+| 1 | `cfv_cartesian_limited_sweep_np1`, `cfv_cartesian_limited_sweep_np2` |
+| 2 | `cfv_cartesian_limited_sweep_np4`, `cfv_cartesian_limited_sweep_np8` |
+
+[CartesianLimitedSweepCases.cpp](../../test/cpp/CFV/CartesianLimitedSweepCases.cpp)
+
+- Cartesian limited Jacobi and SOR match independent penalty-weighted face systems
+- Cartesian limited sweeps preserve uniform neighbors and empty ranks
+- Cartesian limited sweeps validate owned data and bypass unused neighbor arithmetic
+- Cartesian queued limited failure preserves dependent rows and guards commit until recovery
+
+[CartesianPolynomialFixture.cpp](../../test/cpp/CFV/CartesianPolynomialFixture.cpp)
+
+
+[CartesianSweepStorageCases.cpp](../../test/cpp/CFV/CartesianSweepStorageCases.cpp)
+
+- Cartesian sweep storage and actual CUDA selectors preserve independent physical operators
+- Cartesian shared sweep storage is bounded by represented classes rather than cell count
+- Cartesian cooperative limited sweeps exclude physical inputs at alpha one and preserve holes
+
+[test_CartesianLimitedSweep.cpp](../../test/cpp/CFV/test_CartesianLimitedSweep.cpp)
+
+
+## `cfv_test_cartesian_limited_sweep_cuda`
+
+| Level | CTest registrations |
+|---|---|
+| 1 | `cfv_cartesian_limited_sweep_cuda_np1`, `cfv_cartesian_limited_sweep_cuda_np2` |
+
+[CartesianLimitedSweepCases.cpp](../../test/cpp/CFV/CartesianLimitedSweepCases.cpp)
+
+- Cartesian limited Jacobi and SOR match independent penalty-weighted face systems
+- Cartesian limited sweeps preserve uniform neighbors and empty ranks
+- Cartesian limited sweeps validate owned data and bypass unused neighbor arithmetic
+- Cartesian queued limited failure preserves dependent rows and guards commit until recovery
+
+[CartesianPolynomialFixture.cpp](../../test/cpp/CFV/CartesianPolynomialFixture.cpp)
+
+
+[CartesianSweepStorageCases.cpp](../../test/cpp/CFV/CartesianSweepStorageCases.cpp)
+
+- Cartesian sweep storage and actual CUDA selectors preserve independent physical operators
+- Cartesian shared sweep storage is bounded by represented classes rather than cell count
+- Cartesian cooperative limited sweeps exclude physical inputs at alpha one and preserve holes
+
+[test_CartesianLimitedSweep_CUDA.cu](../../test/cpp/CFV/test_CartesianLimitedSweep_CUDA.cu)
+
+
+## `cfv_test_cartesian_linear`
+
+| Level | CTest registrations |
+|---|---|
+| 1 | `cfv_cartesian_linear_np1`, `cfv_cartesian_linear_np2` |
+| 2 | `cfv_cartesian_linear_np4`, `cfv_cartesian_linear_np8` |
+
+[CartesianLinearCases.cpp](../../test/cpp/CFV/CartesianLinearCases.cpp)
+
+- Cartesian raw linear operators and inverse match physical quadrature on CPU and CUDA
+- Cartesian raw operators retain boundary penalties and survive complete inverse truncation
+- Cartesian raw operations reject aliases malformed identities and nonfinite inputs
+
+[CartesianPolynomialFixture.cpp](../../test/cpp/CFV/CartesianPolynomialFixture.cpp)
+
+
+[test_CartesianLinear.cpp](../../test/cpp/CFV/test_CartesianLinear.cpp)
+
+
+## `cfv_test_cartesian_linear_cuda`
+
+| Level | CTest registrations |
+|---|---|
+| 1 | `cfv_cartesian_linear_cuda_np1` |
+
+[CartesianLinearCases.cpp](../../test/cpp/CFV/CartesianLinearCases.cpp)
+
+- Cartesian raw linear operators and inverse match physical quadrature on CPU and CUDA
+- Cartesian raw operators retain boundary penalties and survive complete inverse truncation
+- Cartesian raw operations reject aliases malformed identities and nonfinite inputs
+
+[CartesianPolynomialFixture.cpp](../../test/cpp/CFV/CartesianPolynomialFixture.cpp)
+
+
+[test_CartesianLinear_CUDA.cu](../../test/cpp/CFV/test_CartesianLinear_CUDA.cu)
+
+
+## `cfv_test_cartesian_lvr_scalar`
+
+| Level | CTest registrations |
+|---|---|
+| 1 | `cfv_cartesian_lvr_scalar_np1`, `cfv_cartesian_lvr_scalar_np2` |
+| 2 | `cfv_cartesian_lvr_scalar_np4`, `cfv_cartesian_lvr_scalar_np8` |
+
+[CartesianLVRScalarCases.cpp](../../test/cpp/CFV/CartesianLVRScalarCases.cpp)
+
+- Cartesian scalar LVR preserves seeds maximum and temporal publication through typed topology
+- Cartesian scalar LVR handles root-only boundary and empty ranks
+
+[test_CartesianLVRScalar.cpp](../../test/cpp/CFV/test_CartesianLVRScalar.cpp)
+
+
+## `cfv_test_cartesian_lvr_scalar_cuda`
+
+| Level | CTest registrations |
+|---|---|
+| 1 | `cfv_cartesian_lvr_scalar_cuda_np1` |
+
+[CartesianLVRScalarCases.cpp](../../test/cpp/CFV/CartesianLVRScalarCases.cpp)
+
+- Cartesian scalar LVR preserves seeds maximum and temporal publication through typed topology
+- Cartesian scalar LVR handles root-only boundary and empty ranks
+
+[test_CartesianLVRScalar_CUDA.cu](../../test/cpp/CFV/test_CartesianLVRScalar_CUDA.cu)
+
+
+## `cfv_test_cartesian_polynomial`
+
+| Level | CTest registrations |
+|---|---|
+| 1 | `cfv_cartesian_polynomial_np1`, `cfv_cartesian_polynomial_np2` |
+| 2 | `cfv_cartesian_polynomial_np4`, `cfv_cartesian_polynomial_np8` |
+
+[CartesianPolynomialFixture.cpp](../../test/cpp/CFV/CartesianPolynomialFixture.cpp)
+
+
+[test_CartesianPolynomial.cpp](../../test/cpp/CFV/test_CartesianPolynomial.cpp)
+
+- Cartesian P2 P3 shared operators match independent physical assembly and polynomial derivatives
+- Cartesian cubic sweeps include all 24 patches of a fully split cell
+- Cartesian higher-degree underintegrated operators retain the declared discrete functional
+- Cartesian higher-degree reads and operators admit empty ranks
+- Cartesian higher-degree physical absolute cutoffs change rank without per-cell bank growth
+- Cartesian homogeneous boundary derivative penalties match the discrete operator
+- Cartesian relative SVD filtering retains the same proper subspace across levels
+
+[test_CartesianPolynomialSampling.cpp](../../test/cpp/CFV/test_CartesianPolynomialSampling.cpp)
+
+- Cartesian arithmetic sampling preserves independent ownership maps layouts and queued lifetimes
+
+## `cfv_test_cartesian_polynomial_cuda`
+
+| Level | CTest registrations |
+|---|---|
+| 1 | `cfv_cartesian_polynomial_cuda_np1`, `cfv_cartesian_polynomial_cuda_np2` |
+
+[CartesianPolynomialFixture.cpp](../../test/cpp/CFV/CartesianPolynomialFixture.cpp)
+
+
+[test_CartesianPolynomialSampling.cpp](../../test/cpp/CFV/test_CartesianPolynomialSampling.cpp)
+
+- Cartesian arithmetic sampling preserves independent ownership maps layouts and queued lifetimes
+
+[test_CartesianPolynomial_CUDA.cu](../../test/cpp/CFV/test_CartesianPolynomial_CUDA.cu)
+
+- Cartesian cubic CUDA sweeps include all 24 patches of a fully split cell
+- Cartesian quadratic and cubic CUDA sweeps and all physical derivatives match independent polynomials
+- Cartesian CUDA homogeneous boundary derivative penalties match independent discrete sweeps
+
+## `cfv_test_cartesian_radial`
+
+| Level | CTest registrations |
+|---|---|
+| 1 | `cfv_cartesian_radial_np1`, `cfv_cartesian_radial_np2` |
+| 2 | `cfv_cartesian_radial_np4`, `cfv_cartesian_radial_np8` |
+
+[CartesianRadialCases.cpp](../../test/cpp/CFV/CartesianRadialCases.cpp)
+
+- Radial Cartesian physical operators match independent weighted quadrature
+- Radial Cartesian metrics and all gradients preserve affine fields at the axis
+- Optional unstructured radial volume rules integrate radius exactly
+- Radial Cartesian and genuine unstructured operators agree in physical coordinates
+
+[test_CartesianRadial.cpp](../../test/cpp/CFV/test_CartesianRadial.cpp)
+
+
+## `cfv_test_cartesian_radial_cuda`
+
+| Level | CTest registrations |
+|---|---|
+| 1 | `cfv_cartesian_radial_cuda_np1`, `cfv_cartesian_radial_cuda_np2` |
+
+[CartesianRadialCases.cpp](../../test/cpp/CFV/CartesianRadialCases.cpp)
+
+- Radial Cartesian physical operators match independent weighted quadrature
+- Radial Cartesian metrics and all gradients preserve affine fields at the axis
+- Optional unstructured radial volume rules integrate radius exactly
+- Radial Cartesian and genuine unstructured operators agree in physical coordinates
+
+[test_CartesianRadial_CUDA.cu](../../test/cpp/CFV/test_CartesianRadial_CUDA.cu)
+
+
+## `cfv_test_cartesian_reconstruction`
+
+| Level | CTest registrations |
+|---|---|
+| 1 | `cfv_cartesian_reconstruction_np1`, `cfv_cartesian_reconstruction_np2` |
+| 2 | `cfv_cartesian_reconstruction_np4`, `cfv_cartesian_reconstruction_np8` |
+
+[CartesianReconstructionFixture.cpp](../../test/cpp/CFV/CartesianReconstructionFixture.cpp)
+
+
+[test_CartesianReconstruction.cpp](../../test/cpp/CFV/test_CartesianReconstruction.cpp)
+
+- Cartesian shared reconstruction matches independent physical face assembly and affine fixed points
+- Cartesian shared reconstruction retains empty-rank behavior
+- Cartesian halo-backed Jacobi recovers affine coefficients from zero
+- Cartesian reconstruction unsupported profiles fail before a valid retry
+- Cartesian same-device placement validates shared rules and retains host execution storage
+- Cartesian split failure survives an empty dependent phase and prevents commit
+- Cartesian shared operator banks do not grow with repeated geometric classes
+
+## `cfv_test_cartesian_reconstruction_amg_cuda`
+
+| Level | CTest registrations |
+|---|---|
+| 1 | `cfv_cartesian_reconstruction_amg_cuda_np1` |
+
+[CartesianFunctionalFixture.cpp](../../test/cpp/CFV/CartesianFunctionalFixture.cpp)
+
+
+[CartesianGradientFixture.cpp](../../test/cpp/CFV/CartesianGradientFixture.cpp)
+
+
+[CartesianPeriodicNumerics.cpp](../../test/cpp/CFV/CartesianPeriodicNumerics.cpp)
+
+
+[CartesianPolynomialFixture.cpp](../../test/cpp/CFV/CartesianPolynomialFixture.cpp)
+
+
+[CartesianReconstructionAMGFixture.cpp](../../test/cpp/CFV/CartesianReconstructionAMGFixture.cpp)
+
+
+[CartesianReconstructionAMGProviderCases.cpp](../../test/cpp/CFV/CartesianReconstructionAMGProviderCases.cpp)
+
+- Cartesian real AMG providers preserve self and repeated-neighbor projected operators in 2D and 3D
+- Cartesian real AMG providers skip poisoned solid physics and preserve held inactive output bytes
+- Cartesian AMG validates publication identity before writes and retains shared resident owners
+
+[CartesianSolidNumericsFixture.cpp](../../test/cpp/CFV/CartesianSolidNumericsFixture.cpp)
+
+
+[test_CartesianReconstructionAMG_CUDA.cu](../../test/cpp/CFV/test_CartesianReconstructionAMG_CUDA.cu)
+
+
+## `cfv_test_cartesian_reconstruction_cuda`
+
+| Level | CTest registrations |
+|---|---|
+| 1 | `cfv_cartesian_reconstruction_cuda_np1`, `cfv_cartesian_reconstruction_cuda_np2` |
+
+[CartesianReconstructionFixture.cpp](../../test/cpp/CFV/CartesianReconstructionFixture.cpp)
+
+
+[test_CartesianReconstruction_CUDA.cu](../../test/cpp/CFV/test_CartesianReconstruction_CUDA.cu)
+
+- Cartesian shared reconstruction CUDA matches independent systems and physical sampling
+
+## `cfv_test_cartesian_secondary`
+
+| Level | CTest registrations |
+|---|---|
+| 1 | `cfv_cartesian_secondary_np1`, `cfv_cartesian_secondary_np2` |
+| 2 | `cfv_cartesian_secondary_np4`, `cfv_cartesian_secondary_np8` |
+
+[CartesianPolynomialFixture.cpp](../../test/cpp/CFV/CartesianPolynomialFixture.cpp)
+
+
+[test_CartesianSecondary.cpp](../../test/cpp/CFV/test_CartesianSecondary.cpp)
+
+- Cartesian secondary reproduces and reverses degree1..3 neighbor and root-reflection polynomials
+- Cartesian secondary supports empty ranks and same-rank reciprocal coarse-fine transforms
+- Cartesian secondary storage is optional and shared by repeated oriented interactions
+
+## `cfv_test_cartesian_solid_numerics`
+
+| Level | CTest registrations |
+|---|---|
+| 1 | `cfv_cartesian_solid_numerics_np1`, `cfv_cartesian_solid_numerics_np2` |
+| 2 | `cfv_cartesian_solid_numerics_np4`, `cfv_cartesian_solid_numerics_np8` |
+
+[CartesianGradientFixture.cpp](../../test/cpp/CFV/CartesianGradientFixture.cpp)
+
+
+[CartesianPolynomialFixture.cpp](../../test/cpp/CFV/CartesianPolynomialFixture.cpp)
+
+
+[CartesianSolidGradientCases.cpp](../../test/cpp/CFV/CartesianSolidGradientCases.cpp)
+
+- Cartesian solid gradient operators never consume hole values and preserve inactive outputs
+- Cartesian solid numerical publications distinguish masks while retaining placement identity
+
+[CartesianSolidNumericsFixture.cpp](../../test/cpp/CFV/CartesianSolidNumericsFixture.cpp)
+
+
+[CartesianSolidPairedCases.cpp](../../test/cpp/CFV/CartesianSolidPairedCases.cpp)
+
+- Cartesian solid operators match a real unstructured active-box mesh
+- Cartesian standalone sampling rejects owned and ghost hole donors before publication
+
+[CartesianSolidReconstructionCases.cpp](../../test/cpp/CFV/CartesianSolidReconstructionCases.cpp)
+
+- Cartesian solid reconstruction matches independent active face integration and skips poisoned holes
+- Cartesian default root zone zero retains finite boundary classes weights and mirror policy
+
+[test_CartesianSolidNumerics.cpp](../../test/cpp/CFV/test_CartesianSolidNumerics.cpp)
+
+
+## `cfv_test_cartesian_solid_numerics_cuda`
+
+| Level | CTest registrations |
+|---|---|
+| 1 | `cfv_cartesian_solid_numerics_cuda_np1` |
+
+[CartesianGradientFixture.cpp](../../test/cpp/CFV/CartesianGradientFixture.cpp)
+
+
+[CartesianPolynomialFixture.cpp](../../test/cpp/CFV/CartesianPolynomialFixture.cpp)
+
+
+[CartesianSolidGradientCases.cpp](../../test/cpp/CFV/CartesianSolidGradientCases.cpp)
+
+- Cartesian solid gradient operators never consume hole values and preserve inactive outputs
+- Cartesian solid numerical publications distinguish masks while retaining placement identity
+
+[CartesianSolidNumericsFixture.cpp](../../test/cpp/CFV/CartesianSolidNumericsFixture.cpp)
+
+
+[CartesianSolidPairedCases.cpp](../../test/cpp/CFV/CartesianSolidPairedCases.cpp)
+
+- Cartesian solid operators match a real unstructured active-box mesh
+- Cartesian standalone sampling rejects owned and ghost hole donors before publication
+
+[CartesianSolidReconstructionCases.cpp](../../test/cpp/CFV/CartesianSolidReconstructionCases.cpp)
+
+- Cartesian solid reconstruction matches independent active face integration and skips poisoned holes
+- Cartesian default root zone zero retains finite boundary classes weights and mirror policy
+
+[test_CartesianSolidNumerics_CUDA.cu](../../test/cpp/CFV/test_CartesianSolidNumerics_CUDA.cu)
+
+
+## `cfv_test_cartesian_sor`
+
+| Level | CTest registrations |
+|---|---|
+| 1 | `cfv_cartesian_sor_np1`, `cfv_cartesian_sor_np2`, `cfv_cartesian_sor_serial_np2` |
+| 2 | `cfv_cartesian_sor_np4`, `cfv_cartesian_sor_np8` |
+
+[CartesianPolynomialFixture.cpp](../../test/cpp/CFV/CartesianPolynomialFixture.cpp)
+
+
+[CartesianSORCases.cpp](../../test/cpp/CFV/CartesianSORCases.cpp)
+
+- Cartesian frozen SOR blocks match independent ordered recurrence on CPU and CUDA
+- Cartesian SOR preserves uniform neighbors and empty ranks
+- Cartesian SOR failure survives dependent work and prevents coefficient publication
+- Cartesian SOR reference fixture distinguishes Jacobi and different logical block memberships
+
+[test_CartesianSOR.cpp](../../test/cpp/CFV/test_CartesianSOR.cpp)
+
+
+## `cfv_test_cartesian_sor_cuda`
+
+| Level | CTest registrations |
+|---|---|
+| 1 | `cfv_cartesian_sor_cuda_np1` |
+
+[CartesianPolynomialFixture.cpp](../../test/cpp/CFV/CartesianPolynomialFixture.cpp)
+
+
+[CartesianSORCases.cpp](../../test/cpp/CFV/CartesianSORCases.cpp)
+
+- Cartesian frozen SOR blocks match independent ordered recurrence on CPU and CUDA
+- Cartesian SOR preserves uniform neighbors and empty ranks
+- Cartesian SOR failure survives dependent work and prevents coefficient publication
+- Cartesian SOR reference fixture distinguishes Jacobi and different logical block memberships
+
+[test_CartesianSOR_CUDA.cu](../../test/cpp/CFV/test_CartesianSOR_CUDA.cu)
+
+
+## `cfv_test_cartesian_stencil_template`
+
+| Level | CTest registrations |
+|---|---|
+| 1 | `cfv_cartesian_stencil_template` |
+
+[test_CartesianStencilTemplate.cpp](../../test/cpp/CFV/test_CartesianStencilTemplate.cpp)
+
+- Cartesian face signatures are invariant under all square/cube symmetries
+- Cartesian Taylor coefficient maps preserve individual and zero-mean modes
+- Cartesian signatures reject incomplete patches invalid geometry and unbounded palettes
+
+## `cfv_test_cartesian_taylor_basis`
+
+| Level | CTest registrations |
+|---|---|
+| 1 | `cfv_cartesian_taylor_basis` |
+
+[test_CartesianTaylorBasis.cpp](../../test/cpp/CFV/test_CartesianTaylorBasis.cpp)
+
+- Cartesian root Taylor derivatives match independent world polynomial expansion
+- Cartesian ordinary and axis-touching radial moments match tensor quadrature
+- Cartesian basis rejects invalid frames and unsupported orders at setup
+- Cartesian float identity bypass preserves small displacements at large world offsets
+
+## `cfv_test_cartesian_taylor_basis_cuda`
+
+| Level | CTest registrations |
+|---|---|
+| 1 | `cfv_cartesian_taylor_basis_cuda` |
+
+[SmallFilteredInverseFixture.cpp](../../test/cpp/CFV/SmallFilteredInverseFixture.cpp)
+
+
+[test_CartesianTaylorBasis_CUDA.cu](../../test/cpp/CFV/test_CartesianTaylorBasis_CUDA.cu)
+
+- CUDA float identity bypass centers world coordinates before narrowing
+- CUDA Cartesian Taylor kernels preserve the independent physical polynomial oracle
+
+[test_SmallFilteredInverse_CUDA.cu](../../test/cpp/CFV/test_SmallFilteredInverse_CUDA.cu)
+
+- CUDA bounded filtered inverse matches independent spectra and CPU arithmetic
+- CUDA bounded filtered inverse rejects invalid unresolved and unrepresentable inputs
+
+## `cfv_test_cartesian_volume`
+
+| Level | CTest registrations |
+|---|---|
+| 1 | `cfv_cartesian_volume_np1`, `cfv_cartesian_volume_np2` |
+| 2 | `cfv_cartesian_volume_np4`, `cfv_cartesian_volume_np8` |
+
+[CartesianPolynomialFixture.cpp](../../test/cpp/CFV/CartesianPolynomialFixture.cpp)
+
+
+[CartesianVolumeCases.hpp](../../test/cpp/CFV/CartesianVolumeCases.hpp)
+
+- Cartesian optional volume quadrature retains arithmetic geometry and merged request ranges
+- Cartesian cell volume sampling reproduces physical polynomial derivatives without stored points
+- Cartesian physical solid penalty distances preserve the split patch volume-area clamp
+- Shared volume rules have cell-count independent numerical payload
+- Typed stored volume and polynomial sampling preserve legacy arrays and cached owned ranges
+
+[test_CartesianVolume.cpp](../../test/cpp/CFV/test_CartesianVolume.cpp)
+
+
+## `cfv_test_cartesian_volume_cuda`
+
+| Level | CTest registrations |
+|---|---|
+| 1 | `cfv_cartesian_volume_cuda_np1` |
+
+[CartesianPolynomialFixture.cpp](../../test/cpp/CFV/CartesianPolynomialFixture.cpp)
+
+
+[CartesianVolumeCases.hpp](../../test/cpp/CFV/CartesianVolumeCases.hpp)
+
+- Cartesian optional volume quadrature retains arithmetic geometry and merged request ranges
+- Cartesian cell volume sampling reproduces physical polynomial derivatives without stored points
+- Cartesian physical solid penalty distances preserve the split patch volume-area clamp
+- Shared volume rules have cell-count independent numerical payload
+- Typed stored volume and polynomial sampling preserve legacy arrays and cached owned ranges
+
+[test_CartesianVolume_CUDA.cu](../../test/cpp/CFV/test_CartesianVolume_CUDA.cu)
+
+
+## `cfv_test_cartesian_wbap`
+
+| Level | CTest registrations |
+|---|---|
+| 1 | `cfv_cartesian_wbap_np1`, `cfv_cartesian_wbap_np2` |
+| 2 | `cfv_cartesian_wbap_np4`, `cfv_cartesian_wbap_np8` |
+
+[CartesianPolynomialFixture.cpp](../../test/cpp/CFV/CartesianPolynomialFixture.cpp)
+
+
+[CartesianWBAPCases.cpp](../../test/cpp/CFV/CartesianWBAPCases.cpp)
+
+- Cartesian WBAP matches independent modal substitutions and scalar characteristic limiting
+- Cartesian WBAP consumes queued characteristic publications through the common interface
+
+[CartesianWBAPFixture.cpp](../../test/cpp/CFV/CartesianWBAPFixture.cpp)
+
+
+[test_CartesianWBAP.cpp](../../test/cpp/CFV/test_CartesianWBAP.cpp)
+
+
+## `cfv_test_cartesian_wbap_cuda`
+
+| Level | CTest registrations |
+|---|---|
+| 1 | `cfv_cartesian_wbap_cuda_np1`, `cfv_cartesian_wbap_cuda_np2` |
+
+[CartesianPolynomialFixture.cpp](../../test/cpp/CFV/CartesianPolynomialFixture.cpp)
+
+
+[CartesianWBAPCases.cpp](../../test/cpp/CFV/CartesianWBAPCases.cpp)
+
+- Cartesian WBAP matches independent modal substitutions and scalar characteristic limiting
+- Cartesian WBAP consumes queued characteristic publications through the common interface
+
+[CartesianWBAPFixture.cpp](../../test/cpp/CFV/CartesianWBAPFixture.cpp)
+
+
+[test_CartesianWBAP_CUDA.cu](../../test/cpp/CFV/test_CartesianWBAP_CUDA.cu)
+
+
+## `cfv_test_cell_average_transfer`
+
+| Level | CTest registrations |
+|---|---|
+| 1 | `cfv_cell_average_transfer_np1`, `cfv_cell_average_transfer_np2` |
+| 2 | `cfv_cell_average_transfer_np4`, `cfv_cell_average_transfer_np8` |
+
+[test_CellAverageTransfer.cpp](../../test/cpp/CFV/test_CellAverageTransfer.cpp)
+
+- Cartesian averages reproduce affine fields across remote multi-level refinement and restriction
+- Stationary AMR and separating foregrounds sample the retiring assembly without reading holes
+
 ## `cfv_test_characteristic_cuda`
 
 | Level | CTest registrations |
@@ -1559,20 +2505,11 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - Queued matrix production validates once before modal WBAP without a host drain
 - Queued gradient WBAP shares the producer validation contract and leaves scalar components scalar
 
-## `cfv_test_device_transferable`
-
-| Level | CTest registrations |
-|---|---|
-| 1 | `cfv_device_transferable_np1` |
-
-[test_DeviceTransferable.cu](../../test/cpp/CFV/test_DeviceTransferable.cu)
-
-
 ## `cfv_test_fv_completion`
 
 | Level | CTest registrations |
 |---|---|
-| 1 | `cfv_fv_completion_np1`, `cfv_fv_completion_np2` |
+| 1 | `cfv_fv_completion_np1`, `cfv_fv_completion_np2`, `cfv_fv_completion_omp2_np2` |
 | 2 | `cfv_fv_completion_np4`, `cfv_fv_completion_np8` |
 
 [test_FVCompletion.cpp](../../test/cpp/CFV/test_FVCompletion.cpp)
@@ -1586,19 +2523,71 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - Bundled polynomial values and gradients preserve the independent sampler
 - Existing GMRES consumes native FV operators and DNDS field algebra through an explicit vector adapter
 
-## `cfv_test_reconstruction_capabilities`
+[test_ReconstructionCapabilities.cpp](../../test/cpp/CFV/test_ReconstructionCapabilities.cpp)
+
+- Slip-wall gradient and modal WBAP agree with a reflected interior donor
+- WBAP with a mirror on one MPI rank preserves the split interior-halo schedule
+- Sweep capability profiles preserve full Jacobi SOR and WBAP arithmetic in 2D and 3D
+- Original operator and preconditioner profiles remain independent under complete SVD truncation
+- Explicit single-cell SOR blocks retain Jacobi semantics across executor counts
+- Inverse-only preparation includes self-periodic diagonal corrections
+- Sampling-only preparation is independent of matrix capabilities and ranks agree before setup
+
+## `cfv_test_immersed_extension`
 
 | Level | CTest registrations |
 |---|---|
-| 1 | `cfv_reconstruction_capabilities_np1`, `cfv_reconstruction_capabilities_np2` |
-| 2 | `cfv_reconstruction_capabilities_np4`, `cfv_reconstruction_capabilities_np8` |
+| 1 | `cfv_immersed_extension_np1`, `cfv_immersed_extension_np2` |
+| 2 | `cfv_immersed_extension_np4`, `cfv_immersed_extension_np8` |
 
-[test_ReconstructionCapabilities.cpp](../../test/cpp/CFV/test_ReconstructionCapabilities.cpp)
+[test_ImmersedExtension.cpp](../../test/cpp/CFV/test_ImmersedExtension.cpp)
 
-- Sweep capability profiles preserve full Jacobi SOR and WBAP arithmetic in 2D and 3D
-- Original operator and preconditioner profiles remain independent under complete SVD truncation
-- Inverse-only preparation includes self-periodic diagonal corrections
-- Sampling-only preparation is independent of matrix capabilities and ranks agree before setup
+- moment-aware point and ghost extension across a rotated 2:1 grid
+- smooth planar wall offset study distinguishes mean, pressure and shear orders
+- center ties are solid and a subcell displacement changes roles
+- a partially submerged face between independent centers keeps its two full-box incidences
+- P1 wall projection, orientation and closure, including empty ranks
+
+## `cfv_test_parent_range_transfer`
+
+| Level | CTest registrations |
+|---|---|
+| 1 | `cfv_parent_range_transfer_np1`, `cfv_parent_range_transfer_np2` |
+| 2 | `cfv_parent_range_transfer_np4`, `cfv_parent_range_transfer_np8` |
+
+[test_ParentRangeTransfer.cpp](../../test/cpp/CFV/test_ParentRangeTransfer.cpp)
+
+- Parent range migration preserves empty children and independent physical formats
+- Parent range migration rejects a malformed prefix collectively
+- FV migration matches cold full-local wall geometry and shares sampling prefixes
+- Optional FV rule extension reuses existing immutable attributes
+- Derived migration releases source owners and has one destination geometry allocation
+
+## `cfv_test_quadrature_layout`
+
+| Level | CTest registrations |
+|---|---|
+| 1 | `cfv_quadrature_layout` |
+
+[test_QuadratureLayout.cpp](../../test/cpp/CFV/test_QuadratureLayout.cpp)
+
+- Uniform quadrature terminal bounds are checked in the selected index width
+- Stored quadrature keeps prefix row semantics including both empty representations
+- Typed quadrature scopes retain prefix leases through owner replacement
+- Typed sampled rows agree with legacy aggregates without a loop-time layout branch
+- Uniform quadrature allocates no Runtime prefix and rejects legacy array access
+- Quadrature residency and metadata are checked without hidden prefix materialization
+
+## `cfv_test_quadrature_layout_cuda`
+
+| Level | CTest registrations |
+|---|---|
+| 1 | `cfv_quadrature_layout_cuda` |
+
+[test_QuadratureLayout_CUDA.cu](../../test/cpp/CFV/test_QuadratureLayout_CUDA.cu)
+
+- CUDA typed uniform and stored quadrature arithmetic agree for both index widths and empty parents
+- CUDA quadrature owners retain placed prefixes and uniform descriptors through launches
 
 ## `dnds_test_array_derived`
 
@@ -1660,8 +2649,7 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 
 | Level | CTest registrations |
 |---|---|
-| 1 | `dnds_array_dof_cuda_np1`, `dnds_array_dof_cuda_np2` |
-| 2 | `dnds_array_dof_cuda_np4`, `dnds_array_dof_cuda_np8` |
+| 1 | `dnds_array_dof_cuda` |
 
 [test_ArrayDOF_CUDA.cu](../../test/cpp/DNDS/test_ArrayDOF_CUDA.cu)
 
@@ -1693,18 +2681,6 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - ArrayTransformer push
 - ArrayTransformer pull
 
-## `dnds_test_cauchy_auxiliary_cuda`
-
-| Level | CTest registrations |
-|---|---|
-| 1 | `dnds_cauchy_auxiliary_cuda` |
-
-[test_AuxiliaryCUDA.cu](../../test/cpp/Cauchy/test_AuxiliaryCUDA.cu)
-
-- CUDA boundary producers match generic CPU face exterior and interface states
-- CUDA auxiliary means match generic CPU thermodynamics and RANS transport with ghost gradients
-- CUDA face auxiliaries distinguish rotated neighbor physical boundary and interface then reduce by cell
-
 ## `dnds_test_cauchy_auxiliary_preparation`
 
 | Level | CTest registrations |
@@ -1725,15 +2701,397 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - Synchronous residual completes its queued core before dependent rejection unwinds leases
 - FV uses the same queued halo dependency sequence with inline and worker launchers
 
-## `dnds_test_cauchy_characteristics_cuda`
+## `dnds_test_cauchy_cartesian_geometry`
 
 | Level | CTest registrations |
 |---|---|
-| 1 | `dnds_cauchy_characteristics_cuda` |
+| 1 | `dnds_cauchy_cartesian_geometry_np1`, `dnds_cauchy_cartesian_geometry_np2` |
+| 2 | `dnds_cauchy_cartesian_geometry_np4`, `dnds_cauchy_cartesian_geometry_np8` |
 
-[test_CharacteristicsCUDA.cu](../../test/cpp/Cauchy/test_CharacteristicsCUDA.cu)
+[CartesianTreePeriodicGeometryCases.cpp](../../test/cpp/Cauchy/CartesianTreePeriodicGeometryCases.cpp)
 
-- CUDA analytic mean characteristics match CPU inverse and canonical periodic face frames
+- Prepared Cartesian periodic settings round trip and normalize ignored root zones in both dimensions
+- Cartesian periodic ingress coordinates invalid and rank-mismatched axes then accepts a same-communicator retry
+- Periodic prepared labeled walls resolve a remote interior body frame separately from active BC sample frames
+
+[test_CartesianGeometry.cpp](../../test/cpp/Cauchy/test_CartesianGeometry.cpp)
+
+- Prepared domain owners reject stale geometry and retain independent move destinations
+- Prepared Cartesian owners reject masks from an equal but independently published space
+- Unstructured ingress coordinates one-rank null ownership using the admitted communicator
+- Prepared unstructured ownership rejects a one-rank stale stamp collectively and permits a fresh retry
+- Cartesian factory min blends analytic sizes independently of solid geometry in 2D and 3D
+- Cartesian factory enforces independent whole-solid certificates and fluid guards
+- Cartesian factory selects closed bare-BC lines and shells and prepares wall sizing
+- Cartesian configuration round trips through the canonical mesh schema and rejects incompatible controls
+- Cartesian setup coordinates rank-local failures and admits a subsequent valid factory operation
+- Cartesian Domain admits valid physics after a failed setup on the same geometry
+
+## `dnds_test_cauchy_cartesian_rhs`
+
+| Level | CTest registrations |
+|---|---|
+| 1 | `dnds_cauchy_cartesian_rhs_np1`, `dnds_cauchy_cartesian_rhs_np2` |
+| 2 | `dnds_cauchy_cartesian_rhs_np4`, `dnds_cauchy_cartesian_rhs_np8` |
+
+[CartesianPolynomialFixture.cpp](../../test/cpp/CFV/CartesianPolynomialFixture.cpp)
+
+
+[CartesianTreeBoundaryCases.cpp](../../test/cpp/Cauchy/CartesianTreeBoundaryCases.cpp)
+
+- Cartesian P0 Execute integrates independent adaptive patches and parent-one solid walls
+- Cartesian P0 Execute publishes physical walls only on the active receiver owner
+- Cartesian P0 Execute supports empty ranks and all-solid trees without reading poisoned means
+
+[CartesianTreeDomainAdvancedCases.cpp](../../test/cpp/Cauchy/CartesianTreeDomainAdvancedCases.cpp)
+
+- Cartesian Simulation ordinary factory and periodic stepping match independent unstructured cells
+- Cartesian ACM admission checks pressure references per disconnected active component
+- Simulation recovers full Cartesian wall geometry after its bare CGNS input is removed
+- Cartesian accepted checkpoint reservation is transactional and internal BDF resumes
+- Released Cartesian vortex and cylinder inputs resolve with bounded scientific controls
+
+[CartesianTreeDomainCases.cpp](../../test/cpp/Cauchy/CartesianTreeDomainCases.cpp)
+
+- Cartesian Domain admits empty local ranks and holds poisoned holes through accepted time steps
+- Cartesian Domain BDF history and complete solid checkpoint replay preserve subsequent updates
+- Cartesian Domain rejects global empty fluid while standalone FV remains valid
+- Cartesian checkpoint identity ignores SFC ownership order but binds levels and solid semantics
+
+[CartesianTreeFixture.cpp](../../test/cpp/Cauchy/CartesianTreeFixture.cpp)
+
+
+[CartesianTreeJacobianCases.cpp](../../test/cpp/Cauchy/CartesianTreeJacobianCases.cpp)
+
+- Cartesian implicit adaptive solids satisfy scalar flux oracles and Roe operator parity
+- Cartesian implicit matrices pair real unstructured active domains on CPU and CUDA
+
+[CartesianTreeJacobianFixture.cpp](../../test/cpp/Cauchy/CartesianTreeJacobianFixture.cpp)
+
+
+[CartesianTreeJacobianOracle.cpp](../../test/cpp/Cauchy/CartesianTreeJacobianOracle.cpp)
+
+
+[CartesianTreeLimitedVRCases.cpp](../../test/cpp/Cauchy/CartesianTreeLimitedVRCases.cpp)
+
+- Cartesian LVR physical gradient targets use root h over two scaling in 2D and 3D
+- Cartesian LVR managed history and penalties exclude owned and ghost solid cells
+- Cartesian LVR pressure contact and weak sensors match independent physical face formulas
+- Cartesian LVR real unstructured active boxes agree through the same reconstruction controller
+- Cartesian physical LVR preserves the explicit active ACM admission boundary
+
+[CartesianTreeMigrationCases.cpp](../../test/cpp/Cauchy/CartesianTreeMigrationCases.cpp)
+
+- Cartesian ownership routes preserve exact cell fields holes halos and source lifetime
+- Common Cartesian Simulation migration retains fixed-work BDF DITR pMG and LVR trajectories
+
+[CartesianTreeModalCases.cpp](../../test/cpp/Cauchy/CartesianTreeModalCases.cpp)
+
+- Cartesian modal degree one to three evaluates exact physical polynomials and viscous fluxes in 2D
+- Cartesian modal degree one to three evaluates exact physical polynomials and viscous fluxes in 3D
+- Cartesian modal managed reconstruction pairs real unstructured boxes and cache paths in 2D
+- Cartesian modal managed reconstruction pairs real unstructured boxes and cache paths in 3D
+- Cartesian modal update norms and wall reconstructions exclude poisoned holes
+- Cartesian modal PP preserves inactive output and enforces active face and volume admissibility
+- Cartesian modal reconstruction supports empty ranks and all-solid neutral reductions
+- Cartesian modal face cache bytes do not scale with cells levels or solid masks
+
+[CartesianTreeModalFixture.cpp](../../test/cpp/Cauchy/CartesianTreeModalFixture.cpp)
+
+
+[CartesianTreeModalOracle.cpp](../../test/cpp/Cauchy/CartesianTreeModalOracle.cpp)
+
+
+[CartesianTreeMultigridCases.cpp](../../test/cpp/Cauchy/CartesianTreeMultigridCases.cpp)
+
+- Cartesian pMG public algebra separates activity from selected components and checked level identity
+- Cartesian P3 P1 P0 FAS cycles retain poisoned holes and active-only norms across CPU CUDA and scratch pools
+- Cartesian polynomial multigrid pairs real unstructured single-domain gas and ACM controllers
+
+[CartesianTreeNonlinearCases.cpp](../../test/cpp/Cauchy/CartesianTreeNonlinearCases.cpp)
+
+- Cartesian nonlinear arithmetic separates component selection from solid activity
+- Cartesian ACM gauge projects active volume in both pressure shift routes
+- Cartesian explicit stages preserve holes and use active cell volumes
+
+[CartesianTreeOutputCases.cpp](../../test/cpp/Cauchy/CartesianTreeOutputCases.cpp)
+
+- Cartesian output fields skip hole physics while retaining raw payloads on CPU and CUDA
+- Detached Cartesian VTKHDF snapshots retain physical patches masks fields and duplicate I/O contexts
+- Common output configuration defaults to hiding holes and round trips its visibility option
+- Cartesian boundary output separates material-frame periodic wall positions and body-frame zones
+
+[CartesianTreeP1Cases.cpp](../../test/cpp/Cauchy/CartesianTreeP1Cases.cpp)
+
+- Cartesian direct P1 pairs unstructured gradients limiters characteristics and laminar viscosity in 2D
+- Cartesian direct P1 pairs unstructured gradients limiters characteristics and laminar viscosity in 3D
+- Cartesian least squares reproduces affine physical gradients across rotated coarse-fine patches
+- Cartesian P1 adaptive general-face kernels preserve solid receivers and poisoned holes
+- Cartesian laminar viscous heating matches independent Couette stress on rotated roots
+- Cartesian P1 supports empty ranks all-solid trees and ghost-active owned-hole walls
+- Cartesian direct P1 thermal positivity activates on a velocity jump without modal storage
+- Cartesian derived caches bind numerical activity and skip poisoned owned and ghost solids
+
+[CartesianTreeP1Fixture.cpp](../../test/cpp/Cauchy/CartesianTreeP1Fixture.cpp)
+
+
+[CartesianTreePeriodicCases.cpp](../../test/cpp/Cauchy/CartesianTreePeriodicCases.cpp)
+
+- Cartesian periodic public Execute pairs constant and smooth ACM and gas with genuine unstructured tori
+- Cartesian periodic public Execute preserves distinct self and repeated face occurrences and adaptive seams
+- Cartesian periodic seam holes keep held and poisoned means isolated and sample BCs in the active material frame
+
+[CartesianTreePseudoTimeScaleCases.cpp](../../test/cpp/Cauchy/CartesianTreePseudoTimeScaleCases.cpp)
+
+- Cartesian solver pseudo-time scale preserves adaptive min filtering without metric caches
+
+[CartesianTreeRANSCases.cpp](../../test/cpp/Cauchy/CartesianTreeRANSCases.cpp)
+
+- Cartesian RANS wall source residual auxiliary and Jacobian pair unstructured CPU and CUDA in 2D
+- Cartesian RANS wall source residual auxiliary and Jacobian pair unstructured CPU and CUDA in 3D
+- Cartesian CPU reacting mixture and SA use the same worker source path as unstructured cells
+
+[CartesianTreeRHSCases.cpp](../../test/cpp/Cauchy/CartesianTreeRHSCases.cpp)
+
+- Cartesian P0 Execute pairs real uniform unstructured grids for ACM and compressible flow in 2D
+- Cartesian P0 Execute pairs real uniform unstructured grids for ACM and compressible flow in 3D
+- Cartesian P0 CUDA mappings share the existing numerical kernel and field contract
+- Cartesian P0 rejects equal-sized foreign state and workspace owners before changing residuals
+- Boundary packets alias separately prepared plans only for the same geometry and solid publication
+
+[CartesianTreeRHSProfileCases.cpp](../../test/cpp/Cauchy/CartesianTreeRHSProfileCases.cpp)
+
+- Cartesian modal CUDA RHS honors the unstructured launch and arithmetic profiles in 2D
+- Cartesian modal CUDA RHS honors the unstructured launch and arithmetic profiles in 3D
+
+[CartesianTreeSourceCases.cpp](../../test/cpp/Cauchy/CartesianTreeSourceCases.cpp)
+
+- Cartesian cell-mean forcing is additive and independent of P0 P1 P3 reconstructed volume samples
+- Cartesian forcing center and paired source derivatives have exact sign cross terms and matrix action
+- Cartesian forcing skips holes before source physics and supports empty ranks and ghost active neighbors
+- Mechanical source closure distinguishes continuous thermal conservation from FE BE and trapezoid drift
+- Body forcing configuration is explicit Cartesian-only and rejects invalid or missing contracts
+
+[CartesianTreeSourceTimeCases.cpp](../../test/cpp/Cauchy/CartesianTreeSourceTimeCases.cpp)
+
+- Cartesian source rates augment only the common cell CFL and pseudo-time spectra
+- Shared Cartesian FE BE and trapezoid steps converge to the mechanical source ODE
+- Shared implicit source steps preserve ACM pressure and three dimensional hole states
+- Shared source time histories discard retry and restore prepared stages
+- Source thermal forecasts and explicit low endpoints require a caller owned retry
+
+[CartesianTreeStateCases.cpp](../../test/cpp/Cauchy/CartesianTreeStateCases.cpp)
+
+- Cartesian cell consumers use active arithmetic volumes with neutral empty ranks
+- Cartesian conservative initialization seeds holes and averages active spatial overrides
+- Cartesian analytic profiles and error norms use active physical quadrature
+
+[CartesianTreeWallCases.cpp](../../test/cpp/Cauchy/CartesianTreeWallCases.cpp)
+
+- Cartesian RANS wall samples preserve nodal interpolation and first-layer policy
+- Owned open patch union supports distributed nearest queries and rejects classification
+
+[test_CartesianTreeRHS.cpp](../../test/cpp/Cauchy/test_CartesianTreeRHS.cpp)
+
+
+## `dnds_test_cauchy_cartesian_rhs_cuda`
+
+| Level | CTest registrations |
+|---|---|
+| 1 | `dnds_cauchy_cartesian_rhs_cuda`, `dnds_cauchy_cartesian_rhs_cuda_physics` |
+
+[CartesianPolynomialFixture.cpp](../../test/cpp/CFV/CartesianPolynomialFixture.cpp)
+
+
+[CartesianTreeAMGCases.cpp](../../test/cpp/Cauchy/CartesianTreeAMGCases.cpp)
+
+- Cartesian public Cauchy Execute selects real AMG below the common modal orchestration
+
+[CartesianTreeBoundaryCases.cpp](../../test/cpp/Cauchy/CartesianTreeBoundaryCases.cpp)
+
+- Cartesian P0 Execute integrates independent adaptive patches and parent-one solid walls
+- Cartesian P0 Execute publishes physical walls only on the active receiver owner
+- Cartesian P0 Execute supports empty ranks and all-solid trees without reading poisoned means
+
+[CartesianTreeCUDAAdmission.cu](../../test/cpp/Cauchy/CartesianTreeCUDAAdmission.cu)
+
+- Cartesian CUDA face admission validates optional operands even for an empty selected set
+
+[CartesianTreeCellProjection.cu](../../test/cpp/Cauchy/CartesianTreeCellProjection.cu)
+
+- Cartesian device cell projection retains arithmetic volumes and activity through completion
+
+[CartesianTreeDomainAdvancedCases.cpp](../../test/cpp/Cauchy/CartesianTreeDomainAdvancedCases.cpp)
+
+- Cartesian Simulation ordinary factory and periodic stepping match independent unstructured cells
+- Cartesian ACM admission checks pressure references per disconnected active component
+- Simulation recovers full Cartesian wall geometry after its bare CGNS input is removed
+- Cartesian accepted checkpoint reservation is transactional and internal BDF resumes
+- Released Cartesian vortex and cylinder inputs resolve with bounded scientific controls
+
+[CartesianTreeDomainCases.cpp](../../test/cpp/Cauchy/CartesianTreeDomainCases.cpp)
+
+- Cartesian Domain admits empty local ranks and holds poisoned holes through accepted time steps
+- Cartesian Domain BDF history and complete solid checkpoint replay preserve subsequent updates
+- Cartesian Domain rejects global empty fluid while standalone FV remains valid
+- Cartesian checkpoint identity ignores SFC ownership order but binds levels and solid semantics
+
+[CartesianTreeFixture.cpp](../../test/cpp/Cauchy/CartesianTreeFixture.cpp)
+
+
+[CartesianTreeJacobianCases.cpp](../../test/cpp/Cauchy/CartesianTreeJacobianCases.cpp)
+
+- Cartesian implicit adaptive solids satisfy scalar flux oracles and Roe operator parity
+- Cartesian implicit matrices pair real unstructured active domains on CPU and CUDA
+
+[CartesianTreeJacobianFixture.cpp](../../test/cpp/Cauchy/CartesianTreeJacobianFixture.cpp)
+
+
+[CartesianTreeJacobianOracle.cpp](../../test/cpp/Cauchy/CartesianTreeJacobianOracle.cpp)
+
+
+[CartesianTreeLimitedVRCases.cpp](../../test/cpp/Cauchy/CartesianTreeLimitedVRCases.cpp)
+
+- Cartesian LVR physical gradient targets use root h over two scaling in 2D and 3D
+- Cartesian LVR managed history and penalties exclude owned and ghost solid cells
+- Cartesian LVR pressure contact and weak sensors match independent physical face formulas
+- Cartesian LVR real unstructured active boxes agree through the same reconstruction controller
+- Cartesian physical LVR preserves the explicit active ACM admission boundary
+
+[CartesianTreeMigrationCases.cpp](../../test/cpp/Cauchy/CartesianTreeMigrationCases.cpp)
+
+- Cartesian ownership routes preserve exact cell fields holes halos and source lifetime
+- Common Cartesian Simulation migration retains fixed-work BDF DITR pMG and LVR trajectories
+
+[CartesianTreeModalCases.cpp](../../test/cpp/Cauchy/CartesianTreeModalCases.cpp)
+
+- Cartesian modal degree one to three evaluates exact physical polynomials and viscous fluxes in 2D
+- Cartesian modal degree one to three evaluates exact physical polynomials and viscous fluxes in 3D
+- Cartesian modal managed reconstruction pairs real unstructured boxes and cache paths in 2D
+- Cartesian modal managed reconstruction pairs real unstructured boxes and cache paths in 3D
+- Cartesian modal update norms and wall reconstructions exclude poisoned holes
+- Cartesian modal PP preserves inactive output and enforces active face and volume admissibility
+- Cartesian modal reconstruction supports empty ranks and all-solid neutral reductions
+- Cartesian modal face cache bytes do not scale with cells levels or solid masks
+
+[CartesianTreeModalFixture.cpp](../../test/cpp/Cauchy/CartesianTreeModalFixture.cpp)
+
+
+[CartesianTreeModalOracle.cpp](../../test/cpp/Cauchy/CartesianTreeModalOracle.cpp)
+
+
+[CartesianTreeMultigridCases.cpp](../../test/cpp/Cauchy/CartesianTreeMultigridCases.cpp)
+
+- Cartesian pMG public algebra separates activity from selected components and checked level identity
+- Cartesian P3 P1 P0 FAS cycles retain poisoned holes and active-only norms across CPU CUDA and scratch pools
+- Cartesian polynomial multigrid pairs real unstructured single-domain gas and ACM controllers
+
+[CartesianTreeNonlinearCases.cpp](../../test/cpp/Cauchy/CartesianTreeNonlinearCases.cpp)
+
+- Cartesian nonlinear arithmetic separates component selection from solid activity
+- Cartesian ACM gauge projects active volume in both pressure shift routes
+- Cartesian explicit stages preserve holes and use active cell volumes
+
+[CartesianTreeOutputCases.cpp](../../test/cpp/Cauchy/CartesianTreeOutputCases.cpp)
+
+- Cartesian output fields skip hole physics while retaining raw payloads on CPU and CUDA
+- Detached Cartesian VTKHDF snapshots retain physical patches masks fields and duplicate I/O contexts
+- Common output configuration defaults to hiding holes and round trips its visibility option
+- Cartesian boundary output separates material-frame periodic wall positions and body-frame zones
+
+[CartesianTreeP1Cases.cpp](../../test/cpp/Cauchy/CartesianTreeP1Cases.cpp)
+
+- Cartesian direct P1 pairs unstructured gradients limiters characteristics and laminar viscosity in 2D
+- Cartesian direct P1 pairs unstructured gradients limiters characteristics and laminar viscosity in 3D
+- Cartesian least squares reproduces affine physical gradients across rotated coarse-fine patches
+- Cartesian P1 adaptive general-face kernels preserve solid receivers and poisoned holes
+- Cartesian laminar viscous heating matches independent Couette stress on rotated roots
+- Cartesian P1 supports empty ranks all-solid trees and ghost-active owned-hole walls
+- Cartesian direct P1 thermal positivity activates on a velocity jump without modal storage
+- Cartesian derived caches bind numerical activity and skip poisoned owned and ghost solids
+
+[CartesianTreeP1Fixture.cpp](../../test/cpp/Cauchy/CartesianTreeP1Fixture.cpp)
+
+
+[CartesianTreePeriodicCases.cpp](../../test/cpp/Cauchy/CartesianTreePeriodicCases.cpp)
+
+- Cartesian periodic public Execute pairs constant and smooth ACM and gas with genuine unstructured tori
+- Cartesian periodic public Execute preserves distinct self and repeated face occurrences and adaptive seams
+- Cartesian periodic seam holes keep held and poisoned means isolated and sample BCs in the active material frame
+
+[CartesianTreePseudoTimeScaleCases.cpp](../../test/cpp/Cauchy/CartesianTreePseudoTimeScaleCases.cpp)
+
+- Cartesian solver pseudo-time scale preserves adaptive min filtering without metric caches
+
+[CartesianTreeRANSCases.cpp](../../test/cpp/Cauchy/CartesianTreeRANSCases.cpp)
+
+- Cartesian RANS wall source residual auxiliary and Jacobian pair unstructured CPU and CUDA in 2D
+- Cartesian RANS wall source residual auxiliary and Jacobian pair unstructured CPU and CUDA in 3D
+- Cartesian CPU reacting mixture and SA use the same worker source path as unstructured cells
+
+[CartesianTreeRHSCases.cpp](../../test/cpp/Cauchy/CartesianTreeRHSCases.cpp)
+
+- Cartesian P0 Execute pairs real uniform unstructured grids for ACM and compressible flow in 2D
+- Cartesian P0 Execute pairs real uniform unstructured grids for ACM and compressible flow in 3D
+- Cartesian P0 CUDA mappings share the existing numerical kernel and field contract
+- Cartesian P0 rejects equal-sized foreign state and workspace owners before changing residuals
+- Boundary packets alias separately prepared plans only for the same geometry and solid publication
+
+[CartesianTreeRHSProfileCases.cpp](../../test/cpp/Cauchy/CartesianTreeRHSProfileCases.cpp)
+
+- Cartesian modal CUDA RHS honors the unstructured launch and arithmetic profiles in 2D
+- Cartesian modal CUDA RHS honors the unstructured launch and arithmetic profiles in 3D
+
+[CartesianTreeSourceCases.cpp](../../test/cpp/Cauchy/CartesianTreeSourceCases.cpp)
+
+- Cartesian cell-mean forcing is additive and independent of P0 P1 P3 reconstructed volume samples
+- Cartesian forcing center and paired source derivatives have exact sign cross terms and matrix action
+- Cartesian forcing skips holes before source physics and supports empty ranks and ghost active neighbors
+- Mechanical source closure distinguishes continuous thermal conservation from FE BE and trapezoid drift
+- Body forcing configuration is explicit Cartesian-only and rejects invalid or missing contracts
+
+[CartesianTreeSourceTimeCases.cpp](../../test/cpp/Cauchy/CartesianTreeSourceTimeCases.cpp)
+
+- Cartesian source rates augment only the common cell CFL and pseudo-time spectra
+- Shared Cartesian FE BE and trapezoid steps converge to the mechanical source ODE
+- Shared implicit source steps preserve ACM pressure and three dimensional hole states
+- Shared source time histories discard retry and restore prepared stages
+- Source thermal forecasts and explicit low endpoints require a caller owned retry
+
+[CartesianTreeStateCases.cpp](../../test/cpp/Cauchy/CartesianTreeStateCases.cpp)
+
+- Cartesian cell consumers use active arithmetic volumes with neutral empty ranks
+- Cartesian conservative initialization seeds holes and averages active spatial overrides
+- Cartesian analytic profiles and error norms use active physical quadrature
+
+[CartesianTreeWallCases.cpp](../../test/cpp/Cauchy/CartesianTreeWallCases.cpp)
+
+- Cartesian RANS wall samples preserve nodal interpolation and first-layer policy
+- Owned open patch union supports distributed nearest queries and rejects classification
+
+[test_CartesianTreeRHS_CUDA.cu](../../test/cpp/Cauchy/test_CartesianTreeRHS_CUDA.cu)
+
+
+## `dnds_test_cauchy_control_and_boundary_flux`
+
+| Level | CTest registrations |
+|---|---|
+| 1 | `dnds_cauchy_control_and_boundary_flux_np1`, `dnds_cauchy_control_and_boundary_flux_np2` |
+| 2 | `dnds_cauchy_control_and_boundary_flux_np4`, `dnds_cauchy_control_and_boundary_flux_np8` |
+
+[test_ControlAndBoundaryFlux.cpp](../../test/cpp/Cauchy/test_ControlAndBoundaryFlux.cpp)
+
+- BC name canonicalization produces shell-safe, collision-free names
+- RunControl live config allow-list separates output-only and steering categories
+- Live DITR controls respect explicit overrides and the inherited lower bound
+- Steering aliases retain canonical rule positions and single-domain scope
+- RunControl coalesces memory and field snapshots without changing legacy defaults
+- ControlServer scans from 53000, handles bind failure non-fatally, and enforces bearer auth
+- Collective live steering and iteration-vs-step stop work across MPI ranks for unsteady runs
+- Live memory-only snapshots write one allocation report per rank at each requested boundary
+- Per-boundary flux and tangential force CSV matches Euler sign, MPI invariance, and restart continuation
+- CSV HTTP history cursors cross index blocks before filtering
+- CSV HTTP history pages track append, partial tails and resets
 
 ## `dnds_test_cauchy_derived_fields`
 
@@ -1759,6 +3117,7 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - Finalized reconstruction aliases unfiltered storage and retains publication provenance
 - One finite-volume scratch workspace serves independent durable reconstruction states
 - Default Cauchy CGNS loader propagates the configured preflight policy
+- Partition-only H5 preserves nodal wall distances in the input frame
 - Cauchy collective switch reaches prepared halos without changing the P3 RHS
 - Semantic finite-volume dispatch preserves the trusted flow kernel and rejects an incompatible model before communication
 - Euler reconstruction PP selects a mean or progressively truncated reference across layouts during halo exchange
@@ -1800,6 +3159,7 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - Cauchy P1 characteristic WBAP publishes direct physical gradients
 - Primitive gradient overlap preserves conservative reconstruction across layouts and CPU launchers
 - Stateless RHS consumes packed auxiliary views and preserves frozen inputs
+- Pressure stencil blends the final rotated flux toward the selected face-normal flux
 - Direct FV consumes physical gradients without coefficients and splits flux from source
 - RHS checked and production-fatal policies share normal arithmetic
 
@@ -1817,31 +3177,7 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - Prepared operator records retain their owners through execution retirement
 - Imported interface completions progress on the controller and retain receiver resources
 - Cauchy domain placement preserves rank namespaces and isolates shared groups
-- Frozen trace rounds give identical shared and disjoint rank numerical schemes
 - Named coupled DOF blocks preserve layout independence subset algebra and owned norms
-
-## `dnds_test_cauchy_frozen_jacobian_cuda`
-
-| Level | CTest registrations |
-|---|---|
-| 1 | `dnds_cauchy_frozen_jacobian_cuda` |
-
-[test_FrozenJacobianCUDA.cu](../../test/cpp/Cauchy/test_FrozenJacobianCUDA.cu)
-
-- CUDA frozen Jacobians match CPU blocks and actions including ALE periodic projection and RANS stress
-- CUDA diagonal initialization preserves CPU mass and moving-frame block convention
-- CUDA centered face diagonal matches CPU wall chains Roe matrices and self periodic contribution
-- managed frozen Jacobian retains real periodic mesh geometry through queued application
-
-## `dnds_test_cauchy_gradient_cuda`
-
-| Level | CTest registrations |
-|---|---|
-| 1 | `dnds_cauchy_gradient_cuda` |
-
-[test_GradientCUDA.cu](../../test/cpp/Cauchy/test_GradientCUDA.cu)
-
-- CUDA Cauchy centered Barth PP and primitive means match generic CPU
 
 ## `dnds_test_cauchy_interface_iteration`
 
@@ -1888,26 +3224,6 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - LVR warm restart redistributes nonzero history from fewer writers into reordered strided fields
 - LVR fine reconstruction connects to limited-gradient and constant polynomial FAS levels
 
-## `dnds_test_cauchy_limited_vr_cuda`
-
-| Level | CTest registrations |
-|---|---|
-| 1 | `dnds_cauchy_limited_vr_cuda` |
-
-[test_LimitedVRCUDA.cu](../../test/cpp/Cauchy/test_LimitedVRCUDA.cu)
-
-- LVR center target guard and direct sensors preserve CPU CUDA branch gates
-
-## `dnds_test_cauchy_linear_block_cuda`
-
-| Level | CTest registrations |
-|---|---|
-| 1 | `dnds_cauchy_linear_block_cuda` |
-
-[test_LinearBlockCUDA.cpp](../../test/cpp/Cauchy/test_LinearBlockCUDA.cpp)
-
-- CUDA assembled actions and Jacobi preserve sparse block order and core halo separation
-
 ## `dnds_test_cauchy_linear_inverse_cuda`
 
 | Level | CTest registrations |
@@ -1916,6 +3232,17 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 
 [LinearInverseReference.cpp](../../test/cpp/Cauchy/LinearInverseReference.cpp)
 
+
+[test_FrozenJacobianCUDA.cu](../../test/cpp/Cauchy/test_FrozenJacobianCUDA.cu)
+
+- CUDA frozen Jacobians match CPU blocks and actions including ALE periodic projection and RANS stress
+- CUDA diagonal initialization preserves CPU mass and moving-frame block convention
+- CUDA centered face diagonal matches CPU wall chains Roe matrices and self periodic contribution
+- managed frozen Jacobian retains real periodic mesh geometry through queued application
+
+[test_LinearBlockCUDA.cpp](../../test/cpp/Cauchy/test_LinearBlockCUDA.cpp)
+
+- CUDA assembled actions and Jacobi preserve sparse block order and core halo separation
 
 [test_LinearInverseCUDA.cu](../../test/cpp/Cauchy/test_LinearInverseCUDA.cu)
 
@@ -1930,24 +3257,27 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 
 | Level | CTest registrations |
 |---|---|
-| 1 | `dnds_cauchy_linear_solver_cuda`, `dnds_cauchy_linear_solver_cuda_np2` |
+| 1 | `dnds_cauchy_amgx_local_upload_np2`, `dnds_cauchy_linear_solver_cuda`, `dnds_cauchy_linear_solver_cuda_np2`, `dnds_cauchy_reduction_backends_np2` |
 
 [test_LinearSolverCUDA.cu](../../test/cpp/Cauchy/test_LinearSolverCUDA.cu)
 
 - Reserved weighted products and finite checks use deterministic resident reductions
 - Distributed coupled Jacobi and left GMRES share queued orchestration
+- Numerical reductions on two GPUs use the selected transport
+- Rank-local AmgX upload extracts owned blocks and refreshes their values
 - Copy-free local AmgX consumes native int32 unsorted row-major blocks
 
-## `dnds_test_cauchy_multidomain_mesh`
+## `dnds_test_cauchy_migration`
 
 | Level | CTest registrations |
 |---|---|
-| 1 | `dnds_cauchy_multidomain_mesh_np1`, `dnds_cauchy_multidomain_mesh_np2` |
-| 2 | `dnds_cauchy_multidomain_mesh_np4`, `dnds_cauchy_multidomain_mesh_np8` |
+| 1 | `dnds_cauchy_migration_np1`, `dnds_cauchy_migration_np2` |
+| 2 | `dnds_cauchy_migration_np4`, `dnds_cauchy_migration_np8` |
 
-[test_MultidomainMesh.cpp](../../test/cpp/Cauchy/test_MultidomainMesh.cpp)
+[test_Migration.cpp](../../test/cpp/Cauchy/test_Migration.cpp)
 
-- P1 Delaunay disk and periodic box-hole fixtures have complementary area and moving boundary matches
+- Live finest redistribution retains steady BDF DIRK and DITR numerical trajectories
+- Live RANS redistribution retains LVR history and paired DITR source derivatives
 
 ## `dnds_test_cauchy_nonlinear`
 
@@ -1958,13 +3288,20 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 
 [test_NonlinearSolver.cpp](../../test/cpp/Cauchy/test_NonlinearSolver.cpp)
 
+- The nonlinear norm submits its domain sum while the worker producer is pending
+- A spatial rate submission and observation leave an unrelated worker lane pending
+- Fixed-work checks retain the first failed stage and guard mean publication
 - Cell geometry reduces pseudo-time in larger cells across periodic and MPI faces
 - Update policies register without changing nonlinear orchestration
 - Nonlinear controller state has a versioned JSON round trip
 - Mean-state Krylov scaling uses volume averages and one common momentum scale
 - Shared nonlinear controller observes coupled updates once and advances CFL once
+- DITR confirmation reopens both native stages and respects the live correction cap
+- Pseudo-CFL growth starts after the configured nonlinear correction
 - Nonlinear controller resumes after a completed correction without resetting references or CFL
 - Cauchy nonlinear progress reports completed iterations and zero-based stage identity
+- Convergence conditions fold named component ratios in list order
+- Ancillary continuity is relative to each stage and stays mandatory after an OR
 - Implicit convergence retains initial and running references without hiding unselected components
 - Distributed implicit L1 L2 norms and selected-component stops use the actual manufactured defect
 - One correction reuses the ordinary solve update without a stopping loop
@@ -1975,6 +3312,22 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - Implicit bad corrections reject without poisoning state and nonlinear controls agree before allocation
 - Subset correction masks before Euler PP and preserves frozen means exactly
 - Optional nonlinear phase output preserves exact corrections and records early failures without extra collectives
+- NonlinearSolveGroup::PublishIteration does not interrupt already-terminal iterations
+
+## `dnds_test_cauchy_overset_physics`
+
+| Level | CTest registrations |
+|---|---|
+| 1 | `dnds_cauchy_overset_physics_np1`, `dnds_cauchy_overset_physics_np2` |
+| 2 | `dnds_cauchy_overset_physics_np4`, `dnds_cauchy_overset_physics_np8` |
+
+[test_OversetPhysics.cpp](../../test/cpp/Cauchy/test_OversetPhysics.cpp)
+
+- Fitted CPU DITR uses the common VR and LVR families through motion and refinement
+- Fitted DITR reuses each stage's query rows after a donor crosses an ownership cut
+- Fitted CPU DITR preserves RANS rows and wall support across domain field groupings
+- Fitted CPU DITR transfers DES shielding on center and quadrature routes
+- Fitted CPU DITR transfers reacting mixture means with and without turbulence
 
 ## `dnds_test_cauchy_physical_timestep`
 
@@ -2008,8 +3361,10 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - Equation-owned physical flux Jacobian differentiates all three momentum components
 - Physical boundary Jacobians match conservative exterior-state derivatives
 - Thermal PP uses an internal-energy temperature bound including shifted energy references
-- Cold mean limiter characteristics retain a reliable inverse without altering physical sound speed
+- Cold mean limiter characteristics retain finite analytic waves without identity fallback
 - Perfect-gas characteristic matrices match independent Euler analytic matrices in rotated frames
+- Compact gradient characteristics reproduce the independent dense action and nonfinite fallback
+- Inline compact preparation matches the dense-derived tuple and preserves optional fallback
 - Cached generic characteristics preserve caloric energy offsets and the frozen EOS Jacobian
 - Cauchy prescribed DMR shock and boundary stage times match canonical conservative data
 - Cauchy beta-five vortex oracle advects periodically and preserves isentropy
@@ -2028,22 +3383,41 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 |---|---|
 | 1 | `dnds_cauchy_point_physics_cuda` |
 
+[test_AuxiliaryCUDA.cu](../../test/cpp/Cauchy/test_AuxiliaryCUDA.cu)
+
+- CUDA boundary producers match generic CPU face exterior and interface states
+- CUDA auxiliary means match generic CPU thermodynamics and RANS transport with ghost gradients
+- CUDA face auxiliaries distinguish rotated neighbor physical boundary and interface then reduce by cell
+
+[test_CharacteristicsCUDA.cu](../../test/cpp/Cauchy/test_CharacteristicsCUDA.cu)
+
+- CUDA analytic mean characteristics match CPU inverse and canonical periodic face frames
+
+[test_GradientCUDA.cu](../../test/cpp/Cauchy/test_GradientCUDA.cu)
+
+- CUDA Cauchy centered Barth PP and primitive means match generic CPU
+
+[test_LimitedVRCUDA.cu](../../test/cpp/Cauchy/test_LimitedVRCUDA.cu)
+
+- Full-width LVR target and direct sensors agree on CPU and CUDA
+- CUDA terminal LVR maximum matches standalone publication across split rows and stages
+
 [test_PointPhysics_CUDA.cu](../../test/cpp/Cauchy/test_PointPhysics_CUDA.cu)
 
 - Shared perfect-gas Riemann arithmetic agrees on CUDA for all schemes with distinct means and moving faces
+- CUDA reciprocal Riemann preparation preserves branch limits and exceptional-range fallback
 - SA and k-omega CUDA point closures agree with canonical CPU source transport and diffusion
 - Perfect-gas CUDA boundaries preserve physical and exterior targets in a moving frame
-
-## `dnds_test_cauchy_positivity_cuda`
-
-| Level | CTest registrations |
-|---|---|
-| 1 | `dnds_cauchy_positivity_cuda` |
 
 [test_PositivityCUDA.cu](../../test/cpp/Cauchy/test_PositivityCUDA.cu)
 
 - CUDA physical-dt forecast ignores RANS bounds and reports invalid means
 - CUDA polynomial positivity matches CPU flow compression and independent RANS repair
+
+[test_SourceCUDA.cu](../../test/cpp/Cauchy/test_SourceCUDA.cu)
+
+- CUDA RANS quadrature sources and destruction diagonals match generic CPU
+- CUDA moving-axis source preserves scalar components
 
 ## `dnds_test_cauchy_progress_output`
 
@@ -2054,6 +3428,7 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 [test_ProgressOutput.cpp](../../test/cpp/Cauchy/test_ProgressOutput.cpp)
 
 - Output queue snapshots precede later mutations and writes stay ordered
+- Output queue counts active writers and recovers from rejected preparation
 - Output queue records a terminal writer failure without running later work
 - One progress controller constructs iteration stage and step CSV rows
 - Steady ACM SST progress groups console residuals and displays an infinite physical step
@@ -2083,6 +3458,7 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - RANS reconstruction scales about the mean with a zero scalar floor
 - Named RANS initialization and numerical reference resolve against the model
 - RANS no-slip targets retain conservative density and viscosity conventions
+- SA-neg chi <= 0 avoids chi == -7.1 singularity and spurious positive nuTur
 
 ## `dnds_test_cauchy_rhs_cuda`
 
@@ -2096,43 +3472,10 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - CUDA integrated RHS matches generic CPU with periodic halo wall and interface incidences
 - CUDA canonical ghost-left and self-periodic faces preserve owned signs and incidence frames
 
-## `dnds_test_cauchy_rhs_face_packages_cuda`
-
-| Level | CTest registrations |
-|---|---|
-| 1 | `dnds_cauchy_rhs_face_packages_cuda` |
-
 [test_RHSFacePackagesCUDA.cu](../../test/cpp/Cauchy/test_RHSFacePackagesCUDA.cu)
 
 - Complete-face packages preserve mixed rules tails and bounded point tiles
 - Nine-point packages pack tightly across warps within the CTA budget
-
-## `dnds_test_cauchy_rigid_motion`
-
-| Level | CTest registrations |
-|---|---|
-| 1 | `dnds_cauchy_rigid_motion` |
-
-[test_RigidMotion.cpp](../../test/cpp/Cauchy/test_RigidMotion.cpp)
-
-- Rigid frames preserve absolute energy and provide consistent mesh velocity and rotation derivatives
-
-## `dnds_test_cauchy_source_cuda`
-
-| Level | CTest registrations |
-|---|---|
-| 1 | `dnds_cauchy_source_cuda` |
-
-[test_SourceCUDA.cu](../../test/cpp/Cauchy/test_SourceCUDA.cu)
-
-- CUDA RANS quadrature sources and destruction diagonals match generic CPU
-- CUDA moving-axis source preserves scalar components
-
-## `dnds_test_cauchy_state_cuda`
-
-| Level | CTest registrations |
-|---|---|
-| 1 | `dnds_cauchy_state_cuda` |
 
 [test_StateCUDA.cu](../../test/cpp/Cauchy/test_StateCUDA.cu)
 
@@ -2146,7 +3489,20 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - Managed CUDA flux matches generic CPU for P0 P1 and P3 with distributed inputs
 - Queued CUDA owned-mean and CFL reductions match CPU including empty partitions and first failure
 - CUDA analytic error uses the CPU oracle quadrature and fixed-tree rank-local reductions
+- P1 WBAP and WBAP_Barth preserve staged slopes and diagnostics across the halo
+- Packed pressure stencil and shock-local flux blending agree on CPU and CUDA
 - Managed characteristics feed WBAP without a host observation between operators
+
+## `dnds_test_cauchy_rigid_motion`
+
+| Level | CTest registrations |
+|---|---|
+| 1 | `dnds_cauchy_rigid_motion` |
+
+[test_RigidMotion.cpp](../../test/cpp/Cauchy/test_RigidMotion.cpp)
+
+- Rigid ExprTk programs sample absolute time reproducibly with a speed certificate
+- Rigid frames preserve absolute energy and provide consistent mesh velocity and rotation derivatives
 
 ## `dnds_test_cauchy_wall_distance`
 
@@ -2159,6 +3515,8 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 
 - Nodal wall sampling retains P1 and P2 shapes on distributed cells and faces
 - First-layer wall distance selects a cell value for volume and mean samples
+- Ray crossings admit thin warped quadrilaterals independent of winding
+- Native wall rays retain the same oriented donor cells and stations across rank boundaries
 
 ## `dnds_test_config`
 
@@ -2168,11 +3526,33 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 
 [test_Config.cpp](../../test/cpp/DNDS/test_Config.cpp)
 
+- Environment value parsing preserves prefixes and caller defaults
+- Configuration paths escape each token once and match whole ancestors
 - Audit batch 2: config integer conversion rejects invalid values
 - Typed config schemas validate complete inputs and layered partial patches
 - Audit batch 2: registration publishes only complete metadata
 - Audit batch 2: failed registration retries without partial fields
 - Config registration rejects same-type recursion
+
+## `dnds_test_core_algorithms`
+
+| Level | CTest registrations |
+|---|---|
+| 1 | `dnds_core_algorithms` |
+
+[test_CoreAlgorithms.cpp](../../test/cpp/DNDS/test_CoreAlgorithms.cpp)
+
+- SortUnique and SortUniqueRemove handle empty, duplicate, reverse, and sentinel rows
+- CheckedLowerBoundRow, AllUnique, and IsPermutation cover boundary and error cases
+- ExclusiveOffsets and BuildCSRFromRows check overflow, negatives, and filtered entries
+- Permutation helpers validate, invert, detect duplicates, and build from ranges
+- ValidateContiguousRanges covers empty, unsorted, gap, overlap, and zero-width cases
+- Logical worker block sizes give exact coverage without arithmetic overflow
+- Format::ParseFloatSpec parses alignment, sign, width, precision, and rejects invalid chars
+- Eigen text owns the formatted result of the live expression
+- RequirePairwiseDisjoint catches aliased outputs and output-vs-input overlap
+- OMP::ExclusivePrefixRowsWithThreads handles requested threads exceeding available threads
+- Index storage validates narrowing, prefix totals and byte displacements at their limits
 
 ## `dnds_test_csv_log`
 
@@ -2183,6 +3563,7 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 [test_CsvLog.cpp](../../test/cpp/DNDS/test_CsvLog.cpp)
 
 - Typed CSV rows preserve schema types blanks escaping and lazy rotation
+- Numeric history rejects partial numbers and incomplete quotes
 
 ## `dnds_test_hard_eigen`
 
@@ -2319,6 +3700,7 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 
 [test_Runtime.cpp](../../test/cpp/DNDS/test_Runtime.cpp)
 
+- Nullable stream handles distinguish an absent lane from a retired resource
 - OptionalRef preserves constness and checked synchronous rebinding
 - Final allocation ownership passes only the actual final release context to its provider
 - Concurrent contextual releases never free a shared allocation more than once
@@ -2412,28 +3794,9 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - SerializerH5 vector round-trip
 - SerializerH5 distributed vector
 - SerializerH5 uint8 distributed round-trip
+- SerializerH5 round-trips Bitshuffle LZ4 typed and raw arrays
 - SerializerH5 path operations
 - SerializerH5 string round-trip
-
-## `dnds_test_source_organization`
-
-| Level | CTest registrations |
-|---|---|
-| 1 | `dnds_source_organization` |
-
-[test_SourceOrganization.cpp](../../test/cpp/DNDS/test_SourceOrganization.cpp)
-
-- Legacy canonical and forwarding headers preserve the same array type
-
-## `dnds_test_source_organization_native`
-
-| Level | CTest registrations |
-|---|---|
-| 1 | `dnds_source_organization_native` |
-
-[test_SourceOrganizationNative.cpp](../../test/cpp/DNDS/test_SourceOrganizationNative.cpp)
-
-- Canonical native access requirements are independent of legacy mesh arrays
 
 ## `euler_test_chem_ode`
 
@@ -2495,9 +3858,11 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 [test_RANSModel.cpp](../../test/cpp/Physics/test_RANSModel.cpp)
 
 - Shared SA property and diffusion extraction preserves the Euler formulas
+- Conservative Catris-Aupoix SA diffusion uses the density-weighted gradient
 - RANS adapter dispatch retains source and destruction diagonal conventions
 - RANS transport source and diffusion are independent of Cartesian frame orientation
 - SST-2003 source blends inner and outer production coefficients
+- Simplified SST-IDDES blends the RANS and LES destruction lengths
 - Status-returning RANS point math preserves the CPU closure and reports missing source geometry
 
 ## `euler_test_reactive_split_indicator`
@@ -2535,16 +3900,35 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - shared mixture workers: independent concurrent contexts and retained lifetime
 - shared mixture: workers reject a different loaded material even with identical filenames
 
-## `euler_test_uv`
+## `geom_test_analytic_size_field`
 
 | Level | CTest registrations |
 |---|---|
-| 1 | `euler_uv` |
+| 1 | `geom_analytic_size_field` |
 
-[test_UV.cpp](../../test/cpp/Euler/test_UV.cpp)
+[test_AnalyticSizeField.cpp](../../test/cpp/Geom/test_AnalyticSizeField.cpp)
 
-- setState_UV internal energy consistency
-- setState_UV with evolved composition from ODE step 5
+- Analytic spheres retain whole-box and exact tangent decisions
+- Posed boxes and finite cylinders distinguish radial and cap geometry
+- Minimum size fields preserve straddling bounds and primitive independence
+- Whole-cell sizing accepts conservative boxes from a rotated Cartesian root
+- Three-dimensional region minima reuse box sphere and capped-cylinder geometry
+- Analytic sizing rejects invalid dimensions sizes frames and callback envelopes
+
+## `geom_test_boundary_cgns`
+
+| Level | CTest registrations |
+|---|---|
+| 1 | `geom_boundary_cgns_np1`, `geom_boundary_cgns_np2` |
+| 2 | `geom_boundary_cgns_np4`, `geom_boundary_cgns_np8` |
+
+[test_BoundaryCGNS.cpp](../../test/cpp/Geom/test_BoundaryCGNS.cpp)
+
+- Bare CGNS line patches form one body and retain unselected BC geometry
+- Bare CGNS shell preserves nonzero Z and represents Quad4 with four center-fan pieces
+- Bare CGNS exact boundary arithmetic retains tiny orientation and midpoint error
+- Bare CGNS explicit selection and collective failures recover without changing wall meaning
+- Bare CGNS rejects unsupported and malformed input while reversed orientation remains bounded
 
 ## `geom_test_boundary_interface`
 
@@ -2575,6 +3959,160 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - BVH wrappers own inputs share immutable copies and support concurrent const queries
 - BVH rejects invalid boxes backends and query inputs before traversal
 
+## `geom_test_cartesian_solid`
+
+| Level | CTest registrations |
+|---|---|
+| 1 | `geom_cartesian_solid_np1`, `geom_cartesian_solid_np2` |
+| 2 | `geom_cartesian_solid_np4`, `geom_cartesian_solid_np8` |
+
+[test_CartesianSolid.cpp](../../test/cpp/Geom/test_CartesianSolid.cpp)
+
+- Constant sizing and all-fluid masks reject an unrepresentable world extent
+- Adaptive analytic size updates preserve the original Cartesian frame and ordering
+- Analytic Cartesian solid masks need no FG and have partition-independent physical walls
+- Empty solids preserve all cells and uncertainty never removes cells on empty ranks
+- Solid certificate support and collective body definitions reject inconsistent setup
+- A prepared solid face resolver preserves different BC patches on one body
+
+## `geom_test_cartesian_solid_placement`
+
+| Level | CTest registrations |
+|---|---|
+| 1 | `geom_cartesian_solid_placement_np1`, `geom_cartesian_solid_placement_np2` |
+| 2 | `geom_cartesian_solid_placement_np4`, `geom_cartesian_solid_placement_np8` |
+
+[test_CartesianSolidPlacement.cpp](../../test/cpp/Geom/test_CartesianSolidPlacement.cpp)
+
+- Static solid CPU reads preserve masks identity closure and empty ranks
+- Static solid source checks reject stale entry without invalidating acquired views
+- Activity reads pin numbering and reject stale entity epochs
+
+## `geom_test_cartesian_solid_placement_cuda`
+
+| Level | CTest registrations |
+|---|---|
+| 1 | `geom_cartesian_solid_placement_cuda`, `geom_cartesian_solid_placement_cuda_np2` |
+
+[test_CartesianSolidPlacement_CUDA.cu](../../test/cpp/Geom/test_CartesianSolidPlacement_CUDA.cu)
+
+- Static Cartesian solid metadata is retained and identical on CUDA
+
+## `geom_test_cartesian_solid_snapshot`
+
+| Level | CTest registrations |
+|---|---|
+| 1 | `geom_cartesian_solid_snapshot_np1`, `geom_cartesian_solid_snapshot_np2` |
+| 2 | `geom_cartesian_solid_snapshot_np4`, `geom_cartesian_solid_snapshot_np8` |
+
+[test_CartesianSolidSnapshot.cpp](../../test/cpp/Geom/test_CartesianSolidSnapshot.cpp)
+
+- Cartesian static solid snapshots preserve labels and replay without geometry providers
+- Cartesian active components use collapsed halo propagation and optional anchors
+
+## `geom_test_cartesian_tree_mesh`
+
+| Level | CTest registrations |
+|---|---|
+| 1 | `geom_cartesian_tree_mesh_np1`, `geom_cartesian_tree_mesh_np2` |
+| 2 | `geom_cartesian_tree_mesh_np4`, `geom_cartesian_tree_mesh_np8` |
+
+[test_CartesianClosure.cpp](../../test/cpp/Geom/test_CartesianClosure.cpp)
+
+- Cartesian extended rings, distributed face fields and aligned physical patches
+- Periodic image closure preserves self contacts and balances split seams
+
+[test_CartesianPeriodic.cpp](../../test/cpp/Geom/test_CartesianPeriodic.cpp)
+
+- Actual leaf probes agree with box closure and reuse only matching publications
+- Cartesian periodic numerical faces match independent wrapped boxes and material donor halos
+- Cartesian periodic ordinary sizing repairs opposite seams and preserves coarsening policy
+- Cartesian periodic archive versions and repartition preserve policy keys holes and seam identities
+
+[test_CartesianPlacement.cpp](../../test/cpp/Geom/test_CartesianPlacement.cpp)
+
+- Cartesian retained placement shares topology and preserves logical identity
+
+[test_CartesianTransition.cpp](../../test/cpp/Geom/test_CartesianTransition.cpp)
+
+- Distributed overlap maps transport both directions and preserve activity by full dyadic key
+- Retained cell activity never aliases a caller's mutable mask
+- Adaptation bindings validate source and destination extents before overlap exchange
+- Frozen refinement targets move and coarsening vetoes cross ownership cuts
+
+[test_CartesianTreeMesh.cpp](../../test/cpp/Geom/test_CartesianTreeMesh.cpp)
+
+- Cartesian hanging faces provide complete bounded CPU FV geometry
+- Cartesian publication rejects incompatible root transforms collectively
+- Cartesian displacement and integration stay local at large world offsets
+- Repeated Cartesian face traversal agrees with the optional neighbor cache
+- Analytic sizing can coarsen an initial tree to a tighter depth limit
+- Rank-local dirty support remains complete across refinement redistribution
+- Rotated dirty refinement and split sibling coarsening match the full scan
+- Cartesian size envelopes drive bounded adaptive initialization and stable incremental updates
+- Cartesian archives preserve compact keys holes roots and read partitions
+
+## `geom_test_cartesian_tree_mesh_cuda`
+
+| Level | CTest registrations |
+|---|---|
+| 1 | `geom_cartesian_tree_mesh_cuda`, `geom_cartesian_tree_mesh_cuda_np2` |
+
+[test_CartesianPeriodic_CUDA.cu](../../test/cpp/Geom/test_CartesianPeriodic_CUDA.cu)
+
+- Cartesian periodic CUDA self and split incidences preserve physical image geometry after owner release
+
+[test_CartesianTreeMesh_CUDA.cu](../../test/cpp/Geom/test_CartesianTreeMesh_CUDA.cu)
+
+- Cartesian CUDA topology and analytic geometry match retained host publications
+
+## `geom_test_distributed_dyadic_tree`
+
+| Level | CTest registrations |
+|---|---|
+| 1 | `geom_distributed_dyadic_tree_np1`, `geom_distributed_dyadic_tree_np2` |
+| 2 | `geom_distributed_dyadic_tree_np4`, `geom_distributed_dyadic_tree_np8` |
+
+[test_DistributedDyadicTree.cpp](../../test/cpp/Geom/test_DistributedDyadicTree.cpp)
+
+- Distributed dyadic queries match independent closed-box and half-open point oracles
+- Logical maximum depth does not rasterize sparse tree queries
+- Distributed tree rejects local input failure collectively and remains usable
+- Distributed refine, sibling coarsen and weighted migration preserve geometry and field layout
+- Nearest weighted cuts bound prefix discrepancies and take the earlier midpoint
+- Distributed face balance repairs cross-rank level jumps without truncating neighbors
+- Contact balance distinguishes faces edges and corners at arbitrary logical depth
+
+## `geom_test_distributed_size_field`
+
+| Level | CTest registrations |
+|---|---|
+| 1 | `geom_distributed_size_field_np1`, `geom_distributed_size_field_np2` |
+| 2 | `geom_distributed_size_field_np4`, `geom_distributed_size_field_np8` |
+
+[test_DistributedSizeField.cpp](../../test/cpp/Geom/test_DistributedSizeField.cpp)
+
+- Certified constant sizing preserves opaque provider placement and avoids world boxes
+- Cartesian mesh and size providers agree on signed zero in root coordinates
+- Analytic and distributed sizing retain a rotated root sliver through dirty updates
+- Distributed box size fields follow moving support with bounded local growth
+- Native P1 cell size fields become distributed contributions through exact EntitySpace association
+- Repeated size supports reduce to one minimum per source and BG leaf
+
+## `geom_test_dyadic_tree`
+
+| Level | CTest registrations |
+|---|---|
+| 1 | `geom_dyadic_tree` |
+
+[test_DyadicTree.cpp](../../test/cpp/Geom/test_DyadicTree.cpp)
+
+- Dyadic codecs exhaustively preserve geometry, prefixes and Hilbert adjacency
+- Dyadic Hilbert convention has pinned geometric orientation
+- Dyadic codecs enforce machine-depth and endpoint contracts
+- Dyadic virtual neighbors and ancestors retain geometric identities
+- SFC rank directory handles empty ranks without owning the end sentinel
+
 ## `geom_test_entity_work_partition`
 
 | Level | CTest registrations |
@@ -2586,18 +4124,20 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 
 - Node-star work sets match an independent Cartesian ownership oracle
 - Work classification rejects missing deeper closure without fetching rows
+- Explicit work dependencies classify input families and preserve empty ranks
+- Explicit work dependencies reject malformed local rows and foreign domains
+- Explicit work dependencies retain and validate their producer publication
 
-## `geom_test_mesh_audit`
+## `geom_test_foreground_snapshot`
 
 | Level | CTest registrations |
 |---|---|
-| 1 | `geom_mesh_audit_np1`, `geom_mesh_audit_np2` |
-| 2 | `geom_mesh_audit_np4`, `geom_mesh_audit_np8` |
+| 1 | `geom_foreground_snapshot_np1`, `geom_foreground_snapshot_np2` |
+| 2 | `geom_foreground_snapshot_np4`, `geom_foreground_snapshot_np8` |
 
-[test_MeshAudit.cpp](../../test/cpp/Geom/test_MeshAudit.cpp)
+[test_ForegroundSnapshot.cpp](../../test/cpp/Geom/test_ForegroundSnapshot.cpp)
 
-- Audit batch 2: wall quadrature preserves square distances
-- Audit batch 2: native smoothers preserve zero displacement and coordinates
+- Foreground capture reuses native material fields with exact association and sparse node ghosts
 
 ## `geom_test_mesh_connectivity`
 
@@ -2632,6 +4172,7 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 
 [test_MeshConnectivity_Interpolate.cpp](../../test/cpp/Geom/test_MeshConnectivity_Interpolate.cpp)
 
+- Record-prefix interpolation preserves first occurrence and parent order
 - Interpolate: 4-quad faces (2D)
 - Interpolate: 2-tri faces (2D)
 - Interpolate: single tet faces (3D)
@@ -2668,6 +4209,7 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - Native CGNS output round trips independently owned nodes and empty ranks
 - Native primary compatibility archive streams payloads including boundary curves
 - Output rejects unpublished authority before file creation and permits native retry
+- Posed output shares reference geometry and remaps migrated fields by identity
 
 ## `geom_test_mesh_distributed_read`
 
@@ -2757,6 +4299,7 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - Native scope and detached capture expose exactly the requested optional groups
 - Native facade construction rejects mismatched shapes and owned closure before publication
 - Native snapshot validates reciprocal owned faces and partial outer ghost closure
+- Common mesh access requires face incidence and checks physical row ranges
 - Native publication retains aliased storage and releases it with the final scope
 - Mesh host view getters reject moved and sealed scopes
 - Native entity spaces export isolated field maps and match their native halo route
@@ -2782,6 +4325,7 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - Native scope and detached capture expose exactly the requested optional groups
 - Native facade construction rejects mismatched shapes and owned closure before publication
 - Native snapshot validates reciprocal owned faces and partial outer ghost closure
+- Common mesh access requires face incidence and checks physical row ranges
 - Native publication retains aliased storage and releases it with the final scope
 - Mesh host view getters reject moved and sealed scopes
 - Native entity spaces export isolated field maps and match their native halo route
@@ -2956,38 +4500,17 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - Detached transition reconstructs 3D edges under an explicit cache policy
 - Detached transition preserves independently placed edges with exact native fields and companion slots
 
-## `geom_test_native_mesh_archive`
+## `geom_test_native_construction`
 
 | Level | CTest registrations |
 |---|---|
-| 1 | `geom_native_mesh_archive_np1`, `geom_native_mesh_archive_np2` |
-| 2 | `geom_native_mesh_archive_np4`, `geom_native_mesh_archive_np8` |
-
-[test_NativeMeshArchive.cpp](../../test/cpp/Geom/test_NativeMeshArchive.cpp)
-
-- Native archive preserves a full custom ghost recipe across saved and even partitions
-- Native H5 archive preserves exact topology identity and stencil across saved and even partitions
-- Native per-rank JSON archive preserves matching topology and rejects incompatible collective read modes
-- Native archive preserves all five entity families periodic frames and wall vectors without legacy storage
-
-## `geom_test_native_mesh_assertions`
-
-| Level | CTest registrations |
-|---|---|
-| 1 | `geom_native_mesh_assertions_np1`, `geom_native_mesh_assertions_np2` |
-| 2 | `geom_native_mesh_assertions_np4`, `geom_native_mesh_assertions_np8` |
+| 1 | `geom_native_construction_np1`, `geom_native_construction_np2` |
+| 2 | `geom_native_construction_np4`, `geom_native_construction_np8` |
 
 [test_NativeMeshAssertions.cpp](../../test/cpp/Geom/test_NativeMeshAssertions.cpp)
 
 - Native mesh assertions validate real incidences and reject missing groups and reciprocal defects
 - Native face assertions permit unavailable outer ghost cell faces and preserve self periodic multiplicity
-
-## `geom_test_native_mesh_builder`
-
-| Level | CTest registrations |
-|---|---|
-| 1 | `geom_native_mesh_builder_np1`, `geom_native_mesh_builder_np2` |
-| 2 | `geom_native_mesh_builder_np4`, `geom_native_mesh_builder_np8` |
 
 [test_NativeMeshBuilder.cpp](../../test/cpp/Geom/test_NativeMeshBuilder.cpp)
 
@@ -2998,38 +4521,6 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - Native primary builder normalizes uniform CSR and padded companions without copying values
 - Native primary builder rejects a boundary diagonal collectively then accepts a corrected face
 - Native primary builder includes empty ranks and agrees on invalid input
-
-## `geom_test_native_mesh_caches`
-
-| Level | CTest registrations |
-|---|---|
-| 1 | `geom_native_mesh_caches_np1`, `geom_native_mesh_caches_np2` |
-| 2 | `geom_native_mesh_caches_np4`, `geom_native_mesh_caches_np8` |
-
-[test_NativeMeshCaches.cpp](../../test/cpp/Geom/test_NativeMeshCaches.cpp)
-
-- Coordinate compatibility hash matches legacy owned and ghost rows before and after redistribution
-- Native face graph and direct ordering match exact face slots and generic serial algorithms
-- Native direct setup keeps empty cell owners in RCM collectives
-
-## `geom_test_native_mesh_cgns`
-
-| Level | CTest registrations |
-|---|---|
-| 1 | `geom_native_mesh_cgns_np1`, `geom_native_mesh_cgns_np2` |
-| 2 | `geom_native_mesh_cgns_np4`, `geom_native_mesh_cgns_np8` |
-
-[test_NativeMeshCGNS.cpp](../../test/cpp/Geom/test_NativeMeshCGNS.cpp)
-
-- Native CGNS serial rows and distributed construction preserve exact topology
-- Native CGNS import errors agree collectively and permit valid retry
-
-## `geom_test_native_mesh_construction`
-
-| Level | CTest registrations |
-|---|---|
-| 1 | `geom_native_mesh_construction_np1`, `geom_native_mesh_construction_np2` |
-| 2 | `geom_native_mesh_construction_np4`, `geom_native_mesh_construction_np8` |
 
 [test_NativeMeshConstruction.cpp](../../test/cpp/Geom/test_NativeMeshConstruction.cpp)
 
@@ -3054,28 +4545,30 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - Effective construction audit policy propagates through native setup and can be overridden for derivation
 - Checkpoint audits collectively reject mixed publication inventory or namespace before identity routes
 
-## `geom_test_native_mesh_extraction`
+[test_NativeMeshSnapshot.cpp](../../test/cpp/Geom/test_NativeMeshSnapshot.cpp)
+
+- Canonical incidence projection shares host rows and guards source numbering
+- Detached native mesh snapshots retain values metadata and independent validity
+- Detached snapshot publication retains validation and explicit placement
+
+## `geom_test_native_io`
 
 | Level | CTest registrations |
 |---|---|
-| 1 | `geom_native_mesh_extraction_np1`, `geom_native_mesh_extraction_np2` |
-| 2 | `geom_native_mesh_extraction_np4`, `geom_native_mesh_extraction_np8` |
+| 1 | `geom_native_io_np1`, `geom_native_io_np2` |
+| 2 | `geom_native_io_np4`, `geom_native_io_np8` |
 
-[test_NativeMeshExtraction.cpp](../../test/cpp/Geom/test_NativeMeshExtraction.cpp)
+[test_NativeMeshArchive.cpp](../../test/cpp/Geom/test_NativeMeshArchive.cpp)
 
-- Native boundary extraction compacts owner nodes and preserves ordered high-order geometry
-- Native boundary extraction handles an empty selection without retaining unused nodes
-- Native boundary extraction retains periodic tangential images and rejects inconsistent flags
-- Native boundary facade retains source reads and publishes legacy parent caches explicitly
-- Native boundary parent cache marks newly introduced ghosts absent from source closure
-- Boundary facade rejects absent native authority collectively before mutating either mesh
+- Native archive preserves a full custom ghost recipe across saved and even partitions
+- Native H5 archive preserves exact topology identity and stencil across saved and even partitions
+- Native per-rank JSON archive preserves matching topology and rejects incompatible collective read modes
+- Native archive preserves all five entity families periodic frames and wall vectors without legacy storage
 
-## `geom_test_native_mesh_legacy_archive`
+[test_NativeMeshCGNS.cpp](../../test/cpp/Geom/test_NativeMeshCGNS.cpp)
 
-| Level | CTest registrations |
-|---|---|
-| 1 | `geom_native_mesh_legacy_archive_np1`, `geom_native_mesh_legacy_archive_np2` |
-| 2 | `geom_native_mesh_legacy_archive_np4`, `geom_native_mesh_legacy_archive_np8` |
+- Native CGNS serial rows and distributed construction preserve exact topology
+- Native CGNS import errors agree collectively and permit valid retry
 
 [test_NativeMeshLegacyArchive.cpp](../../test/cpp/Geom/test_NativeMeshLegacyArchive.cpp)
 
@@ -3085,42 +4578,30 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - Native archive helper coordinates rank-local missing and malformed JSON before retry
 - Legacy periodic high-order import rejects explicitly duplicated node IDs without renumbering
 
-## `geom_test_native_mesh_local_reorder`
-
-| Level | CTest registrations |
-|---|---|
-| 1 | `geom_native_mesh_local_reorder_np1`, `geom_native_mesh_local_reorder_np2` |
-| 2 | `geom_native_mesh_local_reorder_np4`, `geom_native_mesh_local_reorder_np8` |
-
-[test_NativeMeshLocalReorder.cpp](../../test/cpp/Geom/test_NativeMeshLocalReorder.cpp)
-
-- Native local reorder shares permutation semantics and preserves current identity payloads
-- Native facade local reorder validates inputs and publishes only after readers release
-- Primary local reorder matches full facial graph permutation and final partition graph
-- Overlap order groups all node-star core cells before dependent workers
-- Periodic primary local reorder uses frame-aware facial adjacency
-- Local cell reorder accepts padded combined IDs and retains noncell payload after source release
-- Shared local partition helper handles disconnected empty and singleton face graphs
-
-## `geom_test_native_mesh_openfoam`
-
-| Level | CTest registrations |
-|---|---|
-| 1 | `geom_native_mesh_openfoam_np1`, `geom_native_mesh_openfoam_np2` |
-| 2 | `geom_native_mesh_openfoam_np4`, `geom_native_mesh_openfoam_np8` |
-
 [test_NativeMeshOpenFOAM.cpp](../../test/cpp/Geom/test_NativeMeshOpenFOAM.cpp)
 
 - Native OpenFOAM canonical Hex8 matches fixed slots and boundary remap
 - Native serial reader-owned policy and already-O2 derivation retain intended order
 - Source setup partitions parents before refinement and retains parent-owned children
 
-## `geom_test_native_mesh_partition_graph`
+[test_NativeMeshSerialOutput.cpp](../../test/cpp/Geom/test_NativeMeshSerialOutput.cpp)
+
+- Native serial output gathers exact global rows to a selectable reader with maps-only field compatibility
+- Native serial output retains old geometry and explicitly refreshes after publication
+- Serial output facade rejects absent native authority and retains successful descriptors after failure
+
+## `geom_test_native_preparation`
 
 | Level | CTest registrations |
 |---|---|
-| 1 | `geom_native_mesh_partition_graph_np1`, `geom_native_mesh_partition_graph_np2` |
-| 2 | `geom_native_mesh_partition_graph_np4`, `geom_native_mesh_partition_graph_np8` |
+| 1 | `geom_native_preparation_np1`, `geom_native_preparation_np2` |
+| 2 | `geom_native_preparation_np4`, `geom_native_preparation_np8` |
+
+[test_NativeMeshCaches.cpp](../../test/cpp/Geom/test_NativeMeshCaches.cpp)
+
+- Coordinate compatibility hash matches legacy owned and ghost rows before and after redistribution
+- Native face graph and direct ordering match exact face slots and generic serial algorithms
+- Native direct setup keeps empty cell owners in RCM collectives
 
 [test_NativeMeshPartitionGraph.cpp](../../test/cpp/Geom/test_NativeMeshPartitionGraph.cpp)
 
@@ -3130,35 +4611,6 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - Reader graph retains empty disconnected nonmanifold and cracked high-order behavior
 - Native partition uses exact global CSR and normalized nonuniform physical face diameters
 - Several physical faces of one cell pair contribute their maximum diameter
-
-## `geom_test_native_mesh_periodic`
-
-| Level | CTest registrations |
-|---|---|
-| 1 | `geom_native_mesh_periodic_np1`, `geom_native_mesh_periodic_np2` |
-| 2 | `geom_native_mesh_periodic_np4`, `geom_native_mesh_periodic_np8` |
-
-[test_NativeMeshPeriodic.cpp](../../test/cpp/Geom/test_NativeMeshPeriodic.cpp)
-
-- Native periodic strip constructs exact self incidences and preserves them through archive and redistribution
-- Native periodic primary rejects invalid image metadata collectively and retains valid input
-- Exact periodic frame matching handles repeated IDs whose XOR changes sorted order
-- Periodic frame matching agrees with independent full image search
-- One-cell doubly periodic native torus retains two distinct self faces
-- Partitioned native periodic cells distinguish internal physical and periodic faces
-- Quadratic native periodic topology keeps image-distinct spans and rejects cracked midside nodes
-- Native periodic construction retains a rigid rotation in physical cell images
-- Native periodic elevation bisection and external extraction preserve physical geometry and ancestry
-- One-cell periodic elevation separates tangent spans with repeated canonical IDs
-- Three-dimensional periodic refinement preserves exact volume persistent images and ancestry across redistribution and restart
-- Periodic parent-face flags use the published owner frame across ranks
-
-## `geom_test_native_mesh_preparation`
-
-| Level | CTest registrations |
-|---|---|
-| 1 | `geom_native_mesh_preparation_np1`, `geom_native_mesh_preparation_np2` |
-| 2 | `geom_native_mesh_preparation_np4`, `geom_native_mesh_preparation_np8` |
 
 [test_NativeMeshPreparation.cpp](../../test/cpp/Geom/test_NativeMeshPreparation.cpp)
 
@@ -3173,29 +4625,21 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - Native production preparation preserves facade identity rejects readers and writes serial output
 - Partition preserves independent existing Face ownership and exact source associations for registered fields
 
-## `geom_test_native_mesh_publication`
+## `geom_test_native_refinement`
 
 | Level | CTest registrations |
 |---|---|
-| 1 | `geom_native_mesh_publication_np1`, `geom_native_mesh_publication_np2` |
-| 2 | `geom_native_mesh_publication_np4`, `geom_native_mesh_publication_np8` |
+| 1 | `geom_native_refinement_np1`, `geom_native_refinement_np2` |
+| 2 | `geom_native_refinement_np4`, `geom_native_refinement_np8` |
 
-[test_NativeMeshPublication.cpp](../../test/cpp/Geom/test_NativeMeshPublication.cpp)
+[test_NativeMeshExtraction.cpp](../../test/cpp/Geom/test_NativeMeshExtraction.cpp)
 
-- Managed mesh readers retain state metadata across placement replacement and moves
-- Native publication owns semantic queries and current numbering without a legacy workspace
-- Published entity maps cannot be changed through a solver field export
-- Published periodic rows retain readonly incidence companions
-- Native managed replacement rejects reads and preserves detached snapshots
-- Native original IDs reject absent authority invalid rows and malformed candidate extents
-- Native symbolic factorization retains detached setup metadata exactly
-
-## `geom_test_native_mesh_refinement`
-
-| Level | CTest registrations |
-|---|---|
-| 1 | `geom_native_mesh_refinement_np1`, `geom_native_mesh_refinement_np2` |
-| 2 | `geom_native_mesh_refinement_np4`, `geom_native_mesh_refinement_np8` |
+- Native boundary extraction compacts owner nodes and preserves ordered high-order geometry
+- Native boundary extraction handles an empty selection without retaining unused nodes
+- Native boundary extraction retains periodic tangential images and rejects inconsistent flags
+- Native boundary facade retains source reads and publishes legacy parent caches explicitly
+- Native boundary parent cache marks newly introduced ghosts absent from source closure
+- Boundary facade rejects absent native authority collectively before mutating either mesh
 
 [test_NativeMeshRefinement.cpp](../../test/cpp/Geom/test_NativeMeshRefinement.cpp)
 
@@ -3208,83 +4652,12 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - CSR zero and multiple source ancestry retains aliases and roundtrips redistribution with empty ranks
 - Native elevation deduplicates shared quadratic spans and preserves exact slots across MPI owners
 
-## `geom_test_native_mesh_scenarios`
+## `geom_test_native_topology`
 
 | Level | CTest registrations |
 |---|---|
-| 1 | `geom_native_mesh_scenarios_np1`, `geom_native_mesh_scenarios_np2` |
-| 2 | `geom_native_mesh_scenarios_np4`, `geom_native_mesh_scenarios_np8` |
-
-[test_NativeMeshScenarios.cpp](../../test/cpp/Geom/test_NativeMeshScenarios.cpp)
-
-- High valence all-remote owned node has exact closure and SUM gather scatter
-- Node cell node and node edge node have independent Hex8 bridge closure
-- Physical periodic face variants traverse direct any all exact ordered definitions
-- Unrelated remote components do not grow rank0 traversal C++ scratch
-
-## `geom_test_native_mesh_serial_output`
-
-| Level | CTest registrations |
-|---|---|
-| 1 | `geom_native_mesh_serial_output_np1`, `geom_native_mesh_serial_output_np2` |
-| 2 | `geom_native_mesh_serial_output_np4`, `geom_native_mesh_serial_output_np8` |
-
-[test_NativeMeshSerialOutput.cpp](../../test/cpp/Geom/test_NativeMeshSerialOutput.cpp)
-
-- Native serial output gathers exact global rows to a selectable reader with maps-only field compatibility
-- Native serial output retains old geometry and explicitly refreshes after publication
-- Serial output facade rejects absent native authority and retains successful descriptors after failure
-
-## `geom_test_native_mesh_setup`
-
-| Level | CTest registrations |
-|---|---|
-| 1 | `geom_native_mesh_setup_np1`, `geom_native_mesh_setup_np2` |
-| 2 | `geom_native_mesh_setup_np4`, `geom_native_mesh_setup_np8` |
-
-[test_NativeMeshSetup.cpp](../../test/cpp/Geom/test_NativeMeshSetup.cpp)
-
-- Native setup replacement stages identity and invalidates prior associations
-- Native setup rejects null malformed association and preserves an existing publication on failure
-- Archive helper repartition retains requested second ghost ring
-- Native helper guards reject before publishing or creating archive files
-
-## `geom_test_native_mesh_smoothing`
-
-| Level | CTest registrations |
-|---|---|
-| 1 | `geom_native_mesh_smoothing_np1`, `geom_native_mesh_smoothing_np2` |
-| 2 | `geom_native_mesh_smoothing_np4`, `geom_native_mesh_smoothing_np8` |
-
-[test_NativeMeshSmoothing.cpp](../../test/cpp/Geom/test_NativeMeshSmoothing.cpp)
-
-- Native smoothing Hermite boundary oracle and detached local RBF
-- Native smoothing no-op and collective callback/options failure retry
-- Native global RBF and elasticity preserve exact boundary constraints
-- Native 3D smoothing preserves independent octahedral Hermite geometry after redistribution
-- Native periodic flat smoothing retains exact physical images in all three solvers
-- Native facade smoothing stages work, rejects readers and stale caches, then retries atomically
-- Retired compact support smoother rejects explicitly without mutating native source
-
-## `geom_test_native_mesh_snapshot`
-
-| Level | CTest registrations |
-|---|---|
-| 1 | `geom_native_mesh_snapshot_np1`, `geom_native_mesh_snapshot_np2` |
-| 2 | `geom_native_mesh_snapshot_np4`, `geom_native_mesh_snapshot_np8` |
-
-[test_NativeMeshSnapshot.cpp](../../test/cpp/Geom/test_NativeMeshSnapshot.cpp)
-
-- Canonical incidence projection shares host rows and guards source numbering
-- Detached native mesh snapshots retain values metadata and independent validity
-- Detached snapshot publication retains validation and explicit placement
-
-## `geom_test_native_mesh_topology`
-
-| Level | CTest registrations |
-|---|---|
-| 1 | `geom_native_mesh_topology_np1`, `geom_native_mesh_topology_np2` |
-| 2 | `geom_native_mesh_topology_np4`, `geom_native_mesh_topology_np8` |
+| 1 | `geom_native_topology_np1`, `geom_native_topology_np2` |
+| 2 | `geom_native_topology_np4`, `geom_native_topology_np8` |
 
 [test_NativeMeshTopology.cpp](../../test/cpp/Geom/test_NativeMeshTopology.cpp)
 
@@ -3306,74 +4679,105 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - Quadratic topology roles reject actual cracked shared faces and prevent stale generated ID reuse
 - Canonical topology role keys equal the independent full-image reference for every supported subentity
 
-## `geom_test_native_relation_conversion`
+## `geom_test_p1_boundary_queries`
 
 | Level | CTest registrations |
 |---|---|
-| 1 | `geom_native_relation_conversion_np1`, `geom_native_relation_conversion_np2` |
-| 2 | `geom_native_relation_conversion_np4`, `geom_native_relation_conversion_np8` |
+| 1 | `geom_p1_boundary_queries` |
 
-[test_NativeRelationConversion.cpp](../../test/cpp/Geom/test_NativeRelationConversion.cpp)
+[test_P1BoundaryQueries.cpp](../../test/cpp/Geom/test_P1BoundaryQueries.cpp)
 
-- Native conversion preserves owned and ghost shape slots and unavailable negative encodings
-- Local relation validation checks ghost bounds global ordering and ghost source self incidences
-- Retained relation validation follows its read scope and fresh reads validate changed values
-- Native conversion preserves dense stride and logical padded CSR rows on empty owners
-- Native current numbering conversion survives local reorder redistribution reclosure and empty owners
-- Periodic conversion keeps repeated canonical IDs ordered frames and distinct persistent IDs
+- Boundary parity rays use deterministic ownership on closed polygons
+- Boundary parity rays preserve polyhedron sign at shared edges vertices and tangencies
+- Exact nearest witnesses clamp to line and triangle features
+- Boundary primitives reject unsupported and degenerate geometry without losing prepared values
+- Contact-box diameters enclose exact lengths including underflow
+- Inclusive candidate box queries agree across native and CGAL indices
 
-## `geom_test_native_relation_registry`
-
-| Level | CTest registrations |
-|---|---|
-| 1 | `geom_native_relation_registry_np1`, `geom_native_relation_registry_np2` |
-| 2 | `geom_native_relation_registry_np4`, `geom_native_relation_registry_np8` |
-
-[test_NativeRelationRegistry.cpp](../../test/cpp/Geom/test_NativeRelationRegistry.cpp)
-
-- Generic adjacency ghost routes and named publications preserve storage including empty ghosts
-- Empty table and padded adjacency publications retain distinct storage families
-- Adjacency registry comparison preserves wire identity without serialization
-- Named native relation variants retain exact definitions arrays and canonical orders
-- Native mesh registration retains named inverse and selection variants beside facade adapters
-- Mathematical inverse definitions never alias legacy physical slots
-- Named native relation publication rejects invalid rank-local state and collective definition mismatch
-- Duplicate facade definitions require identical decoded ordered slots
-- Named relation access rejects stale publication epochs
-- Sorted native relation order uses globals across owned and ghost local indices
-- Native removeSelf descriptor rejects self incidences
-- Adjacency scan cache follows alias writes and retains read authority
-
-## `geom_test_native_transition_rebuild`
+## `geom_test_p1_geometry_queries`
 
 | Level | CTest registrations |
 |---|---|
-| 1 | `geom_native_transition_rebuild_np1`, `geom_native_transition_rebuild_np2` |
-| 2 | `geom_native_transition_rebuild_np4`, `geom_native_transition_rebuild_np8` |
+| 1 | `geom_p1_geometry_queries` |
 
-[test_NativeTransitionRebuild.cpp](../../test/cpp/Geom/test_NativeTransitionRebuild.cpp)
+[test_P1GeometryQueries.cpp](../../test/cpp/Geom/test_P1GeometryQueries.cpp)
 
-- Native-only repeated face/edge reconstruction reserves IDs and stages exact retained output
-- Native transition reconstruction retains surviving derived ancestry through archive
-- Face-only periodic reconstruction preserves retained Edge IDs and every ordered frame slot
-- Generated native ID floors agree collectively and never modify retained family high-water marks
+- Exact boundary measures preserve translated and tiny represented geometry
+- Bilinear face fans have certified error and orientation-independent shared geometry
+- Bilinear face caps and unresolved geometry never claim an accepted approximation
+- Planar cover index cancels only paired selected edges and preserves exact union decisions
+- Planar coverage resolves diagonal edge boxes and keeps exact contacts
+- Planar convex Quad4 has exact inclusion and enclosed bilinear inverse weights
+- Clockwise tilted Quad4 recovers asymmetric bilinear parameters including edges
+- Prepared planar point classification agrees with full inversion after rigid motion
+- Closed planar contact agrees with clipping for both orientations and degenerate boxes
+- Box expansion rounds tightly outward and ball admission rejects ambiguous corners
+- Original mapped P1 volumes have whole-domain injectivity and exact enclosure certificates
+- Mapped inverse certificates enclose irrational roots and refuse unresolved boundaries
+- Mapped P1 certificates reject hidden folding and malformed chart contracts
+- Bounded mapped exclusion separates loose AABB candidates without inventing containment
+- Original curved shared faces cancel for whole-patch box coverage
+- Mapped patch boundary deviation remains a containment obligation
+- Mixed original P1 volume patches cancel triangular and quadrilateral faces
+- Planar nonaffine volume faces use exact polygon support without subdivision
+- Mapped face identity retains the original corner cycle
+- Affine enclosures use the actual inverse and outward rounding
+- Rational rigid paths preserve reference geometry and certify an entire motion interval
+- Facial points retain exact geometry through poses, affine routing and encoding
+- Prepared simplex queries own immutable exact geometry across many boxes
+- P1 capabilities extend the Elements registry and refuse higher-order geometry
+- Cached exact poses compose without rebasing nodes or losing shared boundaries
+- Simplex point classification and interpolation keep exact signs and explicit field error
+- Physical affine-box distance rejects rounded candidates and retains exact thresholds
+- Closed simplex-box clipping distinguishes zero-measure contact from absence
+- P1 segment and embedded triangle predicates use represented geometry
+- Exact union coverage refuses overlap-plus-gap and capped subtraction
 
-## `geom_test_relation_access`
+## `geom_test_prepared_boundary_queries`
 
 | Level | CTest registrations |
 |---|---|
-| 1 | `geom_relation_access_np1`, `geom_relation_access_np2` |
-| 2 | `geom_relation_access_np4`, `geom_relation_access_np8` |
+| 1 | `geom_prepared_boundary_queries_np1`, `geom_prepared_boundary_queries_np2` |
+| 2 | `geom_prepared_boundary_queries_np4`, `geom_prepared_boundary_queries_np8` |
 
-[test_RelationAccess.cpp](../../test/cpp/Geom/test_RelationAccess.cpp)
+[test_PreparedBoundaryQueries.cpp](../../test/cpp/Geom/test_PreparedBoundaryQueries.cpp)
 
-- Storage-neutral inverse and compose preserve sorted incidence and empty rows
-- Relation reader distinguishes absence unavailable globals and wrong entity orders
-- Moved relation reader rejects access while destination retains values and metadata
-- Native inverse routes incidence owners with empty source and target ranks
-- Inverse collectively rejects bad global payload before native communication
-- Pinned setup mapping retains bounds conversion and moved-scope errors
-- Typed native halo route rejects stale entity orders
+- Prepared boundary bounded collectives retain exact square decisions and nearest ties
+- Prepared boundary even odd handles cavities disconnected components and exact ray vertices
+- Prepared boundary validates ownership payload and phase collectively and can retry
+- Prepared boundary keeps selected body identity and unselected geometry separate
+- Prepared boundary owns its source and returned nearest witnesses outlive the service
+
+## `geom_test_prepared_cartesian_wall`
+
+| Level | CTest registrations |
+|---|---|
+| 1 | `geom_prepared_cartesian_wall_np1`, `geom_prepared_cartesian_wall_np2` |
+| 2 | `geom_prepared_cartesian_wall_np4`, `geom_prepared_cartesian_wall_np8` |
+
+[test_PreparedCartesianWall.cpp](../../test/cpp/Geom/test_PreparedCartesianWall.cpp)
+
+- Prepared Cartesian wall publishes exact box holes and selected patch faces for both trees and dimensions
+- Prepared Cartesian wall does not seed exterior from root boundaries and preserves cavities
+- Prepared Cartesian wall bounds sparse-height routing and keeps unresolved contact active
+- Prepared Cartesian wall supports known probes rejects stale support and retains callback owners
+- Prepared Cartesian wall keeps warped representation uncertainty separate from nominal contact
+
+## `geom_test_prepared_wall_sizing`
+
+| Level | CTest registrations |
+|---|---|
+| 1 | `geom_prepared_wall_sizing_np1`, `geom_prepared_wall_sizing_np2` |
+| 2 | `geom_prepared_wall_sizing_np4`, `geom_prepared_wall_sizing_np8` |
+
+[test_PreparedWallSizing.cpp](../../test/cpp/Geom/test_PreparedWallSizing.cpp)
+
+- Prepared wall size leaf and parent envelopes match independent surface boxes
+- Wall-driven initialization and coarsening reuse the existing adaptation loop
+- Candidate parent wall support reaches owners without a contacting child
+- Wall size refresh rejects invalid support and publishes only successful updates
+- Prepared wall size callback retains source and finite support after owner release
+- Wall sizing includes source Quad4 discrepancy in a zero-band cap
 
 ## `geom_test_surface_point_map`
 
@@ -3388,6 +4792,77 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - Surface snapshots freeze shared storage and local maps retain their geometry
 - Distributed mesh-independent surface location agrees across routing modes and transfers element data
 
+## `geom_test_tree_overset_assembly`
+
+| Level | CTest registrations |
+|---|---|
+| 1 | `geom_tree_overset_assembly_np1`, `geom_tree_overset_assembly_np2` |
+| 2 | `geom_tree_overset_assembly_np4`, `geom_tree_overset_assembly_np8` |
+
+[test_TreeOversetAssembly.cpp](../../test/cpp/Geom/test_TreeOversetAssembly.cpp)
+
+- Material wire layout preserves inactive slots and field error bits
+- Competition requires a strict physical win over every reachable rival
+- Competition suppression prevents foreign-only takeover across FG migration and BG refinement
+- Competition defers the whole FG gain for one unsupported site away from its center
+- Competition and minimum lifetime never suppress solid-only holes
+- Corner plurality separates nominal priority from error and handles tags and reservations
+- Physical gap labels and FG masks do not depend on logical tree address depth
+- BG moderator preserves an isolated FG including its far boundary and removes solid interior BG
+- BG minimum active lifetime follows committed geometric leaves and never delays exposure
+- Distance samples retain exact nonunit BG coordinates through FG interpolation
+- Mixed planar Quad4 and Tri3 collars retain exact distributed BG cover decisions
+- Near-contact assembly is partition independent with a simultaneous BG gap and fixed-mask translations
+- Three-dimensional volume support and empty domains use the same complete protocol
+- Restricted Q1 guard bounds retain multilinear extrema in two and three dimensions
+- Original warped Hex8 collar assembles across curved faces on distributed owners
+- Motion admission falls back to exact vertices when a box protrudes beyond the ball
+- Continuous rotation admission keeps predefined masks and rejects invalid budgets or publication reuse
+- Stationary assembly accepts exact current poses and continues motion in the same material frame
+- Q1 point and box errors include physical variation and preserve structural endpoint zeros
+- Batched categorical owners select the same FG and BG as separate eager transfers
+- Foreground guard diagnostics retain competitors in the half-clearance band
+- Actual hanging corners retain explicit and absent tags on the coarse and fine traces
+- Shared piecewise Q1 preserves actual corners and encloses adaptive common traces
+
+## `geom_test_tree_overset_partition`
+
+| Level | CTest registrations |
+|---|---|
+| 1 | `geom_tree_overset_partition_np1`, `geom_tree_overset_partition_np2` |
+| 2 | `geom_tree_overset_partition_np4`, `geom_tree_overset_partition_np8` |
+
+[test_TreeOversetPartition.cpp](../../test/cpp/Geom/test_TreeOversetPartition.cpp)
+
+- Partition policy never hides a hard violation behind cadence or a migration budget
+- Unified partition anchors use continuous node means and only true SFC ties
+- Unified partition resolves a posed hanging-node tie in a rotated Cartesian root
+- Unified partition anchors a tetrahedron by node mean across an octree corner
+- Unified curve proposal predicts actual native mesh and field redistribution
+- SFC redistribution preserves live foreground transfers on the shared mesh context
+- Native FG migration handles reversed subcommunicators and coherent rejection without source publication
+- Singleton FG failure reaches absent coupling ranks for any exception type
+- Pending publication agrees on manager, preparation, operation and consumer mode
+- Epoch publication always votes even with optional transport preflight disabled
+- Overset manager commits one complete epoch and rejects stale or failed prepared state
+- Separating foregrounds recover material rows through the old background
+- Shared 3D overset checks edge balance and promotes face-only adaptation before assembly
+- Native mapped Hex8 epochs supply exact facial FG BG donors at multiple times
+- Overset manager checks domain membership before domain capture and pins its destination slot
+- Published consumers may retain active geometry without ownership cycles
+
+## `geom_test_tree_predicate_queries`
+
+| Level | CTest registrations |
+|---|---|
+| 1 | `geom_tree_predicate_queries_np1`, `geom_tree_predicate_queries_np2` |
+| 2 | `geom_tree_predicate_queries_np4`, `geom_tree_predicate_queries_np8` |
+
+[test_TreePredicateQueries.cpp](../../test/cpp/Geom/test_TreePredicateQueries.cpp)
+
+- Predicate tree queries prune coarse oblique facets independently of logical height
+- Raw predicate queries preserve empty ranks callback failure and immutable source lifetime
+
 ## `solver_test_linear`
 
 | Level | CTest registrations |
@@ -3400,6 +4875,7 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - GMRES: solve 10x10 random SPD system
 - GMRES: diagonal preconditioner improves convergence
 - PCG: solve 5x5 SPD system
+- GMRES handles lucky breakdown on iteration 0 and updates x
 
 ## `solver_test_ode`
 
@@ -3422,6 +4898,7 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - DITR U2R2 (mask=0, alpha=0.55): 3rd-order on oscillator
 - DITR U2R1 (mask=1): 3rd-order L-stable on oscillator
 - SSPRK3: golden value on oscillator
+- DITR U2R2 (nStartIter > 0): startup iterations apply fincrement
 
 ## `solver_test_scalar`
 
@@ -3433,16 +4910,8 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 
 - BisectSolveLower: x^2 = 4 => x = 2
 - BisectSolveLower: few iterations gives lower accuracy
-
-## `cauchy_test_interface_cuda`
-
-| Level | CTest registrations |
-|---|---|
-| 2 | `cauchy_interface_cuda_np1`, `cauchy_interface_cuda_np2` |
-
-[test_InterfaceCUDA.cu](../../test/cpp/Cauchy/test_InterfaceCUDA.cu)
-
-- Resident interface refresh reuses routes in colocated and dislocated placement
+- BisectSolveLowerDetailed exits early when exact midpoint hits target
+- BisectMonotone reports convergence and failure cleanly
 
 ## `cfv_test_distributed_interface_sampling_cuda`
 
@@ -3500,18 +4969,25 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 
 [test_AmgXPreconditioner.cpp](../../test/cpp/DNDS/test_AmgXPreconditioner.cpp)
 
+- Guarded Gauss-Jordan replays exceptional original diagonals
+- Guarded inverse replays mixed exceptional rows across the grid-stride cap
 - Native flow-five AMG preserves an uncoupled zero transverse equation
 - Single-device AmgX applies a fixed linear local preconditioner and refreshes values
 - Native flow and modal block inversion covers all launched thread scratch and dense entries
 - Native matrix attachment shares values with fixed-cycle upload equivalence and refresh
 - ACM block Jacobi preserves a null component through every geometric level and numeric refresh
 - ACM block Jacobi converges for the finite SUBOFF diagonal after 49 refreshes
+- Custom block inverse supports all accepted widths including 1..10 and 19
 
 ## `dnds_test_cauchy_spatial_schedule_cuda`
 
 | Level | CTest registrations |
 |---|---|
 | 2 | `dnds_cauchy_spatial_schedule_cuda`, `dnds_cauchy_spatial_schedule_cuda_np2` |
+
+[test_InterfaceCUDA.cu](../../test/cpp/Cauchy/test_InterfaceCUDA.cu)
+
+- Resident interface refresh reuses routes in colocated and dislocated placement
 
 [test_SpatialScheduleCUDA.cu](../../test/cpp/Cauchy/test_SpatialScheduleCUDA.cu)
 
@@ -3526,50 +5002,6 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - Explicit stage algebra preserves conservative flow and independent RANS repair
 - Visualization field preparation is resident and matches independent perfect-gas values
 - Cauchy AMG reconstruction matches explicit CFV composition and omits sweep matrices
-
-## `dnds_test_cauchy_time_fas_cuda`
-
-| Level | CTest registrations |
-|---|---|
-| 2 | `dnds_cauchy_time_fas_cuda` |
-
-[test_TimeFASCUDA.cu](../../test/cpp/Cauchy/test_TimeFASCUDA.cu)
-
-- Resident equation checkpoint copies preserve padded layout and distributed row remapping
-- Method-owned stage history uses instance-bound algebra on every execution backend
-- Selected FAS algebra and cross-space transfer preserve frozen components
-
-## `geom_test_mesh_index_conversion`
-
-| Level | CTest registrations |
-|---|---|
-| 2 | `geom_mesh_index_conversion_np1`, `geom_mesh_index_conversion_np2`, `geom_mesh_index_conversion_np4`, `geom_mesh_index_conversion_np8` |
-
-[test_MeshIndexConversion.cpp](../../test/cpp/Geom/test_MeshIndexConversion.cpp)
-
-- Mesh setup: every rank has cells and nodes
-- Mesh setup: multi-rank produces ghosts
-- Mesh setup: periodic state matches configuration
-- NodeIndex: Global2Local round-trip on father nodes
-- NodeIndex: Global2Local round-trip on ghost nodes
-- NodeIndex: _NoSon round-trip on father nodes
-- NodeIndex: _NoSon returns negative for non-local global
-- NodeIndex: Global2Local returns negative for unknown global
-- CellIndex: Global2Local round-trip on father cells
-- CellIndex: Global2Local round-trip on ghost cells
-- CellIndex: _NoSon round-trip on father cells
-- CellIndex: _NoSon returns negative for non-local global
-- BndIndex: Global2Local round-trip on father bnds
-- BndIndex: _NoSon round-trip on father bnds
-- UnInitIndex pass-through for all 12 conversion methods
-- Local2Global: negative local index decodes via -1-x encoding
-- AdjPrimary: cell2node local indices are in valid range
-- AdjPrimary: cell2cell local entries are valid or not-found
-- AdjPrimary: bnd2cell owner cell is a local father cell
-- AdjPrimary: bnd2node local indices are in valid range
-- AdjPrimary: Local2Global then Global2Local is identity
-- AdjPrimary: three consecutive round-trips are stable
-- AdjPrimaryForBnd: detached cell2node conversion leaves all other published relations unchanged
 
 ## `geom_test_mesh_pipeline`
 
@@ -3646,5 +5078,6 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 
 [test_SYCLMigration.cpp](../../test/cpp/Geom/test_SYCLMigration.cpp)
 
+- SYCL eager arithmetic exports ordered prefixes across Runtime lanes
 - SYCL queue and allocation owners cover table, strided and ragged rows
 - SYCL mesh placement preserves owned and ghost incidence and coordinates

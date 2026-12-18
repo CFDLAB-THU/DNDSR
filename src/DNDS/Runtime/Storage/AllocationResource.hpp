@@ -29,7 +29,7 @@ namespace DNDS::Runtime
         virtual bool CanReleaseOrdered(ExecutionContext context) const noexcept
         {
             return GetDevice() == Device::Host() && context.device == Device::Host() &&
-                   (!context.stream || (context.stream->GetDevice() == Device::Host() && !context.stream->IsRetired()));
+                   (!context.stream || context.stream->IsActiveOn(Device::Host()));
         }
         /// Null context is conservative ordinary RAII. A provider with native
         /// pending uses must make that fallback safe; no last-stream guessing.

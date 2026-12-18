@@ -1,7 +1,8 @@
 #pragma once
 
 #include "DNDS/Runtime/Array/Array.hpp"
-#include "DNDS/Runtime/Array/RowSelection.hpp"
+#include "Cauchy/Config/LinearProvider.hpp"
+#include "Cauchy/Config/LocalRows.hpp"
 #include <optional>
 
 namespace DNDS::Cauchy
@@ -25,11 +26,6 @@ namespace DNDS::Cauchy
         }
     };
 
-    enum class LinearIndexStorage
-    {
-        Int64,
-        Int32
-    };
     /** Borrowed sparse columns with explicitly selected native index width.
      * The 32-bit representation is published directly during setup, never
      * manufactured by an AMG adapter. Numeric consumers use the same data.
@@ -62,6 +58,8 @@ namespace DNDS::Cauchy
             const index *wide = nullptr;
             const int *narrow = nullptr;
             index count = 0;
+            DNDS_DEVICE_CALLABLE static Row Borrow(const index *values, index size) { return {values, nullptr, size}; }
+            DNDS_DEVICE_CALLABLE static Row Borrow(const int *values, index size) { return {nullptr, values, size}; }
             struct Iterator
             {
                 using value_type = index;
@@ -137,20 +135,20 @@ namespace DNDS::Cauchy
     struct LinearPatternView
     {
         LinearColumnsView columns;
-        Runtime::ArrayView<const index, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> order, position, core, dependent;
+        Runtime::ArrayView<const LocalIndex, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> order, position, core, dependent;
         index ownedRows = 0;
         LinearRowSelections selections;
 
-        Runtime::RowSelection ScanRows(LinearRegion region) const
+        LocalRowSelection ScanRows(LinearRegion region) const
         {
             return {selections.For(region), region == LinearRegion::All ? order : region == LinearRegion::Core ? core
                                                                                                                : dependent};
         }
         /// An independent matrix action can traverse all owned cells naturally,
         /// even when the triangular sweeps use a nonmonotone symbolic permutation.
-        Runtime::RowSelection IndependentRows(LinearRegion region) const
+        LocalRowSelection IndependentRows(LinearRegion region) const
         {
-            return region == LinearRegion::All ? Runtime::RowSelection{Runtime::RowSelectionShape::AllRows(ownedRows)} : ScanRows(region);
+            return region == LinearRegion::All ? LocalRowSelection{Runtime::RowSelectionShape::AllRows(ownedRows)} : ScanRows(region);
         }
         /// C++ launcher check; no residency branches inside row arithmetic.
         void ValidateDevice(Runtime::Device device) const
@@ -170,16 +168,17 @@ namespace DNDS::Cauchy
         LinearRowSelections _selections;
         Runtime::Array<index> _columns{Runtime::RowLayout::Ragged({})};
         std::optional<Runtime::Array<int>> _offsets32, _columns32;
-        Runtime::Array<index> _order{Runtime::RowLayout::Dense(0, 1)};
-        Runtime::Array<index> _position{Runtime::RowLayout::Dense(0, 1)};
-        Runtime::Array<index> _core{Runtime::RowLayout::Dense(0, 1)};
-        Runtime::Array<index> _dependent{Runtime::RowLayout::Dense(0, 1)};
+        Runtime::Array<LocalIndex> _order{Runtime::RowLayout::Dense(0, 1)};
+        Runtime::Array<LocalIndex> _position{Runtime::RowLayout::Dense(0, 1)};
+        Runtime::Array<LocalIndex> _core{Runtime::RowLayout::Dense(0, 1)};
+        Runtime::Array<LocalIndex> _dependent{Runtime::RowLayout::Dense(0, 1)};
 
     public:
         class ReadAccess
         {
             LinearRowSelections _selections;
-            Runtime::Array<index>::ReadLease _columns, _order, _position, _core, _dependent;
+            Runtime::Array<index>::ReadLease _columns;
+            Runtime::Array<LocalIndex>::ReadLease _order, _position, _core, _dependent;
             std::optional<Runtime::Array<int>::ReadLease> _offsets32, _columns32;
 
         public:
@@ -206,7 +205,7 @@ namespace DNDS::Cauchy
         LinearPatternStorage(const std::vector<std::vector<index>> &columns,
                              const std::vector<index> &order, const std::vector<index> &position,
                              const std::vector<index> &core, const std::vector<index> &dependent,
-                             LinearIndexStorage indices = LinearIndexStorage::Int64);
+                             LinearIndexStorage indices = DefaultLinearStorage);
         /// Retain this scope until the submitted operation completes.
         ReadAccess Read(Runtime::ExecutionContext context = Runtime::ExecutionContext::Host()) const { return ReadAccess(*this, context); }
         /// Completed setup-time placement. No host numerical payload is retained
@@ -231,10 +230,10 @@ namespace DNDS::Cauchy
             DNDS_check_throw_info(_columns32, "linear pattern is not native int32");
             return *_columns32;
         }
-        const Runtime::Array<index> &OrderArray() const { return _order; }
-        const Runtime::Array<index> &PositionArray() const { return _position; }
-        const Runtime::Array<index> &CoreArray() const { return _core; }
-        const Runtime::Array<index> &DependentArray() const { return _dependent; }
+        const Runtime::Array<LocalIndex> &OrderArray() const { return _order; }
+        const Runtime::Array<LocalIndex> &PositionArray() const { return _position; }
+        const Runtime::Array<LocalIndex> &CoreArray() const { return _core; }
+        const Runtime::Array<LocalIndex> &DependentArray() const { return _dependent; }
         /// Setup/diagnostic snapshot. Numerical operators use Read(), never a
         /// per-iteration host reconstruction of the symbolic pattern.
         std::vector<std::vector<index>> CopyColumns() const;

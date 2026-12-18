@@ -5,6 +5,8 @@
 
 namespace DNDS::Cauchy
 {
+    class RankLinearSystem;
+    class NumericalReductions;
     /// Immutable setup values shared by prepared domain solve records. This is
     /// configuration, not a controller: no iteration or operator is executed.
     struct NonlinearSolveSetup
@@ -25,6 +27,7 @@ namespace DNDS::Cauchy
     /// never drives an iteration loop. A concrete UpdatePolicy orders calls.
     class NonlinearSession
     {
+        friend struct NonlinearSolveGroup;
         struct Data;
         std::shared_ptr<Data> _data;
         explicit NonlinearSession(std::shared_ptr<Data> data)
@@ -42,11 +45,23 @@ namespace DNDS::Cauchy
         void BeginIteration();
         /// Execute one policy-named correction. Calls are ordered from zero.
         void AdvanceStage(int coupledStage);
+        DomainLinearRows PrepareLinearRows();
+        DomainLinearRows PrepareCoupledRows(int coupledStage);
         /// Evaluate and globally reduce this domain's stopping residual.
+        void SubmitObservation();
         void Observe();
         /// Publish this round. `coordinatedTerminal` is agreed by the
         /// simulation over all participating domain sessions.
         void FinishIteration(bool coordinatedTerminal);
+        /// Apply runtime-steered implicit controls to an active session at a
+        /// collective iteration boundary.
+        void UpdateSettings(const ImplicitSettings &settings, bool updatePseudoCFL = false);
+        /// Replace numerical callbacks with a newly prepared destination
+        /// session, retaining this live controller's cursor, residual bases,
+        /// next CFL, report and locally held/converged state. Only legal after
+        /// every member of the finest group published the previous iteration.
+        void RebindNumerics(NonlinearSession replacement);
+        void ValidateRebind(const NonlinearSession &replacement) const;
         [[nodiscard]] bool ObservationBeforeUpdate() const;
         [[nodiscard]] int CoupledStageNumber() const;
         [[nodiscard]] index Iteration() const;
@@ -69,26 +84,53 @@ namespace DNDS::Cauchy
     struct NonlinearSolveGroup
     {
         std::vector<std::reference_wrapper<NonlinearSession>> domains;
+        RankLinearSystem *rankLinear = nullptr;
         std::shared_ptr<Runtime::CommunicationContext> communication;
         /// Common prepared policy, also present on ranks with no local domain.
         /// Standalone callers may resolve it from their one local session.
         std::shared_ptr<const UpdatePolicy> policy;
         /// Simulation-wide diagnostic choice, resolved from all configured
         /// domains, never rank-local membership (which could deadlock checks).
+        const NumericalReductions *reductions = nullptr;
         bool collectiveChecks = false;
         std::function<void(int coupledStage, index iteration)> refreshInterfaces;
         std::function<void()> finishInterfaces;
+        /// Apply a shared pressure datum only after every domain has consumed
+        /// the residual and finished its correction. Packet import alone must
+        /// never mutate the means frozen by a pending spatial evaluation.
+        std::function<void()> projectPressure;
+        /// Optional collective poll after a correction, before observers
+        /// publish its restart cursor. It does not change convergence state.
+        std::function<bool()> stopAfterCorrection;
+        /// Group-wide quiescent publication, after FinishIteration on every
+        /// domain (including locally held ones), before any next BeginIteration.
+        /// No stage-rate/halo operation may remain in flight here.
+        std::function<void(index iteration, bool terminal)> afterPublication;
 
         /// Begin one round and validate local cursors. Optional cross-rank
         /// diagnostics obey the Cauchy collective-check master switch.
         index BeginIteration();
+        /// Queue each local domain before observing the first.
+        void ObserveAll();
+        void Correct();
+        /// Exchange at this slot's time, correct and publish rates on every
+        /// domain, then retire the packet. Round zero only evaluates rates.
+        void AdvanceCoupledStage(int coupledStage);
         /// Agree termination, then publish every domain's iteration state.
+        bool AgreeTerminal() const;
+        bool PublishIteration(bool terminal);
         bool FinishIteration();
+        /// Count refreshed, globally converged rounds inside the live cap.
+        index ditrConfirmations = 0;
+        bool FinishDITRIteration();
+        index Iteration() const { return _iteration; }
+        bool Interrupted() const { return _interrupted; }
         void RefreshInterfaces(int coupledStage, index iteration) const;
         void FinishInterfaces() const;
 
     private:
         index _iteration = 0;
+        bool _interrupted = false;
         friend void SolveNonlinearGroup(NonlinearSolveGroup &group);
     };
 

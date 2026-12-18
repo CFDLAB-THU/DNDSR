@@ -1,5 +1,6 @@
 #include "CFV/Plans/FiniteVolumePlan.hpp"
 #include "CFV/Detail/ReconstructionData.hpp"
+#include "CFV/Detail/CartesianReconstruction.hpp"
 #include "CFV/Detail/CellRegionRows.hpp"
 #include "DNDS/Runtime/Execution/KernelViews.hpp"
 #include "DNDS/MPI/CollectiveStage.hpp"
@@ -29,39 +30,70 @@ namespace DNDS::CFV
             bool fp64TensorCore = false;
             bool tf32TensorCore = false;
             std::optional<Algebra::DofSpace> dofs;
+            std::optional<FiniteVolumePlan> metrics;
             std::shared_ptr<R::CommunicationContext> communication;
             std::optional<R::RowTransferPlan> halo;
             std::vector<ResidentBufferInfo> buffers;
             std::vector<R::Array<real>> realArrays;
             std::vector<R::Array<float>> floatArrays;
+            std::vector<std::string> realArrayNames, floatArrayNames;
             std::vector<R::Array<index>> indexArrays;
+            std::vector<R::Array<std::int32_t>> index32Arrays;
             std::vector<R::Array<uint8_t>> byteArrays;
+            std::vector<R::Array<FacePeriodicParameters>> periodicArrays;
             // Immutable device read leases are retained with the publication;
             // scheduled commands retain the publication through completion.
             std::vector<R::Array<real>::ReadLease> realReads;
             std::vector<R::Array<float>::ReadLease> floatReads;
             std::vector<R::Array<index>::ReadLease> indexReads;
+            std::vector<R::Array<std::int32_t>::ReadLease> index32Reads;
             std::vector<R::Array<uint8_t>::ReadLease> byteReads;
+            std::vector<R::Array<FacePeriodicParameters>::ReadLease> periodicReads;
+            std::vector<R::Array<real>::ReadLease> borrowedRealReads;
+            std::vector<R::Array<index>::ReadLease> borrowedIndexReads;
+            std::vector<R::Array<std::int32_t>::ReadLease> borrowedIndex32Reads;
+            std::shared_ptr<const FiniteVolumeData::BoundaryFlags> sharedBoundaryFlags;
             R::Array<real> empty;
             ReconstructionDeviceView view;
-            R::RowSelection coreRows, dependentRows;
+            LocalRowSelection coreRows, dependentRows;
             FiniteVolumeHostView metricView;
             ReconstructionBasisHostView basisView;
             ReconstructionPointBasisView pointBasisView;
-            std::optional<R::Array<real>> samplingMoments, samplingCellGeometry;
-            std::optional<R::Array<real>> samplingFaceBasis;
+            std::optional<size_t> samplingMoments;
+            std::optional<FiniteVolumeRead> metricRead;
+            std::optional<size_t> samplingFaceBasis;
             std::shared_ptr<Geom::UnstructuredMeshSnapshot> mesh;
             ReconstructionPlacementData(const std::shared_ptr<const ReconstructionData> &source, R::Device placement,
                                         ReconstructionResidencyOptions requested)
                 : identity(source->identity), device(placement), options(requested), settings(source->settings),
                   capabilities(source->capabilities), inverseDiagnostics(source->inverseDiagnostics), n(source->n),
-                  boundaryPoints(source->boundaryPoints.RowCount()),
+                  boundaryPoints(source->Unstructured().boundaryPoints.RowCount()),
                   empty(R::RowLayout::Dense(0, 0), placement)
             {
                 // The placed publication contains sweep/limiter tables only;
                 // retaining a host preparation object is not device support.
                 capabilities.linearSystem = capabilities.localPreconditioner = false;
                 capabilities.sweeps = capabilities.sweeps && requested.sweeps;
+            }
+            template <class T>
+            R::ArrayView<const T> Borrow(const R::Array<T> &array, R::ExecutionContext context)
+            {
+                if constexpr (std::is_same_v<T, real>)
+                {
+                    borrowedRealReads.push_back(array.Read(context));
+                    return borrowedRealReads.back().View();
+                }
+                else if constexpr (std::is_same_v<T, index>)
+                {
+                    borrowedIndexReads.push_back(array.Read(context));
+                    return borrowedIndexReads.back().View();
+                }
+                else
+                {
+                    static_assert(std::is_same_v<T, std::int32_t>);
+                    borrowedIndex32Reads.push_back(array.Read(context));
+                    return borrowedIndex32Reads.back().View();
+                }
             }
             template <class T>
             R::ArrayView<const T> Add(const char *name, const R::Array<T> &input, R::ExecutionContext context, R::AllocationOptions allocation = {})
@@ -75,12 +107,14 @@ namespace DNDS::CFV
                 if constexpr (std::is_same_v<T, real>)
                 {
                     realArrays.push_back(std::move(array));
+                    realArrayNames.emplace_back(name);
                     realReads.push_back(realArrays.back().Read({device, nullptr}));
                     return realReads.back().View();
                 }
                 else if constexpr (std::is_same_v<T, float>)
                 {
                     floatArrays.push_back(std::move(array));
+                    floatArrayNames.emplace_back(name);
                     floatReads.push_back(floatArrays.back().Read({device, nullptr}));
                     return floatReads.back().View();
                 }
@@ -90,12 +124,24 @@ namespace DNDS::CFV
                     indexReads.push_back(indexArrays.back().Read({device, nullptr}));
                     return indexReads.back().View();
                 }
-                else
+                else if constexpr (std::is_same_v<T, std::int32_t>)
                 {
-                    static_assert(std::is_same_v<T, uint8_t>);
+                    index32Arrays.push_back(std::move(array));
+                    index32Reads.push_back(index32Arrays.back().Read({device, nullptr}));
+                    return index32Reads.back().View();
+                }
+                else if constexpr (std::is_same_v<T, uint8_t>)
+                {
                     byteArrays.push_back(std::move(array));
                     byteReads.push_back(byteArrays.back().Read({device, nullptr}));
                     return byteReads.back().View();
+                }
+                else
+                {
+                    static_assert(std::is_same_v<T, FacePeriodicParameters>);
+                    periodicArrays.push_back(std::move(array));
+                    periodicReads.push_back(periodicArrays.back().Read({device, nullptr}));
+                    return periodicReads.back().View();
                 }
             }
             R::ArrayView<const float> AddQuantized(const char *name, const R::Array<real> &input, R::ExecutionContext context, R::AllocationOptions allocation = {})
@@ -163,7 +209,7 @@ namespace DNDS::CFV
                                       !Algebra::Detail::Overlaps(coefficients.Owned().Storage(), work.temporary.Owned().Storage()),
                                   "device coefficient state and scratch are incompatible or alias");
         }
-        Runtime::RowSelection Selection(const Detail::ReconstructionPlacementData &data, ReconstructionRegion region)
+        LocalRowSelection Selection(const Detail::ReconstructionPlacementData &data, ReconstructionRegion region)
         {
             if (region == ReconstructionRegion::All)
                 return R::RowSelectionShape::AllRows(data.view.owned);
@@ -195,6 +241,57 @@ namespace DNDS::CFV
     {
         DNDS_check_throw_info(_device, "reconstruction plan has no device placement");
         return _device->settings;
+    }
+    bool VariationalReconstructionPlan::CanExportMigrationTables() const
+    {
+        if (_data && _data->IsCartesian())
+            return false;
+        return !_device || (!_device->view.quantized && _device->samplingMoments.has_value());
+    }
+    const FiniteVolumePlan &VariationalReconstructionPlan::MigrationMetrics() const
+    {
+        return _device ? *_device->metrics : _data->metrics;
+    }
+    void VariationalReconstructionPlan::VisitMigrationTables(
+        const std::function<void(const R::Array<real> &, const std::string &)> &values,
+        const std::function<void(const R::Array<float> &, const std::string &)> &floats) const
+    {
+        if (_device)
+        {
+            for (size_t i = 0; i < _device->realArrays.size(); ++i)
+            {
+                const auto &name = _device->realArrayNames.at(i);
+                if (name == "quadrature/cellMoments")
+                    values(_device->realArrays[i], "moments");
+                else if (name == "matrixAInvB" || name == "vectorAInvB" || name == "boundaryInjection" ||
+                         name == "rawMatrixB" || name == "rawVectorB" || name == "rawBoundaryInjection" ||
+                         name == "localInverse" || name == "secondary")
+                    values(_device->realArrays[i], name);
+            }
+            for (size_t i = 0; i < _device->floatArrays.size(); ++i)
+                if (_device->floatArrayNames[i] == "rawMatrixB32" || _device->floatArrayNames[i] == "localInverse32")
+                    floats(_device->floatArrays[i], _device->floatArrayNames[i]);
+            return;
+        }
+        values(_data->Unstructured().moments, "moments");
+#define DNDS_VISIT_REAL(name)       \
+    if (_data->Unstructured().name) \
+    values(*_data->Unstructured().name, #name)
+        DNDS_VISIT_REAL(localMatrix);
+        DNDS_VISIT_REAL(localInverse);
+        DNDS_VISIT_REAL(inverseConditions);
+        DNDS_VISIT_REAL(matrixAInvB);
+        DNDS_VISIT_REAL(vectorAInvB);
+        DNDS_VISIT_REAL(secondary);
+        DNDS_VISIT_REAL(rawMatrixB);
+        DNDS_VISIT_REAL(rawVectorB);
+        DNDS_VISIT_REAL(rawBoundaryInjection);
+        DNDS_VISIT_REAL(boundaryInjection);
+#undef DNDS_VISIT_REAL
+        if (_data->Unstructured().rawMatrixB32)
+            floats(*_data->Unstructured().rawMatrixB32, "rawMatrixB32");
+        if (_data->Unstructured().localInverse32)
+            floats(*_data->Unstructured().localInverse32, "localInverse32");
     }
     ReconstructionCapabilities VariationalReconstructionPlan::PlacementCapabilities() const
     {
@@ -264,9 +361,14 @@ namespace DNDS::CFV
                                   "device reconstruction index payload is invalid");
     }
     VariationalReconstructionPlan VariationalReconstructionPlan::Place(R::Device device, R::ExecutionContext context,
-                                                                       ReconstructionResidencyOptions options) const
+                                                                       ReconstructionResidencyOptions options, const FiniteVolumePlan *sharedMetrics) const
     {
         DNDS_check_throw_info(_data, "placing a reconstruction plan requires retained host payloads");
+        if (_data->IsCartesian())
+        {
+            Validate();
+            return VariationalReconstructionPlan(Detail::CartesianPlace(_data, device, context, options, sharedMetrics));
+        }
         if (device == R::Device::Host())
         {
             DNDS_check_throw_info(context.device == device, "host reconstruction placement/context differs");
@@ -276,7 +378,8 @@ namespace DNDS::CFV
 #ifndef DNDS_USE_CUDA
         DNDS_check_throw_info(false, "CUDA reconstruction is unavailable in this build");
 #endif
-        Require(ReconstructionOperation::Sweep);
+        if (options.sweeps)
+            Require(ReconstructionOperation::Sweep);
         Validate();
         DNDS_check_throw_info(device.space == R::MemorySpace::CUDA && context.device == device, "device reconstruction requires explicit CUDA placement/context");
         DNDS_check_throw_info(!options.sweeps || !Settings().SORInstead, "CUDA SOR requires a logical parallel sweep design and is unsupported");
@@ -310,21 +413,45 @@ namespace DNDS::CFV
                               "raw VR uses independent B/inverse storage controls with FP64 sweep arithmetic");
         DNDS_check_throw_info(options.sweeps || (!view.packedRawB && !view.packedInverse),
                               "independent raw matrix storage requires resident relaxation sweeps");
-#define DNDS_REC_ADD(member) view.member = result->Add(#member, host.member, context)
-        DNDS_REC_ADD(offsets);
-        DNDS_REC_ADD(neighbors);
+#define DNDS_REC_ADD(member) view.member = result->Add(#member, host.Unstructured().member, context)
+        const Math::TaylorBasis requiredBasis(Metrics().Dimension(), Settings().maxOrder);
+        const bool directBasis = options.basis && (options.arbitraryPointSampling || !Settings().cacheDiffBase ||
+                                                   host.cachedDerivatives < requiredBasis.DerivativeNumber(options.basisDerivativeOrder));
+        result->metrics.emplace(sharedMetrics ? *sharedMetrics : host.metrics.PlacedReconstructionGeometry(device, context, options.metrics, directBasis, options.basis && Settings().cacheDiffBase, host.capabilities.wbap));
+        view.offsets = result->Borrow(result->metrics->CellFaceOffsets(), context);
+        std::optional<R::Array<index>> sharedNeighbors;
+        if (sharedMetrics)
+        {
+            sharedMetrics->Validate();
+            DNDS_check_throw_info(sharedMetrics->Device() == device && sharedMetrics->Space().Same(Metrics().Space()) &&
+                                      sharedMetrics->SameBoundaryFlags(Metrics()),
+                                  "shared VR metrics differ in device, mesh numbering or WBAP boundary policy");
+            sharedNeighbors = sharedMetrics->PackedFaceNeighbors(host.Unstructured().neighbors.RowCount());
+        }
+        if (sharedNeighbors)
+        {
+            DNDS_check_throw_info(sharedNeighbors->RowCount() == host.Unstructured().neighbors.RowCount(), "shared VR neighbor count differs");
+            result->indexArrays.push_back(*sharedNeighbors);
+            result->indexReads.push_back(result->indexArrays.back().Read({device, nullptr}));
+            view.neighbors = result->indexReads.back().View();
+            result->buffers.push_back({"neighbors", sharedNeighbors->Storage().Bytes(), device});
+        }
+        else
+            DNDS_REC_ADD(neighbors);
         DNDS_REC_ADD(faces);
         DNDS_REC_ADD(boundaryOffsets);
         if (options.sweeps && view.quantized)
         {
-            view.matrixAInvB32 = result->AddQuantized("matrixAInvB32", *host.matrixAInvB, context, allocation);
-            view.vectorAInvB32 = result->AddQuantized("vectorAInvB32", *host.vectorAInvB, context, allocation);
-            view.boundaryInjection32 = result->AddQuantized("boundaryInjection32", *host.boundaryInjection, context, allocation);
+            view.matrixAInvB32 = result->AddQuantized("matrixAInvB32", *host.Unstructured().matrixAInvB, context, allocation);
+            view.vectorAInvB32 = result->AddQuantized("vectorAInvB32", *host.Unstructured().vectorAInvB, context, allocation);
+            view.boundaryInjection32 = result->AddQuantized("boundaryInjection32", *host.Unstructured().boundaryInjection, context, allocation);
         }
         else if (options.sweeps)
         {
             if (view.packedRawB)
-                view.rawMatrixB32 = result->AddQuantized("rawMatrixB32", host.SweepMatrices(), context, allocation);
+                view.rawMatrixB32 = host.Unstructured().rawMatrixB32
+                                        ? result->Add("rawMatrixB32", *host.Unstructured().rawMatrixB32, context, allocation)
+                                        : result->AddQuantized("rawMatrixB32", host.SweepMatrices(), context, allocation);
             else
                 view.matrixAInvB = result->Add(view.raw ? "rawMatrixB" : "matrixAInvB", host.SweepMatrices(), context, allocation);
             view.vectorAInvB = result->Add(view.raw ? "rawVectorB" : "vectorAInvB", host.SweepVectors(), context, allocation);
@@ -333,14 +460,16 @@ namespace DNDS::CFV
         if (options.sweeps && view.raw)
         {
             if (view.packedInverse)
-                view.localInverse32 = result->AddQuantized("localInverse32", *host.localInverse, context, allocation);
+                view.localInverse32 = host.Unstructured().localInverse32
+                                          ? result->Add("localInverse32", *host.Unstructured().localInverse32, context, allocation)
+                                          : result->AddQuantized("localInverse32", *host.Unstructured().localInverse, context, allocation);
             else
-                view.localInverse = result->Add("localInverse", *host.localInverse, context, allocation);
+                view.localInverse = result->Add("localInverse", *host.Unstructured().localInverse, context, allocation);
             if (view.faceCoupling)
-                view.faceSide = result->Add("rawFaceSide", *host.rawFaceSide, context);
+                view.faceSide = result->Add("rawFaceSide", *host.Unstructured().rawFaceSide, context);
         }
         if (host.capabilities.wbap)
-            view.secondary = result->Add("secondary", *host.secondary, context);
+            view.secondary = result->Add("secondary", *host.Unstructured().secondary, context);
 #undef DNDS_REC_ADD
         // Allocation accounting follows the actual selected payload, including
         // physical pitch. No alternate full maps/inverse are retained here.
@@ -349,8 +478,8 @@ namespace DNDS::CFV
         // neither identity matrices nor per-entry activity flags on device.
         if (view.rotated)
         {
-            view.rotation = result->Add("neighborRotation", host.neighborRotation, context);
-            view.rotationActive = result->Add("neighborRotationActive", host.neighborRotationActive, context);
+            view.rotation = result->Add("neighborRotation", host.Unstructured().neighborRotation, context);
+            view.rotationActive = result->Add("neighborRotationActive", host.Unstructured().neighborRotationActive, context);
         }
         for (bool core : {true, false})
         {
@@ -362,35 +491,27 @@ namespace DNDS::CFV
                 selection.indices = R::ProjectKernelView<R::FixedRows<1>>(result->Add(core ? "core" : "dependent", prepared.indices, context));
         }
         const auto &metric = *Metrics()._data;
-        result->geometryStamp = metric.stamp;
+        result->geometryStamp = metric.Unstructured().stamp;
         result->dofs = metric.dofs;
         result->communication = metric.communication;
         result->halo = metric.halo;
         result->dimension = metric.dim;
-        result->faces = metric.faceOffsets.RowCount() - 1;
+        result->faces = metric.Unstructured().faceOffsets.RowCount() - 1;
         if (options.metrics)
         {
-            const auto cell = result->Add("quadrature/cellGeometry", metric.cell, context);
-            result->samplingCellGeometry = result->realArrays.back();
-            const auto offsets = result->Add("faceOffsets", metric.faceOffsets, context);
-            const auto quadrature = result->Add("faceQuadrature", metric.faceQuadrature, context);
-            const auto radial = result->Add("radialMoment", metric.radialMoment, context);
-            const auto faceMean = result->Add("faceMean", metric.faceMean, context);
-            result->metricView = {R::Detail::ProjectView<const real, false, R::FixedRows<8>>(cell, metric.cell.Layout()),
-                                  R::Detail::ProjectView<const index, false, R::FixedRows<1>>(offsets, metric.faceOffsets.Layout()),
-                                  R::Detail::ProjectView<const real, false, R::FixedRows<7>>(quadrature, metric.faceQuadrature.Layout()),
-                                  R::Detail::ProjectView<const real, false, R::FixedRows<3>>(radial, metric.radialMoment.Layout()),
-                                  R::Detail::ProjectView<const real, false, R::FixedRows<7>>(faceMean, metric.faceMean.Layout())};
+            result->metricRead.emplace(result->metrics->AcquireRead(context));
+            result->metricView = result->metricRead->View();
+        }
+        if (host.capabilities.wbap && metric.Unstructured().boundaryFlags)
+        {
+            result->sharedBoundaryFlags = result->metrics->_data->Unstructured().boundaryFlags;
+            view.boundaryFlags = result->sharedBoundaryFlags->View();
+            result->metricView.boundaryFlags = view.boundaryFlags;
         }
         if (options.arbitraryPointSampling)
         {
-            result->Add("quadrature/cellMoments", host.moments, context);
-            result->samplingMoments = result->realArrays.back();
-            if (!result->samplingCellGeometry)
-            {
-                result->Add("quadrature/cellGeometry", metric.cell, context);
-                result->samplingCellGeometry = result->realArrays.back();
-            }
+            result->Add("quadrature/cellMoments", host.Unstructured().moments, context);
+            result->samplingMoments = result->realArrays.size() - 1;
         }
         if (options.basis)
         {
@@ -401,11 +522,11 @@ namespace DNDS::CFV
             pointBasis.cachedDerivatives = Settings().cacheDiffBase ? host.cachedDerivatives : 0;
             if (pointBasis.cachedDerivatives)
             {
-                const auto basis = result->Add("quadrature/face/basis", host.faceBasis, context);
-                result->samplingFaceBasis = result->realArrays.back();
-                pointBasis.cached = R::Detail::ProjectView<const real, false, R::TableRows>(basis, host.faceBasis.Layout());
+                const auto basis = result->Add("quadrature/face/basis", host.Unstructured().faceBasis, context);
+                result->samplingFaceBasis = result->realArrays.size() - 1;
+                pointBasis.cached = R::Detail::ProjectView<const real, false, R::TableRows>(basis, host.Unstructured().faceBasis.Layout());
                 const auto offsets = options.metrics ? result->metricView.faceOffsets
-                                                     : R::Detail::ProjectView<const index, false, R::FixedRows<1>>(result->Add("faceOffsets", metric.faceOffsets, context), metric.faceOffsets.Layout());
+                                                     : R::Detail::ProjectView<const LocalIndex, false, R::FixedRows<1>>(result->Borrow(result->metrics->FaceOffsets(), context), metric.Unstructured().faceOffsets.Layout());
                 result->basisView = {pointBasis.cached, offsets, host.n, host.cachedDerivatives};
             }
             // A face-center trace can be off the cached quadrature rule even
@@ -415,25 +536,22 @@ namespace DNDS::CFV
             {
                 if (!result->samplingMoments)
                 {
-                    result->Add("quadrature/cellMoments", host.moments, context);
-                    result->samplingMoments = result->realArrays.back();
-                }
-                if (!result->samplingCellGeometry)
-                {
-                    result->Add("quadrature/cellGeometry", metric.cell, context);
-                    result->samplingCellGeometry = result->realArrays.back();
+                    result->Add("quadrature/cellMoments", host.Unstructured().moments, context);
+                    result->samplingMoments = result->realArrays.size() - 1;
                 }
                 // Add retains immutable read leases with this publication;
                 // these handles also seed the PP/source placement memo.
-                const auto moments = result->samplingMoments->Read(context);
-                const auto cells = result->samplingCellGeometry->Read(context);
+                const auto moments = result->realArrays.at(*result->samplingMoments).Read(context);
+                const auto cents = result->Borrow(result->metrics->CellCenters(), context);
+                const auto scales = result->Borrow(result->metrics->CellScales(), context);
                 pointBasis.moments = moments.View<R::TableRows, false>();
-                pointBasis.cells = cells.View<R::FixedRows<8>, false>();
+                pointBasis.cellCent = R::Detail::ProjectView<const real, false, R::FixedRows<3>>(cents, result->metrics->CellCenters().Layout());
+                pointBasis.cellScale = R::Detail::ProjectView<const real, false, R::FixedRows<1>>(scales, result->metrics->CellScales().Layout());
             }
         }
         if (options.mesh)
         {
-            result->mesh = std::make_shared<Geom::UnstructuredMeshSnapshot>(Geom::UnstructuredMeshSnapshot::Capture(*metric.mesh, Geom::MeshReadRequirements::CellFlux()).To(device, context));
+            result->mesh = std::make_shared<Geom::UnstructuredMeshSnapshot>(Geom::UnstructuredMeshSnapshot::Capture(*metric.Unstructured().mesh, Geom::MeshReadRequirements::CellFlux()).To(device, context));
             std::set<uint64_t> allocations;
             result->mesh->VisitAllocations([&](uint64_t identity, size_t capacity, R::Device placement)
                                            {
@@ -446,33 +564,46 @@ namespace DNDS::CFV
     {
         Validate();
         if (!_device)
-            return _data->faceBasis;
+            return _data->Unstructured().faceBasis;
         if (!_device->settings.cacheDiffBase)
             return _device->empty;
         DNDS_check_throw_info(_device->samplingFaceBasis, "resident face sampling basis was not requested at reconstruction placement");
-        return *_device->samplingFaceBasis;
+        return _device->realArrays.at(*_device->samplingFaceBasis);
     }
     const R::Array<real> &VariationalReconstructionPlan::SamplingMoments() const
     {
         Validate();
         if (!_device)
-            return _data->moments;
+            return _data->Unstructured().moments;
         DNDS_check_throw_info(_device->samplingMoments, "resident moments require direct-basis or arbitrary-point sampling placement");
-        return *_device->samplingMoments;
+        return _device->realArrays.at(*_device->samplingMoments);
     }
-    const R::Array<real> &VariationalReconstructionPlan::SamplingCellGeometry() const
+    const R::Array<real> &VariationalReconstructionPlan::SamplingCellCenters() const
     {
         Validate();
         if (!_device)
-            return _data->metrics._data->cell;
-        DNDS_check_throw_info(_device->samplingCellGeometry,
-                              "resident cell geometry requires direct-basis, metric or arbitrary-point sampling placement");
-        return *_device->samplingCellGeometry;
+            return _data->metrics._data->Unstructured().cellCent;
+        DNDS_check_throw_info(_device->metrics,
+                              "resident cell centers require direct-basis, metric or arbitrary-point sampling placement");
+        return _device->metrics->CellCenters();
+    }
+    const R::Array<real> &VariationalReconstructionPlan::SamplingCellScales() const
+    {
+        Validate();
+        if (!_device)
+            return _data->metrics._data->Unstructured().cellScale;
+        DNDS_check_throw_info(_device->metrics,
+                              "resident cell scales require direct-basis, metric or arbitrary-point sampling placement");
+        return _device->metrics->CellScales();
     }
     R::Device VariationalReconstructionPlan::Device() const
     {
         DNDS_check_throw_info(_identity, "reconstruction plan was moved/released");
-        return _device ? _device->device : R::Device::Host();
+        return _device ? _device->device : _data->metrics.Device();
+    }
+    bool VariationalReconstructionPlan::RetainsHostPayloads() const
+    {
+        return _data && (!_data->IsCartesian() || Device() == R::Device::Host() || bool(_data->Cartesian()->hostSource));
     }
     const Algebra::DofSpace &VariationalReconstructionPlan::Space() const
     {
@@ -482,6 +613,14 @@ namespace DNDS::CFV
     std::vector<ResidentBufferInfo> VariationalReconstructionPlan::ResidentBuffers() const
     {
         Validate();
+        if (_data && _data->IsCartesian() && Device() != R::Device::Host())
+        {
+            std::vector<ResidentBufferInfo> result;
+            for (const auto &table : Detail::CartesianStorage(_data).tables)
+                if (table.allocated)
+                    result.push_back({table.name, table.allocationBytes, Device()});
+            return result;
+        }
         return _device ? _device->buffers : std::vector<ResidentBufferInfo>{};
     }
     ReconstructionResidentRead VariationalReconstructionPlan::AcquireResidentRead() const
@@ -490,24 +629,24 @@ namespace DNDS::CFV
         DNDS_check_throw_info(_device, "reconstruction plan has no non-host placement");
         return ReconstructionResidentRead(_device);
     }
-    Detail::ReconstructionDeviceView ReconstructionResidentRead::DeviceView() const
+    Detail::ReconstructionDeviceView ReconstructionResidentRead::DeviceView() const DNDS_LIFETIME_BOUND
     {
         DNDS_check_throw_info(_data, "resident reconstruction read was moved/released");
         return _data->view;
     }
-    FiniteVolumeHostView ReconstructionResidentRead::MetricView() const
+    FiniteVolumeHostView ReconstructionResidentRead::MetricView() const DNDS_LIFETIME_BOUND
     {
         DNDS_check_throw_info(_data && _data->options.metrics,
                               "resident reconstruction metrics were not requested");
         return _data->metricView;
     }
-    ReconstructionBasisHostView ReconstructionResidentRead::BasisView() const
+    ReconstructionBasisHostView ReconstructionResidentRead::BasisView() const DNDS_LIFETIME_BOUND
     {
         DNDS_check_throw_info(_data && _data->options.basis && _data->settings.cacheDiffBase,
                               "resident cached basis was not requested; use PointBasisView for on-demand evaluation");
         return _data->basisView;
     }
-    ReconstructionPointBasisView ReconstructionResidentRead::PointBasisView() const
+    ReconstructionPointBasisView ReconstructionResidentRead::PointBasisView() const DNDS_LIFETIME_BOUND
     {
         DNDS_check_throw_info(_data && _data->options.basis, "resident point basis was not requested");
         return _data->pointBasisView;
@@ -577,6 +716,13 @@ namespace DNDS::CFV
     ReconstructionBoundaryValues VariationalReconstructionPlan::PlaceBoundaryValues(const ReconstructionBoundaryValues &source) const
     {
         Validate();
+        if (_data && _data->IsCartesian())
+        {
+            DNDS_check_throw_info(Device() != R::Device::Host() && source.plan == _identity,
+                                  "boundary values belong to another plan or placement is not device-resident");
+            ValidateArray(source.values, R::Device::Host(), NumBoundaryQuadrature(), source.values.Layout().Width());
+            return {source.values.To(Device()), _identity};
+        }
         DNDS_check_throw_info(_device && source.plan == _identity, "boundary values belong to another plan or placement is not device-resident");
         ValidateArray(source.values, R::Device::Host(), NumBoundaryQuadrature(), source.values.Layout().Width());
         return {source.values.To(Device()), _identity};
@@ -584,7 +730,7 @@ namespace DNDS::CFV
     FaceCharacteristicTransform VariationalReconstructionPlan::PlaceFaceTransform(const FaceCharacteristicTransform &source) const
     {
         Validate();
-        DNDS_check_throw_info(_device && source.plan == _identity && source.first >= 0 && source.count >= 0 && source.count <= 64,
+        DNDS_check_throw_info(Device().space == R::MemorySpace::CUDA && (_device || (_data && _data->IsCartesian())) && source.plan == _identity && source.first >= 0 && source.count >= 0 && source.count <= 64,
                               "device characteristic source belongs to another plan or has an invalid range");
         if (source.count == 0)
         {
@@ -597,6 +743,9 @@ namespace DNDS::CFV
             source.validation == CharacteristicValidation::Frozen && source.forwardVersion == source.forward.Version() && source.inverseVersion == source.inverse.Version() && source.forwardVersion &&
                 source.forwardIdentity == source.forward.Identity() && source.inverseIdentity == source.inverse.Identity(),
             "unfinalized device characteristic source");
+        const index faces = _data && _data->IsCartesian() ? _data->metrics.NumFaceProc() : _device->faces;
+        ValidateArray(source.forward, R::Device::Host(), faces, source.count * source.count);
+        ValidateArray(source.inverse, R::Device::Host(), faces, source.count * source.count);
         FaceCharacteristicTransform result{source.first, source.count, source.forward.To(Device()), source.inverse.To(Device()), _identity};
         result.forwardVersion = result.forward.Version();
         result.inverseVersion = result.inverse.Version();
@@ -611,7 +760,7 @@ namespace DNDS::CFV
         Validate();
         DNDS_check_throw_info(first >= 0 && count >= 0 && count <= 64,
                               "queued characteristic buffers require a valid component range");
-        if (!_device)
+        if (Device() == R::Device::Host())
         {
             auto result = BuildFaceTransform(first, count);
             result.validation = CharacteristicValidation::Queued;
@@ -621,8 +770,10 @@ namespace DNDS::CFV
         result.validation = CharacteristicValidation::Queued;
         if (!count)
             return result;
-        result.forward = R::Array<real>(R::RowLayout::Dense(_device->faces, count * count), Device());
-        result.inverse = R::Array<real>(R::RowLayout::Dense(_device->faces, count * count), Device());
+        result.forward = R::Array<real>(R::RowLayout::Dense(_data && _data->IsCartesian() ? _data->metrics.NumFaceProc() : _device->faces, count * count), Device());
+        result.inverse = R::Array<real>(R::RowLayout::Dense(_data && _data->IsCartesian() ? _data->metrics.NumFaceProc() : _device->faces, count * count), Device());
+        result.forward.SetName("CFV/reconstruction/characteristics/forward", DNDS_ALLOCATION_SITE());
+        result.inverse.SetName("CFV/reconstruction/characteristics/inverse", DNDS_ALLOCATION_SITE());
         result.forwardIdentity = result.forward.Identity();
         result.inverseIdentity = result.inverse.Identity();
         return result;
@@ -630,6 +781,12 @@ namespace DNDS::CFV
     void VariationalReconstructionPlan::SubmitValidateFaceTransform(R::EagerEngine &engine, const R::ExecutionStream &stream,
                                                                     const FaceCharacteristicTransform &transform, ReconstructionWorkspace &work) const
     {
+        if (_data && _data->IsCartesian())
+        {
+            Require(ReconstructionOperation::WBAP);
+            Detail::CartesianValidateCharacteristics(_data, engine, stream, transform, work);
+            return;
+        }
         ValidateDeviceStream(*this, stream);
         ValidateDeviceWorkspace(_device, work);
         DNDS_check_throw_info(transform.plan == _identity && transform.validation == CharacteristicValidation::Queued &&
@@ -648,14 +805,34 @@ namespace DNDS::CFV
         R::SubmitArrays(engine, stream, [first = transform.first, count = transform.count](R::ExecutionContext c, auto left, auto right, auto status)
                         { Detail::LaunchValidateCharacteristics(c, {left, right, first, count}, status); }, R::Read(transform.forward), R::Read(transform.inverse), R::ReadWrite(work.deviceStatus));
     }
+    static Detail::ReconstructionSweepArithmetic SweepArithmetic(ReconstructionDeviceKernel kernel)
+    {
+        using A = Detail::ReconstructionSweepArithmetic;
+        switch (kernel)
+        {
+        case ReconstructionDeviceKernel::FP64V2:
+            return A::V2Auto;
+        case ReconstructionDeviceKernel::FP64V2SIMT:
+            return A::V2SIMT;
+        case ReconstructionDeviceKernel::FP64V2MMA:
+            return A::V2MMA;
+        case ReconstructionDeviceKernel::FP64TensorCoreAsync:
+            return A::FP64TensorCore;
+        default:
+            return A::FP64;
+        }
+    }
     void VariationalReconstructionPlan::SubmitDeviceReconstructionIterTo(
         R::EagerEngine &engine, const R::ExecutionStream &stream, const FVField &mean,
         const FVField &input, ReconstructionWorkspace &work, const ReconstructionBoundaryValues &boundary,
         ReconstructionRegion region, ReconstructionDeviceKernel kernel) const
     {
         ValidateDeviceStream(*this, stream);
-        DNDS_check_throw_info(SupportsKernel(kernel), "requested CUDA reconstruction kernel is unavailable on this device/build");
+        DNDS_check_throw_info(SupportsKernel(kernel), "requested CUDA reconstruction kernel is unavailable on this device/build (legacy selectors require DNDS_CFV_CUDA_ENABLE_V1_KERNELS)");
         ValidateDeviceWorkspace(_device, work, input);
+        if (kernel == ReconstructionDeviceKernel::FP64V2SIMT || kernel == ReconstructionDeviceKernel::FP64V2MMA)
+            DNDS_check_throw_info(work.components >= 4 && work.components <= 7,
+                                  "forced V2 sweep requires 4..7 components; use FP64V2 or FP64 for general component counts");
         ValidateDeviceField(*this, mean, work.components);
         ValidateDeviceField(*this, input, work.components * _device->view.n);
         for (const auto *array : {&mean.Owned(), &mean.Ghost(), &input.Owned(), &input.Ghost(), &boundary.values})
@@ -702,9 +879,9 @@ namespace DNDS::CFV
                 Detail::LaunchJacobiMatrixShared(context, pin->view, selection, {blocks}, {mo, mg}, {ro, rg}, bc, output, status);
             else if (kernel == ReconstructionDeviceKernel::TF32TensorCore)
                 Detail::LaunchJacobiTF32(context, pin->view, selection, {blocks}, {mo, mg}, {ro, rg}, bc, output, status);
-            else if (kernel == ReconstructionDeviceKernel::FP64Pipelined || kernel == ReconstructionDeviceKernel::FP64TensorCoreAsync)
+            else if (IsV2Sweep(kernel) || kernel == ReconstructionDeviceKernel::FP64Pipelined || kernel == ReconstructionDeviceKernel::FP64TensorCoreAsync)
                 Detail::LaunchStagedJacobi(context, pin->view, selection, {blocks}, {mo, mg}, {ro, rg}, bc, output, status, pin->settings.cudaSweep,
-                                           kernel == ReconstructionDeviceKernel::FP64Pipelined ? Detail::ReconstructionSweepArithmetic::FP64 : Detail::ReconstructionSweepArithmetic::FP64TensorCore);
+                                           SweepArithmetic(kernel));
             else
                 Detail::LaunchJacobi(context, pin->view, selection, {blocks}, {mo, mg}, {ro, rg}, bc, output, status);
         };
@@ -720,11 +897,14 @@ namespace DNDS::CFV
         const FVField &input, ReconstructionWorkspace &work, const ReconstructionBoundaryValues &boundary,
         const FVField &target, const R::Array<real> &alpha, ReconstructionRegion region, ReconstructionDeviceKernel kernel) const
     {
-        DNDS_check_throw_info(kernel == ReconstructionDeviceKernel::FP64 || kernel == ReconstructionDeviceKernel::FP64Pipelined,
+        DNDS_check_throw_info(IsV2Sweep(kernel) || kernel == ReconstructionDeviceKernel::FP64 || kernel == ReconstructionDeviceKernel::FP64Pipelined,
                               "LVR supports general FP64 or production fp64Pipelined, not fixed comparison fixtures");
         ValidateDeviceStream(*this, stream);
-        DNDS_check_throw_info(SupportsKernel(kernel), "requested limited CUDA reconstruction kernel is incompatible with resident storage");
+        DNDS_check_throw_info(SupportsKernel(kernel), "requested limited CUDA reconstruction kernel is incompatible with resident storage or build (V1 requires DNDS_CFV_CUDA_ENABLE_V1_KERNELS)");
         ValidateDeviceWorkspace(_device, work, input);
+        if (kernel == ReconstructionDeviceKernel::FP64V2SIMT || kernel == ReconstructionDeviceKernel::FP64V2MMA)
+            DNDS_check_throw_info(work.components >= 4 && work.components <= 7 && _device->view.n >= 5,
+                                  "forced V2 limited sweep requires 4..7 components and M >= 5; use FP64V2 or FP64 for general shapes");
         ValidateDeviceField(*this, mean, work.components);
         ValidateDeviceField(*this, input, work.components * _device->view.n);
         ValidateDeviceField(*this, target, work.components * _device->view.n);
@@ -744,17 +924,17 @@ namespace DNDS::CFV
                                                auto bc, auto wanted, auto penalty, auto output, auto blocks, auto status)
         {
             Detail::LaunchLimitedJacobi(context, pin->view, selection, {blocks}, {mo, mg}, {ro, rg},
-                                        bc, wanted, penalty, output, status, kernel == ReconstructionDeviceKernel::FP64Pipelined, pin->settings.cudaSweep);
+                                        bc, wanted, penalty, output, status, kernel != ReconstructionDeviceKernel::FP64, pin->settings.cudaSweep, SweepArithmetic(kernel));
         };
         if (region == ReconstructionRegion::Core)
             R::SubmitArrays(engine, stream, [launch](R::ExecutionContext c, auto mo, auto ro, auto bc, auto wanted, auto penalty, auto output, auto blocks, auto status)
                             { launch(c, mo, R::ArrayView<const real>{}, ro, R::ArrayView<const real>{}, bc,
-                                     wanted, penalty, output, blocks, status); }, R::Read(mean.Owned()), R::Read(input.Owned()), R::Read(boundary.values), R::Read(target.Owned()), R::Read(alpha), R::Write(work.temporary.Owned()), R::Read(work.devicePeriodicVectorStarts), R::Write(work.deviceStatus));
+                                     wanted, penalty, output, blocks, status); }, R::Read(mean.Owned()), R::Read(input.Owned()), R::Read(boundary.values), R::Read(target.Owned()), R::Read(alpha), R::Write(work.temporary.Owned()), R::Read(work.devicePeriodicVectorStarts), R::ReadWrite(work.deviceStatus));
         else
             R::SubmitArrays(engine, stream, launch, R::Read(mean.Owned()), R::Read(mean.Ghost()),
                             R::Read(input.Owned()), R::Read(input.Ghost()), R::Read(boundary.values),
                             R::Read(target.Owned()), R::Read(alpha), R::Write(work.temporary.Owned()),
-                            R::Read(work.devicePeriodicVectorStarts), R::Write(work.deviceStatus));
+                            R::Read(work.devicePeriodicVectorStarts), R::ReadWrite(work.deviceStatus));
     }
     void VariationalReconstructionPlan::SubmitDeviceCommitReconstruction(
         R::EagerEngine &engine, const R::ExecutionStream &stream, FVField &coefficients,
@@ -837,6 +1017,11 @@ namespace DNDS::CFV
     void VariationalReconstructionPlan::CheckStatus(const ReconstructionWorkspace &work) const
     {
         Validate();
+        if (_data && _data->IsCartesian())
+        {
+            Detail::CartesianCheckStatus(_data, work);
+            return;
+        }
         if (!_device)
             return;
         ValidateDeviceWorkspace(_device, work);
@@ -846,12 +1031,22 @@ namespace DNDS::CFV
     bool VariationalReconstructionPlan::SupportsKernel(ReconstructionDeviceKernel kernel) const
     {
         DNDS_check_throw_info(_identity, "reconstruction plan is empty");
+        if (_data && _data->IsCartesian())
+            return Detail::CartesianSupportsKernel(_data, kernel);
         if (!_device)
             return kernel == ReconstructionDeviceKernel::FP64;
         if (!_device->capabilities.sweeps)
             return false;
         const auto n = _device->view.n;
         const bool staticModes = n == 2 || n == 3 || n == 5 || n == 9 || n == 19;
+        if (kernel == ReconstructionDeviceKernel::FP64 || kernel == ReconstructionDeviceKernel::FP64V2)
+            return !_device->view.quantized;
+        if (IsV2Sweep(kernel))
+            return staticModes && !_device->view.inverseTriangle && !_device->view.quantized &&
+                   (kernel != ReconstructionDeviceKernel::FP64V2MMA || (n >= 5 && _device->fp64TensorCore));
+#ifndef DNDS_CFV_CUDA_ENABLE_V1_KERNELS
+        return false;
+#endif
         if (_device->view.packedRawB || _device->view.packedInverse)
             return staticModes && kernel == ReconstructionDeviceKernel::FP64Pipelined;
         const bool comparison = n == 19 && !_device->view.raw;
@@ -873,22 +1068,22 @@ namespace DNDS::CFV
 #ifndef DNDS_USE_CUDA
     namespace Detail
     {
-        ReconstructionSweepResources InspectStagedJacobi(R::ExecutionContext, ReconstructionDeviceView, Runtime::RowSelection, DevicePeriodicBlocks,
+        ReconstructionSweepResources InspectStagedJacobi(R::ExecutionContext, ReconstructionDeviceView, LocalRowSelection, DevicePeriodicBlocks,
                                                          R::PairReadView<real>, R::PairReadView<real>, R::ArrayView<const real>, R::ArrayView<real>,
                                                          R::ArrayView<const int>, const ReconstructionSweepLaunch &, ReconstructionSweepArithmetic)
         {
             DNDS_check_throw_info(false, "stage-once CUDA VR resource inspection unavailable in this build");
             return {};
         }
-        void LaunchStagedJacobi(R::ExecutionContext, ReconstructionDeviceView, Runtime::RowSelection, DevicePeriodicBlocks,
+        void LaunchStagedJacobi(R::ExecutionContext, ReconstructionDeviceView, LocalRowSelection, DevicePeriodicBlocks,
                                 R::PairReadView<real>, R::PairReadView<real>, R::ArrayView<const real>, R::ArrayView<real>,
                                 R::ArrayView<const int>, const ReconstructionSweepLaunch &, ReconstructionSweepArithmetic)
         {
             DNDS_check_throw_info(false, "stage-once CUDA VR unavailable in this build");
         }
-        void LaunchLimitedStagedJacobi(R::ExecutionContext, ReconstructionDeviceView, Runtime::RowSelection, DevicePeriodicBlocks,
+        void LaunchLimitedStagedJacobi(R::ExecutionContext, ReconstructionDeviceView, LocalRowSelection, DevicePeriodicBlocks,
                                        R::PairReadView<real>, R::PairReadView<real>, R::ArrayView<const real>, R::ArrayView<real>,
-                                       R::ArrayView<const int>, R::ArrayView<const real>, R::ArrayView<const real>, const ReconstructionSweepLaunch &)
+                                       R::ArrayView<const int>, R::ArrayView<const real>, R::ArrayView<const real>, const ReconstructionSweepLaunch &, ReconstructionSweepArithmetic)
         {
             DNDS_check_throw_info(false, "limited CUDA VR pipeline unavailable in this build");
         }
@@ -898,35 +1093,35 @@ namespace DNDS::CFV
         }
         bool FP64TensorCoreAvailable(R::Device) { return false; }
         bool TF32TensorCoreAvailable(R::Device) { return false; }
-        void LaunchJacobiTF32(R::ExecutionContext, ReconstructionDeviceView, Runtime::RowSelection, DevicePeriodicBlocks,
+        void LaunchJacobiTF32(R::ExecutionContext, ReconstructionDeviceView, LocalRowSelection, DevicePeriodicBlocks,
                               R::PairReadView<real>, R::PairReadView<real>, R::ArrayView<const real>, R::ArrayView<real>, R::ArrayView<const int>)
         {
             DNDS_check_throw_info(false, "CUDA TF32 reconstruction unavailable");
         }
-        void LaunchJacobi(R::ExecutionContext, ReconstructionDeviceView, Runtime::RowSelection, DevicePeriodicBlocks, R::PairReadView<real>, R::PairReadView<real>, R::ArrayView<const real>, R::ArrayView<real>, R::ArrayView<const int>)
+        void LaunchJacobi(R::ExecutionContext, ReconstructionDeviceView, LocalRowSelection, DevicePeriodicBlocks, R::PairReadView<real>, R::PairReadView<real>, R::ArrayView<const real>, R::ArrayView<real>, R::ArrayView<const int>)
         {
             DNDS_check_throw_info(false, "CUDA Jacobi unavailable");
         }
-        void LaunchJacobiMatrixShared(R::ExecutionContext, ReconstructionDeviceView, Runtime::RowSelection, DevicePeriodicBlocks, R::PairReadView<real>, R::PairReadView<real>, R::ArrayView<const real>, R::ArrayView<real>, R::ArrayView<const int>)
+        void LaunchJacobiMatrixShared(R::ExecutionContext, ReconstructionDeviceView, LocalRowSelection, DevicePeriodicBlocks, R::PairReadView<real>, R::PairReadView<real>, R::ArrayView<const real>, R::ArrayView<real>, R::ArrayView<const int>)
         {
             DNDS_check_throw_info(false, "CUDA matrix-shared Jacobi unavailable");
         }
-        void LaunchValidateJacobiResult(R::ExecutionContext, Runtime::RowSelection, R::ArrayView<const real>, R::ArrayView<int>)
+        void LaunchValidateJacobiResult(R::ExecutionContext, LocalRowSelection, R::ArrayView<const real>, R::ArrayView<int>)
         {
             DNDS_check_throw_info(false, "CUDA finite-result check unavailable");
         }
-        void LaunchJacobiFullAccumulation(R::ExecutionContext, ReconstructionDeviceView, Runtime::RowSelection, DevicePeriodicBlocks,
+        void LaunchJacobiFullAccumulation(R::ExecutionContext, ReconstructionDeviceView, LocalRowSelection, DevicePeriodicBlocks,
                                           R::PairReadView<real>, R::PairReadView<real>, R::ArrayView<const real>, R::ArrayView<real>, R::ArrayView<int>, bool)
         {
             DNDS_check_throw_info(false, "CUDA full accumulation Jacobi unavailable");
         }
-        void LaunchLimitedJacobi(R::ExecutionContext, ReconstructionDeviceView, Runtime::RowSelection, DevicePeriodicBlocks,
+        void LaunchLimitedJacobi(R::ExecutionContext, ReconstructionDeviceView, LocalRowSelection, DevicePeriodicBlocks,
                                  R::PairReadView<real>, R::PairReadView<real>, R::ArrayView<const real>, R::ArrayView<const real>,
-                                 R::ArrayView<const real>, R::ArrayView<real>, R::ArrayView<int>, bool, const ReconstructionSweepLaunch &)
+                                 R::ArrayView<const real>, R::ArrayView<real>, R::ArrayView<int>, bool, const ReconstructionSweepLaunch &, ReconstructionSweepArithmetic)
         {
             DNDS_check_throw_info(false, "CUDA limited Jacobi unavailable");
         }
-        void LaunchWBAP(R::ExecutionContext, ReconstructionDeviceView, Runtime::RowSelection, DevicePeriodicBlocks, R::PairReadView<real>, R::ArrayView<real>, R::ArrayView<real>, DeviceCharacteristicView, R::ArrayView<const real>, R::ArrayView<int>, index, index, real, index)
+        void LaunchWBAP(R::ExecutionContext, ReconstructionDeviceView, LocalRowSelection, DevicePeriodicBlocks, R::PairReadView<real>, R::ArrayView<real>, R::ArrayView<real>, DeviceCharacteristicView, R::ArrayView<const real>, R::ArrayView<int>, index, index, real, index)
         {
             DNDS_check_throw_info(false, "CUDA WBAP unavailable");
         }

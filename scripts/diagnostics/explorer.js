@@ -18,26 +18,92 @@
     };
     let selected = 0, path = [], currentNode, currentChildren = [], marks = [];
     let renderFrame = 0, layoutFrame = 0, persistTimer = 0, keyboardFocus = false;
-    let lastSaved = '', highlighted;
+    let lastSaved = '', highlighted, amgxSnapshot;
     const trees = new Map(), savedStates = new Set();
     const route = record => record.names.length ? record.names[0].split('/').filter(Boolean) :
         record.site ? ['Unnamed (site recorded)', record.site.split(' ')[0].split('/').pop()] : ['Unnamed (owner unknown)'];
+    const amgxGroup = 'AmgX retained';
+    const emptyNode = name => ({name, bytes: 0, children: new Map(), records: []});
+
+    function retainedAmgX(snapshot) {
+        const report = snapshot.amgx;
+        if (!report) return [];
+        const a = report.allocator;
+        return [
+            a.requested_live == null
+                ? ['Used device pool', report.device, a.device_pool_used, 'Tracked pool capacity. Total live requests are unavailable.']
+                : ['Live device requests', report.device, a.requested_live, 'Live bytes requested from the AmgX device allocator.'],
+            ['Unused device pool', report.device, a.device_pool_unused, 'Private device capacity retained for reuse.'],
+            ['Used pinned host pool', 'host:-1', a.pinned_pool_used, 'Live capacity in the AmgX pinned host pool.'],
+            ['Unused pinned host pool', 'host:-1', a.pinned_pool_unused, 'Pinned host capacity retained for reuse.'],
+        ].filter(([, , bytes]) => Number.isSafeInteger(bytes) && bytes > 0);
+    }
+
+    function renderAmgX(snapshot) {
+        if (snapshot === amgxSnapshot) return;
+        amgxSnapshot = snapshot;
+        const report = snapshot.amgx, section = q('.amgx-accounting'), body = q('.amgx-report');
+        section.hidden = !report;
+        body.replaceChildren();
+        if (!report) return;
+        const a = report.allocator, bytes = n => n == null ? 'Unavailable' : `${format(n)} (${exact(n)})`;
+        const allocator = create('ul');
+        for (const [name, value] of [
+            ['Live AmgX device requests', a.requested_live], ['Peak AmgX device requests', a.requested_peak],
+            ['AmgX device pool used', a.device_pool_used], ['AmgX device pool unused', a.device_pool_unused],
+            ['AmgX pinned host pool used', a.pinned_pool_used], ['AmgX pinned host pool unused', a.pinned_pool_unused],
+            ['CUDA default pool used (process-wide)', a.cuda_pool_available ? a.cuda_default_pool_used : null],
+            ['CUDA default pool unused (process-wide)', a.cuda_pool_available ? a.cuda_default_pool_unused : null],
+        ]) allocator.append(create('li', `${name}: ${bytes(value)}`));
+        body.append(create('p', `Allocator on ${report.device}`), allocator,
+            create('p', 'The treemap adds AmgX-owned device requests and unused private capacity to Runtime. Level capacities and used device pool bytes overlap live requests. Shared matrix values remain under their Runtime allocation.'));
+        const headings = ['Level', 'Block rows', 'Block entries', 'Block width', 'Owned values', 'Shared values',
+            'Pattern', 'Inverse', 'Transfer', 'Workspace'];
+        report.hierarchies.forEach((hierarchy, index) => {
+            const box = create('div', undefined, 'amgx-table');
+            const table = create('table'), caption = create('caption', `Hierarchy ${index + 1}`);
+            const head = create('thead'), heading = create('tr'), rows = create('tbody');
+            for (const item of headings) heading.append(create('th', item));
+            head.append(heading);
+            table.append(caption, head, rows);
+            for (const level of hierarchy.levels) {
+                const row = create('tr');
+                const counts = [level.level, level.block_rows, level.block_nonzeros, level.block_size].map(n => integers.format(n));
+                const countsInBytes = [level.numeric_owned, level.numeric_borrowed, level.pattern, level.inverse,
+                    level.transfer, level.workspace].map(bytes);
+                for (const item of [...counts, ...countsInBytes]) row.append(create('td', item));
+                rows.append(row);
+            }
+            box.append(table);
+            body.append(hierarchy.levels.length ? box : create('p', `Hierarchy ${index + 1} has no populated levels.`));
+        });
+    }
 
     function tree() {
-        const key = `${selected}:${q('.device').value}`;
+        const device = q('.device').value;
+        const key = `${selected}:${device}`;
         if (trees.has(key)) return trees.get(key);
-        const top = {name: 'All allocations', bytes: 0, children: new Map(), records: []};
-        for (const record of data.snapshots[selected].allocations) {
-            if (q('.device').value !== 'all' && record.device !== q('.device').value) continue;
+        const snapshot = data.snapshots[selected];
+        const top = emptyNode('All allocations');
+        for (const record of snapshot.allocations) {
+            if (device !== 'all' && record.device !== device) continue;
             let node = top;
             for (const part of [null, ...route(record), `Allocation ${record.identity}`]) {
                 if (part !== null) {
-                    if (!node.children.has(part)) node.children.set(part, {name: part, bytes: 0, children: new Map(), records: []});
+                    if (!node.children.has(part)) node.children.set(part, emptyNode(part));
                     node = node.children.get(part);
                 }
                 node.bytes += record.bytes;
                 node.records.push(record);
             }
+        }
+        for (const [name, placement, bytes, description] of retainedAmgX(snapshot)) {
+            if (device !== 'all' && placement !== device) continue;
+            if (!top.children.has(amgxGroup)) top.children.set(amgxGroup, emptyNode(amgxGroup));
+            const group = top.children.get(amgxGroup);
+            group.children.set(name, {...emptyNode(name), bytes, accounting: {placement, description}});
+            group.bytes += bytes;
+            top.bytes += bytes;
         }
         trees.set(key, top);
         return top;
@@ -73,7 +139,10 @@
     function devices(preferred = q('.device').value) {
         const select = q('.device');
         select.replaceChildren(new Option('Host + device', 'all'));
-        for (const name of [...new Set(data.snapshots[selected].allocations.map(record => record.device))].sort())
+        const snapshot = data.snapshots[selected];
+        const names = new Set(snapshot.allocations.map(record => record.device));
+        for (const [, device] of retainedAmgX(snapshot)) names.add(device);
+        for (const name of [...names].sort())
             select.append(new Option(name.startsWith('cuda:') ? `CUDA device ${name.split(':')[1]}` : 'Host memory', name));
         select.value = [...select.options].some(option => option.value === preferred) ? preferred : 'all';
     }
@@ -81,7 +150,7 @@
         if (!node) return;
         q('.inspect-path').textContent = nodePath.length ? nodePath.join(' / ') : 'All allocations';
         const share = currentNode?.bytes ? node.bytes / currentNode.bytes * 100 : 0;
-        q('.inspect-values').textContent = `${format(node.bytes)} · ${exact(node.bytes)} · ${formatter.format(share)}% of this level · ${node.records.length} allocations`;
+        q('.inspect-values').textContent = `${format(node.bytes)} · ${exact(node.bytes)} · ${formatter.format(share)}% of this level · ${node.records.length} Runtime allocations`;
     }
     function activate(node, nodePath, element) {
         if (highlighted) highlighted.removeAttribute('data-active');
@@ -147,6 +216,14 @@
             }
             return;
         }
+        if (currentNode.accounting) {
+            const {placement, description} = currentNode.accounting;
+            const panel = create('div', undefined, 'leaf-record');
+            const location = placement === 'host:-1' ? 'Pinned host memory' : placement;
+            panel.append(create('p', description), create('p', `${location} · ${exact(currentNode.bytes)}`));
+            records.append(panel);
+            return;
+        }
         for (const record of currentNode.records) {
             const panel = create('div', undefined, 'leaf-record');
             const terms = create('dl');
@@ -182,23 +259,24 @@
             const button = create('button', index < 0 ? 'All allocations' : path[index], 'btn btn-ghost');
             button.type = 'button';
             if (index === path.length - 1) button.setAttribute('aria-current', 'location');
-            button.dataset.tooltip = index < 0 ? 'All registered allocations' : path.slice(0, index + 1).join(' / ');
+            button.dataset.tooltip = index < 0 ? 'All observed capacity' : path.slice(0, index + 1).join(' / ');
             const next = path.slice(0, index + 1);
             button.onclick = event => navigate(next, event.detail === 0);
             crumbs.append(button);
         }
         q('.total').textContent = format(node.bytes);
-        q('.count').textContent = `${node.records.length} unique allocations · ${exact(node.bytes)}`;
+        q('.count').textContent = `${node.records.length} unique Runtime allocations · ${exact(node.bytes)}`;
         inspect(node);
         const base = path.slice(), map = q('.map');
         marks = currentChildren.map(child => {
             const mark = create('button', undefined, 'tile cursor-interaction');
             mark.type = 'button';
             const nodePath = base.concat(child.name), category = nodePath[0];
-            const series = category === 'Cauchy' ? 1 : category === 'CFV' ? 2 : category === 'Geom' ? 3 : category.startsWith('Unnamed') ? 4 : 5;
+            const series = category === 'Cauchy' ? 1 : category === 'CFV' ? 2 : category === 'Geom' ? 3 :
+                category.startsWith('Unnamed') ? 4 : category === amgxGroup ? 6 : 5;
             mark.style.setProperty('--tile-color', `var(--viz-series-${series})`);
             mark.style.setProperty('--tile-fill', `color-mix(in srgb,var(--viz-series-${series}) 24%,var(--background))`);
-            const description = `${nodePath.join(' / ')}\n${format(child.bytes)} · ${exact(child.bytes)}\n${formatter.format(child.bytes / (node.bytes || 1) * 100)}% of this level · ${child.records.length} allocations`;
+            const description = `${nodePath.join(' / ')}\n${format(child.bytes)} · ${exact(child.bytes)}\n${formatter.format(child.bytes / (node.bytes || 1) * 100)}% of this level · ${child.records.length} Runtime allocations`;
             mark.dataset.tooltip = description;
             mark.setAttribute('aria-label', description + (child.children.size ? ' — open children' : ' — inspect allocation'));
             mark.append(create('span', child.name, 'tile-name'), create('span', format(child.bytes), 'tile-value tabular-nums'),
@@ -210,15 +288,17 @@
         });
         map.replaceChildren(...marks);
         layout();
-        q('.detail-title').textContent = currentChildren.length ? `Browse ${currentChildren.length} children by name` : 'Allocation details';
+        q('.detail-title').textContent = currentChildren.length ? `Browse ${currentChildren.length} children by name` :
+            node.accounting ? 'Provider accounting' : 'Allocation details';
         if (!currentChildren.length) q('.details').open = true;
         renderDetails();
         const snapshot = data.snapshots[selected];
+        renderAmgX(snapshot);
         q('.source').textContent = snapshot.source || 'Source not supplied';
         q('.registry').textContent = `PID ${snapshot.pid ?? '—'} · registered live ${format(snapshot.reported_live_bytes)} · peak ${format(snapshot.reported_peak_bytes)} · aliases counted once`;
         q('.warning').textContent = (data.synthetic ? 'Synthetic UI fixture — not a solver measurement. ' : '') +
             (snapshot.summary_difference_bytes ? `Registry total differs by ${exact(snapshot.summary_difference_bytes)}; inspect source data.` : '');
-        q('.announcement').textContent = `${path.join(' / ') || 'All allocations'}: ${format(node.bytes)}, ${node.records.length} allocations`;
+        q('.announcement').textContent = `${path.join(' / ') || 'All allocations'}: ${format(node.bytes)}, ${node.records.length} Runtime allocations`;
         if (keyboardFocus) { (marks[0] || crumbs.lastElementChild)?.focus({preventScroll: true}); keyboardFocus = false; }
     }
     q('.details').ontoggle = renderDetails;

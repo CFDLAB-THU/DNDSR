@@ -1,7 +1,9 @@
 // Instantiated in the build tree from the Cauchy shape manifest.
-#include "Cauchy/Discretization/CUDA/FiniteVolumeSourceKernels_Cells.cu.inc"
+#include "Cauchy/Discretization/CUDA/FiniteVolumeSourceKernels_Cells.cuh"
 namespace DNDS::Cauchy::CUDA::Detail
 {
     template void LaunchVolumeSourceCells<VolumeSourceModel::@source_model@, @source_width@, @source_dim@, @source_modes@>(
-        cudaStream_t, SourceRequest, Runtime::RowSelection, unsigned);
+        cudaStream_t, SourceRequest, LocalRowSelection, unsigned);
+    template void LaunchVolumeSourceCells<VolumeSourceModel::@source_model@, @source_width@, @source_dim@, @source_modes@>(
+        cudaStream_t, CartesianSourceRequest<@source_dim@>, LocalRowSelection, unsigned);
 }

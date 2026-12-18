@@ -26,6 +26,16 @@ namespace DNDS::ODE
     {
         std::array<real, 4> interpolation;
         std::array<real, 3> integration;
+        /// Signed endpoint error multiplier for one exact, sequential
+        /// middle/end solve of the algebraic rows with fixed initial rate.
+        /// This limiting iteration can diverge even for an invertible pair.
+        /// It says nothing about the damping of an inexact spatial solve.
+        real AlgebraicSweepFactor(real theta) const
+        {
+            const real scale = theta * integration[2];
+            DNDS_check_throw_info(std::isfinite(scale) && scale > 0, "expected a positive DITR algebraic stage scale");
+            return (interpolation[3] + scale) / scale;
+        }
         /// Reciprocal infinity-norm condition number of the simultaneous
         /// algebraic-rate system [H+theta I, I] for (g_mid, g_end).
         /// Its determinant is -w1*c3 (1/6 for U2R1, a/6 for U2R2).

@@ -105,6 +105,9 @@ directory; edit the shared source, not separate harness-specific copies.
 
 ### C++ (CMake)
 
+For local and cross-builds, prefer ccache when available and reuse a compatible
+build tree for the same target machine when working on related revisions.
+
 For a **new build directory**, prefer the Ninja generator whenever `ninja` is
 available, unless the user or selected cluster profile requires another
 generator. Pass `-G Ninja` explicitly, including with a configure preset.

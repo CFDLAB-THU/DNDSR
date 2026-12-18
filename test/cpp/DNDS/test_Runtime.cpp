@@ -13,6 +13,38 @@
 
 using namespace DNDS::Runtime;
 
+static_assert(std::is_same_v<decltype(ExecutionContext::stream), std::shared_ptr<StreamResource>>);
+
+TEST_CASE("Nullable stream handles distinguish an absent lane from a retired resource")
+{
+    struct HostStream final : StreamResource
+    {
+        Device GetDevice() const noexcept override { return Device::Host(); }
+        void SynchronizeBackend() const override {}
+    };
+    auto host = ExecutionContext::Host();
+    const auto gpu = ExecutionContext::CUDA(0);
+    CHECK_FALSE(host.stream);
+    CHECK_FALSE(gpu.stream);
+    CHECK_NOTHROW(host.Validate());
+    CHECK_NOTHROW(gpu.Validate());
+    CHECK(Completion{}.Matches(host));
+    CHECK_FALSE(Completion{}.Matches(gpu));
+
+    host.stream = std::make_shared<HostStream>();
+    auto copy = host;
+    auto moved = std::move(copy);
+    CHECK_FALSE(copy.stream);
+    REQUIRE(moved.stream == host.stream);
+    CHECK(moved.stream->IsActiveOn(Device::Host()));
+    CHECK_FALSE(moved.stream->IsActiveOn(Device::CUDA(0)));
+    CHECK_THROWS(ExecutionContext::CUDA(0, host.stream).Validate());
+    host.stream->RetireAfterDrain();
+    CHECK_FALSE(moved.stream->IsActiveOn(Device::Host()));
+    CHECK_NOTHROW(moved.Synchronize());
+    CHECK_FALSE(Completion{}.Matches(moved));
+}
+
 static_assert(std::is_constructible_v<DNDS::OptionalRef<const int>, DNDS::OptionalRef<int>>);
 static_assert(!std::is_constructible_v<DNDS::OptionalRef<int>, DNDS::OptionalRef<const int>>);
 static_assert(std::is_convertible_v<std::reference_wrapper<int>, DNDS::OptionalRef<int>>);

@@ -15,7 +15,7 @@ wall value:
 | VR boundary equation | Configured `physicalTrace` or `physicalMirrored` target at each face quadrature point |
 | Convective numerical flux | Interior and Euler exterior states |
 | Direct conservative gradients | Independent physical face trace at the mapped face center; never mirrored |
-| Polynomial viscous flux | Average conservative state, average conservative gradient plus the exterior jump divided by Euler's prepared GRP distance |
+| Polynomial viscous flux | Average gradient plus a normal jump correction. At a boundary the jump runs from the viscous interior state to the physical face over the one-sided normal distance |
 | `noRsOnWall=true` | Replace both convective states by the physical no-slip wall state after forming the viscous jump gradient; use that wall state for flux thermodynamics |
 | Mean auxiliary spectral preparation | Duplicate the owned mean at a physical boundary, as Euler `EvaluateDt` does; interface input is a separate extension |
 | Exact `ExteriorJacobian` | Derivative of the physical exterior map with branch frozen |
@@ -25,8 +25,16 @@ wall value:
 the `noRsOnWall` option, and it is the common VR/direct-gradient reconstruction
 trace. In particular, removing wall-normal momentum while retaining pressure
 changes kinetic/total energy; the trace is intentionally distinct from the
-reflected exterior pair consumed by the Riemann/viscous paths. This distinction
+reflected exterior pair used for convection. This distinction
 matters on the coarse pMG levels.
+
+Both ACM and compressible VR use `numerics.cfv.boundaryDerivativeWeights=[1,0,0,0]`
+by default. Each physical boundary face contributes a value equation, including
+walls, symmetry, open boundaries and explicitly supplied interface traces.
+An input may set different weights globally or per zone with
+`boundaryZoneWeights`. A nonzero higher-order entry penalizes all Cartesian
+derivatives of that order against zero, including tangential derivatives.
+Interior and mesh-periodic faces use their ordinary two-sided jump equations.
 
 ## Wall states
 
@@ -38,9 +46,17 @@ For interior `rho,u,p`, prescribed wall velocity `uw`, and outward unit normal n
   Heat conduction through the wall is disabled; species diffusion is impermeable.
 - Isothermal no-slip exterior: prescribe `TR=Tw`, `uR=2*uw-u`, `pR=p` and unchanged
   mass fractions. The EOS determines rhoR and total energy. For a perfect/ideal
-  mixture gas, `rhoR=p/(R(Y)*Tw)`. This exterior is applied to convection and
-  the viscous jump. Reconstruction instead receives the physical wall trace
-  `u=uw`, `T=Tw`, `p=p_inside` through the same EOS-aware point producer.
+  mixture gas, `rhoR=p/(R(Y)*Tw)`. The viscous penalty uses the EOS wall trace
+  `u=uw`, `T=Tw`, `p=p_inside`, evaluated from the viscous interior state.
+
+At a stationary no-slip wall the penalty targets zero velocity for both
+compressible flow and ACM. ACM uses the prescribed velocity at a moving wall
+or velocity inlet, the prescribed pressure at a pressure outlet, and its incoming
+characteristic state at farfield. For a supplied interface row the penalty target
+is the componentwise mean of the interior viscous trace and the received row.
+The one-sided normal distance is half the clamped virtual center-to-center
+distance. The midpoint and half-distance recover the full two-sided jump per
+unit length at an interface.
 
 There is no extrapolated negative ghost temperature and no unit fallback.
 For an isothermal wall, the arithmetic mean of the two conservative states
@@ -48,6 +64,13 @@ need not itself have temperature Tw; this is Euler's default flux linearization.
 The `noRsOnWall` option instead uses the physical wall state for thermodynamics.
 `noGRPOnWall` suppresses the polynomial jump penalty while retaining the gradient.
 Neither option changes the prescribed wall temperature or silently changes dt.
+
+With `isothermalWallInviscidMirror=true`, the convective left state is
+formed from the isothermal exterior by reflecting its velocity about the
+wall velocity at fixed density and internal energy. The same pairing is
+used for the mean states that drive rotation and wave-speed estimates.
+The viscous flux and reconstruction retain their own wall states.
+`noRsOnWall` takes precedence if both options are enabled.
 
 RANS follows the active Euler policy: SA's `USE_FIX_ZERO_SA_NUT_AT_WALL` zero
 target is honored in reconstruction and RHS. Two-equation wall values use
@@ -69,6 +92,89 @@ kinematics retain the moving-frame extension; they do not copy Euler's known
 limitations for arbitrary moving/deforming walls. Mesh geometry remains in its
 mesh-bound reference frame.
 
+## Wall-column closure
+
+Set `numerics.wallModel.search.enabled` to build wall-normal sampling columns
+in memory after mesh partitioning and before the first RHS evaluation. CPU
+setup and CUDA placement use the same search. The closure supports stationary body-fitted 3-D perfect-gas
+Navier–Stokes on linear unstructured cells, with conservative viscous
+reconstruction, the isothermal inviscid mirror, and overlap and polynomial
+FAS disabled. The mixed closure with variational reconstruction uses the
+physical P1 target gradient published by LVR. The Fu closure uses cell means.
+
+For example, the following section selects two wall zones and gives zone 23
+a shorter reach. Lengths and region coordinates in `search` are fractions
+of `referenceLength` in solver coordinates.
+
+```json
+"wallModel": {
+  "referenceLength": 10,
+  "eta": 0,
+  "lambda": 0,
+  "search": {
+    "enabled": true,
+    "zones": [23, 24],
+    "minHeight": 0.0003,
+    "maxHeight": 0.0075,
+    "maxCenterOffset": 0.007,
+    "skipLayers": 0,
+    "stations": 5,
+    "regions": [{"zone": 23, "minHeight": 0.0003, "maxHeight": 0.002}]
+  }
+}
+```
+
+The wall owner launches one ray per selected face along its inward mean
+normal from its vertex center. The search intersects triangles and
+four-triangle center fans on quadrilaterals, walks adjacent cells and
+exchanges unfinished rays in batches at partition boundaries. A physical
+or periodic boundary ends the column. A missing geometric exit produces
+an error with the originating ray and cell. A cell contributes a station
+when its center projects into its traversed interval and satisfies the
+height and transverse offset limits. An empty region list uses the global
+height interval. Otherwise the first matching region takes precedence.
+Zero stations requests dense sampling. Sparse sampling keeps up to three
+near stations, then favors adjacent pairs in uncovered log-height intervals.
+The setup summary counts empty columns, boundary stops and partition crossings.
+
+The wall owner binds a Runtime Array exchange for ordered donor intervals.
+Only the resulting template is retained for subsequent updates. Native setup
+does not read or write ray files. Existing cases can explicitly select a
+partition-specific `DNDSWMP1` directory with `wallModel.archive`. The two
+input modes are mutually exclusive. Omitting both leaves the wall model off.
+
+The equilibrium column uses semi-local mixing-length damping and total
+energy including viscous work. Each Picard iteration integrates 48 intervals
+with lagged transport coefficients and solves for shear and heat flux from the
+outer matching conditions. The equilibrium and forced columns first try a full
+Picard update, then restart from the original estimate with relaxation 0.65 if
+that attempt fails. Both use a relative convergence tolerance of $10^{-8}$.
+The mixed route compares neighboring
+equilibrium estimates, plus signed short forced columns and a first-cell
+molecular column. The optional `eta` overrides instantaneous forcing
+weight. The optional `lambda` supplies the molecular/intermittency weight,
+which otherwise stays at zero. The current implementation has no
+time-history estimate of intermittency. `referenceLength` scales the
+height taper and `heatFluxFloor` sets its forcing-indicator reference
+scale. Setting both weights explicitly to zero selects the Fu equations
+at the lowest eligible station in the preferred $y^*$ band, or the
+closest physical out-of-band station. The equilibrium-only dispatch
+reads no gradient or forced-column payload. An interval sends seven
+scalars on that route and 38 scalars on the mixed route.
+
+The wall column replaces tangential momentum and energy flux once per face
+after RHS quadrature. CUDA applies the change before the conservative cell
+gather. CPU evaluates columns in parallel and adds the same integrated change
+to the face flux and its parent residual in wall-face order. For a
+multi-point face the tangential projection and first-cell fallback use
+the mean normal and reference center. The momentum increment is distributed
+across the wall-force samples in quadrature-weight proportions. The
+positivity low-order flux receives the same wall-model increment, while
+mass and normal momentum retain their face-operator contributions. The
+implicit Jacobian uses the underlying physical boundary approximation.
+A missing admissible station uses the first-cell molecular column. A face
+without a usable molecular column retains its existing resolved flux.
+
 ## Far field and open boundaries
 
 Let `s=(u-vgrid).n`, with interior sound speed a. Euler's strict branch boundaries
@@ -83,8 +189,8 @@ are preserved, including the sonic equalities:
 
 Species and RANS follow the same incoming/outgoing selection. Energy is rebuilt
 through the equation EOS; no perfect-gas equivalent gamma enters the Riemann API.
-Farfield, extrapolation and analytic physical boundaries have zero viscous flux,
-matching Euler's active wall/open-boundary dispatch. Extrapolation returns the
+Compressible farfield, extrapolation and analytic physical boundaries have zero
+viscous flux, matching Euler's active wall/open-boundary dispatch. Extrapolation returns the
 interior exterior state; its approximate implicit BC derivative is nevertheless
 zero under Euler's `linMode=1` convention.
 

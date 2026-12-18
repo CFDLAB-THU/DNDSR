@@ -2,6 +2,79 @@
 
 Historical case results and earlier capability limits are retained in the [implementation history](https://github.com/harryzhou2000/DNDSR/blob/cfab6865f30aa8ec21a31cbbdeada70e12d9d15b/docs/dev/cauchy_state_implicit_history.md).
 
+## Cartesian numerical geometry and solid rows
+
+The public FV preparation, sparse matrix, evaluated action and linear-solver
+entry points share one schedule. Their leaf requests use typed numerical
+stencils for stored unstructured geometry and arithmetic Cartesian geometry.
+Legacy unstructured aliases remain available. Cartesian field numbering still
+includes solid cells, while the numerical stencil has empty hole incidence
+rows and no active-to-hole neighbor columns.
+
+Every prepared hole diagonal is identity, independently of component selection,
+physical mass or pseudo-time. Preparation checks activity before reading those
+physical inputs. Frozen state/EOS/signal buffers initialize inactive owned and
+ghost entries neutrally without evaluating them. Thus a matrix action returns
+the supplied hole vector, and Jacobi with a zero hole RHS gives zero correction.
+This contract does not allow a hole state to enter a physical residual or norm.
+
+`JacobianGeometryViewT<Stencil>` borrows the canonical stencil descriptor and
+owns no expanded metrics. Its retained storage contains integer column and
+block-to-incidence routes. CPU evaluated publications select a concrete type
+once; block evaluation adds no variant dispatch. Device symbolic setup borrows
+the original guarded host geometry/activity and copies the authoritative integer
+incidence prefix to host once per workspace. Only sparse integer routes are
+then uploaded; centers, normals, rotations and metric arrays are not downloaded
+or retained in a duplicate host FV owner. The prefix uses the CFV local index
+width, with checked conversion to the independent Cauchy sparse-route width.
+
+Geometric AMG strengths sum active-neighbor patch area divided by center
+distance. Physical wall faces and empty hole rows contribute no graph edges.
+The same typed geometry supplies assembled and evaluated operators; sparse
+Apply/Jacobi/SGS orchestration remains shared. Geometry owners and immutable
+numerical snapshots stay alive through asynchronous completion and may outlive
+the FV owner that created them.
+
+The Cartesian library profile here is stationary, nonperiodic Euclidean P0
+ACM/perfect-gas flow with physical solids. These operators alone do not admit
+Cartesian Domain evolution. Higher reconstruction, viscous/RANS and source
+coupling, disconnected pressure components, pMG and output/restart require
+their separate integration. In particular, the existing unstructured RANS
+source-Jacobian path is not a Cartesian source adapter.
+
+## Nonlinear submission and observation
+
+The finest single-stage spatial operator submits reconstruction, flux, source,
+defect assembly, the local norm and the domain sum. The controller receives a
+pending publication. At the stopping decision it observes the scalar results
+and publishes the spatial diagnostics. The domain owns one reduction
+communicator. The native and Python group policies call `ObserveAll`
+(`observe_all()` in Python). It submits every local domain's norm before it
+observes the first one. The pressure datum shared across connected ACM
+domains is projected after all corrections and observations for that iteration,
+before iteration checkpoint publication. DITR submits the stopping residual and each active continuity
+norm before reading any of them. The endpoint rate can remain queued across
+residual assembly. The intermediate stage and endpoint share FV scratch, so the first
+publication precedes its reuse. A discarded publication retires its prefix
+before releasing its arrays and session leases.
+
+With `execution.nonlinearReduction="mpi"`, CUDA stages only the scalar vector
+to host for ordinary MPI. MPI progress follows the controller-thread transport
+contract. A single rank elides communication. With `"nccl"`, the reduction
+lane imports the compute event and the norm stays resident until observation.
+These settings select norm transport independently of halo transport.
+
+Single-grid, fixed-count Jacobi uses an ordered first-failure record for
+pseudo-time preparation, matrix inversion, linear finiteness, candidate
+validation and the following flux/source evaluation. It identifies the update,
+stage, operation and available row/point. A failed stage prevents a subsequent
+guarded copy from publishing the candidate. The solver's distributed abort
+policy applies at observation. Set `implicit.immediateNumericalChecks=true`
+to force immediate observation for diagnosis. Residual-controlled iterations,
+GMRES scalar bookkeeping, provider-owned solves, positivity agreement and the
+host assembly of a CPU Jacobian have their own numerical or access boundaries.
+An in-order submission does not imply that an MPI transport is stream-aware.
+
 ## Preconditioner-only AmgX iteration
 
 `implicit.linear.method="amgx"` selects stationary defect correction on the
@@ -15,17 +88,19 @@ two corrections, irrespective of the tolerance fields:
 
 More iterations repeat the second operation. A supplied nonzero initial guess
 requires the residual before the first correction too. `P_local` is the existing
-fixed, zero-started single-device AmgX V-cycle. The Cauchy AmgX adapter
-requires one MPI rank per domain and a full assembled block matrix.
+fixed, zero-started single-device AmgX V-cycle. Each MPI rank owns one local
+hierarchy; the Cauchy AmgX adapter requires a full assembled block matrix.
 DNDS owns communication and the outer operator application. AmgX uses
 fixed smoother/coarse sweeps and has neither residual stopping nor a hidden
 Krylov solver. `method="gmres", preconditioner="amgx"` remains a distinct,
 explicitly requested algorithm. The `preconditioner` string is unused by
 stationary methods.
 
-For flow AmgX, `implicit.linear.amgxAggregateSize` defaults to 0, which selects
-`SIZE_4` on 2D meshes and `SIZE_8` on 3D meshes. Set 2, 4 or 8 to select a
-target explicitly. This is an aggregation target in cells per coarse unknown.
+For CPU flow AMG and CUDA AmgX, `implicit.linear.amgxAggregateSize` defaults
+to 2 cells per aggregate in every dimension. Explicit sizes 4 and 8 are also
+supported. A legacy value of 0 selects the current default.
+`implicit.linear.amgMaxLevels` defaults to 6, counting the finest level.
+Small systems can reach the coarse-grid stopping criterion earlier.
 All equation components stay together in the coarse block. Cauchy supplies
 geometric edge strengths from face area divided by center distance. Replacing
 matrix coefficients updates the coarse operators and smoother numerics. The
@@ -59,6 +134,14 @@ The generic >5 Jacobi inverse also uses correctly sized per-thread scratch,
 explicit 16-lane shared-memory ordering and the correct Schur-update sign.
 The build recipe records the patch and installed-library hashes; CMake rejects mismatched or unpatched installs.
 A genuinely scalar DNDS matrix can still use block width one.
+
+Cauchy flow uses the guarded 5/6/7 Gauss–Jordan inverse described in the
+[AmgX guide](../guides/amgx.md). Its accepted fast blocks retain the provider's
+row-major arithmetic order. Failed guards replay immutable diagonal input through
+the robust inverse; the legacy ACM normalization policy remains separate.
+Retained flow RAP refresh similarly preserves contribution order while caching
+the integer contributor lists. Neither optimization introduces an extra halo or
+changes the outer correction schedule.
 
 ## Optional diagonal inverse refinement
 
@@ -284,12 +367,13 @@ unchanged throughout each correction, including its FAS recursion.
 `NonlinearDetail::Iterate` accepts an explicit residual-observation order:
 ordinary stage solves retain before-update observation, while a DITR problem
 can request observation after its two coupled updates. Both use the same norm,
-reference, CFL and cap policy; after-update mode has no iteration-zero stop.
+reference, CFL and cap policy. Round zero evaluates both stage rates at their
+own times and tests the combined stopping residual before any correction.
 
 That choice is now prepared through `UpdatePolicyRegistry`, not selected by an
 outer orchestration branch. `singleStageImplicit` invokes exactly one update
 with before-update residual observation. `ditrSequential2Stage` invokes the
-method-owned midpoint and endpoint updates in that order, then observes DITR's
+method-owned intermediate and endpoint updates in that order, then observes DITR's
 combined stopping residual. A descriptor records the stage-group size,
 observation point and whether the method supplies its stopping residual.
 Resolution rejects a policy whose descriptor contradicts the time method.
@@ -312,8 +396,8 @@ Production one-domain and multi-domain stepping share `Simulation::Advance`.
 returns the common ticket for a one-unknown DIRK/BDF group or DITR's two-unknown
 group. Simulation prepares domain sessions and dispatches once through
 `SolveNonlinearGroup`. The resolved policy owns the iteration loop and the order
-of domain sweeps. DITR packets and frozen route caches are distinct for midpoint
-and endpoint. Asynchronous refresh publications retain actual packet/receiver
+of domain sweeps. Each DITR slot has its own packets and frozen route caches.
+Asynchronous refresh publications retain actual packet/receiver
 owners, not raw `Domain*` or interface-facade pointers. Standalone
 `Domain::PrepareStep` also uses this group protocol. Completion of every nested
 per-evaluation refresh and queued overlap remains in the active source audit;
@@ -351,7 +435,7 @@ and serialized against the bound state/workspace/engine.
 The nonlinear solve has one dispatch entry: `SolveNonlinearGroup`. Each policy
 implements its own `Solve` loop; no shared controller loop wraps it. The
 one-stage policy refreshes interfaces, then observes/corrects each domain. DITR
-refreshes midpoint interfaces and updates all midpoints, then refreshes endpoint
+refreshes intermediate-stage interfaces and updates those states, then refreshes endpoint
 interfaces and updates all endpoints, then observes the combined defects.
 `NonlinearSession` shares convergence/reference, CFL, cap, progress/checkpoint
 and resume bookkeeping. A locally converged/capped domain remains in interface
@@ -359,6 +443,61 @@ rounds until coordinated termination; held DITR states still complete required
 rate refreshes. The group agrees restored cursors once at entry and termination
 each round. These algorithmic agreements remain enabled independently of
 optional diagnostic checks.
+
+### Multidomain correction
+
+Multidomain simulations require CPU execution on every domain. The root
+setting `linearCoupling` defaults to `auto`. It selects `rankLocal` for a
+connected system with a common equation and schema, assembled
+block ILU, SGS or Jacobi, a supported implicit policy and common linear
+controls. Surface interfaces must refresh at `nonlinearIteration` cadence.
+TreeOverset refreshes at that cadence automatically. Single-domain, uncoupled
+and incompatible configurations resolve to `perDomain`. Read the concrete
+choice in the resolved root. Explicit `rankLocal` rejects incompatible inputs.
+Use explicit `perDomain` to reproduce independent corrections or to request
+mid-solve redistribution. Ownership stays fixed during a rank-local solve.
+Apply a live change to the iteration cap or linear tolerances on all domains.
+
+The single-stage policy observes all residuals before correcting. In
+`rankLocal` mode each domain writes its ordinary blocks directly through
+a prepared row and slot map. A directed interface contributes a receiver
+diagonal and a donor block for each flux sample, accumulated into one slot
+per donor cell. The approximate Jacobian uses cell means and frozen face
+signals. The nonlinear flux still receives the reconstructed trace. Held
+rows supply their physical means and impose zero increments.
+
+The block width includes the turbulence variables and independent species.
+ACM differentiates its numerical flux across the complete state. Compressible
+RANS and mixture blocks use the equation's pressure derivatives and include
+the velocity dependence of transported scalar fluxes. The acoustic and
+viscous radii stay frozen. The donor momentum or velocity columns are
+mapped back to donor axes. Chemistry stays in the ordinary domain source
+and diagonal operators. A chemical reactor half-step uses the same activity
+mask as transport.
+
+DITR uses two sequential spatial corrections per nonlinear iteration. Each
+slot exchanges reconstructed physical states at its own time, prepares its
+method equation and cached rate, assembles the active rows across local
+domains and scatters a common correction before reevaluating the spatial
+rate. The endpoint equation consumes the updated intermediate rate. Round
+zero only evaluates the two rates. Both slots finish before convergence is
+tested. The physical residual, the two independent ACM continuity checks
+and any requested refreshed endpoint test retain their usual meanings.
+
+On a moving overset mesh each slot owns its donor addresses, rigid-frame
+linearization, matrix graph and increment halo. The graphs are built once
+per attempted stage group and reused across iterations. Stationary meshes
+reuse one graph for both slots. `RankLinearWork()` reports the shared count
+of owned active rows and sums storage, halo rows and work over distinct
+graphs. A custom DITR update policy must declare `supportsRankLinear` and
+call `NonlinearSolveGroup::AdvanceCoupledStage` in stage order to participate.
+
+ILU factors the local union of active rows. SGS holds remote increments
+fixed across both scans. Jacobi uses one simultaneous sweep per exchange.
+All three use the same distributed operator and persistent halo, including
+ranks with zero rows. The zero-start first sweep has zero remote increments.
+Use at least two sweeps for off-rank increments to influence the correction.
+Linear reports on participating domains refer to the same solve.
 
 Nonlinear, linear and pMG sessions are move-only. Their mutable implementations
 reserve an operation-level exclusion ticket, outside numerical loops. The finest
@@ -518,12 +657,11 @@ transient with an outer residual stop is not this steady mode.
 
 `implicit.consoleInterval` enables rank-zero progress at selected nonlinear
 iterations; zero disables it. These norms are the uncompressed equation
-residual. Defaults use volume-integrated L2 and density-only convergence, tested
-against its running maximum within the solve and the absolute floor. The
-running-maximum reference is Euler's default behavior; `initial` remains an
-explicit alternative. Explicit controls are
-`normOrder=1|2`, `residualReference="initial"|"runningMaximum"` and the distinct
-component names in `residualComponents` (default `["rho"]`; `[]` selects every
+residual. Defaults use volume-integrated L2. Compressible flow selects
+density and retains an absolute floor. [ACM](CauchyACM.md) selects
+`u,v,w,p` and uses relative tests. Explicit controls are `normOrder=1|2`,
+`residualReference="stepRunningMaximum"|"runningMaximum"|"initial"` and the distinct
+component names in `residualComponents` (`[]` selects every
 resolved equation). Use names from the equation schema, e.g. `["rho", "rhou"]`
 or `["rhoY:H2", "rhoY:H2O"]`. A `block.component` spelling such as `flow.rho`
 disambiguates names. Unknown, ambiguous and duplicate selections fail at setup;
@@ -532,10 +670,61 @@ cell defect `r=V*defect`, L1 is `sum(abs(r))` and L2 is
 `sqrt(sum(r^2/V))`; neither result is divided by total volume. This matches
 Euler's volume-integrated absolute convention, while relative convergence
 remains a ratio of the same definition. Selection only controls
-acceptance: all component norms are still computed and reported. Reference
-norms reset at solve entry and running maxima include the current evaluation.
+acceptance: all component norms are still computed and reported. The default
+`stepRunningMaximum` carries each component's maximum observed residual forward
+to later implicit stages. Every fresh step or retry starts a new reference.
+An exact internal resume restores the reference saved with the nonlinear cursor.
+`runningMaximum` starts a separate maximum at each stage, and `initial` uses the
+stage's first observation. Reports always retain the current stage's initial
+residual. Single-stage methods and the coupled DITR solve use one reference for
+their single solve. Running maxima include the current evaluation.
 Single-level and finest p-FAS acceptance use the same small policy after the
 existing global norm reduction, with no additional collective.
+
+### Ordered component conditions
+
+An empty `implicit.convergenceConditions` uses `residualComponents` and the
+common tolerances. A nonempty sequence replaces that component test. For
+example, the following ACM settings make the pressure criterion less
+restrictive than the velocity criterion.
+
+```json
+{
+  "implicit": {
+    "absoluteTolerance": 0,
+    "relativeTolerance": 0.0025,
+    "convergenceConditions": [
+      {"components": ["u", "v", "w"]},
+      {"combine": "and", "components": ["p"], "relativeTolerance": 0.01}
+    ],
+    "algebraicRateRelativeTolerance": 0.1
+  }
+}
+```
+
+Each term names at least one component. Within the term all named components
+must satisfy `R[j] <= max(absoluteTolerance, relativeTolerance * reference[j])`.
+Missing or null tolerances inherit the current common controls, including
+steered values. An explicit zero suppresses that part of the threshold.
+When both parts vanish, only a zero residual passes. A component may recur in
+different terms. A term cannot contain duplicate names or aliases.
+
+The first term initializes the result. The connector defaults to `and`
+and belongs to the new term. A leading `or` is invalid. Evaluation is left
+to right, so `A or B and C` means `(A or B) and C`. The reported target
+ratio takes the maximum within each term, then the maximum for `and` or
+the minimum for `or`. The raw relative diagnostic still reports the
+worst current/reference ratio across the named components. It can exceed
+one term's tolerance while a different alternative passes.
+
+Component indices resolve once at setup. Each observation uses the same
+reduced norms on the host. All terms see the same reference history even
+when an earlier term passes. The separate ACM continuity test, minimum
+iteration count and any required reconstruction test still apply. A capped
+iterate remains marked unconverged when it fails any stopping condition.
+
+### Interpreting iteration histories
+
 Console physical-step, implicit-stage and nonlinear-iteration labels are
 one-based. The initial history row remains step zero as the pre-iteration
 state.
@@ -695,9 +884,11 @@ Shape/binding checks remain outside cell loops.
 
 The P1 and P0 coarse operators apply componentwise Barth limiting to their
 physical gradients by default. They also apply gradient positivity limiting
-for compressible equations. Use `implicit.multigrid.coarseGradientBarth`
-and `implicit.multigrid.coarseGradientPositivity` to disable the respective
-stages on both coarse levels. The P0 convection flux still uses cell means.
+for compressible equations. Set `implicit.multigrid.coarseGradientLimiter`
+to `"none"`, `"Barth"`, `"WBAP"`, or `"WBAP_Barth"` to choose the slope
+limiter for both levels. Its empty default uses the legacy
+`coarseGradientBarth` switch. `coarseGradientPositivity` independently controls
+gradient positivity. The P0 convection flux still uses cell means.
 These controls do not change the fine operator or the coarse increment and
 RHS/dTau positivity controls.
 
@@ -1311,25 +1502,24 @@ filtered WBAP/PP polynomial; false selects the unlimited VR polynomial for
 viscous values and derivatives. LVR alters the sweep equations and produces
 one polynomial for both roles when used alone, regardless of this switch.
 If reconstruction PP follows LVR, the pre-PP field is the LVR solution.
-At boundaries the exterior is generated from
-the convective interior, following Euler even with an unlimited viscous interior.
-No EOS work enters Riemann. `PolynomialViscousFlux` is a pure local numerical
-operator; `EquationSystem` owns the conservative-to-primitive chain rule and
-`PerfectGas` supplies the initial Newtonian/Fourier law.
+At a physical boundary the polynomial gradient is the interior viscous gradient
+plus `n * (U_face - U_left_vis)/d_n`, where `U_face` is evaluated from the viscous
+interior trace. A stationary no-slip wall imposes zero velocity. An isothermal
+compressible wall also imposes the wall temperature and retains the interior
+pressure. An externally supplied interface uses the conservative midpoint of
+the viscous interior and the received row. The convective exterior and the
+flux thermodynamic linearization are computed separately.
 
-The length is normal centroid separation clamped to `[0.25,2]` times
-`2*min(V_left,V_right)/A_face`, with doubled center-to-boundary distance for an
-exterior face. Setup caches it per incidence quadrature; no geometry or matrix
-allocation occurs in the residual loop. The boundary centroid is quadrature
-weighted (identical to the reference center for planar affine faces); exact
-curved-face/legacy geometric-center equivalence is not claimed.
+At an interior or periodic face the length is the normal centroid separation
+clamped to `[0.25,2]` times `2*min(V_left,V_right)/A_face`. At a boundary,
+setup constructs the reflected center using the quadrature-weighted face
+centroid, applies the same clamp with the owning cell volume, and halves the
+result to obtain `d_n`. Setup caches this distance per quadrature point.
 
-Only no-slip walls contribute boundary viscous flux in this mode; extrapolate,
-farfield, analytic, slip and DMR special boundaries use Euler's zero-viscous-flux
-convention. Adiabatic walls remove the normal temperature gradient. Isothermal
-viscous exterior density follows prescribed pressure/temperature without changing
-the inviscid exterior API. `noGRPOnWall=true` sets the no-slip jump coefficient to
-zero while retaining polynomial derivatives. Euler's optional pressure-primitive
+Compressible boundary viscous flux is evaluated at no-slip walls and coupled
+interfaces. Adiabatic walls remove normal heat conduction. `noGRPOnWall=true`
+suppresses the no-slip polynomial jump while retaining the interior derivatives.
+Euler's optional pressure-primitive
 penalty variant (`usePrimGradInVisFlux!=0`) is not implemented here.
 
 ```text
@@ -1523,13 +1713,13 @@ tickets. No time coefficient or history formula is duplicated in orchestration;
 a trial becomes committable only after its final group completes. Steady BDF1
 is `BeginStep(..., steady=true)`, with zero physical mass and source.
 
-Each DITR iteration applies the midpoint correction and then the endpoint correction. Each stage refreshes its rate. The policy observes the method-provided `I+H` residual after both updates and reports one iteration using the common CFL and convergence controls.
+Round zero refreshes the physical RHS at the midpoint and endpoint stage times and checks the coupled residual without correcting either state or growing CFL. Each subsequent DITR iteration applies the midpoint correction and then the endpoint correction. Each stage refreshes its rate. The policy observes the method-provided `I+H` residual after both updates and reports one iteration using the common CFL and convergence controls.
 
 `time.ditr.variant` selects `U2R2` (default) or `U2R1` for reaction-dominated
 stepping. Fraction and theta default to .55 and .9146. See [DITR](DITR.md) for
 its equations, state ownership and callback contracts. `LastCoupledTargetRatio`
-is the same selected-component residual-to-tolerance ratio as the single common
-nonlinear report, evaluated on I+H. A ratio at most one passes the residual
+combines the component result on I+H with any independent stage continuity
+ratios, taking their maximum. A ratio at most one passes the residual
 criterion; the reconstruction criterion may also be required. A cap accepted
 by the default policy retains `converged=false`.
 
@@ -1606,17 +1796,13 @@ The Python Domain constructor honors the configured physical time method.
 Stage reports expose the final equation evaluation's reconstruction sweep count
 and relative update. CSV `implicit_final_vr_sweeps`/`implicit_final_vr_update`
 are their maxima across the step's stage reports, distinct from `vr_sweeps`/
-`vr_relative_update` produced by the independent observation workspace. They
+`vr_relative_update` from the finest spatial workspace. They
 are not cumulative VR work counts or maxima over all inner RHS evaluations.
 Polynomial FAS reports the finest residual evaluation's VR, rather than a
 coarse smoother's last call. Failure-only correction-cap diagnostics include
 the actual initial/final component residuals, work counts, pseudo-CFL and this
 stage VR snapshot; accepted state/time/history remain unchanged on rejection.
-Observation reconstruction is seeded afresh from the accepted numerical guess,
-or its preserved backup during a pending/rejected trial. It neither carries its
-own previous output's polynomial forward nor resets a converged boundary
-polynomial to zero. Repeated diagnostics therefore remain deterministic for
-the same accepted numerical state and cannot change the stepping trajectory.
+Observation packs primary fields from the requested means and consumes the latest available finest RHS publication. Reporting never updates a polynomial or owns a second reconstruction workspace. The last evaluated RHS can describe a different iterate than the accepted means during an active or rejected trial.
 Restart without saved coefficients intentionally cold-starts that numerical
 guess, as documented; exact diagnostic/trajectory continuation then need not
 match a warm restart.
@@ -1893,9 +2079,9 @@ cmake --build build --target dnds_test_cauchy_finite_volume_physics dnds_test_ca
 ctest --test-dir build -R '^dnds_cauchy_(finite_volume_physics|nonlinear)_np(1|2|4|8)$' --output-on-failure -j1
 ```
 
-## Frozen-state phase benchmark
+## Timing and Caliper instrumentation
 
-For mesh inputs, invocation and timer interpretation, see the [frozen-state benchmark guide](../guides/cauchy_implicit_benchmarks.md).
+For canonical `cauchy_solver` CLI profiling and timeline interpretation, see the [Cauchy timing and Caliper guide](../guides/cauchy_implicit_benchmarks.md).
 
 ### Linear algebra and controller instrumentation
 
@@ -2211,3 +2397,19 @@ Subsequent midpoint and endpoint publications are independent. Exact
 internal DITR checkpoints store and remap both arrays by cell alongside
 the method-owned rates when the selected source policy requires them.
 Older exact checkpoints lacking these arrays cannot resume that combination.
+
+### Spatial diagnostics and whole-step rollback
+
+The nonlinear stopping residual belongs to the time method. The accepted-step report instead combines accepted means with the last available finest spatial residual and wall forces. Visualization packs the requested means and available last-RHS fluxes on the compute stream. File output owns the staged fields. Neither reporting path sweeps VR. Before the first spatial evaluation the spatial residual norm is unavailable (NaN), and the steady residual reference starts at the first available measurement.
+
+The solver submits its defect and local norm reduction directly after the final flux/source rows on the domain compute stream. DITR submits each stage's rate normalization there. The stop gate observes the scalar reduction. The final correction copy is ordered on the same stream as its following RHS. Ordinary MPI, host-observed numerical admissibility, adaptive linear solvers and requested output can still require host synchronization.
+
+A rejected trial is discarded as a whole. By default the next attempt keeps the accepted means and clears the trial polynomial and LVR history. Set `time.exactReconstructionRollback` to retain the accepted polynomial and limiter history for exact retries. This is independent of `output.checkpointReconstruction`, which requests coefficients for an accepted-step restart. An internal exact checkpoint always preserves the active method stages and their reconstructions; it includes the pre-step polynomial only if exact rollback was enabled.
+
+An implicit DIRK stage normalizes its terminal integrated spatial residual by
+cell volume into the method-owned rate slot before the internal checkpoint
+callback. Completing that stage reads the saved rate for any algebraic check.
+The explicit initial DIRK stage still requires its first spatial evaluation.
+A Strang post-transport chemical half-step changes the means without refreshing
+transport fluxes or advancing VR. Historical exact terminal DIRK checkpoints
+predating the saved rate require a means-only import or a step checkpoint.

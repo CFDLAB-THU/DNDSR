@@ -55,12 +55,12 @@ namespace DNDS::Cauchy
                                                   !Algebra::Detail::Overlaps(output.Storage(), fields->PhysicalField(iField).Ghost().Storage()),
                                               "face output aliases equation fields");
         }
-        if (!work.meanOnly && _data->settings.numerics.ransCellCenterViscosity)
+        if (_data->fluxPolicy.UsesDESDissipation() || (!work.meanOnly && _data->settings.numerics.ransCellCenterViscosity))
         {
             if (!auxiliary && work.rhsAuxiliary)
                 auxiliary.Emplace(*work.rhsAuxiliary);
             DNDS_check_throw_info(auxiliary && auxiliary->cellTurbulentViscosity,
-                                  "RANS face viscosity requires the prepared cell turbulent viscosity Array");
+                                  "RANS face viscosity or DES dissipation requires prepared cell turbulence");
         }
         if (auxiliary)
         {
@@ -81,6 +81,13 @@ namespace DNDS::Cauchy
         auto evaluator = _data->equation.MakePointEvaluator(work.workers ? work.workers->Acquire() : Physics::Chemistry::ChemicalWorkerPool::Lease{},
                                                             {true, true, true, false, false});
         work.ApplyRHS(state, residual, region, evaluator, time, auxiliary, faceOutput, incoming);
+        if (work.hostWallColumns)
+        {
+            R::EagerEngine engine;
+            work.SubmitHostWallColumns(engine, engine.CreateCPUStream(), state, residual,
+                                       faceOutput ? *faceOutput : work.faceFlux, region);
+            engine.Synchronize();
+        }
         work.boundaryMomentumCurrent = region == CFV::ReconstructionRegion::All;
         work.boundaryFacialFluxCurrent = work.boundaryMomentumCurrent && work.captureBoundaryFlux && !faceOutput;
     }

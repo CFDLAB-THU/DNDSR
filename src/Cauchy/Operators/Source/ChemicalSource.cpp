@@ -5,6 +5,7 @@
 #include "Cauchy/Physics/PointProperties.hpp"
 #include "Cauchy/State/EquationDofAlgebra.hpp"
 #include "DNDS/Core/OMP.hpp"
+#include "CFV/Plans/FiniteVolumePlan.hpp"
 #include <limits>
 
 namespace DNDS::Cauchy
@@ -13,12 +14,16 @@ namespace DNDS::Cauchy
     {
         void AdvanceChemicalTeam(const EquationSystem &equation, const EquationDofs &state, EquationDofs &values,
                                  std::vector<Physics::Chemistry::ChemicalWorkerPool::Lease> team, real dt,
-                                 const Physics::Chemistry::ReactorStepSettings &controls, real sourceScale)
+                                 const Physics::Chemistry::ReactorStepSettings &controls, real sourceScale,
+                                 Runtime::ArrayView<const uint8_t> activity = {})
         {
             state.RequireSchema(equation.Schema());
             state.RequireCompatible(values);
             EquationDofOperations::RequireDistinct(state, values);
             controls.Validate();
+            activity.ValidateDevice(Runtime::Device::Host());
+            DNDS_check_throw_info(!activity.RowCount() || (activity.RowCount() >= index(state.Space().OwnedRows()) && activity.Width() == 1),
+                                  "chemical stage activity differs from owned state rows");
             DNDS_check_throw_info(equation.HasMixture() && state.Device() == Runtime::Device::Host() &&
                                       std::isfinite(dt) && dt >= 0 && std::isfinite(sourceScale) && sourceScale >= 0,
                                   "unavailable or invalid constant-volume chemical step");
@@ -52,7 +57,7 @@ namespace DNDS::Cauchy
             const Runtime::MetadataBuffer<EquationBlockArrayView<const real>> sourceMetadata(from);
             const Runtime::MetadataBuffer<EquationBlockArrayView<real>> targetMetadata(to);
             RequireNumericalSuccess(CPU::AdvanceChemicalRows(sourceMetadata.HostView(), targetMetadata.HostView(), flow, species, target,
-                                                             {evaluators.data(), index(evaluators.size())}, independent, dt, controls, sourceScale),
+                                                             {evaluators.data(), index(evaluators.size())}, independent, dt, controls, sourceScale, activity),
                                     "AdvanceChemicalRows");
         }
     }
@@ -69,6 +74,22 @@ namespace DNDS::Cauchy
                                const Physics::Chemistry::ReactorStepSettings &controls, real sourceScale)
     {
         AdvanceChemicalTeam(equation, state, values, pool.AcquireUpTo(OMP::DistributedThreads()), dt, controls, sourceScale);
+    }
+    void AdvanceChemicalSource(const CFV::FiniteVolumePlan &metrics, const EquationSystem &equation,
+                               const EquationDofs &state, EquationDofs &values,
+                               const Physics::Chemistry::ChemicalWorkerPool &pool, real dt,
+                               const Physics::Chemistry::ReactorStepSettings &controls, real sourceScale)
+    {
+        metrics.Validate();
+        DNDS_check_throw_info(metrics.Device() == Runtime::Device::Host() && state.Space().Same(metrics.Space()),
+                              "chemical stage geometry differs from state ownership or backend");
+        const auto read = metrics.AcquireRead();
+        read.VisitCells([&](const auto &cells)
+                        {
+            Runtime::ArrayView<const uint8_t> activity;
+            if constexpr (!std::is_same_v<std::decay_t<decltype(cells)>, CFV::StoredFiniteVolumeCellView>)
+                activity = cells.active;
+            AdvanceChemicalTeam(equation, state, values, pool.AcquireUpTo(OMP::DistributedThreads()), dt, controls, sourceScale, activity); });
     }
     void EvaluateChemicalSource(const EquationSystem &equation, const EquationDofs &state,
                                 EquationDofs &values, Physics::Chemistry::ChemicalWorkerPool::Lease worker,

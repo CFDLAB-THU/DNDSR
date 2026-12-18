@@ -13,7 +13,15 @@ namespace DNDS::Cauchy::CUDA
         using Input = R::ArrayView<const real, R::AccessBoundsChecks, R::TableRows>;
         using Output = R::ArrayView<real, R::AccessBoundsChecks, R::TableRows>;
         using Status = R::ArrayView<NumericalStatus, R::AccessBoundsChecks, R::FixedRows<1>>;
-        __global__ void VelocityPressureRows(Input state, Output output, Status status)
+        using Activity = R::ArrayView<const uint8_t>;
+        void ValidateActivity(R::Device device, Activity active, index rows)
+        {
+            if (!active.RowCount())
+                return;
+            active.ValidateDevice(device);
+            DNDS_check_throw_info(active.Width() == 1 && active.RowCount() >= rows, "output activity shape differs from owned state");
+        }
+        __global__ void VelocityPressureRows(Input state, Output output, Status status, Activity active)
         {
             for (index row = index(blockIdx.x) * blockDim.x + threadIdx.x; row < state.RowCount(); row += index(blockDim.x) * gridDim.x)
             {
@@ -21,16 +29,25 @@ namespace DNDS::Cauchy::CUDA
                 for (int j = 0; j < state.Width(); ++j)
                 {
                     output(row, j) = state(row, j);
-                    if (!std::isfinite(state(row, j)))
+                    if ((!active.RowCount() || active(row, 0)) && !std::isfinite(state(row, j)))
                         ok = NumericalStatus{NumericalError::InvalidState, j}.At(row);
                 }
                 status(row, 0) = ok;
             }
         }
-        __global__ void OutputRows(PerfectGas gas, Input state, Output output, Status status)
+        __global__ void OutputRows(PerfectGas gas, Input state, Output output, Status status, Activity active)
         {
             for (index iRow = index(blockIdx.x) * blockDim.x + threadIdx.x; iRow < state.RowCount(); iRow += index(gridDim.x) * blockDim.x)
             {
+                if (active.RowCount() && !active(iRow, 0))
+                {
+                    for (index j = 0; j < state.Width(); ++j)
+                        output(iRow, j) = state(iRow, j);
+                    for (index j = state.Width(); j < output.Width(); ++j)
+                        output(iRow, j) = 0;
+                    status(iRow, 0) = {};
+                    continue;
+                }
                 FlowState flow{};
                 for (int j = 0; j < 5; ++j)
                     flow[j] = state(iRow, j);
@@ -57,25 +74,27 @@ namespace DNDS::Cauchy::CUDA
             }
         }
     }
-    void PrepareVelocityPressureOutput(R::ExecutionContext context, Input state, Output output, Status status)
+    void PrepareVelocityPressureOutput(R::ExecutionContext context, Input state, Output output, Status status, Activity active)
     {
         R::ValidateViewDevices(context.device, state, output, status);
+        ValidateActivity(context.device, active, state.RowCount());
         DNDS_check_throw_info(context.device.space == R::MemorySpace::CUDA && state.Width() >= 4 && state.Width() <= 6 &&
                                   output.Width() == state.Width() && output.RowCount() == state.RowCount() &&
                                   status.RowCount() == state.RowCount() && state.kind == R::RowLayoutKind::Table &&
                                   output.kind == R::RowLayoutKind::Table,
                               "invalid ACM output bindings");
-        R::CheckKernelArgumentBudget<Input, Output, Status>();
+        R::CheckKernelArgumentBudget<Input, Output, Status, Activity>();
         if (!state.RowCount())
             return;
         const auto blocks = unsigned(std::min<index>((state.RowCount() - 1) / 128 + 1, INT_MAX));
-        VelocityPressureRows<<<blocks, 128, 0, R::CUDAStream(context)>>>(state, output, status);
+        VelocityPressureRows<<<blocks, 128, 0, R::CUDAStream(context)>>>(state, output, status, active);
         DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "ACM output launch failed");
     }
-    void PrepareOutputFields(R::ExecutionContext context, PerfectGas gas, Input state, Output output, Status status)
+    void PrepareOutputFields(R::ExecutionContext context, PerfectGas gas, Input state, Output output, Status status, Activity active)
     {
         DNDS_check_throw_info(context.device.space == R::MemorySpace::CUDA, "output fields require CUDA placement");
         R::ValidateViewDevices(context.device, state, output, status);
+        ValidateActivity(context.device, active, state.RowCount());
         gas.Validate();
         DNDS_check_throw_info(state.Width() >= 5 && state.Width() <= 7 && output.Width() == state.Width() + 6 &&
                                   output.RowCount() == state.RowCount() && status.RowCount() == state.RowCount() &&
@@ -83,10 +102,10 @@ namespace DNDS::Cauchy::CUDA
                               "CUDA output fields require combined AoS flow5/SA/2EQ");
         if (!state.RowCount())
             return;
-        R::CheckKernelArgumentBudget<PerfectGas, Input, Output, Status>();
+        R::CheckKernelArgumentBudget<PerfectGas, Input, Output, Status, Activity>();
         const auto blocks = unsigned(std::min<index>((state.RowCount() - 1) / 128 + 1, INT_MAX));
         DNDS_check_throw_info(cudaSetDevice(context.device.ordinal) == cudaSuccess, "CUDA output device selection failed");
-        OutputRows<<<blocks, 128, 0, ::DNDS::Runtime::CUDAStream(context)>>>(gas, state, output, status);
+        OutputRows<<<blocks, 128, 0, ::DNDS::Runtime::CUDAStream(context)>>>(gas, state, output, status, active);
         DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "CUDA output field launch failed");
     }
 }

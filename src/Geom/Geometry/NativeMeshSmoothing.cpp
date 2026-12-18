@@ -209,11 +209,12 @@ namespace DNDS::Geom
                 real result = 0;
                 const index workers = OMP::DistributedThreads();
                 std::vector<real> partials(size_t(workers > 1 ? workers : 0));
-                OMP::SumRows(values.RowCount(), {&result, 1}, {partials.data(), index(partials.size())}, [&](index row, auto sum) noexcept -> NumericalStatus
-                             {
+                const auto sumStatus = OMP::SumRows(values.RowCount(), {&result, 1}, {partials.data(), index(partials.size())}, [&](index row, auto sum) noexcept -> NumericalStatus
+                                                    {
                     for (size_t component = 0; component < 3; ++component)
                         sum[0] += a.View()(row, component) * b.View()(row, component);
                     return {}; });
+                DNDS_check_throw_info(sumStatus, "native smoothing dot product failed");
                 // The team is joined before the controller's distributed dot.
                 MPI_Allreduce(MPI_IN_PLACE, &result, 1, DNDS_MPI_REAL, MPI_SUM, mpi.comm);
                 return result;
@@ -342,7 +343,7 @@ namespace DNDS::Geom
                     if (!FaceIDIsInternal(infoRead.View()(size_t(face),0).zone))
                         for (auto global : globals) if (nodes.Owner(global) == mpi.rank)
                         {
-                            auto &role = mask.View()(size_t(nodes.OwnerLocalRow(global)),0);
+                            auto &role = mask.BorrowElement(size_t(nodes.OwnerLocalRow(global)),0);
                             if (role == uint8_t(NativeSmoothingConstraint::Interior)) role = uint8_t(NativeSmoothingConstraint::OtherBoundary);
                         }
                     continue;
@@ -373,7 +374,7 @@ namespace DNDS::Geom
                     {
                         const auto local = nodes.GlobalToLocal(spanNodes[vertex]);
                         DNDS_check_throw_info(local,"native smoothing normal node is absent");
-                        const auto values = normalRead.View()[size_t(*local)];
+                        const auto values = normalRead.BorrowRow(size_t(*local));
                         for (size_t at = 0; at < values.size(); at += 3)
                         {
                             tPoint normal{values[at],values[at+1],values[at+2]};

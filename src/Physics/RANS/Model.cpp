@@ -16,6 +16,9 @@ namespace DNDS::Physics::RANS
             _kind = ModelKind::RealizableKE;
         else
             DNDS_check_throw_info(_settings.model == "none", "unknown RANS model: " + _settings.model);
+        DNDS_check_throw_info(_settings.saDensityCorrection == SADensityCorrection::None ||
+                                  (_kind == ModelKind::SA && _settings.saDensityCorrection == SADensityCorrection::CatrisAupoixCons),
+                              "CatrisAupoixCons requires SA and a valid saDensityCorrection selector");
         DNDS_check_throw_info(_kind != ModelKind::None || !_settings.useQCR, "QCR requires a RANS closure");
         const auto positive = [](real value)
         { return std::isfinite(value) && value > 0; };
@@ -24,16 +27,20 @@ namespace DNDS::Physics::RANS
         DNDS_check_throw_info(positive(_settings.viscosityReference) && positive(_settings.turbulentPrandtl) &&
                                   positive(_settings.turbulentSchmidt) && positive(_settings.desScale),
                               "invalid RANS scales");
-        DNDS_check_throw_info(_settings.desMode >= 0 && _settings.desMode <= 3 &&
+        DNDS_check_throw_info(_settings.desMode >= SAHybridMode::DDES && _settings.desMode <= SAHybridMode::DES97 &&
                                   (_settings.saVersion == 0 || _settings.saVersion == 1 || _settings.saVersion == 9001),
                               "invalid SA variant or DES mode");
+        DNDS_check_throw_info(_settings.sstHybridMode == SSTHybridMode::F2Shielded ||
+                                  (_kind == ModelKind::KOmegaSST &&
+                                   (_settings.sstHybridMode == SSTHybridMode::IDDES || _settings.sstHybridMode == SSTHybridMode::WMLES)),
+                              "SST hybrid mode requires KOmegaSST and a valid selector");
         DNDS_check_throw_info(nonnegative(_settings.sa.productionLimit) && nonnegative(_settings.kOmega.productionLimit) &&
                                   nonnegative(_settings.kOmega.turbulentViscosityLimit) && nonnegative(_settings.sst.productionLimit) &&
                                   nonnegative(_settings.sst.turbulentViscosityLimit) && nonnegative(_settings.realizableKE.turbulentViscosityLimit),
                               "invalid RANS kernel limit");
         _parameters = {_kind, _settings.viscosityReference, _settings.turbulentPrandtl, _settings.turbulentSchmidt,
                        _settings.desScale, _settings.desMode, _settings.saVersion, _settings.saRotationCorrection,
-                       _settings.sa, _settings.kOmega, _settings.sst, sstProduction};
+                       _settings.sa, _settings.kOmega, _settings.sst, sstProduction, _settings.sstHybridMode, _settings.saDensityCorrection};
     }
     std::array<const char *, 2> Model::ComponentNames() const
     {
@@ -74,10 +81,35 @@ namespace DNDS::Physics::RANS
                 viscosity / std::max(point.state[0] * _settings.turbulentSchmidt, verySmallReal)};
     }
 
+    namespace
+    {
+        NumericalStatus CheckRealizableKEPoint(const Point &point) noexcept
+        {
+            if (!(point.state[0] > 0 && point.molecularViscosity > 0 && point.wallDistance > 0) ||
+                !std::isfinite(point.molecularViscosity) || !std::isfinite(point.wallDistance) ||
+                (!point.incompressible && (!(point.cp > 0 && point.gamma > 1) || !std::isfinite(point.cp) || !std::isfinite(point.gamma))))
+                return {NumericalError::InvalidState, 1};
+            for (int j = 0; j < 7; ++j)
+            {
+                if (point.incompressible && j == 4)
+                    continue;
+                if (!std::isfinite(point.state[j]))
+                    return {NumericalError::InvalidState, 10 + j};
+                for (int d = 0; d < 3; ++d)
+                    if (!std::isfinite(point.gradient(d, j)))
+                        return {NumericalError::InvalidState, 20 + 3 * j + d};
+            }
+            return {};
+        }
+    }
+
     NumericalResult<TurbulentTransport> Model::TryTransport(const Point &point, real preparedViscosity) const noexcept
     {
         if (_parameters.Supported())
             return RANS::TryTransport(_parameters, point, preparedViscosity);
+        const auto checked = CheckRealizableKEPoint(point);
+        if (!checked)
+            return checked;
         const auto result = preparedViscosity < 0 ? Transport(point) : // CPU-only legacy RealizableKE.
                                 TransportFromViscosity(point, preparedViscosity, _settings.turbulentPrandtl, _settings.turbulentSchmidt);
         if (!std::isfinite(result.viscosity) || !std::isfinite(result.conductivity) || !std::isfinite(result.speciesDiffusivity))
@@ -89,6 +121,11 @@ namespace DNDS::Physics::RANS
     {
         if (_parameters.Supported())
             return RANS::TryDiffusionFlux(_parameters, point, normal, turbulentViscosity);
+        const auto checked = CheckRealizableKEPoint(point);
+        if (!checked)
+            return checked;
+        if (!normal.allFinite() || !std::isfinite(turbulentViscosity))
+            return NumericalStatus{NumericalError::InvalidInput};
         const auto result = DiffusionFlux(point, normal, turbulentViscosity);
         if (!std::isfinite(result[0]) || !std::isfinite(result[1]))
             return NumericalStatus{NumericalError::InvalidState};
@@ -101,6 +138,9 @@ namespace DNDS::Physics::RANS
             return RANS::TrySource(_parameters, point, mode);
         if (mode != 0 && mode != 1)
             return NumericalStatus{NumericalError::InvalidInput};
+        const auto checked = CheckRealizableKEPoint(point);
+        if (!checked)
+            return checked;
         // RealizableKE does not enter the DES/SST cellLength throw path.
         const auto result = EvaluateSource(point, mode);
         if (!std::isfinite(result[0]) || !std::isfinite(result[1]))
@@ -123,7 +163,8 @@ namespace DNDS::Physics::RANS
         switch (_kind)
         {
         case ModelKind::SA:
-            GetVisFlux_SA<3>(point.state, gradient, normal, _settings.viscosityReference, point.molecularViscosity, flux);
+            GetVisFlux_SA<3>(point.state, gradient, normal, _settings.viscosityReference, point.molecularViscosity, flux,
+                             _settings.saDensityCorrection);
             break;
         case ModelKind::KOmegaWilcox:
             GetVisFlux_KOWilcox<3>(point.state, gradient, normal, turbulentViscosity, point.wallDistance, point.molecularViscosity, flux, _settings.kOmega);
@@ -150,14 +191,15 @@ namespace DNDS::Physics::RANS
         case ModelKind::SA:
             GetSource_SA<3>(point.state, point.gradient, _settings.viscosityReference, point.molecularViscosity, point.gamma,
                             std::min(point.wallDistance, std::pow(veryLargeReal, 1. / 6.)), _settings.desScale, point.cellLength, _settings.desMode,
-                            source, _settings.saRotationCorrection, mode, _settings.sa, _settings.saVersion);
+                            source, _settings.saRotationCorrection, mode, _settings.sa, _settings.saVersion, _settings.saDensityCorrection);
             break;
         case ModelKind::KOmegaWilcox:
             GetSource_KOWilcox<3>(point.state, point.gradient, point.molecularViscosity, point.wallDistance, source, mode, _settings.kOmega);
             break;
         case ModelKind::KOmegaSST:
             GetSource_SST<3>(point.state, point.gradient, point.molecularViscosity, point.wallDistance,
-                             point.cellLength * _settings.desScale, source, mode, _settings.sst, _parameters.sstProduction);
+                             point.cellLength * _settings.desScale, source, mode, _settings.sst, _parameters.sstProduction,
+                             point.cellLength, _settings.desScale, _settings.sstHybridMode);
             break;
         case ModelKind::RealizableKE:
             GetSource_RealizableKe<3>(point.state, point.gradient, point.molecularViscosity, point.wallDistance, source, mode, _settings.realizableKE);

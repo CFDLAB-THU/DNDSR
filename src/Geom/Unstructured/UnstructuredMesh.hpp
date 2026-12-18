@@ -4,6 +4,7 @@
 #include "Geom/Periodic/PeriodicInfo.hpp"
 #include "Geom/Math/RadialBasisFunction.hpp"
 #include "DNDS/Config/ConfigParam.hpp"
+#include "DNDS/Core/LockedSharedPtr.hpp"
 #include "Geom/Transition/ReorderPlan.hpp"
 #include "Geom/Access/MeshAccess.hpp"
 #include "Geom/Compat/LegacyMeshRead.hpp"
@@ -13,6 +14,7 @@
 #include "Geom/Access/MeshMutation.hpp"
 #include "Geom/Unstructured/UnstructuredMeshState.hpp"
 #include "Geom/IO/NativeMeshSerialOutput.hpp"
+#include "Geom/IO/VTKHDFTypes.hpp"
 // Legacy field/output schedule types; no legacy mesh allocations are owned.
 #include "Geom/Compat/LegacyMeshDeviceView.hpp"
 
@@ -41,18 +43,24 @@ namespace DNDS::Geom
     {
     private:
         std::shared_ptr<const uint8_t> _entityIdentity = std::make_shared<const uint8_t>(0);
-        std::shared_ptr<const UnstructuredMeshState> _nativeState;
+        LockedSharedPtr<const UnstructuredMeshState> _nativeState;
         // Keep the facade's raw MPIInfo handle alive independently of state
         // replacement, including replacement by a caller-managed publication.
         std::shared_ptr<Runtime::CommunicationContext> _mpiOwner;
-        std::shared_ptr<const NativeSmoothingWorkspace> _nativeSmoothing;
+        LockedSharedPtr<const NativeSmoothingWorkspace> _nativeSmoothing;
+        mutable std::mutex _cacheMutex;
         friend class UnstructuredMeshState;
         friend class MeshEdit;
         friend class PreparedMeshTransition;
+        std::shared_ptr<const UnstructuredMeshState> RequireNative() const
+        {
+            auto state = _nativeState.Load();
+            DNDS_check_throw_info(state, "native mesh state is not published");
+            return state;
+        }
         const UnstructuredMeshState &Native() const
         {
-            DNDS_check_throw_info(_nativeState, "native mesh state is not published");
-            return *_nativeState;
+            return *RequireNative();
         }
         const UnstructuredMeshView &NativeBorrowedView(MeshRelation relation) const
         {
@@ -94,13 +102,8 @@ namespace DNDS::Geom
         Periodicity periodicInfo;
         Runtime::VersionTracker versions;
         std::vector<index> node2parentNode, node2bndNode, cell2parentCell;
-        struct HDF5OutSetting
-        {
-            size_t chunkSize = 128;
-            int deflateLevel = 1;
-            bool coll_on_data = false;
-            bool coll_on_meta = true;
-        } hdf5OutSetting;
+        using HDF5OutSetting = VTKHDFSettings;
+        HDF5OutSetting hdf5OutSetting;
         struct ElevationInfo
         {
             real RBFRadius = 1;
@@ -114,16 +117,18 @@ namespace DNDS::Geom
         UnstructuredMesh(const MPIInfo &mpi_, int dim_) : mpi(mpi_), dim(dim_) {}
         UnstructuredMesh(const UnstructuredMesh &) = delete;
         UnstructuredMesh &operator=(const UnstructuredMesh &) = delete;
-        bool HasNativeState() const { return bool(_nativeState); }
+        bool HasNativeState() const { return _nativeState.HasValue(); }
         /// Immutable setup metadata; no geometry validation, read lease or MPI.
         std::shared_ptr<Runtime::CommunicationContext> PreparationCommunication() const
         {
-            return _nativeState ? _nativeState->PreparationCommunication() : nullptr;
+            const auto state = _nativeState.Load();
+            return state ? state->PreparationCommunication() : nullptr;
         }
         std::shared_ptr<const UnstructuredMeshState> CurrentNativeState() const
         {
-            Native().Validate();
-            return _nativeState;
+            auto state = RequireNative();
+            state->Validate();
+            return state;
         }
         MeshReadRequirements CurrentNativeRequirements() const { return Native().Requirements(); }
         std::vector<AdjacencyDescriptor> AdjacencyKeys() const { return Native().RelationKeys(); }
@@ -153,9 +158,21 @@ namespace DNDS::Geom
             Runtime::CommunicationDetail::Preflight(versions.CanMutate(), mpi.comm, collectivePreflight,
                                                     "mesh mutation blocked by an active reader, writer or failed transition");
         }
-        int getDim() const { return _nativeState ? Native().BorrowHostView().Dimension() : dim; }
-        bool IsPeriodic() const { return _nativeState ? Native().BorrowHostView().IsPeriodic() : isPeriodic; }
-        const Periodicity &PeriodicMetadata() const { return _nativeState ? Native().BorrowHostView().Periodic() : periodicInfo; }
+        int getDim() const
+        {
+            const auto state = _nativeState.Load();
+            return state ? state->BorrowHostView().Dimension() : dim;
+        }
+        bool IsPeriodic() const
+        {
+            const auto state = _nativeState.Load();
+            return state ? state->BorrowHostView().IsPeriodic() : isPeriodic;
+        }
+        const Periodicity &PeriodicMetadata() const
+        {
+            const auto state = _nativeState.Load();
+            return state ? state->BorrowHostView().Periodic() : periodicInfo;
+        }
         const Periodicity &Periodic() const { return PeriodicMetadata(); }
         MPIInfo &getMPI() { return mpi; }
         const MPIInfo &getMPI() const { return mpi; }
@@ -292,8 +309,9 @@ namespace DNDS::Geom
         void ElevatedNodesSolveInternalSmoothV1Old();
         std::shared_ptr<const NativeSmoothingWorkspace> BoundarySmoothingWorkspace() const
         {
-            DNDS_check_throw_info(_nativeSmoothing, "prepare boundary smoothing workspace before diagnostics");
-            return _nativeSmoothing;
+            auto work = _nativeSmoothing.Load();
+            DNDS_check_throw_info(work, "prepare boundary smoothing workspace before diagnostics");
+            return work;
         }
         void ApplyGeometryTransform(const Eigen::Matrix3d &rotation, real scale);
         void ApplyAffineGeometryTransform(const Eigen::Matrix3d &, const tPoint &offset = tPoint::Zero());
@@ -330,12 +348,7 @@ namespace DNDS::Geom
             double t, MPI_Comm commDup);
         /// Additional typed arrays. Integer cell rows follow the owned cell
         /// order; field arrays are identical across the output communicator.
-        struct VTKHDFExtraFields
-        {
-            std::vector<std::pair<std::string, SpanView<const int>>> cellIntegers;
-            std::vector<std::pair<std::string, std::vector<int>>> fieldIntegers;
-            std::vector<std::pair<std::string, std::vector<std::string>>> fieldStrings;
-        };
+        using VTKHDFExtraFields = Geom::VTKHDFExtraFields;
         /// Per-call settings avoid mutating the shared mesh for independent
         /// output consumers. The historical overload retains its ABI.
         void PrintParallelVTKHDFDataArray(
@@ -348,12 +361,13 @@ namespace DNDS::Geom
             double t, MPI_Comm commDup, const HDF5OutSetting *settings,
             const VTKHDFExtraFields &extra = {});
         void PrintMeshCGNS(std::string fname, const t_FBCID_2_Name &fbcid2name, const std::vector<std::string> &allNames);
-        void SetHDF5OutSetting(size_t chunkSiz, int deflateLevel, bool coll_on_data, bool coll_on_meta)
+        void SetHDF5OutSetting(size_t chunkSiz, int deflateLevel, bool coll_on_data, bool coll_on_meta, bool bitshuffleLZ4 = false)
         {
             hdf5OutSetting.chunkSize = chunkSiz;
             hdf5OutSetting.deflateLevel = deflateLevel;
             hdf5OutSetting.coll_on_data = coll_on_data;
             hdf5OutSetting.coll_on_meta = coll_on_meta;
+            hdf5OutSetting.bitshuffleLZ4 = bitshuffleLZ4;
         }
         struct WallDistOptions
         {

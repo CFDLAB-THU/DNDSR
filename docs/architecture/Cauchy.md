@@ -1,62 +1,142 @@
-# Cauchy solver: module contracts and implementation ledger
+# Cauchy solver contracts
 
 For the current extended-physics capability summary, use
 [Cauchy equation state](CauchyState.md), [shared Physics](Physics.md) and
-[the PP policy](CauchyPositivity.md). The dated checkpoints below retain their
-historical scope and validation limits. Physical correctness and usable solver
-capabilities take priority over broad UT matrices or strict performance tuning.
+[the PP policy](CauchyPositivity.md).
 
 The simulation and its registered update policy coordinate domain-local spatial,
 linear and time operators. CPU profiles include compressible mixtures and ACM.
 CUDA supports the combined-AoS perfect-gas and ACM profiles in the
-[kernel dispatch catalog](CauchyDispatch.md). Pressure-referenced reciprocal
-ACM interfaces have moving-domain coverage. Closed-component gauge projection
-and cross-domain moving-wall distances have separate qualification requirements.
+[kernel dispatch catalog](CauchyDispatch.md). See [ACM](CauchyACM.md) for
+pressure references on directed connections and closed components.
 The [equation-state and implicit implementation history](https://github.com/harryzhou2000/DNDSR/blob/cfab6865f30aa8ec21a31cbbdeada70e12d9d15b/docs/dev/cauchy_state_implicit_history.md)
 records earlier CPU-only milestones and case limitations.
 
+## Mesh and coupling modes
+
+The application drives one `Simulation`. A rank constructs a `Domain` for
+each local membership. Its prepared geometry exposes either an unstructured
+mesh or a Cartesian tree. FV and reconstruction select typed operations there.
+The same update policy schedules the local domains and coordinates acceptance.
+
+| Mode | Geometry and state during a step | Execution |
+|---|---|---|
+| Single unstructured or [static Cartesian](CartesianDomain.md) | Fixed topology. A Cartesian solid mask can disable rows. Static forcing uses a relaxation source. | CPU or supported single-domain CUDA profile |
+| Directed surface interfaces | Rigid poses change the projection between boundary patches. Each domain retains its cell set. | CPU, ordered rank subsets |
+| [TreeOverset](TreeOverset.md) | An unstructured foreground (FG) and a Cartesian background (BG) exchange volume samples at receiver faces. Each FG has its own BG connections. Hole masks and ownership stay fixed for the interval. | CPU, independent subsets or joint weighted SFC |
+| [Immersed wall](CartesianImmersedWall.md) | One Cartesian tree per trial. Fluid centers carry independent equations. Solid-side ghost values depend on the wall velocity and fluid extension. Roles can change between stage times. | One CPU domain, laminar Newtonian ACM, unlimited direct Green–Gauss P1 |
+
+**Moving fitted walls.** At an accepted time `PreparePhysicalInterval()`
+returns the available motion budget. When it expires, the simulation
+reassembles at the current pose before the next trial. Adaptation, ownership
+transfer, newly active rows, interface plans, pressure components and linear
+graphs must all be ready before publication. A failed remap leaves the old
+epoch intact. Reacquire domain references and geometry views after replacement.
+Within the interval, stage times select poses, donor addresses and frame
+transforms. A rejected step can retry on that assembly. Point sampling and
+cross-domain activation carry no conservation guarantee.
+
+**Moving immersed walls.** Each trial prepares one candidate tree and
+samples the wall at the method's stage times. History for a newly fluid
+center comes from the constrained old-pose extension. Rejection discards
+the trial. Only the accepted tree and masks can be checkpointed or visualized.
+The method uses whole Cartesian faces. It does not compute cut volumes.
+
+Both moving modes use BDF1, trapezoidal, ESDIRK2/3/4 or DITR. They exclude
+steady stepping, multistep history, SSPRK3, fixed-support statistics and
+simultaneous IBM and fitted coupling. The [configuration and restart guide](../guides/cauchy_multidomain.md)
+gives the placement, motion and transfer controls. The [test guide](../tests/overview.md#moving-mesh-regressions)
+maps the cross-module regressions to these contracts.
+
+## Production execution order
+
+For operator-by-operator call graphs, see [the nonlinear loop, DITR and FV
+schedule](CauchyIteration.md) and [the CPU/CUDA dispatch diagrams](CauchyDispatch.md).
+
+The CLI selects the step size and handles retries and output. Within an attempt,
+`Simulation::Advance` coordinates every participating domain. The expanded loop
+below is the single-stage implicit policy used by steady and ESDIRK Orion runs.
+ESDIRK visits this loop for each implicit stage.
+
 ```mermaid
 flowchart TD
-    Config[Resolved SimulationConfig + capability plan] --> Simulation
-    Simulation --> Placement[DomainPlacement: control/domain communicators]
-    Simulation --> Domain
-    Simulation --> Interface[InterfaceCoupling: posed matching + sampling + frozen traces]
-    Interface --> InterfaceGeom[Geom distributed boundary correspondence]
-    Interface --> InterfaceCFV[CFV polynomial sampling + persistent result transfer]
-    Interface --> BCInput[Accepted/trial BoundaryInputs]
-    Domain --> State[Accepted/trial EquationDofs + physical epoch]
-    Domain --> Equation[EquationSystem: schema + thermodynamic preparation]
-    Domain --> FV[FiniteVolume: immutable preparation + per-run Workspace]
-    FV --> Geom[Geom mesh + cell-node-cell work partition]
-    FV --> CFV[FV metrics + gradient/VR + WBAP]
-    FV --> Flux[RiemannFlux: common prepared-state interface]
-    FV --> BC[BoundarySystem: quadrature/exterior values]
-    BCInput --> FV
-    Domain --> Engine[EagerEngine + direct MPI + optional access checking]
-    Domain --> Implicit[Native stage solves + time equations + optional p-FAS]
-    Domain --> IO[Persistent-ID HDF5 checkpoint + redistribution]
+    Init["Resolve case and restart controls<br/>Build domains and load the initial state"] --> Step["Begin a step attempt"]
+    Step --> Stage["Prepare the next time group<br/>Refresh interface traces if coupled"]
+    Stage --> Kind{"Group type"}
+    Kind -->|Explicit| Explicit["Apply explicit stage"]
+    Kind -->|Single implicit stage| Observe["Evaluate spatial residual<br/>Form and measure the stage defect"]
+    Observe --> Done{"Terminal for the group?"}
+    Done -->|No| Correct["Set pseudo-time and RHS positivity bound<br/>Prepare Jacobian and solve for mean increment"]
+    Correct --> Update["Limit increment if enabled<br/>Update trial means and publish iteration"]
+    Update --> Observe
+    Kind -->|Coupled DITR| DITR["Visit intermediate stage, then endpoint<br/>Observe coupled defect and iterate"]
+    Done -->|Yes| Group["Finish time group"]
+    Explicit --> Group
+    DITR --> Group
+    Group --> More{"Another group?"}
+    More -->|Yes| Stage
+    More -->|No| Commit["Reserve all destinations, then commit<br/>Record accepted step and scheduled output"]
+    Commit -->|Next step| Step
 ```
+
+A terminal implicit group can be converged or capped. A numerical rejection
+discards the trial and returns to the CLI, which can halve the step size and
+retry. An interrupted solve returns to the output controller. In steady mode
+the accepted-step counter advances while physical time stays fixed.
+[CLI](../../app/Cauchy/cauchy.cpp) ·
+[Stage coordination](../../src/Cauchy/Core/Simulation_Advance.cpp) ·
+[Nonlinear policies](../../src/Cauchy/Implicit/UpdatePolicy.cpp).
+
+The residual box has three main dependencies on the Orion path.
+
+1. Start the mean halo exchange and prepare boundary traces. Compute any mean
+   gradients required by the flux auxiliaries, source Jacobian or reconstruction.
+2. Prepare the shared direct P1 gradient when requested. In the Orion
+   `WBAP_Barth` configuration it passes through characteristic WBAP, Barth
+   clipping and gradient positivity limiting. Direct P1 uses the result for
+   its face states. On the variational route, LVR uses it to build the cell
+   gate and target before the penalized sweeps. Apply configured polynomial
+   positivity limiting and then the optional RANS P1 overlay.
+3. Evaluate face fluxes into each residual row, then add its volume sources.
+   With overlap enabled, core rows can run with transfers pending. Rows which
+   require ghost values wait for publication. The nonlinear solver consumes
+   this residual together with the time-method terms.
+   [FV schedule](../../src/Cauchy/Discretization/FiniteVolume_Evaluation.cpp) ·
+   [Single-stage defect and correction](../../src/Cauchy/Implicit/NonlinearSolver.cpp).
 
 ## Domain ownership and coordinated phases
 
-`Domain` is a facade over three explicit owners:
+Solid arrows show ownership or retained handles. The dashed arrow shows the
+output coordinator observing the simulation. A rank constructs `Domain`
+objects only for the domains it occupies.
 
 ```mermaid
 flowchart LR
-    Domain --> Problem[DomainProblem]
-    Domain --> State[DomainState]
-    Domain --> Execution[DomainExecution]
-    Simulation --> Domain
-    Simulation --> Policy[Prepared UpdatePolicy]
-    Policy --> Group[Scoped NonlinearSolveGroup]
-    Group --> Session[Per-domain NonlinearSession]
-    Problem --> P1[EquationSystem + FiniteVolume + admissibility]
-    State --> S1[accepted/trial means + time history]
-    State --> S2[durable reconstruction + epochs/cursors]
-    Execution --> E1[engine/stream/chemistry context]
-    Execution --> E2[workspaces + nonlinear/linear/pMG drivers]
-    Execution --> E3[auxiliary/interface scratch]
+    CLI["Cauchy CLI"] --> Sim["Simulation"]
+    CLI --> Out["OutputCoordinator"]
+    CLI --> Control["RunControl and ControlServer"]
+    Out -.->|observes| Sim
+    Sim --> Coord["DomainPlacement and UpdatePolicy<br/>Optional interface coupling and pressure gauge"]
+    Sim --> Domain["Domain per local domain"]
+    Domain --> Problem["DomainProblem<br/>Physical and numerical definitions"]
+    Domain --> State["DomainState<br/>Durable solution and time history"]
+    Domain --> Exec["DomainExecution<br/>Rebuildable execution resources"]
+    Problem --> Def["EquationSystem and admissibility<br/>FiniteVolume with mesh, CFV plans and flux policy"]
+    State --> Fields["EquationDofs and ReconstructionState<br/>EquationTimeStepper, stage history and clocks"]
+    Exec --> Work["FV workspace and interface buffers<br/>Execution context, engine and streams"]
+    Exec --> Solve["NonlinearSolver and mean linear solve<br/>Optional polynomial multigrid"]
 ```
+
+`NonlinearSolveGroup` and its per-domain `NonlinearSession` records are
+scoped to a group solve in `Simulation::Advance`. The retained `UpdatePolicy`
+operates on those records. Polynomial multigrid is a nonlinear correction
+option. AMG/AmgX V-cycles configured for the mean linear system belong to the
+linear solve inside a correction.
+[Simulation members](../../src/Cauchy/Core/Simulation.hpp) ·
+[Domain members](../../src/Cauchy/Core/DomainComponents.hpp).
+
+For CUDA performance coverage of flow5, SA and SST, see the
+[compressible kernel selection guide](../dev/cauchy_a100_kernel_defaults.md#compressible-optimization-coverage).
 
 `DomainProblem` owns long-lived physical and discretization definitions but no
 solution history or backend scratch. `DomainState` owns restart-relevant mutable
@@ -77,14 +157,17 @@ The resolved `UpdatePolicy` owns its complete nonlinear loop. `NonlinearSession`
 holds one domain's convergence/CFL/report state and numerical callbacks;
 `NonlinearSolveGroup` supplies interface and publication helpers but never a
 second iteration loop. One-stage policies refresh traces and visit all domains;
-the DITR policy refreshes and visits all midpoint states before doing the same
+the DITR policy refreshes and visits all intermediate states before doing the same
 for endpoint states. Colocated and dislocated placements use this same order.
 Ranks with no local domain still participate in control-communicator ordering.
 Optional iteration-check collectives are selected from the full simulation
 configuration, not from rank-local domain membership.
 
-Each domain's residual norms, CFL/PP reductions, linear solves and halo
-operations use its subset communicator. Dislocated ranks instantiate only the
+Each domain's residual norms, CFL/PP reductions and native halos use its
+subset communicator. The [implicit policy](CauchyImplicit.md#multidomain-correction)
+can solve per domain or combine all local active rows into one rank-local
+system. Local donor blocks couple domains directly. Remote increments are
+exchanged between sweeps. Dislocated ranks instantiate only the
 domains they occupy; other domain slots are empty. All control ranks retain the
 small configuration/placement metadata. The simulation communicator handles
 cross-domain interfaces, stage/iteration agreement and joint termination;
@@ -92,14 +175,13 @@ it does not combine domain residual norms into one stopping criterion.
 
 Serialized BDF/DIRK stages and coupled DITR groups use the same candidate
 reservation/commit transaction. For DITR with interfaces, the controller first
-prepares independent midpoint and endpoint boundary packets. Each packet owns
+prepares independent intermediate and endpoint boundary packets. Each packet owns
 its sampled equation rows and publication metadata, so preparing the endpoint
-cannot invalidate the midpoint through the interface coordinator's reusable
-incoming allocation. Stage-frozen mode retains those packets. The active
-per-evaluation-refresh work adds separate midpoint/endpoint route caches and
-retained asynchronous value publications; interface-independent overlap and all
-nested spatial-evaluation sites are still undergoing the Plan 60 source audit.
-Interstage compute overlap is a future policy, not an acceptance claim here.
+cannot invalidate the intermediate state through the interface coordinator's reusable
+incoming allocation. Stage-frozen mode retains those packets. Nonlinear
+refresh uses separate intermediate and endpoint routes. A moving fitted system
+also builds a correction graph for each slot. At acceptance and restart,
+DITR reconstructs traces at the accepted pose before the next initial rate.
 
 `Cauchy/Core/DomainPlacement` owns immutable simulation/domain communicator
 namespaces. Descriptor construction is collective and checked for exact agreement.
@@ -108,8 +190,9 @@ declared order, including noncontiguous/reversed groups. Domain iterators use th
 domain communicator, and simulation acceptance uses control boundaries. Release
 the final placement/context owner on an MPI-permitted thread before finalization.
 
-`Motion/RigidMotion` prepares immutable stage-time poses and kinematics for
-prescribed constant angular/translation velocity. Geometry, quadrature and VR
+`Motion/RigidMotion` prepares immutable stage-time poses and kinematics from
+constant rigid velocities or supported prescribed trajectories. Fitted
+geometry, quadrature and VR
 bases stay in reference coordinates. Stored velocity is absolute fluid velocity
 expressed in the moving Cartesian axes; total energy retains absolute kinetic
 energy. The ALE face flux receives the local grid velocity explicitly, including
@@ -205,12 +288,14 @@ using Geom distributed matching and CFV direct polynomial interpolation.
 
 The physical CPU multi-domain stage controller supports serial local domains
 on shared ranks and concurrent local solves on disjoint/reversed communicator
-groups. Nonmembers hold descriptors/routes and no dummy mesh/field. Root
-`interfaces` entries select donor/receiver names and boundary zones, routing
+groups. Nonmembers hold descriptors/routes and no dummy mesh/field. The [multidomain guide](../guides/cauchy_multidomain.md) covers CPU placement,
+stationary and moving FG/BG volume coupling and the automatic choice of
+rank-local corrections for supported implicit interface systems. For ordinary
+surface coupling, root `interfaces` entries select donor/receiver names and boundary zones, routing
 (`coarseBoxes` or `allGatherBoundary`), coarse box count and maximum projection
 gap. A receiver zone has exactly one incoming connection and an `interface` BC;
-two-way connections use two directed entries. The initial flow5 profile requires
-the same gas/energy convention on each side.
+two-way connections use two directed entries. Connected domains must share
+the physical model and reference scales.
 Individual ranks may have no selected boundary/query rows. Each directed
 connection must have a globally nonempty donor patch and receiver quadrature;
 unused or misspelled zone IDs reject instead of producing a silent no-op.
@@ -221,9 +306,11 @@ flowchart TD
   B --> C[Geom posed matching and CFV polynomial sampling]
   C --> D[Publish receiver-frame traces]
   D --> E[Prepare current VR and limiter polynomials]
-  E --> F[Resample and freeze stage traces]
-  F --> G[Local explicit update or decoupled implicit solve]
-  G --> H[Complete every time stage]
+  E --> F[Resample and publish stage traces]
+  F --> G[Explicit update or per-domain or rank-local implicit correction]
+  G -->|Another round with nonlinear refresh| E
+  G -->|Another round with frozen packets| G
+  G --> H[Complete the stage group]
   H --> I{Final stage?}
   I -->|no| A
   I -->|yes| J[Refresh accepted-time traces]
@@ -236,9 +323,10 @@ Returned absolute momentum is rotated from donor to receiver axes; density and
 absolute total energy are unchanged. Intrinsic mesh geometry/VR caches stay in
 their reference frame. A new stage-time pose rebuilds correspondence/sampling;
 the predictor/refined rounds at that time reuse stable scratch and persistent
-native result bindings. This implementation freezes the refined trace during
-the local stage solve. Per-nonlinear-iteration refresh and a global coupled
-implicit solve require further coordination; neither is implied here.
+native result bindings. Surface connections share a single `refreshCadence`.
+The default `stageFrozen` holds these values for the stage solve.
+`nonlinearIteration` refreshes them each nonlinear round. TreeOverset always
+uses nonlinear refresh. Linear coupling is selected separately.
 
 Accepted and trial boundary packets use separate allocations. Repeated trial
 rounds reuse scratch; commit swaps packet handles, and discard restores the
@@ -255,12 +343,6 @@ physical projection gap. Counters include attempted/rejected work; a query may
 change donor multiple times across non-monotone stage visits. Initial maps do
 not count as donor changes. Counter updates occur during map construction, not
 inside FV kernels, and diagnostics never refresh fields or alter trajectories.
-
-The excluded `cauchy_experiment_multidomain_iv` target provides a bounded
-deterministic sliding-IV evidence driver. It emits controls/history as JSON lines
-and final owned CSV fields keyed by domain and persistent cell ID into its CWD.
-Those keys permit comparison across decompositions; local row order does not.
-It is a research fixture, not the general production output/restart frontend.
 
 ```text
 Python Simulation handle ----owns----> C++ Simulation
@@ -298,7 +380,8 @@ split simulation ownership. Configured ideal-mixture Domains also expose shared
 flow/species fields, full residual reports, implicit stepping and explicit-worker
 derived refresh. The supported RANS/mixture profiles and explicit missing
 profiles are listed in [CauchyState.md](CauchyState.md). Short physical checks
-do not establish broad RANS acceptance, and Cauchy CUDA remains deferred.
+do not establish broad RANS acceptance. CUDA coverage depends on the
+equation, layout and operator in [the dispatch catalog](CauchyDispatch.md).
 
 Runtime arrays, transfers, streams/events and native CFV reconstruction,
 gradient, limiter and sampling APIs are exposed separately. CFV has All/Core/
@@ -354,8 +437,8 @@ of physical block separation. The coupled matrix/vector adapter maps logical
 component ordering across blocks without a persistent flattened state. The
 configured ideal-mixture Domain now uses full-state FV/implicit stages and
 publication with separate flow/species arrays. Native checkpoint/output
-preserve every block; the remaining extended flux/limiter/interface profiles
-remain guarded until their adapters are connected.
+preserve every block. See [interface reconstruction](../guides/cauchy_multidomain.md#equation-fields-and-interface-reconstruction)
+for the admitted mixture fluxes, limiter choices and complete-row fallback.
 RANS and incompressible physical models are not supplied by the bundle container.
 
 Checkpoint writing calls native `Runtime::WriteArray` on the owned field;
@@ -408,14 +491,13 @@ enthalpy/derivative/averaged-state requirements explicitly. Missing inputs or
 unsupported EOS/flux algorithms must fail at preparation. Physical energy flux
 preserves the equation model's conservative energy origin. The plan repository's
 document46 records the accepted redesign and independent-input validation gates.
-The common `FluxInput`/`FluxResult` interface covers Rusanov and all16 Euler
-selections: Roe/Roe_M1..M9, HLLC, HLLEP/HLLEP_V1 and AUSMPWPlus/PlusUp/PlusUp2.
+The common `FluxInput`/`FluxResult` interface covers Rusanov, Roe/Roe_M1..M9,
+HLL, HLLE, HLLC, HLLEP/HLLEP_V1 and AUSMPWPlus/PlusUp/PlusUp2.
 Face and mean thermodynamic inputs remain distinct. Equation preparation also
-supplies the Roe contact projection/right-mode energy data, HLLC shock bounds
-and AUSM interface acoustic scale. `Validate` checks required optional inputs at
+supplies the Roe contact projection/right-mode energy data, HLLE and HLLC
+wave bounds, and the AUSM interface acoustic scale. `Validate` checks required optional inputs at
 an operator boundary; `Evaluate` consumes prepared inputs without EOS calls.
-The scalar CPU implementation is established; CUDA production dispatch remains
-unsupported. HLLC retains the legacy mean/face and moving-grid formula, including
+CPU and CUDA share the pointwise flux arithmetic. HLLC retains the legacy mean/face and moving-grid formula, including
 its documented accuracy limits; parity does not prove general-EOS stability.
 
 | Flux selection | Additional equation-prepared data |
@@ -424,8 +506,21 @@ its documented accuracy limits; parity does not prove general-EOS stability.
 | `Roe_M2` | Facial states and mean acoustic states |
 | `Roe`, `Roe_M1`, `Roe_M3`..`Roe_M9` | Mean acoustic states and Roe velocity/acoustics, total enthalpy, contact-mode energy and inverse contact projection |
 | `HLLEP`, `HLLEP_V1` | Same linearization, with their own numerical wave/dissipation formulas |
+| `HLL` | Facial pressure and sound speed |
+| `HLLE` | Outer wave bounds from the facial states and their perfect-gas Roe average |
 | `HLLC` | Supplied outer shock bounds and mean acoustic/linearization data for legacy signal diagnostics |
 | `AUSMPWPlus`, `AUSMPlusUp`, `AUSMPlusUp2` | Supplied face acoustic scale and mean acoustic states for diagnostics |
+
+HLL takes the minimum left-going and maximum right-going acoustic speeds
+across the two reconstructed states. [Davis (1988)](https://doi.org/10.1137/0909030)
+
+HLLE takes the lower of the left-state and Roe-averaged left-going wave speeds,
+and the upper of the right-state and Roe-averaged right-going wave speeds.
+[Einfeldt (1988)](https://doi.org/10.1137/0725021)
+
+Speeds are relative to the grid. Both use one two-wave formula with bounds
+clipped at zero, which recovers the upwind physical flux in either supersonic
+limit.
 
 Pressure/acoustics are independent of conservative energy in the input contract.
 The perfect-gas provider is the initial implemented thermodynamic adapter; a new
@@ -441,7 +536,7 @@ The CPU residual integrates inviscid flux minus Newtonian/Fourier flux. The
 existing `numerics.viscousGradient="primitive"` default uses cell gradients
 of `[rho,u,v,w,T]` and the center-displacement correction. The explicit
 `"polynomial"` mode uses cached conservative polynomial derivatives and
-Euler's normal jump penalty, then the equation-owned chain rule to `[rho,u,v,w,T]`.
+the normal jump penalty with a physical face target at boundaries, then the equation-owned chain rule to `[rho,u,v,w,T]`.
 Both transform gradients and vector components across periodic frames. See the
 [polynomial viscous contract](CauchyImplicit.md#polynomial-viscous-operator).
 Second-order LS/GG/GGMP or Jacobi/ordered-SOR VR and descending 3WBAP use explicit boundary
@@ -471,8 +566,13 @@ run after exchange. The synchronous wrapper observes its own submitted prefix.
 SSPRK3 with physical boundary stage times `t,t+dt,t+dt/2`. All stage means are
 checked collectively. A rejected trial
 does not replace accepted values/time; a commit preflights destination leases
-collectively, cancelling unused accesses if a peer rejects. Residual inspection
-overwrites workspace and invalidates any prepared candidate. First-stage tests
+collectively, cancelling unused accesses if a peer rejects. Stepping, checkpoint
+input and residual recomputation share one exclusive trial slot. A prepared read
+holds the slot through reservation, including a failed reservation and retry,
+until publication or destruction. An exact restart restores a live trial.
+`Residual()` and Python `residual_fields()` require an idle domain. Commit or
+discard the step first. Recomputing can advance the warm VR state and overwrites
+residual scratch. Use `Diagnostics()` for passive observation. First-stage tests
 cover planar/3D geometry, all three table layouts, inline/worker execution, empty
 owners, periodic constants, spatial order, smooth transport, shear and retry.
 `Simulation::Advance` coordinates domain candidates and the accepted clock;
@@ -611,23 +711,62 @@ Release residual views before the next evaluation. Do not rebind domain-owned
 fields, alias residual output to an input, or use escaped raw pointers. Keep MPI
 contexts and solver objects alive until operations finish and destroy them before
 MPI finalization on an MPI-permitted thread. This is coordinated error handling,
-not process-failure recovery. GPU flow kernels, real-gas adapters, broader
-species/RANS qualification, deforming ALE and stronger nonlinear-iteration
-interface coupling remain later capability packages and fail explicitly when
-requested now.
+not process-failure recovery. Mesh motion is rigid. Deforming ALE and
+GPU multidomain solves remain outside this contract.
 
 See [checked execution](CheckedExecution.md) for the shared optional submission
 checker, alias/free fan-in, checked/unchecked policy boundaries and portable MPI.
 
 Riemann spatial corrections belong to the FV preparation layer. By default,
 `numerics.riemann.useStencil` builds the incident-face maximum wave jump for
-Roe_M6/M8/M9 and HLLEP variants, and the pressure minimum for AUSMPWPlus.
-An owned cell uses its complete incident-face means; the two scalar values
-are exchanged on the ordinary cell field's ghost mapping. A ghost cell's
+Roe_M6/M8/M9 and HLLEP variants, and the packed pressure bounds for AUSMPWPlus.
+An owned cell uses its complete incident-face means. Its pressure minimum
+and maximum occupy columns 0 and 1 of a single halo field, respectively.
+The auxiliary API keeps the historical `cellPressureMinimum` and
+`facePressureMinimum` member names for these two-column values. A ghost cell's
 stencil is supplied by its owner, never inferred from partial local closure.
 The face combines its parents' maxima/minima. The pointwise Riemann module
 still receives equation-prepared pressure and sound speeds, without EOS calls.
 This restores the H-correction input that legacy Euler supplies to Roe_M9.
+
+For perfect-gas compressible flow, including coupled RANS, set
+`numerics.riemann.rotation` to `velocityJump` for Euler-style rotated fluxes.
+`numerics.flux` selects the primary solver for the direction perpendicular
+to the jump in cell-mean velocity. `numerics.riemann.secondaryFlux` selects
+the solver along the jump. An empty secondary selection uses the primary
+solver for both directions. The flux is the sum of the two directional
+fluxes weighted by their projections onto the quadrature normal. For
+`faceNormal` rotation the secondary axis is the face-center normal.
+A negligible velocity jump uses the primary solver on the quadrature
+normal. `none` is the default.
+
+CPU and CUDA runtime RHS kernels share this dispatch. Spatial preparation
+uses the union of both solvers' stencil requirements. The low-order
+positivity flux keeps its face-normal Rusanov definition. When the frozen
+Roe Jacobian is selected, it uses the combined wave magnitudes with the
+existing face-normal characteristic basis.
+
+The flow flux uses one pressure-ratio ramp for dissipation recovery and
+optional shock-local flux blending. On an interior face, $r$ is the largest pressure
+divided by the smallest pressure across the two cells' pressure stencils.
+A boundary face uses its interior cell's stencil. Under `numerics.riemann`,
+`pressureRatioStart` and `pressureRatioFull` set the endpoints $r_0$ and
+$r_1$ (defaults 1.05 and 2). The old input names `pressureLLFBlendStart`
+and `pressureLLFBlendFull` are accepted. Both operations use the same weight
+$w=s^2(3-2s)$ with $s=\mathrm{clip}((r-r_0)/(r_1-r_0),0,1)$.
+
+For `constant` or `DES` dissipation, the solver first obtains the face
+coefficient $a$ from the configured value or the DES shielding. It then uses
+$a+(1-a)w$ in the canonical Riemann flux. At $r\ge r_1$ this gives full
+upwinding with the selected solver, including its configured rotation.
+`pressureBlendFlux` selects `"LLF"` or `"HLLE"` as the face-normal target
+using fraction $w$ and the same admissible states. The default `"none"`
+disables this second operation. Legacy `pressureLLFBlend` values `true` and
+`false` resolve to `"LLF"` and `"none"`, respectively.
+Both operations request pressure bounds independently of `useStencil` and
+act on the five flow components before viscous fluxes are added. Scalar
+convection, the low-order positivity flux and the approximate Jacobian keep
+their existing definitions.
 
 With spatial preparation enabled, `dLambda` is a signal floor and
 `pressureStencilMin` a pressure upper bound. Set `useStencil=false` for exact
@@ -781,7 +920,8 @@ rejection and timestep retry remain explicit numerical results, not exceptions.
 
 Basis values are borrowed from CFV's canonical face cache through a retained
 `ReconstructionBasisRead`, with only an incidence-to-face mapping in Cauchy.
-There is no solver-owned duplicate basis table. `cacheDiffBaseOrder=1` retains
+Cartesian quadrature uses [shared reference tables](QuadratureBasis.md#cartesian-reference-tables)
+through the full polynomial degree. On unstructured meshes `cacheDiffBaseOrder=1` retains
 values/first derivatives by default; cache-off and requests beyond retained
 coverage evaluate the same zero-mean polynomial in bounded per-call scratch.
 Boundary-polynomial refresh and surface output use this same read facility.
@@ -793,7 +933,7 @@ coefficient view; the primitive scheme requires the primitive-gradient view.
 These alternatives are checked once before the cell loop. The auxiliary bundle
 currently contains optional mean thermodynamics `[pressure, sound speed,
 diffusivity]`, the cell wave-jump signal used by the H correction, and cell
-pressure minima used by AUSMPW+. New cached temperature, dissipation masks or
+pressure bounds used by AUSMPW+ and pressure-triggered LLF blending. New cached temperature, dissipation masks or
 other cell/face fields belong in this bundle with an explicit indexing contract.
 This is argument grouping; it does not pack or copy array payloads. Missing
 optional thermodynamics are calculated from the supplied means. Missing signals

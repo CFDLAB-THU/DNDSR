@@ -1,5 +1,6 @@
 #include "DNDS/Runtime/Execution/CUDAExecution.hpp"
 #include "DNDS/Runtime/Execution/CUDAStream.hpp"
+#include "DNDS/Device/CUDADeviceScope.hpp"
 #include "DNDS/Diagnostics/Timeline.hpp"
 #include <atomic>
 #include <condition_variable>
@@ -16,22 +17,7 @@ namespace DNDS::Runtime
     namespace
     {
         void Check(cudaError_t status) { DNDS_check_throw_info(status == cudaSuccess, cudaGetErrorString(status)); }
-        class DeviceScope
-        {
-            int _previous = -1;
-
-        public:
-            explicit DeviceScope(int ordinal)
-            {
-                Check(cudaGetDevice(&_previous));
-                Check(cudaSetDevice(ordinal));
-            }
-            ~DeviceScope()
-            {
-                if (cudaSetDevice(_previous) != cudaSuccess)
-                    std::terminate();
-            }
-        };
+        using DeviceScope = DNDS::Device::CUDADeviceScope;
         using NativeStream = StreamResource;
         struct RetainedCommand
         {
@@ -132,14 +118,13 @@ namespace DNDS::Runtime
                 if (cudaEventDestroy(_event) != cudaSuccess)
                     std::terminate();
             }
-            void Record(std::vector<RetainedCommand> &commands, std::vector<StreamEvent> &dependencies,
-                        std::exception_ptr error)
+            void Record(std::vector<RetainedCommand> &commands, std::vector<StreamEvent> &dependencies)
             {
                 DeviceScope scope(_ordinal);
                 Check(cudaEventRecord(_event, CUDAStream(*_stream)));
                 _commands.swap(commands);
                 _dependencies.swap(dependencies);
-                _error = error;
+                _error = nullptr;
                 _recorded = true;
             }
             bool Ready() const override
@@ -260,7 +245,7 @@ namespace DNDS::Runtime
             prefixes.push_back(prefix); // Allocate before recording/consuming commands.
             try
             {
-                prefix->Record(pending, retainedDependencies, error);
+                prefix->Record(pending, retainedDependencies);
             }
             catch (...)
             {
@@ -312,13 +297,16 @@ namespace DNDS::Runtime
             _state->pending.push_back({{}, [initialization, owner = result, context](std::exception_ptr error) mutable noexcept
                                        {
                                            initialization->Complete(!error);
-                                           try
+                                           if (!error)
                                            {
-                                               owner.ReleaseOn(context);
-                                           }
-                                           catch (...)
-                                           {
-                                               std::terminate();
+                                               try
+                                               {
+                                                   owner.ReleaseOn(context);
+                                               }
+                                               catch (...)
+                                               {
+                                                   std::terminate();
+                                               }
                                            }
                                        },
                                        false,
@@ -349,7 +337,9 @@ namespace DNDS::Runtime
             }
             catch (...)
             {
-                command.error = _state->error = std::current_exception();
+                command.error = std::current_exception();
+                if (!_state->error)
+                    _state->error = command.error;
             }
     }
     void CUDALauncher::WaitFor(StreamEvent event)
@@ -404,8 +394,8 @@ namespace DNDS::Runtime
             // Failure to allocate/record a boundary cannot discard captures of
             // work already issued. Drain that native stream before fallback
             // retirement; no new work is accepted while this Issue is held.
-            if (!_state->error)
-                _state->error = std::current_exception();
+            const auto recordError = std::current_exception();
+            std::exception_ptr runningError;
             DeviceScope device(_state->native->GetDevice().ordinal);
             try
             {
@@ -413,6 +403,8 @@ namespace DNDS::Runtime
             }
             catch (...)
             {
+                if (!runningError)
+                    runningError = std::current_exception();
             }
             for (const auto &dependency : _state->dependencies)
                 try
@@ -421,10 +413,14 @@ namespace DNDS::Runtime
                 }
                 catch (...)
                 {
+                    if (!runningError)
+                        runningError = std::current_exception();
                 }
             _state->dependencies.clear();
             for (auto &command : _state->pending)
             {
+                if (!runningError)
+                    runningError = command.error;
                 if (command.cleanup)
                     try
                     {
@@ -432,11 +428,15 @@ namespace DNDS::Runtime
                     }
                     catch (...)
                     {
+                        if (!runningError)
+                            runningError = std::current_exception();
                     }
                 if (command.retire)
-                    command.retire(_state->error);
+                    command.retire(runningError);
             }
             _state->pending.clear();
+            if (!_state->error)
+                _state->error = runningError ? runningError : recordError;
         }
         for (const auto &prefix : _state->prefixes)
             try
@@ -449,6 +449,20 @@ namespace DNDS::Runtime
                     _state->error = std::current_exception();
             }
         _state->prefixes.clear();
+        if (!_state->error)
+        {
+            // Ensure any cudaFreeAsync ordered releases enqueued by prefix
+            // retirement callbacks have completed before Drain() returns.
+            DeviceScope device(_state->native->GetDevice().ordinal);
+            try
+            {
+                _state->native->Synchronize();
+            }
+            catch (...)
+            {
+                _state->error = std::current_exception();
+            }
+        }
         if (_state->error)
             std::rethrow_exception(_state->error);
     }

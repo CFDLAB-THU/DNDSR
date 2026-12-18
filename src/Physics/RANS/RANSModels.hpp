@@ -37,6 +37,7 @@
 
 #include "DNDS/Core/Defines.hpp"
 #include "DNDS/Config/ConfigParam.hpp"
+#include <type_traits>
 #include <utility>
 
 /** @brief When set to 1, cap turbulent viscosity at 1e5 * mu_laminar for k-epsilon. */
@@ -52,6 +53,28 @@
 /** @brief RANS turbulence model functions (eddy viscosity, viscous flux, source terms). */
 namespace DNDS::Physics::RANS
 {
+    enum class SAHybridMode
+    {
+        Unknown = -1,
+        DDES = 0,
+        IDDES = 1,
+        WMLES = 2,
+        DES97 = 3
+    };
+
+    enum class SADensityCorrection
+    {
+        Unknown = -1,
+        None,
+        CatrisAupoixCons
+    };
+
+    DNDS_DEVICE_CALLABLE inline bool UseSACatrisAupoix(SADensityCorrection correction, real saState) noexcept
+    {
+        // Retain the existing recovery equations for negative SA iterates.
+        return correction == SADensityCorrection::CatrisAupoixCons && saState >= 0;
+    }
+
     /** @brief Spalart-Allmaras kernel configuration. */
     struct SAConfig
     {
@@ -66,6 +89,22 @@ namespace DNDS::Physics::RANS
         }
     };
 
+    DNDS_DEVICE_CALLABLE inline real SADESDenominator(real d, real gradUNorm)
+    {
+        return sqr(0.41 * d) * std::max(smallReal, gradUNorm);
+    }
+
+    DNDS_DEVICE_CALLABLE inline real SAIDDESShield(real alpha, real rdt, SAHybridMode mode)
+    {
+        const real fB = std::min(2 * std::exp(-9 * sqr(alpha)), 1.0);
+        return mode == SAHybridMode::WMLES ? fB : std::max(fB, std::tanh(cube(8 * rdt)));
+    }
+
+    DNDS_DEVICE_CALLABLE inline real SADDESShield(real rd)
+    {
+        return std::tanh(cube(8 * rd));
+    }
+
     /**
      * @brief SA hybrid length with C_DES applied after constructing the grid scale.
      *
@@ -77,23 +116,22 @@ namespace DNDS::Physics::RANS
      * distance. Its default zero explicitly omits that term when unavailable.
      * psi is the SA low-Re correction, evaluated using the selected ft2 policy.
      */
-    DNDS_DEVICE_CALLABLE inline real GetLength_SA_DES(real d, real hMax, real cDES, int DESMode,
+    DNDS_DEVICE_CALLABLE inline real GetLength_SA_DES(real d, real hMax, real cDES, SAHybridMode desMode,
                                                       real nuTur, real nuLam, real gradUNorm, real psi,
                                                       real hWallNormal = 0)
     {
-        DNDS_HD_assert(DESMode >= 0 && DESMode <= 3);
+        DNDS_HD_assert(desMode >= SAHybridMode::DDES && desMode <= SAHybridMode::DES97);
         if (cDES > 100)
             return d;
         DNDS_HD_assert(cDES > 0 && hMax > 0 && d > 0 && hWallNormal >= 0);
-        if (DESMode == 3)
+        if (desMode == SAHybridMode::DES97)
             return std::min(d, cDES * hMax);
 
-        const real kappa = 0.41;
-        const real denominator = sqr(kappa * d) * std::max(smallReal, gradUNorm);
-        if (DESMode == 0)
+        const real denominator = SADESDenominator(d, gradUNorm);
+        if (desMode == SAHybridMode::DDES)
         {
             const real rd = (nuTur + nuLam) / denominator;
-            const real shield = std::tanh(cube(8 * rd));
+            const real shield = SADDESShield(rd);
             // Equivalent to d-fd*max(0,d-lLES), without cancellation when
             // fd=1 and a wall-free cell has d much larger than its LES scale.
             return shield * d + (1 - shield) * std::min(d, cDES * hMax * psi);
@@ -102,15 +140,20 @@ namespace DNDS::Physics::RANS
         const real delta = std::min(std::max(std::max(0.15 * d, 0.15 * hMax), hWallNormal), hMax);
         const real lLES = cDES * delta * psi;
         const real alpha = 0.25 - d / hMax;
-        const real fB = std::min(2 * std::exp(-9 * sqr(alpha)), 1.0);
         const real rdt = nuTur / denominator;
         const real rdl = nuLam / denominator;
         const real ft = std::tanh(cube(sqr(1.63) * rdt));
         const real fl = std::tanh(std::pow(sqr(3.55) * rdl, 10));
         const real fe1 = 2 * std::exp(-(alpha >= 0 ? 11.09 : 9.0) * sqr(alpha));
         const real fe = std::max(fe1 - 1, 0.0) * psi * (1 - std::max(ft, fl));
-        const real fdTilde = DESMode == 2 ? fB : std::max(fB, std::tanh(cube(8 * rdt)));
+        const real fdTilde = SAIDDESShield(alpha, rdt, desMode);
         return std::max(fdTilde * (1 + fe) * d + (1 - fdTilde) * lLES, lLES * smallReal);
+    }
+
+    DNDS_DEVICE_CALLABLE inline real GetLength_SA_DES(real d, real hMax, real cDES, int mode,
+                                                      real nuTur, real nuLam, real gradUNorm, real psi, real hWallNormal = 0)
+    {
+        return GetLength_SA_DES(d, hMax, cDES, static_cast<SAHybridMode>(mode), nuTur, nuLam, gradUNorm, psi, hWallNormal);
     }
 
     /** @brief Wilcox k-omega kernel configuration. */
@@ -152,6 +195,38 @@ namespace DNDS::Physics::RANS
         }
     };
 
+    enum class SSTHybridMode
+    {
+        Unknown,
+        F2Shielded,
+        IDDES,
+        WMLES
+    };
+
+    /// RANS fraction in the simplified SST-IDDES length (Gritskevich et al.,
+    /// 2012, Appendix 2, Eq. 10). sqrt((S² + Omega²)/2) is ||grad u||_F.
+    DNDS_DEVICE_CALLABLE inline real SSTIDDESShield(real d, real hMax, real nuTur, real gradUNorm,
+                                                    SSTHybridMode mode)
+    {
+        const real alpha = .25 - d / hMax;
+        const real fB = std::min(2 * std::exp(-9 * sqr(alpha)), 1.0);
+        if (mode == SSTHybridMode::WMLES)
+            return fB;
+        const real rdt = nuTur / (sqr(.41 * d) * std::max(smallReal, gradUNorm) + verySmallReal);
+        return std::max(fB, std::tanh(cube(20 * rdt)));
+    }
+
+    /// Simplified SST-IDDES (Appendix 2, Eq. 12), with optional scaling of
+    /// the published LES length and the elevation function set to zero.
+    DNDS_DEVICE_CALLABLE inline real SSTIDDESLength(real lRANS, real F1, real d, real hMax,
+                                                    real scale, real nuTur, real gradUNorm, SSTHybridMode mode)
+    {
+        const real delta = std::min(.15 * std::max(d, hMax), hMax);
+        const real lLES = scale * (.78 * F1 + .61 * (1 - F1)) * delta;
+        const real shield = SSTIDDESShield(d, hMax, nuTur, gradUNorm, mode);
+        return shield * lRANS + (1 - shield) * lLES;
+    }
+
     /** @brief Realizable k-epsilon kernel configuration. */
     struct RKEConfig
     {
@@ -177,6 +252,16 @@ namespace DNDS::Physics::RANS
         static constexpr real sigma = 2.0 / 3.0; ///< SA model diffusion coefficient sigma.
     }
 
+    DNDS_DEVICE_CALLABLE inline real SADESPsi(real chi, real fnu1, real fnu2, real ft2)
+    {
+        if (chi <= 0)
+            return 10;
+        const real cb1 = .1355, cb2 = .622, kappa = .41, fwStar = .424;
+        const real cw1 = cb1 / sqr(kappa) + (1 + cb2) / SA::sigma;
+        return std::sqrt(std::max(1.0, std::min(100.0, (1 - cb1 / (cw1 * sqr(kappa) * fwStar) * (ft2 + (1 - ft2) * fnu2)) /
+                                                           (fnu1 * std::max(smallReal, 1 - ft2)))));
+    }
+
     /// Euler SA eddy viscosity, including its established smooth nonnegative
     /// property evaluation for the SA-neg transported variable. State is
     /// conservative; muRef is the SA variable scale, not molecular viscosity.
@@ -198,7 +283,8 @@ namespace DNDS::Physics::RANS
     /// Other flux components are untouched; SA adds no isotropic normal stress.
     template <int dim, class TU, class TGradient, class TNormal, class TFlux>
     DNDS_DEVICE_CALLABLE void GetVisFlux_SA(const TU &state, const TGradient &primitiveGradient, const TNormal &normal,
-                                            real muRef, real molecularViscosity, TFlux &flux)
+                                            real muRef, real molecularViscosity, TFlux &flux,
+                                            SADensityCorrection densityCorrection = SADensityCorrection::None)
     {
         real fn = 1;
 #ifdef USE_NS_SA_NEGATIVE_MODEL
@@ -210,6 +296,13 @@ namespace DNDS::Physics::RANS
 #endif
         flux(dim + 2) = primitiveGradient.template block<dim, 1>(0, dim + 2).dot(normal) *
                         (molecularViscosity + state(dim + 2) * muRef * fn) / SA::sigma;
+        if (UseSACatrisAupoix(densityCorrection, state(dim + 2)))
+        {
+            // The solver transports rho*nuTilde/muRef. The physical face
+            // diffusion adds (nuTilde^2/2) grad(rho) before dividing by muRef.
+            const real scaledNu = state(dim + 2) / state(0);
+            flux(dim + 2) += (.5 * muRef * sqr(scaledNu) / SA::sigma) * primitiveGradient.template block<dim, 1>(0, 0).dot(normal);
+        }
     }
 
     /** @brief Wall-omega boundary condition coefficient for k-omega family models.
@@ -420,45 +513,7 @@ namespace DNDS::Physics::RANS
      * @return A tuple (rhs_initial, rhs_final) giving the k-equation residual before and
      *         after the Newton iteration, for convergence diagnostics.
      */
-    template <int dim, class TU>
-    std::tuple<real, real> SolveZeroGradEquilibrium(TU &u, real muPhy, const RKEConfig &config) // this is tested to be not applicable!
-    {
-        static const auto Seq123 = Eigen::seq(Eigen::fix<1>, Eigen::fix<dim>);
-        static const auto Seq012 = Eigen::seq(Eigen::fix<0>, Eigen::fix<dim - 1>);
-        static const auto I4 = dim + 1;
-        Eigen::Matrix<real, dim, 7> diffU;
-        diffU.setZero();
-
-        Eigen::Vector<real, Eigen::Dynamic> src = u;
-        Eigen::Vector<real, Eigen::Dynamic> uc = u;
-        src.setZero();
-
-        real distEps = std::sqrt(smallReal);
-        real distV = 1 + distEps;
-
-        auto getDE = [&](real re) -> real
-        {
-            uc(I4 + 2) = re;
-            GetSource_RealizableKe<dim>(uc, diffU, muPhy, 0, src, 0, config);
-            return src(I4 + 1);
-        };
-        std::cout << "Mu " << muPhy << std::endl;
-
-        real re = u(I4 + 2);
-        real rhs0{0}, rhs{0};
-        for (int i = 0; i < 1000; i++)
-        {
-            rhs = getDE(re);
-            real dRhsDRe = (getDE(re * distV) - rhs) / (re * distEps);
-            real ren = re - rhs / (dRhsDRe + verySmallReal);
-            re = std::max(ren, verySmallReal);
-            std::cout << rhs << std::endl;
-            if (i == 0)
-                rhs0 = rhs;
-        }
-        u(I4 + 2) = re;
-        return std::make_tuple(rhs0, rhs);
-    }
+    // Retired dead 1000-iteration std::cout SolveZeroGradEquilibrium loop (Plan 63-D / P3).
 
     /**
      * @brief Compute the analytical diagonal of the source Jacobian for the realizable k-epsilon model.
@@ -724,11 +779,16 @@ namespace DNDS::Physics::RANS
      * @param lLES      LES length scale for DES/DDES shielding (set to a large value to disable DES).
      * @param[out] source  Output source vector; entries at I4+1 and I4+2 are set.
      * @param mode      Source computation mode: 0 = full source, 1 = nonnegative implicit diagonal.
+     * @param iddesHMax Positive cell length used by the IDDES and WMLES branches.
+     * @param iddesScale Multiplier on the published IDDES LES length.
+     * @param hybrid Selects the legacy F2 shielding, SST-IDDES or geometric WMLES mode.
      */
     template <int dim, class TU, class TDiffU, class TSource>
     DNDS_DEVICE_CALLABLE void GetSource_SST(TU &&UMeanXy, TDiffU &&DiffUxy, real muf, real d, real lLES,
                                             TSource &source, int mode, const KOmegaSSTConfig &config,
-                                            SSTProduction production = SSTProduction::FullStress)
+                                            SSTProduction production = SSTProduction::FullStress,
+                                            real iddesHMax = 0, real iddesScale = 1,
+                                            SSTHybridMode hybrid = SSTHybridMode::F2Shielded)
     {
         const auto I4 = dim + 1;
         const auto floor = std::pow(verySmallReal, 1. / 4);
@@ -753,10 +813,14 @@ namespace DNDS::Physics::RANS
         const real F1 = SSTF1(rho, k, omega, nu, d, gradientProduct);
         const real F2 = SSTF2(k, omega, nu, d);
         const real lRANS = std::sqrt(k) / (betaStar * omega);
-        const real FDES = std::max(1.0, lRANS / (lLES + verySmallReal) * (1 - F2));
         const real eddyDenominator = SSTViscosityDenominator(omega, std::sqrt(strainSquared), F2);
         const real modeledMut = rhoK / eddyDenominator;
         const real mut = std::min(modeledMut, config.turbulentViscosityLimit * muf);
+        const real FDES = hybrid == SSTHybridMode::F2Shielded
+                              ? std::max(1.0, lRANS / (lLES + verySmallReal) * (1 - F2))
+                          : iddesScale > 100
+                              ? 1
+                              : lRANS / SSTIDDESLength(lRANS, F1, d, iddesHMax, iddesScale, mut / rho, diffU.norm(), hybrid);
         const real gamma = (5. / 9.) * F1 + .44 * (1 - F1);
         const real beta = .075 * F1 + .0828 * (1 - F1);
         const real crossDiffusion = 2 * (1 - F1) * rho * sigmaOmega2 / omega * gradientProduct;
@@ -1105,16 +1169,18 @@ namespace DNDS::Physics::RANS
      *        0.5*(gradU.transpose()-gradU), in the caller's component frame.
      *        Null means the supplied gradients already use absolute velocity.
      *        Frame policy belongs to the caller, not this constitutive kernel.
+     * @param densityCorrection Optional conservative Catris–Aupoix density correction to diffusion.
      */
     template <int dim, class TU, class TDiffU, class TSource, bool Diagnose = true>
     DNDS_DEVICE_CALLABLE void GetSource_SAWithVorticity(TU &&UMeanXy, TDiffU &&DiffUxy, real muRef, real mufPhy, real gamma,
                                                         real d,
                                                         real cDES,
                                                         real hMax,
-                                                        int DESMode,
+                                                        SAHybridMode DESMode,
                                                         TSource &source, int rotCor, int mode,
                                                         const SAConfig &saConfig,
-                                                        int SAVersion, const Eigen::Matrix<real, dim, dim> *vorticityCorrection)
+                                                        int SAVersion, const Eigen::Matrix<real, dim, dim> *vorticityCorrection,
+                                                        SADensityCorrection densityCorrection = SADensityCorrection::None)
     {
         const auto I4 = dim + 1;
 
@@ -1137,7 +1203,7 @@ namespace DNDS::Physics::RANS
 
         const real Chi = (UMeanXy(I4 + 1) * muRef / mufPhy);
         const real Chi3 = cube(Chi);
-        const real fnu1 = Chi3 / (Chi3 + cube(cnu1));
+        const real fnu1 = Chi > 0 ? Chi3 / (Chi3 + cube(cnu1)) : 0.0;
         const real fnu2 = 1 - Chi / (1 + Chi * fnu1);
 
         const Eigen::Matrix<real, dim, 1> velo = UMeanXy.template segment<dim>(1) / UMeanXy(0);
@@ -1179,16 +1245,9 @@ namespace DNDS::Physics::RANS
         // Preserve the disabled-DES RANS path without evaluating hybrid functions.
         if (cDES <= 100)
         {
-            const real fwStar = .424;
-            const real nuTur = mufPhy / UMeanXy(0) * std::max((Chi * fnu1), 0.0);
+            const real nuTur = Chi > 0 ? mufPhy / UMeanXy(0) * (Chi * fnu1) : 0.0;
             const real nufPhy = mufPhy / UMeanXy(0);
-            real psiSqr = 0.0;
-            if (Chi <= 0)
-                psiSqr = 100.0;
-            else
-                psiSqr = std::min(100.0, (1 - cb1 / (cw1 * sqr(kappa) * fwStar) * (ft2 + (1 - ft2) * fnu2)) /
-                                             (fnu1 * std::max(smallReal, 1 - ft2)));
-            real psi = std::sqrt(std::max(psiSqr, 1.0));
+            const real psi = SADESPsi(Chi, fnu1, fnu2, ft2);
             lDES = GetLength_SA_DES(d, hMax, cDES, DESMode, nuTur, nufPhy, diffUNorm, psi);
         }
         d = lDES; //! super subs
@@ -1254,8 +1313,19 @@ namespace DNDS::Physics::RANS
         P = std::min(P, saConfig.productionLimit * std::abs(D));
 
         if (mode == 0)
-            source(I4 + 1) = UMeanXy(0) * (P - D + diffNu.squaredNorm() * cb2 / sigma) / muRef -
-                             (UMeanXy(I4 + 1) * fn * muRef + mufPhy) / (UMeanXy(0) * sigma) * diffRho.dot(diffNu) / muRef;
+        {
+            if (UseSACatrisAupoix(densityCorrection, UMeanXy(I4 + 1)))
+            {
+                // The nonlinear diffusion is |grad(sqrt(rho)*nuTilde)|^2.
+                // Its conservative form replaces the legacy density-gradient source.
+                const real rho = UMeanXy(0);
+                const Eigen::Matrix<real, dim, 1> correctedGradient = diffNu + (.5 * nuh / rho) * diffRho;
+                source(I4 + 1) = rho * (P - D + correctedGradient.squaredNorm() * cb2 / sigma) / muRef;
+            }
+            else
+                source(I4 + 1) = UMeanXy(0) * (P - D + diffNu.squaredNorm() * cb2 / sigma) / muRef -
+                                 (UMeanXy(I4 + 1) * fn * muRef + mufPhy) / (UMeanXy(0) * sigma) * diffRho.dot(diffNu) / muRef;
+        }
         else
             source(I4 + 1) = currentSAVersion
                                  ? -std::min(UMeanXy(0) * (std::min(P, 0.0) * 1 - D * 2) / muRef / (std::abs(UMeanXy(I4 + 1)) + verySmallReal), -verySmallReal)
@@ -1283,17 +1353,18 @@ namespace DNDS::Physics::RANS
         }
     }
 
-    /// Historical SA signature. Absolute-velocity gradients need no additional
-    /// frame correction. This forwarding call keeps existing source/function-
-    /// pointer types and compiles away the null correction branch.
-    template <int dim, class TU, class TDiffU, class TSource, bool Diagnose = true>
+    /// Absolute-velocity gradients need no additional frame correction.
+    /// Accept the legacy Euler integer at this boundary and route by enum.
+    template <int dim, class TU, class TDiffU, class TSource, bool Diagnose = true, class DESSelection>
     DNDS_DEVICE_CALLABLE void GetSource_SA(TU &&state, TDiffU &&gradient, real muRef, real viscosity, real gamma,
-                                           real wallDistance, real cDES, real hMax, int DESMode,
+                                           real wallDistance, real cDES, real hMax, DESSelection desMode,
                                            TSource &source, int rotationCorrection, int mode,
-                                           const SAConfig &config, int version = 0)
+                                           const SAConfig &config, int version = 0,
+                                           SADensityCorrection densityCorrection = SADensityCorrection::None)
     {
+        static_assert(std::is_same_v<DESSelection, SAHybridMode> || std::is_same_v<DESSelection, int>);
         GetSource_SAWithVorticity<dim, TU, TDiffU, TSource, Diagnose>(std::forward<TU>(state), std::forward<TDiffU>(gradient),
-                                                                      muRef, viscosity, gamma, wallDistance, cDES, hMax, DESMode,
-                                                                      source, rotationCorrection, mode, config, version, nullptr);
+                                                                      muRef, viscosity, gamma, wallDistance, cDES, hMax, static_cast<SAHybridMode>(desMode),
+                                                                      source, rotationCorrection, mode, config, version, nullptr, densityCorrection);
     }
 }
