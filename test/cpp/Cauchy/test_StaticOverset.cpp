@@ -327,6 +327,12 @@ TEST_CASE("Static overset rejects unresolved walls and invalid joint placement c
     if (mpi.size > 1)
         CHECK_THROWS(C::SimulationConfig::ResolveCollective(input, mpi.comm));
     input = T::Input(mpi.size, false, false);
+    input["treeOverset"]["background"] = "missing";
+    CHECK_THROWS_WITH_AS(C::SimulationConfig::Resolve(input, mpi.size), doctest::Contains("unknown treeOverset background"), std::exception);
+    input = T::Input(mpi.size, false, false);
+    input["treeOverset"]["foreground"][0]["domain"] = "missing";
+    CHECK_THROWS_WITH_AS(C::SimulationConfig::Resolve(input, mpi.size), doctest::Contains("unknown treeOverset foreground"), std::exception);
+    input = T::Input(mpi.size, false, false);
     input["treeOverset"]["foreground"][0]["solidPoint"] = {1., 0., 0.};
     CHECK_THROWS(C::Simulation(C::SimulationConfig::ResolveCollective(input, mpi.comm), mpi.comm, T::Geometry));
     input = T::Input(mpi.size, false, false);

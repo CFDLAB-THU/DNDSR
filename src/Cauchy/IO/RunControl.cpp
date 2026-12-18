@@ -234,7 +234,10 @@ namespace DNDS::Cauchy
 
         for (index d = 0; d < domainCount; ++d)
         {
-            const auto &imp = candidate["domains"][size_t(d)]["settings"]["implicit"];
+            const auto &settings = candidate["domains"][size_t(d)]["settings"];
+            if ((impCkpt > 0 || impVis > 0) && settings.at("immersedWall").at("enabled").get<bool>())
+                return {false, "immersed wall snapshots require an accepted step"};
+            const auto &imp = settings["implicit"];
             if (candidate.value("linearCoupling", "perDomain") == "rankLocal")
             {
                 const auto &first = candidate["domains"][0]["settings"]["implicit"];
@@ -245,6 +248,19 @@ namespace DNDS::Cauchy
             const int64_t minIters = imp.at("minIterations").get<int64_t>();
             if (minIters > iters)
                 return {false, "implicit.minIterations cannot exceed implicit.iterations on domain " + std::to_string(d)};
+            if (method == "ditr")
+            {
+                // A patch to one control must not invalidate or silently
+                // override another control supplied by the time method.
+                const auto &ditr = timeJson.at("ditr");
+                const auto base = "/domains/" + std::to_string(d) + "/settings/implicit/";
+                for (const auto *key : {"iterations", "minIterations", "relativeTolerance", "absoluteTolerance"})
+                    if (!ditr.at(key).is_null() && outNormalizedPatch.contains(base + key))
+                        return {false, std::string("time.ditr.") + key + " overrides " + base + key};
+                const auto controls = ditr.get<DITRTimeSettings>();
+                if (controls.minIterations.value_or(minIters) > controls.iterations.value_or(iters))
+                    return {false, "DITR minimum exceeds the effective iteration limit on domain " + std::to_string(d)};
+            }
             const double pCfl = imp.at("pseudoCFL").get<double>();
             const double maxPCfl = imp.at("maxPseudoCFL").get<double>();
             if (maxPCfl < pCfl)

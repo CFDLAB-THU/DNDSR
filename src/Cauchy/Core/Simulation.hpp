@@ -97,6 +97,7 @@ namespace DNDS::Cauchy
         std::vector<std::vector<CFV::DerivedTransferRecord>> _redistributionRecords;
         void ApplyPendingRedistribution(std::vector<std::optional<NonlinearSession>> &sessions);
         int InitialTraceSweeps() const;
+        int AcceptedTraceSweeps() const;
         static real EvaluateOversetContinuity(Domain &domain, EquationDofs &rate, real time);
         StepResult CheckOversetEndpoint(real time);
         void BindCoupling(std::vector<std::unique_ptr<Domain>> &domains, std::vector<VolumeConnection> volume,
@@ -118,6 +119,7 @@ namespace DNDS::Cauchy
         /// Tree weights are per owned leaf; explicit cuts must be leaf edges.
         void QueueRedistribution(GeometryRedistributionRequest request, index afterIteration = 1, int ghostLayers = 1);
         const auto &RedistributionRecords() const { return _redistributionRecords; }
+        /// Supply domain controls before method overrides, on every control rank.
         void ApplyLiveImplicitSettings(index domain, const ImplicitSettings &settings, bool updatePseudoCFL = false);
         const DomainSetupTimings &SetupTimings(index iDomain) const { return _setupTimings.at(size_t(iDomain)); }
         Simulation(SimulationConfig config, MPI_Comm comm, const MeshFactory &factory = {});
@@ -158,7 +160,7 @@ namespace DNDS::Cauchy
         /// Collective at an idle accepted state. Integrated on the physical
         /// wall, independent of the full-box boundary flux diagnostics.
         ImmersedLoads MeasureImmersedLoads(std::optional<index> body = {});
-        /// Reacquire after Advance when immersed motion can replace a mask.
+        /// Reacquire after a fitted reassembly or an immersed step that replaces the domain.
         Domain &GetDomain(index domain);
         const Domain &GetDomain(index domain) const;
         real Time() const { return _time; }

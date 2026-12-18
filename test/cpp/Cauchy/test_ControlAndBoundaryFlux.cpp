@@ -180,6 +180,21 @@ TEST_CASE("RunControl live config allow-list separates output-only and steering 
     }
 }
 
+TEST_CASE("Live DITR controls respect explicit overrides and the inherited lower bound")
+{
+    const C::Json input{
+        {"defaults", {{"mesh", {{"dimension", 2}}}, {"implicit", {{"iterations", 8}, {"minIterations", 2}}}}},
+        {"time", {{"method", "ditr"}, {"ditr", {{"iterations", 5}, {"relativeTolerance", .001}}}}}};
+    C::RunControl control(C::SimulationConfig::ResolveCollective(input, mpi.comm), mpi.rank);
+    const auto patch = [&](const std::string &key, const C::Json &value)
+    { return control.EnqueueConfigPatch({{"/implicit/" + key, value}}, C::ControlBoundary::Step).first; };
+    CHECK_FALSE(patch("iterations", 6));
+    CHECK_FALSE(patch("relativeTolerance", .1));
+    CHECK_FALSE(patch("minIterations", 6));
+    CHECK(patch("minIterations", 4));
+    CHECK(patch("linear/iterations", 3));
+}
+
 TEST_CASE("Steering aliases retain canonical rule positions and single-domain scope")
 {
     namespace S = DNDS::Cauchy::Steering;

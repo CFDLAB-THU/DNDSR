@@ -501,6 +501,11 @@ TEST_CASE("Moving ACM disk follows the pressure datum of the connected outer dom
     };
     auto input = MovingACMInput();
     bool expectMultigrid = false;
+    SUBCASE("DITR resumes from reconstructed direct P1 traces at the accepted pose")
+    {
+        input["time"]["method"] = "ditr";
+        input["defaults"]["implicit"]["algebraicRateTolerance"] = 1.;
+    }
     if (mpi.size == 1)
     {
         SUBCASE("direct P1 with nonlinear packet refresh")
@@ -554,6 +559,10 @@ TEST_CASE("Moving ACM disk follows the pressure datum of the connected outer dom
         input["defaults"]["execution"]["device"] = "cuda";
         CHECK_THROWS(C::SimulationConfig::ResolveCollective(input, mpi.comm));
         input["defaults"]["execution"]["device"] = "cpu";
+    }
+    else
+    {
+        SUBCASE("Distributed BDF direct P1 restart") {}
     }
     const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
     C::Simulation simulation(config, mpi.comm, factory);

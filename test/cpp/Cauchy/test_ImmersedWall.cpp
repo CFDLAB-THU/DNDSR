@@ -1,6 +1,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT
 #include "doctest.h"
 #include "Cauchy/Core/Simulation.hpp"
+#include "Cauchy/IO/RunControl.hpp"
 #include "Cauchy/Boundary/BoundaryPointOperator.hpp"
 #include "Cauchy/Physics/PointProperties.hpp"
 #include "Cauchy/Discretization/ImmersedWall.hpp"
@@ -636,6 +637,13 @@ TEST_CASE("a returning wall has temporary equations even with identical endpoint
 TEST_CASE("immersed settings fail closed and trajectory guard is collective")
 {
     auto s = Settings();
+    C::RunControl control(Config(s), mpi.rank);
+    for (const auto *key : {"checkpointInterval", "visualizationInterval"})
+    {
+        const auto path = std::string("/output/implicit/") + key;
+        CHECK_FALSE(control.EnqueueConfigPatch({{path, 1}}, C::ControlBoundary::Step).first);
+    }
+    CHECK(control.EnqueueConfigPatch({{"/output/visualizationInterval", 1}}, C::ControlBoundary::Step).first);
     s.bodyForcing.enabled = true;
     CHECK_THROWS(Config(s));
     s = Settings();

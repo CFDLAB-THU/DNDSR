@@ -35,7 +35,7 @@ namespace DNDS::Cauchy
                     impl.multigrid.levels || impl.sgs.exchangeBetweenSweeps ||
                     (method == "jacobi" && impl.linear.jacobiLocalSweeps != 1))
                     return "rankLocal requires assembled block ILU, SGS or Jacobi with remote values frozen per sweep";
-                if (!UpdatePolicyRegistry::SupportsRankLinear(impl.updatePolicy, time.method == "ditr"))
+                if (!UpdatePolicyRegistry::SupportsRankLinear(impl.updatePolicy, !time.steady && time.method == "ditr"))
                     return "rankLocal requires a compatible nonlinear update policy";
                 if (!movingTree && (s.motion.angularVelocity != Vector3{} || s.motion.translationVelocity != Vector3{}))
                     return "rankLocal requires supported motion";
@@ -49,6 +49,82 @@ namespace DNDS::Cauchy
                     return "rankLocal requires a common equation and component schema";
             }
             return {};
+        }
+
+        bool SupportsMovingStep(const TimeSettings &time)
+        {
+            return !time.steady && (time.method == "bdf1" || time.method == "trapz" || time.method == "ditr" ||
+                                    time.method == "esdirk2" || time.method == "esdirk3" || time.method == "esdirk4");
+        }
+
+        void ValidateForegroundMotion(const TreeForegroundSettings &body, const MeshSettings &mesh, bool moving)
+        {
+            if (!body.sizeRegions.empty() || !body.sizingExclusions.empty())
+            {
+                const auto &cart = mesh.cartesian;
+                const real floor = std::max(cart.minimumSide, std::ldexp(cart.side, -cart.maximumLevel));
+                DNDS_check_throw_info(moving, "following BG sizing needs a moving overset interval");
+                for (const auto &region : body.sizeRegions)
+                {
+                    DNDS_check_throw_info(std::isfinite(region.size) && region.size >= floor && region.size <= cart.baseSize,
+                                          "following size must respect the BG minimum and base size");
+                    (void)region.region.Build(mesh.dimension);
+                }
+                for (const auto &region : body.sizingExclusions)
+                    (void)region.Build(mesh.dimension);
+            }
+            DNDS_check_throw_info(!moving || (std::isfinite(body.displacement) && body.displacement >= 0 &&
+                                              std::isfinite(body.motionRadius) && body.motionRadius > 0),
+                                  "moving overset needs a nonnegative travel budget and a positive motionRadius for each FG");
+        }
+
+        void ValidateImmersedWall(const DomainSettings &s)
+        {
+            const auto &wall = s.immersedWall;
+            DNDS_check_throw_info(s.equation.system == "incompressibleACM" && s.equation.transport == "Newtonian" &&
+                                      s.equation.viscosity > 0 && s.equation.source == "none" && s.equation.rans.model == "none" &&
+                                      s.numerics.reconstruction == "gradient" && s.numerics.gradient == "greenGauss" &&
+                                      s.numerics.P1Limiter() == "none" && !s.numerics.firstOrderConvection,
+                                  "immersed wall requires laminar Newtonian ACM and unlimited direct Green-Gauss P1");
+            const auto &cart = s.mesh.cartesian;
+            const bool analytic = cart.wall.file.empty();
+            DNDS_check_throw_info(analytic ? !cart.solids.empty() : cart.solids.empty() && cart.wall.bodies.size() == 1,
+                                  "immersed wall requires analytical disks/spheres or one convex CGNS body");
+            DNDS_check_throw_info(std::isfinite(wall.followBand) && wall.followBand >= 0 &&
+                                      (!wall.followBand || (analytic && cart.wallResolution > 0 &&
+                                                            cart.wallResolution <= cart.baseSize && wall.followBand >= 2 * cart.wallResolution)),
+                                  "immersed followBand requires analytic bodies and at least two wallResolution widths");
+            if (wall.followBand)
+                for (const auto &region : cart.sizeRegions)
+                    DNDS_check_throw_info(region.size >= cart.wallResolution, "wallResolution must be the finest moving size request");
+            DNDS_check_throw_info(wall.bodies.empty() ? cart.solids.size() <= 1 : (analytic && wall.bodies.size() == cart.solids.size() && wall.motion.center == Vector3{} && wall.motion.translationVelocity == Vector3{} && wall.motion.angularVelocity == Vector3{} && !wall.motion.trajectory),
+                                  "provide either one immersed motion or an explicit table covering every analytical body");
+            std::set<int> zones;
+            const auto requireZone = [&](int zone)
+            {
+                const auto found = s.boundaries.find(std::to_string(zone));
+                DNDS_check_throw_info(zones.insert(zone).second && found != s.boundaries.end() &&
+                                          found->second.kind == "noSlipWall" && found->second.velocity == Vector3{} &&
+                                          found->second.wallFunction == "resolved",
+                                      "each immersed body needs a unique resolved noSlipWall zone without another velocity");
+                for (int a = 0; a < 2 * s.mesh.dimension; ++a)
+                    DNDS_check_throw_info(cart.periodicAxes[a / 2] || cart.boundaryZones[a] != zone,
+                                          "immersed wall zone cannot be shared with a Cartesian root side");
+            };
+            if (!analytic)
+                requireZone(cart.wall.bodies.front().zone);
+            for (const auto &solid : cart.solids)
+            {
+                DNDS_check_throw_info(solid.region.kind == "sphere", "analytical immersed walls must be disks or spheres");
+                requireZone(solid.zone);
+                wall.Motion(solid.id).Validate(s.mesh.dimension);
+            }
+            DNDS_check_throw_info(wall.maximumTravelFraction > 0 && wall.maximumTravelFraction <= .5,
+                                  "immersed wall maximumTravelFraction must be in (0,0.5]");
+            // IBM enforces each algebraic equation on its own stage
+            // support. The full-rate sequential sweep guard applies to
+            // fitted overset motion only. The tableau must still be nonsingular.
+            wall.motion.Validate(s.mesh.dimension);
         }
 
         void RequireContractiveMotionSweep(const DITRTimeSettings &ditr)
@@ -539,6 +615,7 @@ namespace DNDS::Cauchy
         if (data->root.contains("treeOverset"))
         {
             const auto &group = data->treeOverset.emplace(data->root.at("treeOverset").get<TreeOversetSettings>());
+            DNDS_check_throw_info(domainIndices.count(group.background), "unknown treeOverset background domain " + group.background);
             const auto bg = domainIndices.at(group.background);
             auto &background = data->domains.at(bg);
             const bool joint = group.placement == "weightedSFC";
@@ -573,7 +650,7 @@ namespace DNDS::Cauchy
                                   "competition requires policy B and a finite nonnegative gap error when supplied");
             DNDS_check_throw_info(std::isfinite(group.motionInterval) && group.motionInterval >= 0,
                                   "invalid overset motion interval");
-            DNDS_check_throw_info(!moving || (!data->time.steady && data->time.method != "bdf2" && data->time.method != "ssprk3" &&
+            DNDS_check_throw_info(!moving || (SupportsMovingStep(data->time) &&
                                               group.foregroundPolicy == "B" && !group.exposedWallZone && data->interfaces.empty() &&
                                               data->domains.size() == group.foreground.size() + 1 && !data->output.statistics.enabled),
                                   "moving overset requires a single fitted B group, a one-step implicit method and no fixed-mesh statistics");
@@ -621,25 +698,9 @@ namespace DNDS::Cauchy
             std::set<index> members{bg};
             for (const auto &body : group.foreground)
             {
+                DNDS_check_throw_info(domainIndices.count(body.domain), "unknown treeOverset foreground domain " + body.domain);
                 const auto d = domainIndices.at(body.domain);
-                if (!body.sizeRegions.empty() || !body.sizingExclusions.empty())
-                {
-                    const auto &mesh = background.settings.mesh;
-                    const auto &cart = mesh.cartesian;
-                    const real floor = std::max(cart.minimumSide, std::ldexp(cart.side, -cart.maximumLevel));
-                    DNDS_check_throw_info(moving, "following BG sizing needs a moving overset interval");
-                    for (const auto &region : body.sizeRegions)
-                    {
-                        DNDS_check_throw_info(std::isfinite(region.size) && region.size >= floor && region.size <= cart.baseSize,
-                                              "following size must respect the BG minimum and base size");
-                        (void)region.region.Build(mesh.dimension);
-                    }
-                    for (const auto &region : body.sizingExclusions)
-                        (void)region.Build(mesh.dimension);
-                }
-                DNDS_check_throw_info(!moving || (std::isfinite(body.displacement) && body.displacement >= 0 &&
-                                                  std::isfinite(body.motionRadius) && body.motionRadius > 0),
-                                      "moving overset needs a nonnegative travel budget and a positive motionRadius for each FG");
+                ValidateForegroundMotion(body, background.settings.mesh, moving);
                 DNDS_check_throw_info(members.insert(d).second && data->domains[d].settings.mesh.kind == "unstructured" &&
                                           (!body.wallZones.empty() || group.foreground.size() == 1) && !body.farZones.empty() &&
                                           std::isfinite(body.nodalDistanceError) && body.nodalDistanceError >= 0,
@@ -761,61 +822,17 @@ namespace DNDS::Cauchy
         for (const auto &domain : data->domains)
         {
             const auto &s = domain.settings;
-            const auto &wall = s.immersedWall;
-            if (!wall.enabled)
+            if (!s.immersedWall.enabled)
                 continue;
             DNDS_check_throw_info(data->domains.size() == 1 && domain.placement.ranks.size() == size_t(size) &&
                                       !data->treeOverset && data->interfaces.empty() && s.mesh.kind == "cartesian" &&
                                       s.execution.device == "cpu" && !s.bodyForcing.enabled && !s.implicit.multigrid.levels &&
                                       s.motion.angularVelocity == Vector3{} && s.motion.translationVelocity == Vector3{},
                                   "immersed wall requires a single stationary CPU Cartesian tree on all assigned ranks without overset, FAS or body forcing");
-            DNDS_check_throw_info(!data->time.steady && data->time.method != "bdf2" && data->time.method != "ssprk3" &&
+            DNDS_check_throw_info(SupportsMovingStep(data->time) &&
                                       !internalCheckpointEnabled && !internalVisualizationEnabled && !s.statistics.enabled,
                                   "immersed wall requires single-step implicit evolution and accepted-step output without fixed-mask statistics");
-            DNDS_check_throw_info(s.equation.system == "incompressibleACM" && s.equation.transport == "Newtonian" &&
-                                      s.equation.viscosity > 0 && s.equation.source == "none" && s.equation.rans.model == "none" &&
-                                      s.numerics.reconstruction == "gradient" && s.numerics.gradient == "greenGauss" &&
-                                      s.numerics.P1Limiter() == "none" && !s.numerics.firstOrderConvection,
-                                  "immersed wall requires laminar Newtonian ACM and unlimited direct Green-Gauss P1");
-            const auto &cart = s.mesh.cartesian;
-            const bool analytic = cart.wall.file.empty();
-            DNDS_check_throw_info(analytic ? !cart.solids.empty() : cart.solids.empty() && cart.wall.bodies.size() == 1,
-                                  "immersed wall requires analytical disks/spheres or one convex CGNS body");
-            DNDS_check_throw_info(std::isfinite(wall.followBand) && wall.followBand >= 0 &&
-                                      (!wall.followBand || (analytic && cart.wallResolution > 0 &&
-                                                            cart.wallResolution <= cart.baseSize && wall.followBand >= 2 * cart.wallResolution)),
-                                  "immersed followBand requires analytic bodies and at least two wallResolution widths");
-            if (wall.followBand)
-                for (const auto &region : cart.sizeRegions)
-                    DNDS_check_throw_info(region.size >= cart.wallResolution, "wallResolution must be the finest moving size request");
-            DNDS_check_throw_info(wall.bodies.empty() ? cart.solids.size() <= 1 : (analytic && wall.bodies.size() == cart.solids.size() && wall.motion.center == Vector3{} && wall.motion.translationVelocity == Vector3{} && wall.motion.angularVelocity == Vector3{} && !wall.motion.trajectory),
-                                  "provide either one immersed motion or an explicit table covering every analytical body");
-            std::set<int> zones;
-            const auto requireZone = [&](int zone)
-            {
-                const auto found = s.boundaries.find(std::to_string(zone));
-                DNDS_check_throw_info(zones.insert(zone).second && found != s.boundaries.end() &&
-                                          found->second.kind == "noSlipWall" && found->second.velocity == Vector3{} &&
-                                          found->second.wallFunction == "resolved",
-                                      "each immersed body needs a unique resolved noSlipWall zone without another velocity");
-                for (int a = 0; a < 2 * s.mesh.dimension; ++a)
-                    DNDS_check_throw_info(cart.periodicAxes[a / 2] || cart.boundaryZones[a] != zone,
-                                          "immersed wall zone cannot be shared with a Cartesian root side");
-            };
-            if (!analytic)
-                requireZone(cart.wall.bodies.front().zone);
-            for (const auto &solid : cart.solids)
-            {
-                DNDS_check_throw_info(solid.region.kind == "sphere", "analytical immersed walls must be disks or spheres");
-                requireZone(solid.zone);
-                wall.Motion(solid.id).Validate(s.mesh.dimension);
-            }
-            DNDS_check_throw_info(wall.maximumTravelFraction > 0 && wall.maximumTravelFraction <= .5,
-                                  "immersed wall maximumTravelFraction must be in (0,0.5]");
-            // IBM enforces each algebraic equation on its own stage
-            // support. The full-rate sequential sweep guard applies to
-            // fitted overset motion only. The tableau must still be nonsingular.
-            wall.motion.Validate(s.mesh.dimension);
+            ValidateImmersedWall(s);
         }
         DNDS_check_throw_info(!internalCheckpointEnabled || data->domains.size() == 1,
                               "exact internal checkpoints currently require one domain");

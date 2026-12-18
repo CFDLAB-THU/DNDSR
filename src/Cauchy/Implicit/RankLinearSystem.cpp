@@ -407,6 +407,14 @@ namespace DNDS::Cauchy
         : _data(std::make_unique<Data>(config, placement, std::move(rows), stageTime)) {}
     RankLinearSystem::~RankLinearSystem() = default;
 
+    std::unique_ptr<RankLinearSystem> RankLinearSystem::WithDonors(
+        const SimulationConfig &config, std::vector<InterfaceDonorRow> donors, real time) const
+    {
+        auto next = std::make_unique<RankLinearSystem>(config, _data->placement, std::move(donors), time);
+        next->UpdateTolerances(_data->controls.linear);
+        return next;
+    }
+
     void RankLinearSystem::SetEndpoint(const SimulationConfig &config, std::vector<InterfaceDonorRow> donors, real time)
     {
         _endpoint = std::make_unique<Data>(config, _data->placement, std::move(donors), time);

@@ -127,7 +127,6 @@ namespace DNDS::Cauchy
         real stepWallSeconds = 0;
         OutputSettings output;
         TimeSettings time;
-        std::vector<ImplicitSettings> domainImplicit;
         Json currentConfigJson;
         index domains;
         OutputPlan plan;
@@ -166,10 +165,8 @@ namespace DNDS::Cauchy
                       ? output.implicit.checkpointInterval
                       : output.implicit.visualizationInterval)
         {
-            domainImplicit.reserve(size_t(domains));
             for (index iDomain = 0; iDomain < domains; ++iDomain)
             {
-                domainImplicit.push_back(config.Domains()[size_t(iDomain)].settings.implicit);
                 boundarySpecs[size_t(iDomain)] =
                     ResolveBoundaryIntegrationSpecs(config.Domains()[size_t(iDomain)].settings);
                 for (const auto &spec : boundarySpecs[size_t(iDomain)])
@@ -350,9 +347,8 @@ namespace DNDS::Cauchy
                 {
                     if (!domainImplicitChanged[size_t(d)])
                         continue;
-                    domainImplicit[size_t(d)] =
-                        currentConfigJson["domains"][size_t(d)]["settings"]["implicit"].get<ImplicitSettings>();
-                    simulation.ApplyLiveImplicitSettings(d, domainImplicit[size_t(d)], domainPseudoCFLChanged[size_t(d)]);
+                    const auto settings = currentConfigJson["domains"][size_t(d)]["settings"]["implicit"].get<ImplicitSettings>();
+                    simulation.ApplyLiveImplicitSettings(d, settings, domainPseudoCFLChanged[size_t(d)]);
                 }
 
                 if (control && mpi.rank == 0)

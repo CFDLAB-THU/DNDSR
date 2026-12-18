@@ -1304,9 +1304,10 @@ namespace DNDS::Cauchy
         /// Select checkpoint/new controls before constructing numerical state.
         /// The saved object is a resolved Root(), not layered user input.
         SimulationConfig WithCheckpointConfiguration(const Json &saved, int simulationSize) const;
-        /// Attach a host-only trajectory to a configured moving overset FG.
+        /// Attach a host-only trajectory to the single immersed wall or a named body in its motion table.
         SimulationConfig WithImmersedTrajectory(std::shared_ptr<const PrescribedTrajectory> trajectory) const;
         SimulationConfig WithImmersedTrajectory(index body, std::shared_ptr<const PrescribedTrajectory> trajectory) const;
+        /// Attach a host-only trajectory to a configured moving overset FG.
         SimulationConfig WithTrajectory(const std::string &foreground,
                                         std::shared_ptr<const PrescribedTrajectory> trajectory) const;
         const Json &Root() const { return _data->root; }

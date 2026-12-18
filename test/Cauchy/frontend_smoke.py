@@ -15,6 +15,71 @@ import subprocess
 import tempfile
 
 
+def check_moving_cases(run, source, folder):
+    """Exercise the production clock, stage coupling and accepted output."""
+    def accepted_steps(name):
+        with (folder / f"{name}-history.csv").open() as stream:
+            rows = [row for row in csv.DictReader(stream)
+                    if row["stage"] == "-1" and int(row["step"]) > 0]
+        assert [int(row["step"]) for row in rows] == [1, 2]
+        assert all(int(row["capped_stages"]) == 0 for row in rows)
+        return rows
+
+    pair = source / "cases/cauchy/cartesian/acm_immersed_pair.json"
+    run(pair, "--no-control", "-k", "/time/steps", "-v", "2",
+        "-k", "/time/tEnd", "-v", "0.0625",
+        "-k", "/output/prefix", "-v", json.dumps(str(folder / "pair")))
+    summary = json.loads((folder / "pair-summary.json").read_text())
+    assert summary["status"] == "target-reached" and summary["steps"] == 2
+    assert math.isclose(summary["time"], 0.0625)
+    assert (folder / "pair-D0-final.vtkhdf").is_file()
+    pair_steps = accepted_steps("pair-D0")
+    assert any(int(row["mesh_fresh"]) > 0 for row in pair_steps)
+    assert any(int(row["mesh_prolonged"]) > 0 for row in pair_steps)
+
+    # A filled P1 patch needs no wall model. An interval of one dt forces
+    # reassembly before the second DITR step.
+    patch = folder / "moving.json"
+    patch.write_text(json.dumps({
+        "defaults": {
+            "mesh": {"dimension": 2}, "initialPrimitive": [1, 0.05, 0, 0, 1],
+            "numerics": {"reconstruction": "gradient", "flux": "rusanov",
+                         "limiter": "none", "positivity": False},
+            "implicit": {"iterations": 3, "minIterations": 2,
+                         "diagonal": "block", "jacobianAction": "assembled",
+                         "linear": {"method": "ilu", "iterations": 2}}},
+        "domains": [
+            {"name": "background", "overrides": {"mesh": {
+                "kind": "cartesian", "cartesian": {
+                    "origin": [-1.5, -1.5, 0], "side": 4, "height": 9,
+                    "maximumLevel": 6, "baseSize": 0.125,
+                    "periodicAxes": [True, True, False]}}}},
+            {"name": "patch", "overrides": {
+                "mesh": {"file": "data/mesh/UniformSquare_10.cgns",
+                         "boundaryIds": {"bc-2": 102}},
+                "motion": {"center": [0.5, 0.5, 0], "exprtk": {
+                    "maxTranslationSpeed": 0.1,
+                    "exprs": ["x := x0 + 0.1*t; vx := 0.1; 0;"]}}}}],
+        "treeOverset": {
+            "background": "background", "placement": "weightedSFC",
+            "forceCuts": True, "overlap": 0.05, "motionInterval": 0.002,
+            "foreground": [{"domain": "patch", "farZones": [102],
+                            "motionRadius": 0.72, "displacement": 0.0003}]},
+        "time": {"method": "ditr", "dt": 0.002, "steps": 2},
+        "output": {"prefix": str(folder / "moving"), "historyInterval": 1},
+    }))
+    run(patch, "--no-control")
+    summary = json.loads((folder / "moving-summary.json").read_text())
+    assert summary["status"] == "target-reached" and summary["steps"] == 2
+    assert math.isclose(summary["time"], 0.004)
+    for domain in range(2):
+        steps = accepted_steps(f"moving-D{domain}")
+        assert [int(row["overset_epoch"]) for row in steps] == [0, 1]
+        assert all(int(row["rank_linear_solves"]) > 0 for row in steps)
+        assert all(0 < int(row["mesh_active"]) < int(row["mesh_owned"]) for row in steps)
+        assert (folder / f"moving-D{domain}-final.vtkhdf").is_file()
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--exe", type=Path, required=True)
@@ -37,6 +102,8 @@ def main():
         assert "--overwrite_key" in run("--help")
     with tempfile.TemporaryDirectory(prefix="cauchy-frontend-") as directory:
         folder = Path(directory)
+        if args.np == 2:
+            check_moving_cases(run, args.source, folder)
         # Independent tiny input, not a rewrite of any maintained case.
         config = folder / "case.json"
         config.write_text(json.dumps({

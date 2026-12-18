@@ -233,7 +233,7 @@ namespace DNDS::Cauchy
                 if (movingOverset && _rankLinear)
                 {
                     const real start = MPI_Wtime();
-                    auto graph = std::make_unique<RankLinearSystem>(_config, _placement, _interfaces->DonorRows(0), description.times[0]);
+                    auto graph = _rankLinear->WithDonors(_config, _interfaces->DonorRows(0), description.times[0]);
                     if (description.coupledStages == 2)
                         graph->SetEndpoint(_config, _interfaces->DonorRows(1), description.times[1]);
                     _rankLinear = std::move(graph);
@@ -419,16 +419,13 @@ namespace DNDS::Cauchy
                     // clock. A rounded (_time + dt) can differ by an ulp.
                     const real endpoint = _config.Time().steady ? _time : acceptedTime.value_or(_time + dt);
                     refresh(endpoint, 0, false, true);
-                    // DITR evaluates its initial rate during BeginStep,
-                    // before the first per-group packet refresh.
-                    if (movingOverset || (_tree && _config.Time().method == "ditr"))
-                        for (int sweep = 0; sweep < InitialTraceSweeps(); ++sweep)
-                        {
-                            localPhase([&](index, Domain &domain)
-                                       { domain.PrepareInterface(0, true, endpoint); },
-                                       "accepted overset traces");
-                            refresh(endpoint, 0, true, true);
-                        }
+                    for (int sweep = 0; sweep < AcceptedTraceSweeps(); ++sweep)
+                    {
+                        localPhase([&](index, Domain &domain)
+                                   { domain.PrepareInterface(0, true, endpoint); },
+                                   "accepted interface traces");
+                        refresh(endpoint, 0, true, true);
+                    }
                     if (movingOverset && _config.TreeOverset()->initialRate.checkEndpoint)
                         if (auto result = CheckOversetEndpoint(endpoint); !result)
                             return result;

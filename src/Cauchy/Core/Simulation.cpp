@@ -169,6 +169,15 @@ namespace DNDS::Cauchy
                    : 1;
     }
 
+    int Simulation::AcceptedTraceSweeps() const
+    {
+        // DITR evaluates the initial rate before the first stage exchange.
+        // Fitted motion also needs a reconstructed endpoint for handoff.
+        return _config.Time().method == "ditr" || (_tree && _config.TreeOverset()->motionInterval > 0)
+                   ? InitialTraceSweeps()
+                   : 0;
+    }
+
     void Simulation::BindCoupling(std::vector<std::unique_ptr<Domain>> &domains, std::vector<VolumeConnection> volume,
                                   std::unique_ptr<InterfaceCoupling> &interfaces, std::unique_ptr<ConnectedPressureGauge> &gauge,
                                   std::unique_ptr<RankLinearSystem> &linear, OversetDiagnostics &diagnostics,
@@ -277,8 +286,11 @@ namespace DNDS::Cauchy
             interfaces->Commit();
         }
         if (_config.RankLocalLinear())
-            linear = std::make_unique<RankLinearSystem>(_config, _placement,
-                                                        interfaces ? interfaces->DonorRows() : std::vector<InterfaceDonorRow>{}, _time);
+        {
+            auto donors = interfaces ? interfaces->DonorRows() : std::vector<InterfaceDonorRow>{};
+            linear = _rankLinear ? _rankLinear->WithDonors(_config, std::move(donors), _time)
+                                 : std::make_unique<RankLinearSystem>(_config, _placement, std::move(donors), _time);
+        }
     }
 
     Simulation::~Simulation() = default;
@@ -325,13 +337,14 @@ namespace DNDS::Cauchy
     {
         DNDS_check_throw_info(iDomain >= 0 && iDomain < index(_domains.size()),
                               "invalid Cauchy domain index");
+        const auto controls = _config.Time().method == "ditr" ? _config.Time().ditr.ResolveControls(settings) : settings;
         if (_rankLinear && iDomain == 0)
-            _rankLinear->UpdateTolerances(settings.linear);
+            _rankLinear->UpdateTolerances(controls.linear);
         if (!Local(iDomain))
             return;
-        _domains[size_t(iDomain)]->UpdateImplicitSettings(settings);
+        _domains[size_t(iDomain)]->UpdateImplicitSettings(controls);
         if (_activeSessions && size_t(iDomain) < _activeSessions->size() && (*_activeSessions)[size_t(iDomain)])
-            (*_activeSessions)[size_t(iDomain)]->UpdateSettings(settings, updatePseudoCFL);
+            (*_activeSessions)[size_t(iDomain)]->UpdateSettings(controls, updatePseudoCFL);
     }
 
 }

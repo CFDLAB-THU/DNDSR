@@ -14,6 +14,17 @@ namespace
     using T::FreePressureInput;
     using T::ImplicitOverset;
     using T::MovingInput;
+
+    // Apply the same collective patch on ranks without a local copy of domain zero too.
+    void SetLinearIterations(C::Simulation &simulation, const C::SimulationConfig &config, int iterations)
+    {
+        for (DNDS::index d = 0; d < DNDS::index(config.Domains().size()); ++d)
+        {
+            auto settings = config.Domains()[d].settings.implicit;
+            settings.linear.iterations = iterations;
+            simulation.ApplyLiveImplicitSettings(d, settings);
+        }
+    }
 }
 
 TEST_CASE("Stationary overset transfers at the accepted clock and rebuilds the common implicit system")
@@ -25,8 +36,10 @@ TEST_CASE("Stationary overset transfers at the accepted clock and rebuilds the c
         if (split && mpi.size == 1)
             continue;
         auto input = ImplicitOverset(mpi.size, split, "gradient");
-        C::Simulation simulation(C::SimulationConfig::ResolveCollective(input, mpi.comm), mpi.comm, T::Geometry);
+        const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+        C::Simulation simulation(config, mpi.comm, T::Geometry);
         REQUIRE(simulation.Advance(.0001).accepted);
+        SetLinearIterations(simulation, config, 3);
         const auto epoch = simulation.GetOversetDiagnostics().epoch;
         const auto before = simulation.Time();
         C::OversetUpdateRequest request;
@@ -52,6 +65,9 @@ TEST_CASE("Stationary overset transfers at the accepted clock and rebuilds the c
         for (auto d : simulation.Placement().LocalDomains())
             CHECK(simulation.GetDomain(d).Time() == before);
         REQUIRE(simulation.Advance(.0001).accepted);
+        const auto work = simulation.RankLinearWork();
+        CHECK(work.solves > 0);
+        CHECK(work.iterations == 3 * work.solves);
         size.backgroundCap = .3125;
         ++size.version;
         request.refreshReconstruction = true;
@@ -104,14 +120,17 @@ TEST_CASE("Moving DITR uses both rank-local donor graphs and rebuilds them on th
         CAPTURE(split);
         auto input = MovingInput(mpi.size, split, "ditr");
         input.erase("linearCoupling");
-        input["defaults"]["implicit"]["minIterations"] = 3;
-        input["time"]["ditr"] = {{"variant", "U2R1"}, {"fraction", 1. / 3.}, {"theta", 8. / 9.}};
+        input["defaults"]["implicit"]["iterations"] = 4;
+        input["defaults"]["implicit"]["minIterations"] = 4;
+        input["time"]["ditr"] = {{"variant", "U2R1"}, {"fraction", 1. / 3.}, {"theta", 8. / 9.}, {"iterations", 3}, {"minIterations", 3}};
         const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
         REQUIRE(config.RankLocalLinear());
         CHECK(config.Root().at("linearCoupling") == "rankLocal");
         C::Simulation simulation(config, mpi.comm, T::Geometry);
         for (int step = 0; step < 2; ++step)
         {
+            if (step == 1)
+                SetLinearIterations(simulation, config, 3);
             REQUIRE(simulation.Advance(.005).accepted);
             const auto &assembly = simulation.GetOversetDiagnostics();
             CHECK(assembly.epoch == uint64_t(step));
@@ -119,10 +138,10 @@ TEST_CASE("Moving DITR uses both rank-local donor graphs and rebuilds them on th
             const auto work = simulation.RankLinearWork();
             CHECK(work.rows == size_t(assembly.active));
             CHECK(work.solves == 6);
-            CHECK(work.iterations == 12);
+            CHECK(work.iterations == 6 * (2 + step));
             CHECK(work.matrixBytes >= 2 * work.rows * 25 * sizeof(double));
             CHECK(work.meanBytes == 3 * work.haloRows * 5 * sizeof(double));
-            CHECK(work.incrementBytes == work.meanBytes);
+            CHECK(work.incrementBytes == (1 + step) * work.meanBytes);
             for (auto domain : simulation.Placement().LocalDomains())
                 CHECK(simulation.GetDomain(domain).LocalLinearWork().solves == 0);
         }

@@ -294,12 +294,11 @@ namespace DNDS::Cauchy
                              { if (const auto input = _interfaces->Inputs(iDomain)) GetDomain(iDomain).BindInterfaceInputs(*input); });
             };
             publish(false);
-            if (_tree && (_config.TreeOverset()->motionInterval > 0 || _config.Time().method == "ditr"))
-                for (int sweep = 0; sweep < InitialTraceSweeps(); ++sweep)
-                {
-                    ++epoch.couplingIteration;
-                    publish(true);
-                }
+            for (int sweep = 0; sweep < AcceptedTraceSweeps(); ++sweep)
+            {
+                ++epoch.couplingIteration;
+                publish(true);
+            }
         }
         try
         {
