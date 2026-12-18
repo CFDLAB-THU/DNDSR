@@ -228,7 +228,7 @@ namespace DNDS::CFV
         friend class FiniteVolumePlan;
 
     public:
-        Geom::CellFaceIncidenceView View() const;
+        Geom::CellFaceIncidenceView View() const DNDS_LIFETIME_BOUND;
     };
     /// Read scope pins metadata, values and the mesh generation. Construction
     /// validates once; HostView() copies only borrowed pointers/scalars.
@@ -249,12 +249,12 @@ namespace DNDS::CFV
         FiniteVolumeRead &operator=(FiniteVolumeRead &&) noexcept = default;
         /// Borrowed numeric view in this scope's declared address space. The
         /// retained scope owns metric leases and protects the mesh generation.
-        FiniteVolumeHostView View() const;
-        FiniteVolumeHostView HostView() const;
+        FiniteVolumeHostView View() const DNDS_LIFETIME_BOUND;
+        FiniteVolumeHostView HostView() const DNDS_LIFETIME_BOUND;
         /// Borrow the existing Cartesian solid classification in this read's
         /// address space. Empty for unstructured geometry. These records are
         /// separate from numerical metric descriptors and owned by Geom.
-        Runtime::ArrayView<const Geom::Cartesian::SolidCellRecord> SolidRecords() const;
+        Runtime::ArrayView<const Geom::Cartesian::SolidCellRecord> SolidRecords() const DNDS_LIFETIME_BOUND;
         /// Select a concrete CPU/CUDA metric provider once before submitting
         /// the operator. The borrowed view and retained scope have one lifetime.
         template <class F>
@@ -740,9 +740,9 @@ namespace DNDS::CFV
         }
         void Complete(Runtime::Completion);
         void Wait();
-        ReconstructionBasisHostView HostView() const;
+        ReconstructionBasisHostView HostView() const DNDS_LIFETIME_BOUND;
         /// Frozen cached/on-demand operands; retains no owner or lease itself.
-        const ReconstructionBasisEvaluationView &EvaluationView() const;
+        const ReconstructionBasisEvaluationView &EvaluationView() const DNDS_LIFETIME_BOUND;
         /// Global quadrature ordinal, real parent in an owned-cell stencil.
         /// Uses cached rows when available; otherwise evaluates into scratch.
         Math::ReconstructionBasisView FaceBasis(index face, int side, index point,
@@ -760,12 +760,12 @@ namespace DNDS::CFV
         friend class VariationalReconstructionPlan;
 
     public:
-        Detail::ReconstructionDeviceView DeviceView() const;
-        FiniteVolumeHostView MetricView() const;
-        ReconstructionBasisHostView BasisView() const;
+        Detail::ReconstructionDeviceView DeviceView() const DNDS_LIFETIME_BOUND;
+        FiniteVolumeHostView MetricView() const DNDS_LIFETIME_BOUND;
+        ReconstructionBasisHostView BasisView() const DNDS_LIFETIME_BOUND;
         /// Cached or on-demand point evaluation up to the placed derivative
         /// order. Unlike BasisView(), this also supports cacheDiffBase=false.
-        ReconstructionPointBasisView PointBasisView() const;
+        ReconstructionPointBasisView PointBasisView() const DNDS_LIFETIME_BOUND;
     };
 
     /// Composition of metrics, basis/moments and factored VR systems on Runtime

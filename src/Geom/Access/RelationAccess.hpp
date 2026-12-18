@@ -197,7 +197,7 @@ namespace DNDS::Geom
         /// Row-wise setup view for builders that already retain this relation
         /// and perform their own family/state checks. Element access here has
         /// no per-slot public-API validation; do not expose it as solver access.
-        Runtime::PairReadView<index> View() const
+        Runtime::PairReadView<index> View() const DNDS_LIFETIME_BOUND
         {
             CheckActive();
             return _view;

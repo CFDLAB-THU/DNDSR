@@ -86,11 +86,14 @@ namespace DNDS::Geom
 
         public:
             template <class Policy = Runtime::RowLayout, bool Checked = false>
-            auto View() const
+            auto View() const DNDS_LIFETIME_BOUND
             {
                 DNDS_check_throw_info(_state && !_sealed, "entity field read is moved or sealed");
                 return _read.template View<Policy, Checked>();
             }
+            /// Retain the read scope through use of the projected row.
+            template <class Policy = Runtime::RowLayout, bool Checked = false>
+            DNDS_FORCEINLINE auto BorrowRow(index row) const DNDS_LIFETIME_BOUND { return View<Policy, Checked>()[row]; }
             void Validate(const EntitySpace &space) const
             {
                 DNDS_check_throw_info(_state, "entity field read was moved");
@@ -124,11 +127,14 @@ namespace DNDS::Geom
 
         public:
             template <class Policy = Runtime::RowLayout, bool Checked = false>
-            auto View() const
+            auto View() const DNDS_LIFETIME_BOUND
             {
                 DNDS_check_throw_info(_state && !_sealed, "entity field write is moved or sealed");
                 return _write.template View<Policy, Checked>();
             }
+            /// The row becomes invalid when this write scope is completed.
+            template <class Policy = Runtime::RowLayout, bool Checked = false>
+            DNDS_FORCEINLINE auto BorrowRow(index row) const DNDS_LIFETIME_BOUND { return View<Policy, Checked>()[row]; }
             void Complete(const Runtime::Completion &completion)
             {
                 DNDS_check_throw_info(_state && !_sealed, "entity field write moved or already sealed");

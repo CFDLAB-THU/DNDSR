@@ -167,19 +167,19 @@ namespace DNDS::CFV
     {
         DNDS_check_throw_info(_source && !_source->completed, "FV metric read was moved or sealed");
     }
-    FiniteVolumeHostView FiniteVolumeRead::View() const
+    FiniteVolumeHostView FiniteVolumeRead::View() const DNDS_LIFETIME_BOUND
     {
         CheckReadable();
         DNDS_check_throw_info(std::holds_alternative<FiniteVolumeHostView>(_view), "array-backed FV view requires unstructured metrics; use VisitTyped");
         return std::get<FiniteVolumeHostView>(_view);
     }
-    FiniteVolumeHostView FiniteVolumeRead::HostView() const
+    FiniteVolumeHostView FiniteVolumeRead::HostView() const DNDS_LIFETIME_BOUND
     {
         CheckReadable();
         DNDS_check_throw_info(_source->context.device == R::Device::Host(), "HostView requested from device FV metrics");
         return View();
     }
-    Runtime::ArrayView<const Geom::Cartesian::SolidCellRecord> FiniteVolumeRead::SolidRecords() const
+    Runtime::ArrayView<const Geom::Cartesian::SolidCellRecord> FiniteVolumeRead::SolidRecords() const DNDS_LIFETIME_BOUND
     {
         CheckReadable();
         return std::visit([](const auto &read) -> Runtime::ArrayView<const Geom::Cartesian::SolidCellRecord>
@@ -205,5 +205,5 @@ namespace DNDS::CFV
     {
         _data->Validate();
     }
-    Geom::CellFaceIncidenceView FiniteVolumeTopologyRead::View() const { return _source->View(); }
+    Geom::CellFaceIncidenceView FiniteVolumeTopologyRead::View() const DNDS_LIFETIME_BOUND { return _source->View(); }
 }

@@ -9,7 +9,7 @@
 /// DNDSR wants. Wrapping Eigen types with these aliases hides the iterator
 /// interface from fmt and keeps the matrix pretty-print.
 
-#include "DNDS/Support/PCH/EigenPCH.hpp"
+#include "DNDS/Math/EigenString.hpp"
 
 #include "DNDS/Core/Defines.hpp"
 #include "DNDS/Core/FormatSpec.hpp"
@@ -19,28 +19,6 @@
 #include <fmt/format.h>
 #include "DNDS/Device/DeviceStorage.hpp"
 #include "DNDS/Legacy/Vector.hpp"
-
-namespace DNDS
-{
-    /// @brief Render an `Eigen::DenseBase` to a string via `operator<<`.
-    /// @param precision Setprecision applied if `> 0`.
-    /// @param scientific Whether to use `std::scientific` notation.
-    // TODO: lessen copying chance?
-    template <class dir>
-    std::string to_string(const Eigen::DenseBase<dir> &v,
-                          int precision = 5,
-                          bool scientific = false)
-    {
-        std::stringstream ss;
-        if (precision > 0)
-            ss << std::setprecision(precision);
-        if (scientific)
-            ss << std::scientific;
-        ss << v;
-        return ss.str();
-    }
-
-}
 
 namespace Eigen
 {

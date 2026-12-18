@@ -425,7 +425,7 @@ namespace DNDS::CFV::Detail
         public:
             Read(const Read &) = delete;
             Read(Read &&) noexcept = default;
-            const CartesianReconstructionBankView<dim> &View() const { return _view; }
+            const CartesianReconstructionBankView<dim> &View() const DNDS_LIFETIME_BOUND { return _view; }
             void Complete(const Runtime::Completion &completion)
             {
                 _lookup.Complete(completion);

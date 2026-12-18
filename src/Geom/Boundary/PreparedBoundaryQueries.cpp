@@ -373,7 +373,7 @@ namespace DNDS::Geom
                     [&](size_t ordinal, auto out)
                     {
                         const index row = index(ordinal);
-                        const auto payload = p.View()[row];
+                        const auto payload = p.BorrowRow(row);
                         DNDS_check_throw_info(payload.size() <= settings.maximumPointBytes, "received exact point exceeds cap");
                         const auto point = Q::GeometryPoint::FromCanonicalEncoding(std::string(payload.begin(), payload.end()), settings.maximumPointBytes);
                         DNDS_check_throw_info(h.View()(row, 0) >= 0 && h.View()(row, 2) >= 0 && h.View()(row, 2) <= UINT_MAX,
@@ -499,7 +499,7 @@ namespace DNDS::Geom
                             continue;
                         const auto &packet = outgoing[row];
                         const auto &query = queries[size_t(packet.query)];
-                        const auto values = rec.View()[fetched];
+                        const auto values = rec.BorrowRow(fetched);
                         const BoundaryPrimitive primitive{values[0], values[1], values[2], values[3], values[4], Elem::ElemType(values[5]), values[6]};
                         DNDS_check_throw_info(primitive.bodyId == query.body && primitive.id == reply.View()(index(row), 3),
                                               "fetched boundary winner identity mismatch");

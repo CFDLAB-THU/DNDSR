@@ -93,7 +93,7 @@ namespace DNDS::Cauchy
             const auto view = meshRead.HostView();
             const auto solidRead = activity.AcquireRead();
             const auto solid = solidRead.HostView();
-            constexpr index width = 1 << (dim - 1);
+            static constexpr index width = 1 << (dim - 1);
             return ActivePatches(mesh.Topology().Context(), rows, std::move(names), [](const auto &)
                                  { return width; }, [&](BoundaryOutputRow &selected, Geom::tSmallCoords &face)
                                  {

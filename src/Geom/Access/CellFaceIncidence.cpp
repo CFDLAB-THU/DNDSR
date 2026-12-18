@@ -205,7 +205,7 @@ namespace DNDS::Geom
     }
     CellFaceIncidenceRead::CellFaceIncidenceRead(CellFaceIncidenceRead &&) noexcept = default;
     CellFaceIncidenceRead::~CellFaceIncidenceRead() = default;
-    CellFaceIncidenceView CellFaceIncidenceRead::View() const { return _data->view; }
+    CellFaceIncidenceView CellFaceIncidenceRead::View() const DNDS_LIFETIME_BOUND { return _data->view; }
     CellFaceIncidenceRead CellFaceIncidenceStorage::AcquireRead() const
     {
         DNDS_check_throw_info(_data, "cell-face incidence publication is empty");

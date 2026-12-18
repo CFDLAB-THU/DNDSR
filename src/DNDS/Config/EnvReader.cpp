@@ -3,12 +3,13 @@
 /// typed access and a file-scope static cache.
 
 #include "DNDS/Config/EnvReader.hpp"
-#include "DNDS/Core/Defines.hpp" // for log()
+#include "DNDS/Config/EnvValue.hpp"
+#include "DNDS/Core/Logging.hpp"
 
-#include <cctype>
 #include <cstdlib>
 #include <map>
 #include <mutex>
+#include <ostream>
 #include <string>
 
 // MPI rank-0 guard for log output — keep MPI dependency self-contained.
@@ -76,45 +77,17 @@ namespace DNDS
 
     int GetEnvInt(const char *name, int defaultValue)
     {
-        const std::string &s = lookupString(name, std::to_string(defaultValue));
-        try
-        {
-            return std::stoi(s);
-        }
-        catch (...)
-        {
-            return defaultValue;
-        }
+        return EnvValue::Integer(lookupString(name, std::to_string(defaultValue)), defaultValue);
     }
 
     double GetEnvDouble(const char *name, double defaultValue)
     {
-        const std::string &s = lookupString(name, std::to_string(defaultValue));
-        try
-        {
-            return std::stod(s);
-        }
-        catch (...)
-        {
-            return defaultValue;
-        }
+        return EnvValue::Double(lookupString(name, std::to_string(defaultValue)), defaultValue);
     }
 
     bool GetEnvBool(const char *name, bool defaultValue)
     {
-        const std::string &s = lookupString(name, defaultValue ? "1" : "0");
-        if (s.empty())
-            return defaultValue;
-        std::string lower;
-        lower.reserve(s.size());
-        for (auto c : s)
-            lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-        if (lower == "1" || lower == "true" || lower == "yes" || lower == "on")
-            return true;
-        if (lower == "0" || lower == "false" || lower == "no" || lower == "off")
-            return false;
-        // Unrecognized → return caller's default, not hardcoded false
-        return defaultValue;
+        return EnvValue::Boolean(lookupString(name, defaultValue ? "1" : "0"), defaultValue);
     }
 
 } // namespace DNDS

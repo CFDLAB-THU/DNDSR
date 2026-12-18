@@ -199,7 +199,7 @@ namespace DNDS::Geom
             {
                 const auto *current = vertices.data() + size_t(cell) * maxVertices;
                 const size_t nVertices = vertexCounts[size_t(cell)];
-                for (auto neighborGlobal : neighbors.View()[size_t(cell)])
+                for (auto neighborGlobal : neighbors.BorrowRow(size_t(cell)))
                 {
                     if (neighborGlobal == UnInitIndex)
                         continue;

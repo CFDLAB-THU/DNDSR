@@ -79,7 +79,7 @@ namespace DNDS::CFV::Detail
         public:
             Read(const Read &) = delete;
             Read(Read &&) noexcept = default;
-            const CartesianSweepView &View() const { return _view; }
+            const CartesianSweepView &View() const DNDS_LIFETIME_BOUND { return _view; }
             void Complete(const Runtime::Completion &completion);
         };
         template <int dim>

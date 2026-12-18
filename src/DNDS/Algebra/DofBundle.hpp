@@ -60,7 +60,7 @@ namespace DNDS::Algebra
         index BlockNumber() const { return index(_blocks.size()); }
         /// Label physical arrays for local allocation diagnostics. Shared
         /// allocations are counted once even when several bundles name them.
-        void SetName(const std::string &prefix, Runtime::AllocationSite site = {}) const
+        void SetName(const std::string &prefix, const Runtime::AllocationSite &site = Runtime::AllocationSite::Empty()) const
         {
             for (const auto &entry : _blocks)
             {

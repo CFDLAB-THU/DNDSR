@@ -240,12 +240,12 @@ namespace DNDS::Geom::Cartesian
                 {
                 }
             }
-            CartesianSolidMaskView View() const
+            CartesianSolidMaskView View() const DNDS_LIFETIME_BOUND
             {
                 DNDS_check_throw_info(_state && !_completed, "solid read was moved or sealed");
                 return {_records.View(), _activity.View(), _faces.View(), _state->masks->generation, _state->masks->identity.get()};
             }
-            CartesianSolidMaskView HostView() const
+            CartesianSolidMaskView HostView() const DNDS_LIFETIME_BOUND
             {
                 DNDS_check_throw_info(_context.device == Runtime::Device::Host(), "solid HostView requires CPU placement");
                 return View();

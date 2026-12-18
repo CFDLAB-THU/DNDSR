@@ -112,7 +112,7 @@ namespace DNDS::Geom::TreeOverset
                 for (size_t query=0;query<result->queries.size();++query)
                 {
                     DNDS_check_throw_info(!candidates.View()[query].empty(),"required volume query has no candidate BG leaf");
-                    for (const auto &leaf:candidates.View()[query])
+                    for (const auto &leaf:candidates.BorrowRow(query))
                     {
                         destinations[size_t(leaf.owner)].push_back(index(requests.size()));
                         requests.push_back({index(query),leaf.local,leaf.owner});
@@ -164,25 +164,25 @@ namespace DNDS::Geom::TreeOverset
                 for (int origin=0;origin<tree.Size();++origin)
                     for (index row=requestRoute.ReceiveOffsets()[size_t(origin)];row<requestRoute.ReceiveOffsets()[size_t(origin)+1];++row)
                     {
-                        const auto record=fields.View()[row];
+                        const auto record=fields.BorrowRow(row);
                         const auto leaf=record[1],receiver=record[2];
                         DNDS_check_throw_info(leaf>=0 && leaf<tree.OwnedCount() && receiver>=0 && uint64_t(receiver)<=bodies,
                                               "invalid routed volume query leaf/domain");
-                        const auto bytes=payload.View()[row];
+                        const auto bytes=payload.BorrowRow(row);
                         DNDS_check_throw_info(bytes.size()<=pointByteLimit,"received exact point exceeds its payload limit");
                         std::string text(bytes.begin(),bytes.end());
                         const auto point=ElementsGeometry::GeometryPoint::FromCanonicalEncoding(text,pointByteLimit);
                         const auto pointBounds=point.Bounds();
                         ++result->counters.servedCandidates;
                         if (origin!=tree.Rank()) result->counters.receivedBytes+=3*sizeof(index)+bytes.size();
-                        auto answer=ids.View()[row];
+                        auto answer=ids.BorrowRow(row);
                         answer[0]=record[0]; answer[1]=0;
                         for (int field=2;field<6;++field) answer[field]=-1;
                         for (int axis=0;axis<4;++axis) locations.View()(row,axis)=0;
                         if (!root.NormalizedPoint(point).InBox(root.NormalizedCellBounds(tree.OwnedNode(leaf)))) continue;
                         std::optional<std::tuple<uint32_t,index,int,index>> best;
                         std::optional<ElementsGeometry::PointApproximation> approximation;
-                        for (index incidence:membership.View()[leaf])
+                        for (index incidence:membership.BorrowRow(leaf))
                         {
                             const auto &support=overlay.Support()[size_t(incidence)];
                             const auto &cell=support.material;
@@ -256,7 +256,7 @@ namespace DNDS::Geom::TreeOverset
                 }
                 for (size_t row=0;row<requests.size();++row)
                 {
-                    const auto answer=ids.View()[row];
+                    const auto answer=ids.BorrowRow(row);
                     DNDS_check_throw_info(answer[0]==index(row) && (answer[1]==0 || answer[1]==1),"mismatched volume query reply");
                     const size_t query=size_t(requests[row].query);
                     auto &output=result->locations[query];

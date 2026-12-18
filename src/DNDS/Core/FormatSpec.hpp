@@ -1,7 +1,7 @@
 #pragma once
 
 #include "DNDS/Core/Errors.hpp"
-#include <fmt/format.h>
+#include <limits>
 #include <string>
 
 namespace DNDS::Format
@@ -14,18 +14,8 @@ namespace DNDS::Format
         int precision = 6;
         char type = 'g';
 
-        std::string ToFormatString(bool includeAlignSign = true) const
-        {
-            if (!includeAlignSign)
-            {
-                if (width < 0)
-                    return fmt::format(FMT_STRING("{{:.{}{}}}"), precision, type);
-                return fmt::format(FMT_STRING("{{:{}.{}{}}}"), width, precision, type);
-            }
-            if (width < 0)
-                return fmt::format(FMT_STRING("{{:{0}{1}.{2}{3}}}"), align, sign, precision, type);
-            return fmt::format(FMT_STRING("{{:{0}{1}{2}.{3}{4}}}"), align, sign, width, precision, type);
-        }
+        /// Return an owning copy. No fmt arguments or views escape the call.
+        std::string ToFormatString(bool includeAlignSign = true) const;
     };
 
     /// Parse a floating-point format specification `[align][sign][width][.precision][type]`
@@ -66,7 +56,10 @@ namespace DNDS::Format
                     int val = 0;
                     while (it != end && *it >= '0' && *it <= '9')
                     {
-                        val = val * 10 + (*it - '0');
+                        const int digit = *it - '0';
+                        DNDS_check_throw_info(val <= (std::numeric_limits<int>::max() - digit) / 10,
+                                              "float format width or precision exceeds int range");
+                        val = val * 10 + digit;
                         ++it;
                     }
                     if (afterDot)
@@ -76,7 +69,7 @@ namespace DNDS::Format
                 }
                 else if (strict)
                 {
-                    DNDS_check_throw_info(false, fmt::format("invalid float format spec character '{}'", *it));
+                    DNDS_check_throw_info(false, std::string("invalid float format spec character '") + *it + "'");
                 }
                 else
                 {

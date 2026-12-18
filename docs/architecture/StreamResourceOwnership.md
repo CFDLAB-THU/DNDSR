@@ -7,6 +7,12 @@ terminal retirement. The engine owns scheduling/shutdown; retaining a context
 does not keep an engine alive or grant submission rights. `ExecutionStream`
 remains a checked weak submission handle.
 
+`NullableOwner<T>` preserves the C++17 `std::shared_ptr<T>` representation.
+It declares intentional absence for the optional Safe C++ checker. An empty
+stream selects immediate host execution or the CUDA default stream, according
+to placement. A retired resource still has identity and can carry a failure.
+Keep that distinction when testing for ordered release.
+
 ```mermaid
 graph TD
   Engine[EagerEngine] --> Launcher[StreamLauncher]

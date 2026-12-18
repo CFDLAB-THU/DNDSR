@@ -1,9 +1,7 @@
 #include "Cauchy/Core/DomainPlacement.hpp"
 #include "DNDS/MPI/Failure.hpp"
 #include <nlohmann/json.hpp>
-#include <set>
 #include <climits>
-#include <algorithm>
 
 namespace DNDS::Cauchy
 {
@@ -21,17 +19,10 @@ namespace DNDS::Cauchy
         state->control = Runtime::CommunicationContext::Duplicate(simulation);
         MPI_Comm_rank(simulation, &state->rank);
         MPI_Comm_size(simulation, &state->size);
-        int valid = !groups.empty();
-        std::set<std::string> names;
+        int valid = ValidDomainRankGroups(groups, state->size);
         nlohmann::ordered_json description = nlohmann::ordered_json::array();
         for (const auto &group : groups)
-        {
-            valid &= !group.name.empty() && names.insert(group.name).second && !group.ranks.empty();
-            std::set<int> seen;
-            for (auto rank : group.ranks)
-                valid &= rank >= 0 && rank < state->size && seen.insert(rank).second;
             description.push_back({group.name, group.ranks});
-        }
         const auto serialized = description.dump();
         int length = state->rank == 0 && serialized.size() <= INT_MAX ? int(serialized.size()) : 0;
         MPI_Bcast(&length, 1, MPI_INT, 0, simulation);
@@ -44,10 +35,10 @@ namespace DNDS::Cauchy
         MPI::CheckPreflight(valid, "Cauchy domain groups are invalid or differ across simulation ranks");
         for (const auto &group : groups)
         {
-            const auto found = std::find(group.ranks.begin(), group.ranks.end(), state->rank);
-            const auto member = found != group.ranks.end();
+            const int localRank = RankInGroup(group, state->rank);
+            const bool member = localRank >= 0;
             MPI_Comm domain = MPI_COMM_NULL;
-            MPI_Comm_split(simulation, member ? 0 : MPI_UNDEFINED, member ? int(found - group.ranks.begin()) : 0, &domain);
+            MPI_Comm_split(simulation, member ? 0 : MPI_UNDEFINED, member ? localRank : 0, &domain);
             state->contexts.push_back(member ? Runtime::CommunicationContext::Adopt(domain) : nullptr);
         }
         state->groups = std::move(groups);
@@ -65,9 +56,7 @@ namespace DNDS::Cauchy
     }
     int DomainPlacement::DomainRank(index domain) const
     {
-        const auto &ranks = Group(domain).ranks;
-        const auto found = std::find(ranks.begin(), ranks.end(), Rank());
-        return found == ranks.end() ? -1 : int(found - ranks.begin());
+        return RankInGroup(Group(domain), Rank());
     }
     int DomainPlacement::SimulationRank(index domain, int rank) const
     {

@@ -45,7 +45,7 @@ namespace DNDS::Geom
                               {
                 auto &output = rows[size_t(iRow)];
                 output.reserve(read.View().RowSize(iRow));
-                for (auto bits : read.View()[iRow])
+                for (auto bits : read.BorrowRow(iRow))
                     output.push_back(uint8_t(bits)); });
             return BuildIndexRows(rows);
         }
@@ -135,7 +135,7 @@ namespace DNDS::Geom
                 globals.resize(size_t(total));
                 OMP::ForSetupRows(0, index(cone.RowCount()), [&](index row)
                 {
-                    const auto input = read.View()[size_t(row)];
+                    const auto input = read.BorrowRow(size_t(row));
                     std::copy(input.begin(), input.end(), globals.begin() + starts[size_t(row)]);
                 });
                 std::sort(globals.begin(), globals.end());
@@ -216,7 +216,7 @@ namespace DNDS::Geom
                 auto read = incoming.Read();
                 for (int peer = 0; peer < mpi.size; ++peer)
                 {
-                    const auto message = read.View()[size_t(peer)];
+                    const auto message = read.BorrowRow(size_t(peer));
                     for (size_t slot = 0; slot < message.size();)
                     {
                         DNDS_check_throw_info(message.size() - slot >= 5, "malformed native topology identity record");
@@ -253,7 +253,7 @@ namespace DNDS::Geom
                 auto read = returned.Read();
                 for (int peer = 0; peer < mpi.size; ++peer)
                 {
-                    const auto message = read.View()[size_t(peer)];
+                    const auto message = read.BorrowRow(size_t(peer));
                     DNDS_check_throw_info(message.size() % 4 == 0, "malformed native topology identity reply");
                     for (size_t slot = 0; slot < message.size(); slot += 4)
                     {
@@ -330,7 +330,7 @@ namespace DNDS::Geom
                                         {
                 auto read = values.Read();
                 for (size_t row = 0; row < values.RowCount(); ++row)
-                    for (auto global : read.View()[row]) if (global != UnInitIndex) globals.push_back(global);
+                    for (auto global : read.BorrowRow(row)) if (global != UnInitIndex) globals.push_back(global);
                 std::sort(globals.begin(), globals.end());
                 globals.erase(std::unique(globals.begin(), globals.end()), globals.end()); });
             auto fetched = Fetch(mpi, mapping.oldSpace, mapping.oldToNew, globals);
@@ -343,7 +343,7 @@ namespace DNDS::Geom
                 OMP::ForSetupRows(0, index(rows.size()), [&](index iRow)
                 {
                     const auto row = size_t(iRow);
-                    for (auto global : original.View()[row])
+                    for (auto global : original.BorrowRow(row))
                     {
                         if (global == UnInitIndex)
                         {
@@ -557,9 +557,9 @@ namespace DNDS::Geom
                 OMP::ForSetupRows(0, nBoundary, [&](index boundary)
                 {
                     const auto b = size_t(boundary);
-                    const auto raw = foundNodes.View()[b];
+                    const auto raw = foundNodes.BorrowRow(b);
                     std::vector<index> parent(raw.begin(), raw.end());
-                    const auto rawBoundary = boundaryNodes.View()[b];
+                    const auto rawBoundary = boundaryNodes.BorrowRow(b);
                     NativePeriodicNodes expectedImages;
                     for (size_t slot = 0; slot < rawBoundary.size(); ++slot)
                         expectedImages.emplace_back(rawBoundary[slot], boundaryBits ? uint8_t(boundaryBits->View()(b, slot)) : 0);

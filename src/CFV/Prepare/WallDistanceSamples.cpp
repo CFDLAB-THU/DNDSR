@@ -597,12 +597,12 @@ namespace DNDS::CFV
         // Pin first, then check the cache stamp: mutation cannot race this check.
         _data->Validate();
     }
-    WallDistanceView WallDistanceRead::HostView() const
+    WallDistanceView WallDistanceRead::HostView() const DNDS_LIFETIME_BOUND
     {
         DNDS_check_throw_info(_data->cells.GetDevice() == R::Device::Host(), "host wall-distance view requires host placement");
         return View();
     }
-    WallDistanceView WallDistanceRead::View() const
+    WallDistanceView WallDistanceRead::View() const DNDS_LIFETIME_BOUND
     {
         const auto cells = _cells.View(), faces = _faces.View();
         const auto rows = [](auto values, const QuadratureLayout &layout, const auto &prefix)

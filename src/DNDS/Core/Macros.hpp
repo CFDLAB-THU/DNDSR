@@ -4,6 +4,25 @@
 /// metadata strings. Included first by @ref Defines.hpp.
 
 #include <string>
+#include <string_view>
+
+/// Host Clang lifetime diagnostics. Bind the result to the backing parameter
+/// or, after the member's cv-qualifiers, to the implicit object. Mark only
+/// genuinely non-owning pointer-like types with DNDS_GSL_POINTER.
+#if defined(__clang__) && !defined(__CUDACC__) && !defined(__CUDA__)
+#    if __has_cpp_attribute(clang::lifetimebound)
+#        define DNDS_LIFETIME_BOUND [[clang::lifetimebound]]
+#    endif
+#    if __has_cpp_attribute(gsl::Pointer)
+#        define DNDS_GSL_POINTER [[gsl::Pointer]]
+#    endif
+#endif
+#ifndef DNDS_LIFETIME_BOUND
+#    define DNDS_LIFETIME_BOUND
+#endif
+#ifndef DNDS_GSL_POINTER
+#    define DNDS_GSL_POINTER
+#endif
 
 // #define EIGEN_USE_BLAS
 // #define EIGEN_USE_LAPACKE_STRICT
@@ -16,12 +35,12 @@
 #define EIGEN_DONT_PARALLELIZE 1
 
 /// @brief Runtime-inspectable summary of which optional Eigen backends are compiled in.
-static const std::string DNDS_Macros_State = std::string("DNDS_Macros ")
+static constexpr std::string_view DNDS_Macros_State = "DNDS_Macros "
 #ifdef EIGEN_USE_BLAS
-                                             + " EIGEN_USE_BLAS "
+                                                      " EIGEN_USE_BLAS "
 #endif
 #ifdef EIGEN_USE_LAPACKE_STRICT
-                                             + " EIGEN_USE_LAPACKE_STRICT "
+                                                      " EIGEN_USE_LAPACKE_STRICT "
 #endif
     ;
 
@@ -48,19 +67,24 @@ static const std::string DNDS_Macros_State = std::string("DNDS_Macros ")
 #include "DNDS/Config/Experimentals.hpp"
 
 /// @brief Runtime-inspectable build configuration summary: NDEBUG / NINSERT / experimental flags.
-static const std::string DNDS_Defines_state =
-    std::string("DNDS_Defines ") + DNDS_Macros_State + DNDS_Experimentals_State
+/// Build the string only when requested, with this translation unit's flags.
+static inline std::string DNDS_CompileTimeDefines()
+{
+    std::string flags("DNDS_Defines ");
+    flags.append(DNDS_Macros_State);
+    flags.append(DNDS_Experimentals_State);
 #ifdef NDEBUG
-    + " NDEBUG "
+    flags += " NDEBUG ";
 #else
-    + " (no NDEBUG) "
+    flags += " (no NDEBUG) ";
 #endif
 #ifdef NINSERT
-    + " NINSERT "
+    flags += " NINSERT ";
 #else
-    + " (no NINSERT) "
+    flags += " (no NINSERT) ";
 #endif
-    ;
+    return flags;
+}
 
 #ifndef DNDS_CURRENT_COMMIT_HASH
 /// @brief Fallback when the build system did not inject the git hash.

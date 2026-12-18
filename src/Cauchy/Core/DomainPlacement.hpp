@@ -1,18 +1,10 @@
 #pragma once
 
 #include "DNDS/Runtime/Communication/CommunicationContext.hpp"
-#include <string>
-#include <vector>
+#include "Cauchy/Core/DomainRankGroup.hpp"
 
 namespace DNDS::Cauchy
 {
-    struct DomainRankGroup
-    {
-        std::string name;
-        /// Simulation-rank IDs in domain-rank order. Preserve this order even
-        /// for noncontiguous or reversed groups.
-        std::vector<int> ranks;
-    };
     /// Immutable control/domain communicator publication. Every simulation rank
     /// constructs the same descriptor list collectively. Nonmembers retain only
     /// metadata, never a dummy mesh/domain runtime. Destruction of the last

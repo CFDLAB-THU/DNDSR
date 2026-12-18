@@ -14,6 +14,7 @@ set(CPPS
     Geometry/GeometryRedistribution.cpp
     Core/DomainMesh.cpp
     Core/DomainPlacement.cpp
+    Core/DomainRankGroup.cpp
     Core/DomainExecutionContext.cpp
     Core/NumericalReductions.cpp
     Core/DomainComponents.cpp
@@ -37,9 +38,11 @@ set(CPPS
 
     Config/SimulationConfig.cpp
     Config/RestartConfiguration.cpp
+    Config/RestartPolicy.cpp
     Config/SimulationConfig_Validation.cpp
     Config/SimulationConfig_Schema.cpp
     Config/CUDAKernelDefaults.cpp
+    Config/CUDAKernelProfile.cpp
     Config/CUDARHSKernelSelector.cpp
 
     Physics/EquationSystem.cpp
@@ -196,15 +199,19 @@ set(CPPS
     IO/DomainGeometryArchive.cpp
     IO/RestartGeometry.cpp
     IO/OutputMeasurement.cpp
+    IO/OutputMeasurementPlatform.cpp
     IO/BoundaryOutputPlan.cpp
     IO/PreparedVisualization.cpp
     IO/OutputQueue.cpp
+    IO/HistorySelection.cpp
     IO/AsyncOutput.cpp
     IO/CPU/OutputFieldsKernels.cpp
     IO/Simulation_Checkpoint.cpp
     IO/ProgressOutput.cpp
+    IO/BoundaryIntegration.cpp
     IO/BoundaryName.cpp
     IO/RunControl.cpp
+    IO/SteeringRules.cpp
     IO/ControlServer.cpp
     IO/OutputPlan.cpp
     IO/OutputCoordinator.cpp

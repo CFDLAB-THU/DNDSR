@@ -16,6 +16,7 @@
 #include "Cauchy/Config/BodyForcingSettings.hpp"
 #include "Cauchy/Config/ImmersedWallSettings.hpp"
 #include "Cauchy/Config/WallRaySearchSettings.hpp"
+#include <nlohmann/json.hpp>
 #include <map>
 #include <optional>
 

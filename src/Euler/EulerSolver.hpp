@@ -1396,7 +1396,7 @@ namespace DNDS::Euler
                 createOutputDir(logConfigFileName);
                 std::ofstream logConfig(logConfigFileName);
                 DNDS_assert(logConfig);
-                gSetting["___Compile_Time_Defines"] = DNDS_Defines_state;
+                gSetting["___Compile_Time_Defines"] = DNDS_CompileTimeDefines();
                 gSetting["___Runtime_PartitionNumber"] = mpi.size;
                 gSetting["___Commit_ID"] = GetSetVersionName();
                 // if (updateCommit)

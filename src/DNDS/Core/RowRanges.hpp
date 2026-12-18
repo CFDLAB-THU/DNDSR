@@ -1,6 +1,8 @@
 #pragma once
 
-#include "DNDS/Core/Defines.hpp"
+#include "DNDS/Core/DeviceMacros.hpp"
+#include "DNDS/Core/Errors.hpp"
+#include "DNDS/Core/Types.hpp"
 #include <algorithm>
 #include <array>
 #include <vector>
@@ -84,7 +86,7 @@ namespace DNDS
             if (!worker.second.Size())
                 continue;
             if (!worker.first.Size())
-                worker.first = worker.second;
+                worker.first = RowInterval{worker.second.begin, worker.second.end};
             else if (worker.first.end == worker.second.begin)
                 worker.first.end = worker.second.end;
             else

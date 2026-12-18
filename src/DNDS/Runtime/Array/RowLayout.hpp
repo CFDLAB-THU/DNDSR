@@ -176,8 +176,8 @@ namespace DNDS::Runtime
                 return TiledColMajor(rows, _width, _stride);
             return Dense(rows, _width, _stride);
         }
-        const MetadataBuffer<size_t> &Offsets() const { return _offsets; }
-        const MetadataBuffer<size_t> &Sizes() const { return _sizes; }
+        const MetadataBuffer<size_t> &Offsets() const DNDS_LIFETIME_BOUND { return _offsets; }
+        const MetadataBuffer<size_t> &Sizes() const DNDS_LIFETIME_BOUND { return _sizes; }
         index RowSize(index row) const
         {
             DNDS_check_throw_info(row >= 0 && size_t(row) < _rows, "row outside layout");

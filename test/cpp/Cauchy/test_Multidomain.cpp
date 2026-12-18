@@ -1,5 +1,6 @@
 #define DOCTEST_CONFIG_IMPLEMENT
 #include "doctest.h"
+#include "Cauchy/Core/DomainRankGroup.hpp"
 #include "Cauchy/Core/Simulation.hpp"
 #include "Cauchy/Implicit/RankLinearSystem.hpp"
 #include "Cauchy/Interface/InterfaceCoupling.hpp"
@@ -14,6 +15,23 @@ namespace C = DNDS::Cauchy;
 namespace R = DNDS::Runtime;
 using I = DNDS::index;
 static DNDS::MPIInfo mpi;
+
+TEST_CASE("Local domain validation preserves rank order and permits overlap between groups")
+{
+    const C::DomainRankGroup group{"fluid", {2, 0}};
+    CHECK(C::ValidDomainRankGroups({group, {"disk", {0, 1}}}, 3));
+    CHECK(C::RankInGroup(group, 2) == 0);
+    CHECK(C::RankInGroup(group, 0) == 1);
+    CHECK(C::RankInGroup(group, 1) == -1);
+    CHECK_FALSE(C::ValidDomainRankGroups({}, 3));
+    CHECK_FALSE(C::ValidDomainRankGroups({group, {"fluid", {1}}}, 3));
+    CHECK_FALSE(C::ValidDomainRankGroups({{"", {1}}}, 3));
+    CHECK_FALSE(C::ValidDomainRankGroups({{"empty", {}}}, 3));
+    CHECK_FALSE(C::ValidDomainRankGroups({{"dup", {2, 2}}}, 3));
+    CHECK_FALSE(C::ValidDomainRankGroups({{"negative", {-1}}}, 3));
+    CHECK_FALSE(C::ValidDomainRankGroups({group}, 2));
+}
+
 namespace
 {
     C::Json Domains(bool split)

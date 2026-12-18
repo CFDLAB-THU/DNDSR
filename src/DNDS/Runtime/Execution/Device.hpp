@@ -1,6 +1,6 @@
 #pragma once
 
-#include "DNDS/Core/Defines.hpp"
+#include "DNDS/Core/DeviceMacros.hpp"
 
 namespace DNDS::Runtime
 {

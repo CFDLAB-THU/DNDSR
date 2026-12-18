@@ -285,7 +285,7 @@ namespace DNDS::CFV
         if (_source)
             _source->Wait();
     }
-    ReconstructionBasisHostView ReconstructionBasisRead::HostView() const
+    ReconstructionBasisHostView ReconstructionBasisRead::HostView() const DNDS_LIFETIME_BOUND
     {
         CheckReadable();
         DNDS_check_throw_info(_source && _source->host && _source->host->basis,
@@ -293,7 +293,7 @@ namespace DNDS::CFV
         const auto &host = *_source->host;
         return {host.view.cached, host.evaluation.geometry.faceOffsets, host.data->n, host.data->cachedDerivatives};
     }
-    const ReconstructionBasisEvaluationView &ReconstructionBasisRead::EvaluationView() const
+    const ReconstructionBasisEvaluationView &ReconstructionBasisRead::EvaluationView() const DNDS_LIFETIME_BOUND
     {
         CheckReadable();
         DNDS_check_throw_info(_source && _source->host, "stored host basis requires an unstructured host plan; use VisitTyped");

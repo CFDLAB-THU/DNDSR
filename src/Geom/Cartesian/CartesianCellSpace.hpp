@@ -69,12 +69,12 @@ namespace DNDS::Geom::Cartesian
                 {
                 }
             }
-            CellActivityView View() const
+            CellActivityView View() const DNDS_LIFETIME_BOUND
             {
                 DNDS_check_throw_info(_state && !_completed, "activity read was moved or sealed");
                 return {_values.View(), _state->identity.get()};
             }
-            CellActivityView HostView() const
+            CellActivityView HostView() const DNDS_LIFETIME_BOUND
             {
                 DNDS_check_throw_info(_context.device == Runtime::Device::Host(), "activity HostView requires CPU placement");
                 return View();

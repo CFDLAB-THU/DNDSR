@@ -64,7 +64,7 @@ namespace DNDS::Cauchy
                     const size_t n = std::min(count, width);
                     {
                         auto out = host.Write();
-                        auto *dst = out.View().data;
+                        auto *dst = out.BorrowData();
                         std::copy_n(data, n, dst);
                         std::fill(dst + n, dst + width, T{});
                     }

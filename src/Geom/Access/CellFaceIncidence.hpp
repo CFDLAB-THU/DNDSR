@@ -38,7 +38,7 @@ namespace DNDS::Geom
         CellFaceIncidenceRead(CellFaceIncidenceRead &&) noexcept;
         CellFaceIncidenceRead &operator=(CellFaceIncidenceRead &&) = delete;
         ~CellFaceIncidenceRead();
-        CellFaceIncidenceView View() const;
+        CellFaceIncidenceView View() const DNDS_LIFETIME_BOUND;
     };
 
     /** @brief Minimal immutable placement of existing canonical mesh arrays.

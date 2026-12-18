@@ -9,12 +9,15 @@
 
 namespace DNDS::Runtime
 {
-    /// Call-site descriptor. Strings supplied by DNDS_ALLOCATION_SITE have
-    /// static lifetime; a diagnostic record copies them when it is named.
+    /// Host provenance. Own the names even for callers supplying temporary text.
     struct AllocationSite
     {
-        const char *file = "", *function = "";
+        std::string file, function;
         int line = 0;
+
+        AllocationSite() = default;
+        AllocationSite(const char *source, const char *caller = "", int number = 0);
+        static const AllocationSite &Empty();
     };
     struct AllocationActivity
     {
@@ -63,22 +66,29 @@ namespace DNDS::Runtime
 
     namespace Detail
     {
+        /// Called once per macro expansion. Late static destructors may name
+        /// allocations after ordinary function-local strings would be gone.
+        const AllocationSite &RetainAllocationSite(const char *source, const char *caller, int line);
         /// Buffer lifecycle hooks. Activity must capture a weak owner only.
         void TrackAllocation(uint64_t identity, size_t bytes, Device device,
                              bool external, bool streamOrdered, bool pinnedHost,
                              std::function<AllocationActivity()> activity);
         void ForgetAllocation(uint64_t identity) noexcept;
-        void NameAllocation(uint64_t identity, const std::string &name, AllocationSite site);
+        void NameAllocation(uint64_t identity, const std::string &name, const AllocationSite &site);
     }
 }
 
+// Pass the function name from the caller, outside the lambda. Each call site
+// owns its strings once, including when reused for several allocation aliases.
 #if defined(_MSC_VER)
-#    define DNDS_ALLOCATION_SITE() \
-        ::DNDS::Runtime::AllocationSite { __FILE__, __FUNCSIG__, __LINE__ }
+#    define DNDS_ALLOCATION_CALLER __FUNCSIG__
 #elif defined(__GNUC__) || defined(__clang__)
-#    define DNDS_ALLOCATION_SITE() \
-        ::DNDS::Runtime::AllocationSite { __FILE__, __PRETTY_FUNCTION__, __LINE__ }
+#    define DNDS_ALLOCATION_CALLER __PRETTY_FUNCTION__
 #else
-#    define DNDS_ALLOCATION_SITE() \
-        ::DNDS::Runtime::AllocationSite { __FILE__, __func__, __LINE__ }
+#    define DNDS_ALLOCATION_CALLER __func__
 #endif
+#define DNDS_ALLOCATION_SITE()                                         \
+    ([](const char *caller) -> const ::DNDS::Runtime::AllocationSite & \
+     { \
+         static const auto &site = ::DNDS::Runtime::Detail::RetainAllocationSite(__FILE__, caller, __LINE__); \
+         return site; }(DNDS_ALLOCATION_CALLER))

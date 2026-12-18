@@ -1,17 +1,11 @@
 #pragma once
 
+#include "Cauchy/Config/RestartPolicy.hpp"
 #include "DNDS/Config/ConfigParam.hpp"
 #include <map>
 
 namespace DNDS::Cauchy
 {
-    enum class RestartConfigPolicy
-    {
-        Unknown,
-        FromConfig,
-        FromCheckpoint,
-        CheckConsistency
-    };
     NLOHMANN_JSON_SERIALIZE_ENUM(RestartConfigPolicy,
                                  {{RestartConfigPolicy::Unknown, nullptr},
                                   {RestartConfigPolicy::FromConfig, "fromConfig"},

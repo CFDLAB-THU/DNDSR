@@ -64,8 +64,8 @@ namespace DNDS::Cauchy
                 const auto references = (local ? tables.localReference : tables.exchangedReference).Read();
                 for (index i = 0; i < rays.View().RowCount(); ++i)
                 {
-                    const auto &ray = rays.View()(i, 0);
-                    const auto &ref = references.View()(i, 0);
+                    const auto &ray = rays.BorrowElement(i, 0);
+                    const auto &ref = references.BorrowElement(i, 0);
                     const auto *row = ray.face >= 0 ? byFace.at(ray.face) : byParentZone.at({ray.parent, ray.zone});
                     DNDS_check_throw_info(row && row->cell == ray.parent && row->zone == ray.zone &&
                                               std::abs(std::abs(WallModel::Dot(ref.normal, row->normal)) - 1) < 1e-8,

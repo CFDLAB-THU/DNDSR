@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Cauchy/Config/SimulationConfig.hpp"
+#include "Cauchy/IO/SteeringRules.hpp"
 #include "DNDS/IO/CsvLog.hpp"
 
 #include <atomic>
@@ -22,12 +23,6 @@ namespace DNDS::Cauchy
         Auto = 0,
         Step = 1,
         Iteration = 2
-    };
-
-    enum class LiveConfigCategory : int
-    {
-        Output = 0,
-        Steering = 1
     };
 
     const char *ToString(ControlBoundary boundary) noexcept;

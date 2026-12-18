@@ -255,7 +255,7 @@ namespace DNDS::Geom
                              {
                 auto read = owned.cellNodesPbi->Read();
                 std::vector<std::vector<index>> rows(owned.cellNodesPbi->RowCount());
-                for (size_t row = 0; row < rows.size(); ++row) for (auto bits : read.View()[row]) rows[row].push_back(uint8_t(bits));
+                for (size_t row = 0; row < rows.size(); ++row) for (auto bits : read.BorrowRow(row)) rows[row].push_back(uint8_t(bits));
                 frames = ElevationRows(rows); });
             candidateFrames = ElevationFetch(boundaryRoute, *frames, mpi, context);
         }
@@ -277,7 +277,7 @@ namespace DNDS::Geom
                 const auto row = size_t(boundary);
                 auto info = boundaryInfo.View()(row, 0);
                 auto element = Elem::Element{info.getElemType()};
-                const auto original = cones.View()[row];
+                const auto original = cones.BorrowRow(row);
                 std::vector<index> globals(original.begin(), original.end());
                 for (auto global : globals) boundaryNodes[row].push_back(oldNode(global));
                 std::vector<index> originalBits(globals.size(), 0);
@@ -288,7 +288,7 @@ namespace DNDS::Geom
                         originalBits[slot] = uint8_t(value);
                         boundaryBits[row].push_back(value);
                     }
-                const auto parent = parentNodes.View()[row];
+                const auto parent = parentNodes.BorrowRow(row);
                 std::vector<index> parentGlobals(parent.begin(), parent.end());
                 std::vector<index> parentBits(parentGlobals.size(), 0);
                 if (periodic) for (size_t slot = 0; slot < parentBits.size(); ++slot) parentBits[slot] = parentImages->View()(row, slot);

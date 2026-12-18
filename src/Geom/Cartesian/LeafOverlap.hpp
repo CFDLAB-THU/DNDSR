@@ -56,7 +56,7 @@ namespace DNDS::Geom::Cartesian
             for (int rank = 0; rank < source.Size(); ++rank)
                 for (index i = batch.sourceOffsets[rank]; i < batch.sourceOffsets[rank + 1]; ++i)
                 {
-                    const auto record = rows.View()[i];
+                    const auto record = rows.BorrowRow(i);
                     const auto key = source.Codec().NodeAt(record[0], unsigned(record[1]));
                     const auto old = source.Codec().Interval(key);
                     const auto stop = std::min(old.end, range.end);

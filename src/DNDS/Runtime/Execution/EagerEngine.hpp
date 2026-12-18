@@ -117,7 +117,7 @@ namespace DNDS::Runtime
         bool Ready() const;
         void WaitHost() const;
         void OnCompletion(std::function<void()> notify) const;
-        const std::shared_ptr<const State> &Provider() const { return _state; }
+        const std::shared_ptr<const State> &Provider() const DNDS_LIFETIME_BOUND { return _state; }
     };
 
     /// One ordered lane. Launchers own queueing, dependencies and completion;

@@ -51,7 +51,7 @@ namespace DNDS::Geom
             auto errors = data->errors.Write();
             for (index row = 0; row < rows; ++row)
             {
-                auto record = records.View()[row];
+                auto record = records.BorrowRow(row);
                 record[0] = record[1] = first + row;
                 record[2] = record[3] = record[4] = 0;
                 record[5] = dimension == 2 ? Elem::Line2 : Elem::Tri3;
@@ -127,7 +127,7 @@ namespace DNDS::Geom
     BoundaryPrimitive BoundaryGeometry::Primitive(index row) const
     {
         DNDS_check_throw_info(row >= 0 && row < Size(), "boundary row outside snapshot");
-        const auto values = _data->recordRead->View()[row];
+        const auto values = _data->recordRead->BorrowRow(row);
         return {values[0], values[1], values[2], values[3], values[4], Elem::ElemType(values[5]), values[6]};
     }
     ElementGeometryView BoundaryGeometry::Geometry(index row) const

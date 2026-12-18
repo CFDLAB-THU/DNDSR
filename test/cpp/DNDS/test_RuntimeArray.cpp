@@ -160,6 +160,41 @@ TEST_CASE("Array mutation epochs cover aliases and canceled reservations without
     CHECK(array.MutationEpoch() == initial + 3);
 }
 
+TEST_CASE("Allocation names own transient site text and keep the first nonempty provenance")
+{
+    std::string file(100, 'f'), caller(80, 'c');
+    const R::AllocationSite saved{file.c_str(), caller.c_str(), 17};
+    file.front() = caller.front() = 'x';
+    const std::string function = DNDS_ALLOCATION_CALLER;
+    const int line = __LINE__ + 1;
+    const auto &macro = DNDS_ALLOCATION_SITE();
+    CHECK(macro.file == __FILE__);
+    CHECK(macro.function == function);
+    CHECK(macro.line == line);
+    R::Array<double> inactive(R::RowLayout::Dense(1, 1));
+    inactive.SetName("inactive", macro);
+    CHECK(inactive.Name() == "inactive");
+
+    struct Scope
+    {
+        Scope() { R::AllocationDiagnostics::Enable(); }
+        ~Scope() { R::AllocationDiagnostics::Enable(false); }
+    } scope;
+    R::Array<double> values(R::RowLayout::Dense(1, 1));
+    values.SetName("first", {nullptr, nullptr, 5});
+    values.SetName("first", saved);
+    values.SetName("alias", macro);
+    const auto snapshot = R::AllocationDiagnostics::Snapshot();
+    const auto it = std::find_if(snapshot.allocations.begin(), snapshot.allocations.end(),
+                                 [&](const auto &entry)
+                                 { return entry.identity == values.Identity(); });
+    REQUIRE(it != snapshot.allocations.end());
+    CHECK(it->file == std::string(100, 'f'));
+    CHECK(it->function == std::string(80, 'c'));
+    CHECK(it->line == 17);
+    CHECK(it->names == std::vector<std::string>{"first", "alias"});
+}
+
 TEST_CASE("Allocation diagnostics count shared capacity once and do not retain arrays")
 {
     struct DiagnosticsScope
@@ -793,6 +828,10 @@ TEST_CASE("native ArrayPair core only needs owned access")
     CHECK(ring.View().RowCount() == 6);
     CHECK(ring.View()[4].size() == 2);
     CHECK(ring.View().Row(4)[1] == 7);
+    const auto ghost = ring.BorrowRow(4);
+    static_assert(std::is_same_v<decltype(BorrowElement(ghost, 1)), const double &>);
+    CHECK(&BorrowElement(ghost, 1) == &ring.View().ghost(0, 1));
+    CHECK(&ring.BorrowRow<R::FixedRows<2>, true>(4)[1] == &ring.View().ghost(0, 1));
     R::Array<double> fixed(R::RowLayout::Dense(0, 5));
     CHECK(fixed.Layout().Width() == 5);
     fixed.Reset(R::RowLayout::Dense(2, 3));
@@ -1148,6 +1187,16 @@ TEST_CASE("Physical projections are checked once and retain specialized componen
     static_assert(decltype(view)::component_stride == 8);
     static_assert(decltype(view[0])::component_stride == 8);
     static_assert(std::is_trivially_copyable_v<decltype(view)>);
+    using Layout = R::FixedWidthRows<R::TiledColMajorTable<8>, 5>;
+    const auto row = write.BorrowRow<Layout, true>(8);
+    static_assert(std::is_same_v<decltype(write.BorrowRow<Layout, true>(8)), decltype(view[8])>);
+    CHECK(write.BorrowData() == view.data);
+    CHECK(write.BorrowData(8) == &view(8, 0));
+    CHECK(&BorrowElement(row, 4) == &view(8, 4));
+    BorrowElement(row, 4) = 17;
+    CHECK(write.BorrowElement<Layout, true>(8, 4) == 17);
+    CHECK(write.BorrowElement(8, 4) == 17);
+    CHECK_THROWS(write.BorrowRow<R::TableRows>(8));
     view(8, 4) = 71;
     CHECK(write.At(8, 4) == 71);
     CHECK_THROWS(write.View<R::TiledColMajorTable<4>>());

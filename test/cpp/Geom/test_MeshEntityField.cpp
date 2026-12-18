@@ -116,6 +116,7 @@ TEST_CASE("Entity-bound fields reject wrong domain/kind and retain field/mesh le
         CHECK_THROWS(mesh->versions.BeginMutation(R::Change::Layout));
         write.Complete(R::Completion::Record(R::ExecutionContext::Host()));
         CHECK_THROWS(write.View());
+        CHECK_THROWS(write.BorrowRow(0));
     }
     CHECK_THROWS(field.Read(other->Entities(EntityKind::Cell)));
     CHECK_THROWS(field.Read(mesh->Entities(EntityKind::Node)));
@@ -144,10 +145,14 @@ TEST_CASE("Entity-bound fields reject wrong domain/kind and retain field/mesh le
         auto retainedSpace = read.Space();
         auto moved = std::move(read);
         CHECK_THROWS(read.View());
+        CHECK_THROWS(read.BorrowRow(0));
         CHECK_THROWS(read.Space());
         moved.Validate(retainedSpace);
+        if (space.NumOwned())
+            CHECK(&moved.BorrowRow(0)[1] == &moved.View()(0, 1));
         moved.Complete(R::Completion::Record(R::ExecutionContext::Host()));
         CHECK_THROWS(moved.View());
+        CHECK_THROWS(moved.BorrowRow(0));
     }
     auto movedField = std::move(field);
     CHECK_THROWS(field.Read(space));

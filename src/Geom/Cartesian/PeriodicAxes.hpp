@@ -56,7 +56,7 @@ namespace DNDS::Geom::Cartesian
                             {
                 const auto read = candidates.leaves.Read();
                 for (size_t row = 0; row < boxes.size(); ++row)
-                    for (const auto &leaf : read.View()[row])
+                    for (const auto &leaf : read.BorrowRow(row))
                     {
                         const auto bounds = tree.Bounds(leaf.key);
                         unsigned codim = 0;

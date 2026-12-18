@@ -34,13 +34,13 @@ namespace DNDS::Geom::Cartesian
             key.level = uint8_t(keyRead.View()(row, dim));
             topology.Validate(key);
             DNDS_check_throw_info(unique.insert(key).second, "duplicate solid snapshot cell key");
-            const auto &record = recordRead.View()(row, 0);
+            const auto &record = recordRead.BorrowElement(row, 0);
             DNDS_check_throw_info(record.kind == SolidCellKind::Fluid || record.kind == SolidCellKind::ForcingBand || record.kind == SolidCellKind::Hole,
                                   "invalid solid snapshot cell kind");
             DNDS_check_throw_info(record.kind == SolidCellKind::Fluid ? record.body == UnInitIndex && record.zone == 0 : record.body >= 0 && record.zone > 0, "invalid solid snapshot body/default zone");
             DNDS_check_throw_info(holeRead.View()(row, 0) == uint8_t(!record.IsActive()), "solid snapshot hole flag disagrees with cell kind");
             std::array<bool, 2 * dim * (1 + (1u << (dim - 1)))> seen{};
-            for (const auto &face : zoneRead.View()[row])
+            for (const auto &face : zoneRead.BorrowRow(row))
             {
                 DNDS_check_throw_info(record.IsActive() && face.boxSide < 2 * dim && face.subface <= (1u << (dim - 1)) && face.zone > 0,
                                       "invalid solid snapshot face route or zone");

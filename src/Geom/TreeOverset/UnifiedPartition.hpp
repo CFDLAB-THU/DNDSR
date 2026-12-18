@@ -98,7 +98,7 @@ namespace DNDS::Geom::TreeOverset
                     const real work = cell.role == MaterialRole::Solid ? weights.solidBase :
                         weights.foregroundBase + weights.foregroundActive * fg.View()(row, 0);
                     currentWork += work;
-                    const auto hits = read.View()[row];
+                    const auto hits = read.BorrowRow(row);
                     DyadicTree::LeafLocation<dim> anchor;
                     auto code = std::numeric_limits<uint64_t>::max();
                     for (const auto &hit : hits)
@@ -211,7 +211,7 @@ namespace DNDS::Geom::TreeOverset
                 const auto read = incoming.rows.Read();
                 for (size_t row = 0; row < size_t(incoming.rows.RowCount()); ++row)
                 {
-                    const auto record = read.View()[row];
+                    const auto record = read.BorrowRow(row);
                     DNDS_check_throw_info(record[0] < uint64_t(tree.OwnedCount()), "anchor weight targets absent BG row");
                     result->leafWeights[size_t(record[0])] += Value(record[1]);
                 } });

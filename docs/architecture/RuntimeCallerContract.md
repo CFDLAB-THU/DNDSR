@@ -453,6 +453,71 @@ ordering. Callers must serialize control-thread mutation/submission. Checked UT
 callers can reject coherently; production solver exception scopes still abort
 without attempting distributed recovery. No additional MPI agreement is added.
 
+## Host diagnostics for borrowed views
+
+On host Clang, `DNDS_LIFETIME_BOUND` marks the access object that keeps a
+Runtime span, array view, Geom mesh view or CFV plan view valid. Apply it
+after the member's `const` on both the declaration and definition. A view
+projected from another descriptor still borrows the original storage. A
+member annotation on the projection would bind it to the temporary view.
+Leave these members and factories returning self-retaining leases unannotated.
+
+```cpp
+auto expired = array.Read().View();       // Clang warns about the temporary lease.
+auto scalar = array.Read().View()(0, 0);  // Copies a host value immediately.
+auto read = array.Read();
+auto held = read.View();                  // Keep read active through the last use.
+auto row = read.BorrowRow(0);            // Keep the row under the same lease.
+const auto &value = read.BorrowElement(0, 0);
+auto ptr = read.BorrowData(0);           // First element of the row.
+auto bad = array.Read().BorrowRow(0);    // Warning on the expiring lease.
+const auto &badRef = BorrowElement(array.Read().BorrowRow(0), 0); // Also warns.
+```
+
+For retained host borrows, project directly from the access. The methods
+forward to the same view and preserve its layout, constness and check
+policy. For example, `read.BorrowRow<Policy, true>(i)` has the same checks as
+`read.View<Policy, true>()[i]`. A combined read provides `BorrowRow`. A buffer
+access provides `BorrowData<T>()`. Only the small row descriptor passes by
+value to the free `BorrowElement(row, j)` helper in a nested expression.
+None of these operations retain storage or wait for work. A row may be
+strided. Use its indexing operators unless the layout guarantees contiguity.
+
+Keep the usual operators for immediate values, cached views and device code.
+Clang can lose the original lease when an intermediate descriptor is saved
+in another local. The lease must still outlive every use.
+
+For `SpanView` and `Runtime::RowSpan`, the pointer constructor borrows the
+backing elements. `DNDS_GSL_POINTER` marks the descriptor as non-owning on
+host Clang. Together with `DNDS_LIFETIME_BOUND` on the pointer parameter,
+this lets Clang diagnose both a temporary container's `.data()` saved in a
+span and a returned span into a local array. A short-lived descriptor over
+storage that stays alive is fine. These annotations add no storage or checks.
+
+With tests enabled in a Clang 14+ build, run
+`ctest --test-dir build -R '^dnds_borrowed_view_lifetimes$' --output-on-failure`.
+The syntax-only test checks the location and text of expected warnings.
+GCC and CUDA translation units see empty macros. A projection can lose
+the lifetime information. For example, changing `auto scalar` above to
+`const auto &scalar` can silently retain a reference after the lease ends.
+These diagnostics cannot prove that an explicit `Wait()`, `Complete()`,
+move or stream retirement is safe. A queued operation must still retain
+its accesses until completion.
+
+Host Clang also follows the input borrow through `ProjectKernelView` and
+`ProjectKernelPair`. References to the metadata returned by
+`RowLayout::Offsets()`, `RowLayout::Sizes()` and `StreamEvent::Provider()`
+require a live layout or event. Copy the owning handle if it must survive.
+Temporary descriptors can legitimately point into retained storage.
+
+For checks that depend on Runtime operations, use the optional
+[Runtime checker](../../scripts/diagnostics/runtime_check/README.md).
+For example, `read.Complete(done)` registers completion while
+`read.Wait()` ends the lease. A saved view used after that wait can dangle
+even when the local variable `read` is still in scope. The checker also
+tracks explicit dependencies between locally constructed eager lanes.
+Keep the runtime access checks and the caller's ordering guarantees.
+
 ## What tests establish
 
 Tests exercise immediate conflict errors, stale version/schema rejection,

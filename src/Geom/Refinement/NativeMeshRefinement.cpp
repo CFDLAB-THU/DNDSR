@@ -125,7 +125,7 @@ namespace DNDS::Geom
                         const auto local = expandedNodes.GlobalToLocal(globals[slot]);
                         DNDS_check_throw_info(local, "native bisection source node closure is incomplete");
                         if (images) bits[slot] = images->View()(row, slot);
-                        const auto point = coordinateRead.View()[size_t(*local)];
+                        const auto point = coordinateRead.BorrowRow(size_t(*local));
                         DNDS_check_throw_info(point.size() == 3, "native bisection coordinate width differs");
                         const tPoint value{point[0], point[1], point[2]};
                         coordinates.col(Eigen::Index(slot)) = owned.periodic ? owned.periodicInfo.GetCoordByBits(value, bits[slot]) : value;

@@ -18,7 +18,7 @@ namespace DNDS::Runtime
             RowLayout rows;
             uint64_t DeviceOffsetIdentity() const { return deviceOffsets.Identity(); }
             uint64_t DeviceSizeIdentity() const { return deviceSizes.Identity(); }
-            void SetDiagnosticNames(const std::string &name, AllocationSite site) const
+            void SetDiagnosticNames(const std::string &name, const AllocationSite &site) const
             {
                 rows.Offsets().SetDiagnosticName(name + "/rowOffsets/host", site);
                 rows.Sizes().SetDiagnosticName(name + "/rowSizes/host", site);
@@ -121,7 +121,7 @@ namespace DNDS::Runtime
             std::lock_guard<std::mutex> lock(_shapeMutex);
             return _name;
         }
-        void SetName(std::string name, AllocationSite site = {}) const
+        void SetName(std::string name, const AllocationSite &site = AllocationSite::Empty()) const
         {
             std::lock_guard<std::mutex> lock(_shapeMutex);
             _name = std::move(name);
@@ -303,21 +303,34 @@ namespace DNDS::Runtime
             return _layout->rows;
         }
         template <bool Checked = AccessBoundsChecks>
-        ArrayView<Value, Checked> View() const
+        ArrayView<Value, Checked> View() const DNDS_LIFETIME_BOUND
         {
             auto flat = _lease.template View<T>();
             const auto &r = _layout->rows;
             return {flat.data, _layout->Offsets(_lease.GetDevice()), r.RowCount(), r.Width(), r.Stride(), _layout->Sizes(_lease.GetDevice()), r.Kind(), _lease.GetDevice()};
         }
         template <class LayoutPolicy, bool Checked = AccessBoundsChecks>
-        ArrayView<Value, Checked, LayoutPolicy> View() const
+        ArrayView<Value, Checked, LayoutPolicy> View() const DNDS_LIFETIME_BOUND
         {
             return Detail::ProjectView<Value, Checked, LayoutPolicy>(View<Checked>(), _layout->rows);
         }
         template <bool Checked = AccessBoundsChecks>
-        ArrayView<Value, Checked> DynamicView() const { return View<Checked>().DynamicView(); }
+        ArrayView<Value, Checked> DynamicView() const DNDS_LIFETIME_BOUND { return View<Checked>().DynamicView(); }
+        /// Project a retained host borrow directly from the access. These use
+        /// the same indexing policy as View(), without the extra checks of At().
+        template <bool Checked = AccessBoundsChecks>
+        DNDS_FORCEINLINE auto BorrowRow(index row) const DNDS_LIFETIME_BOUND { return View<Checked>()[row]; }
+        template <class Policy, bool Checked = AccessBoundsChecks>
+        DNDS_FORCEINLINE auto BorrowRow(index row) const DNDS_LIFETIME_BOUND { return View<Policy, Checked>()[row]; }
+        template <bool Checked = AccessBoundsChecks>
+        DNDS_FORCEINLINE Value &BorrowElement(index row, index column) const DNDS_LIFETIME_BOUND { return View<Checked>()(row, column); }
+        template <class Policy, bool Checked = AccessBoundsChecks>
+        DNDS_FORCEINLINE Value &BorrowElement(index row, index column) const DNDS_LIFETIME_BOUND { return View<Policy, Checked>()(row, column); }
+        /// Raw storage for host adapters. A row pointer does not imply unit stride.
+        DNDS_FORCEINLINE Value *BorrowData() const DNDS_LIFETIME_BOUND { return View().data; }
+        DNDS_FORCEINLINE Value *BorrowData(index row) const DNDS_LIFETIME_BOUND { return View().Row(row); }
         /// Checked host access for frontends, never used inside native kernels.
-        Value &At(index row, index component) const
+        Value &At(index row, index component) const DNDS_LIFETIME_BOUND
         {
             DNDS_check_throw_info(GetDevice() == Device::Host(), "host indexing requires a host Array");
             DNDS_check_throw_info(row >= 0 && component >= 0 && row < Layout().RowCount() &&
@@ -399,7 +412,7 @@ namespace DNDS::Runtime
         index RowSize(index row) const { return RequireStorage().RowSize(row); }
         Device GetDevice() const { return Storage().GetDevice(); }
         std::string Name() const { return RequireStorage().Name(); }
-        void SetName(std::string name, AllocationSite site = {}) const { RequireStorage().SetName(std::move(name), site); }
+        void SetName(std::string name, const AllocationSite &site = AllocationSite::Empty()) const { RequireStorage().SetName(std::move(name), site); }
         uint64_t Identity() const { return Storage().Identity(); }
         uint64_t Version() const { return Storage().Version(); }
         /// Submission-time content provenance; see Buffer::MutationEpoch.
@@ -462,11 +475,16 @@ namespace DNDS::Runtime
         {
             typename Array<T>::ReadLease owned, ghost;
             template <bool Checked = AccessBoundsChecks>
-            PairReadView<T, Checked> View() const { return {owned.template View<Checked>(), ghost.template View<Checked>()}; }
+            PairReadView<T, Checked> View() const DNDS_LIFETIME_BOUND { return {owned.template View<Checked>(), ghost.template View<Checked>()}; }
             template <class Policy, bool Checked = AccessBoundsChecks>
-            PairReadView<T, Checked, Policy> View() const { return {owned.template View<Policy, Checked>(), ghost.template View<Policy, Checked>()}; }
+            PairReadView<T, Checked, Policy> View() const DNDS_LIFETIME_BOUND { return {owned.template View<Policy, Checked>(), ghost.template View<Policy, Checked>()}; }
             template <bool Checked = AccessBoundsChecks>
-            PairReadView<T, Checked> DynamicView() const { return View<Checked>(); }
+            PairReadView<T, Checked> DynamicView() const DNDS_LIFETIME_BOUND { return View<Checked>(); }
+            /// The combined lease pins the owned and ghost parts of this row space.
+            template <bool Checked = AccessBoundsChecks>
+            DNDS_FORCEINLINE auto BorrowRow(index row) const DNDS_LIFETIME_BOUND { return View<Checked>()[row]; }
+            template <class Policy, bool Checked = AccessBoundsChecks>
+            DNDS_FORCEINLINE auto BorrowRow(index row) const DNDS_LIFETIME_BOUND { return View<Policy, Checked>()[row]; }
             void Complete(Completion done)
             {
                 owned.Complete(done);

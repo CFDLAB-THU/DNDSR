@@ -5,6 +5,12 @@
 
 namespace DNDS::Runtime
 {
+    bool AccessOrder::Covers(uint64_t lane, uint64_t position) const
+    {
+        const auto found = prefixes.find(lane);
+        return found != prefixes.end() && found->second >= position;
+    }
+
     namespace
     {
         struct Use
@@ -34,8 +40,7 @@ namespace DNDS::Runtime
         {
             if (!use || use->completed.load())
                 return;
-            const auto found = frontier.prefixes.find(use->lane);
-            if (found != frontier.prefixes.end() && found->second >= use->position)
+            if (frontier.Covers(use->lane, use->position))
                 return;
             std::ostringstream message;
             message << "unordered scheduled access to allocation " << allocation << "; missing predecessor lane "
@@ -104,25 +109,17 @@ namespace DNDS::Runtime
         auto state = std::make_shared<Submission::State>();
         state->use = std::make_shared<Use>();
         state->use->lane = id;
-        state->use->position = lane->frontier.prefixes[id] + 1;
+        auto &position = lane->frontier.prefixes[id];
+        state->use->position = position + 1;
         DNDS_check_throw_info(state->use->position, "checked stream position overflow");
-        // Fold aliases in the same command before checking. Whole allocation
-        // accounting is deliberate; disjoint components alone are not regions.
-        std::map<uint64_t, std::pair<bool, std::weak_ptr<void>>> declared;
+        ScheduledBufferAccess::t_Declarations declared;
         auto &registry = GlobalRegistry();
         std::map<uint64_t, AllocationUses> previous;
         std::exception_ptr invalid;
         try
         {
             for (const auto &access : accesses)
-            {
-                DNDS_check_throw_info(access.allocation && !access.lifetime.expired(), "checked access needs a live buffer");
-                DNDS_check_throw_info(access.mode == AccessMode::Read || access.mode == AccessMode::Write || access.mode == AccessMode::ReadWrite,
-                                      "invalid checked access intent");
-                auto &entry = declared[access.allocation];
-                entry.first |= access.mode != AccessMode::Read;
-                entry.second = access.lifetime;
-            }
+                access.FoldInto(declared);
             std::lock_guard<std::mutex> lock(registry.mutex);
             if (!(registry.commands++ % 64))
             {
@@ -180,8 +177,10 @@ namespace DNDS::Runtime
                 agree(!invalid);
             if (invalid)
                 std::rethrow_exception(invalid);
-            lane->frontier.prefixes[id] = state->use->position;
             accept(Submission(state));
+            // Record and WaitFor cannot reenter while issuing. Publish only
+            // after acceptance so rejection leaves the prior prefix intact.
+            position = state->use->position;
         }
         catch (...)
         {
@@ -227,7 +226,6 @@ namespace DNDS::Runtime
         DNDS_check_throw_info(!lane->issuing, "recursive checked stream wait is unsupported");
         wait();
         if (order)
-            for (const auto &prefix : order->prefixes)
-                lane->frontier.prefixes[prefix.first] = std::max(lane->frontier.prefixes[prefix.first], prefix.second);
+            lane->frontier.Merge(*order);
     }
 }

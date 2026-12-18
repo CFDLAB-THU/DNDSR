@@ -32,7 +32,8 @@ namespace DNDS::Cauchy
         _completion = producer.Record();
         if (_binding)
         {
-            if (!_lane.SameLane(producer)) _lane.WaitFor(_completion);
+            if (!_lane.SameLane(producer))
+                _lane.WaitFor(_completion);
             _completion = _binding->Submit(engine, _lane);
         }
     }
@@ -47,7 +48,7 @@ namespace DNDS::Cauchy
         _completion.WaitHost();
         const auto host = _sum.GetDevice() == R::Device::Host() ? _sum : _sum.To(R::Device::Host());
         const auto read = host.Read();
-        const auto *row = read.View().Row(0);
+        const auto *row = read.BorrowData(0);
         return {row, row + _sum.Layout().Width()};
     }
 }

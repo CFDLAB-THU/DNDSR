@@ -69,8 +69,15 @@ Runtime::AllocationDiagnostics::Snapshot().Dump(std::cout);
 `Array::Name` is an optional logical-storage label shared by aliases, including
 Python aliases. Naming does not change values, shape or generations. Diagnostic
 records keep all observed names for an allocation identity and count its
-capacity once. `DNDS_ALLOCATION_SITE()` captures the calling function/file/line;
-put it at the caller rather than in a default argument. Explicit `Array::To`
+capacity once. Put `DNDS_ALLOCATION_SITE()` at the caller to capture its file,
+function and line. The first use of each site registers immutable host strings
+under the registry lock, even with tracking disabled. The registry retains
+them through static teardown. Subsequent calls reuse the site by const
+reference. An explicit `AllocationSite` owns its input strings and treats
+null inputs as empty. The first nonempty site identifies the allocation.
+Rebuild host callers together after this change to the naming ABI.
+
+Explicit `Array::To`
 and `Clone` preserve a nonempty source label on the new allocation. Callers
 can then assign a new role; recorded aliases still count the capacity once.
 Other builders must name their newly allocated arrays explicitly.

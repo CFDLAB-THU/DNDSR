@@ -18,7 +18,7 @@ namespace DNDS::Geom::Cartesian
             tSmallCoords coordinates;
             for (index row = 0; row < cells.NumOwned(); ++row)
             {
-                const auto values = field.View()[size_t(row)];
+                const auto values = field.BorrowRow(size_t(row));
                 DNDS_check_throw_info(values.size() == 1 && std::isfinite(values[0]) && values[0] > 0, "native size field requires one positive finite cell cap");
                 view.GetCoordsOnCell(row, coordinates);
                 const ElementsGeometry::P1GeometryView geometry(view.GetCellInfo(row).getElemType(), coordinates.data(), coordinates.cols());

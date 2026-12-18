@@ -247,7 +247,7 @@ namespace DNDS::Geom::TreeOverset
             offsets.push_back(0);
             for (size_t q = 0; q < gains.size(); ++q)
             {
-                for (const auto &hit : read.View()[q])
+                for (const auto &hit : read.BorrowRow(q))
                     if (normalized[q].InBox(root.NormalizedCellBounds(hit.key)))
                     {
                         const auto [it, inserted] = unique.try_emplace({hit.owner, hit.local}, requests.size());
@@ -276,7 +276,7 @@ namespace DNDS::Geom::TreeOverset
                 if (supported)
                     continue;
                 ++counters.unsupportedSites;
-                auto &value = mask.View()(gains[q], 0);
+                auto &value = mask.BorrowElement(gains[q], 0);
                 if (value)
                 {
                     deferred.push_back(gains[q]);

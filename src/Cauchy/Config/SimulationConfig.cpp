@@ -3,6 +3,7 @@
 #include "Geom/Geometry/AnalyticRegion.hpp"
 
 #include "Cauchy/IO/HDFOutputCompression.hpp"
+#include "DNDS/Config/JsonPointer.hpp"
 #include "DNDS/Config/JsonSchema.hpp"
 #include "DNDS/MPI/Failure.hpp"
 #include "Solver/TimeIntegration/DITRCoefficients.hpp"
@@ -57,14 +58,6 @@ namespace DNDS::Cauchy
             DNDS_check_throw_info(std::abs(coefficients.AlgebraicSweepFactor(ditr.theta)) < 1,
                                   "moving ACM DITR requires a contractive algebraic stage sweep. Increase theta or change the intermediate fraction");
         }
-        std::string Escape(std::string text)
-        {
-            std::string result;
-            for (char c : text)
-                result += c == '~' ? "~0" : c == '/' ? "~1"
-                                                     : std::string(1, c);
-            return result;
-        }
         void Allowed(const Json &value, std::initializer_list<const char *> allowed, const std::string &path)
         {
             DNDS_check_throw_info(value.is_object(), "Cauchy configuration object required at " + path);
@@ -76,7 +69,7 @@ namespace DNDS::Cauchy
         {
             if ((value.is_object() || value.is_array()) && !value.empty())
                 for (const auto &[key, child] : value.items())
-                    Origin(child, path + "/" + Escape(key), source, origins);
+                    Origin(child, path + "/" + Config::JsonPointer::EscapeToken(key), source, origins);
             else
                 origins[path] = source;
         }
@@ -90,7 +83,7 @@ namespace DNDS::Cauchy
                 origins.erase(path);
             for (const auto &[key, child] : defaults.items())
             {
-                const auto childPath = path + "/" + Escape(key);
+                const auto childPath = path + "/" + Config::JsonPointer::EscapeToken(key);
                 if (!value.contains(key))
                 {
                     value[key] = child;
@@ -111,7 +104,7 @@ namespace DNDS::Cauchy
             CompleteArrayDefaults(settings.at("implicit").at("convergenceConditions"), ResidualCondition{},
                                   path + "/implicit/convergenceConditions", origins);
             for (auto &[zone, condition] : settings.at("boundaries").items())
-                CompleteObjectDefaults(condition, BoundarySettings{}, path + "/boundaries/" + Escape(zone), origins);
+                CompleteObjectDefaults(condition, BoundarySettings{}, path + "/boundaries/" + Config::JsonPointer::EscapeToken(zone), origins);
             CompleteArrayDefaults(settings.at("numerics").at("wallModel").at("search").at("regions"), WallRayRegion{},
                                   path + "/numerics/wallModel/search/regions", origins);
             CompleteArrayDefaults(settings.at("immersedWall").at("bodies"), ImmersedBodyMotion{},
@@ -159,12 +152,12 @@ namespace DNDS::Cauchy
                     {
                         const auto value = RiemannSettings::LegacyPressureValue(inputKey, child);
                         DNDS_check_throw_info(!patch.contains(key) || value == patch.at(key), "conflicting pressure settings at " + path + "/" + key);
-                        Merge(target[key], value, path + "/" + Escape(key), source, origins);
+                        Merge(target[key], value, path + "/" + Config::JsonPointer::EscapeToken(key), source, origins);
                         continue;
                     }
                     if (!target.contains(key))
                         target[key] = child.is_object() ? Json::object() : Json();
-                    Merge(target[key], child, path + "/" + Escape(key), source, origins);
+                    Merge(target[key], child, path + "/" + Config::JsonPointer::EscapeToken(key), source, origins);
                 }
                 if (limitedVR)
                 {
@@ -235,7 +228,7 @@ namespace DNDS::Cauchy
         const auto profiles = input.value("profiles", Json::object());
         DNDS_check_throw_info(profiles.is_object(), "Cauchy profiles must be named objects");
         for (const auto &[name, patch] : profiles.items())
-            Config::ValidatePartialJsonSchema(patch, schema, "/profiles/" + Escape(name));
+            Config::ValidatePartialJsonSchema(patch, schema, "/profiles/" + Config::JsonPointer::EscapeToken(name));
         const auto defaults = input.value("defaults", Json::object());
         Config::ValidatePartialJsonSchema(defaults, schema, "/defaults");
         std::vector<int> allRanks(size);
@@ -378,7 +371,7 @@ namespace DNDS::Cauchy
                 level = MultigridLevelSettings{};
                 for (const auto &[key, value] : level.items())
                     if (!original.contains(key))
-                        Origin(value, "/domains/" + std::to_string(iDomain) + "/settings/implicit/multigrid/coarseLevelSettings/" + Escape(name) + "/" + key,
+                        Origin(value, "/domains/" + std::to_string(iDomain) + "/settings/implicit/multigrid/coarseLevelSettings/" + Config::JsonPointer::EscapeToken(name) + "/" + key,
                                "schema default", data->provenance);
                 level.update(original);
             }

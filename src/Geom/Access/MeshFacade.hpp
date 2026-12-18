@@ -306,7 +306,7 @@ namespace DNDS::Geom
                 std::visit([](auto &lease)
                            { lease.Wait(); }, _lease);
             }
-            MeshFacadeView HostView() const
+            MeshFacadeView HostView() const DNDS_LIFETIME_BOUND
             {
                 return VisitTyped([](const auto &view)
                                   { return MeshFacadeView(view); });

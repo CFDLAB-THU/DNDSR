@@ -83,7 +83,7 @@ namespace DNDS::Geom::Cartesian
                 {
                 }
             }
-            CartesianMeshKernelView<dim> View() const
+            CartesianMeshKernelView<dim> View() const DNDS_LIFETIME_BOUND
             {
                 DNDS_check_throw_info(_state && !_completed, "Cartesian read was moved or sealed");
                 return {_cells.View(), _faces.View(), _cellFaces.View(), _faceCells.View(), _cellOwners.View(),
@@ -92,12 +92,12 @@ namespace DNDS::Geom::Cartesian
                         _state->cells.RowCount(), _state->ownedFaces, _state->faces.RowCount(), _state->tree.Generation(), _state->identity.get(),
                         _cellFaceBits ? _cellFaceBits->View() : Runtime::ArrayView<const NodePeriodicBits>{}, _state->periodic};
             }
-            CartesianMeshView<dim> HostView() const
+            CartesianMeshView<dim> HostView() const DNDS_LIFETIME_BOUND
             {
                 DNDS_check_throw_info(_context.device == Runtime::Device::Host(), "HostView requires a host Cartesian read");
                 return CartesianMeshView<dim>(View());
             }
-            CartesianMeshKernelView<dim> DeviceView() const
+            CartesianMeshKernelView<dim> DeviceView() const DNDS_LIFETIME_BOUND
             {
                 DNDS_check_throw_info(_context.device.IsValid() && _context.device != Runtime::Device::Host(),
                                       "DeviceView requires a placed Cartesian read");

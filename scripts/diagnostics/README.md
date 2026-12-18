@@ -94,3 +94,10 @@ measures time with no recorded GPU activity in the window. A long host CUDA
 synchronization may coincide with GPU work; its duration cannot be added to
 the GPU idle time. With multiple devices or processes, select one pair with
 `--device` and `--process` (the encoded Nsight `globalPid`).
+
+## Runtime borrow and eager execution checks
+
+The [standalone Clang tool](runtime_check/README.md) checks host sources
+for expiring borrows, use after lease or handle release, and missing
+ordering between eager submissions. It runs against a compilation database
+and requires no changes to the normal DNDSR build.

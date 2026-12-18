@@ -100,7 +100,7 @@ namespace DNDS::Runtime
     /// scope, not this trivially copied row, retains values and shape metadata.
     template <class T, bool Checked = AccessBoundsChecks, size_t Width = DynamicExtent,
               size_t Capacity = DynamicExtent, size_t ComponentStride = DynamicExtent>
-    class RowSpan
+    class DNDS_GSL_POINTER RowSpan
     {
         Detail::RowSpanStorage<T, Width == DynamicExtent, ComponentStride == DynamicExtent> _storage;
 
@@ -108,7 +108,7 @@ namespace DNDS::Runtime
         using value_type = T;
         static constexpr size_t row_width = Width, row_capacity = Capacity, component_stride = ComponentStride;
         DNDS_DEVICE_CALLABLE RowSpan() = default;
-        DNDS_DEVICE_CALLABLE RowSpan(T *data, index size, index stride = 1) : _storage(data, size, stride) {}
+        DNDS_DEVICE_CALLABLE RowSpan(T *data DNDS_LIFETIME_BOUND, index size, index stride = 1) : _storage(data, size, stride) {}
         template <class U, bool OtherChecked, size_t W, size_t C, size_t S,
                   std::enable_if_t<std::is_convertible_v<U *, T *> && (Width == DynamicExtent || Width == W) &&
                                        (Capacity == DynamicExtent || Capacity == C) &&
@@ -378,6 +378,14 @@ namespace DNDS::Runtime
         template <class P = LayoutPolicy, std::enable_if_t<!std::is_same_v<P, RowLayout>, int> = 0>
         DNDS_DEVICE_CALLABLE operator PairReadView<T, Checked, std::conditional_t<std::is_same_v<P, RowLayout>, void, RowLayout>>() const { return DynamicView(); }
     };
+
+    /// Propagate a row's borrow through a nested projection on the host.
+    /// Binding a reference parameter here would tie the element to a temporary row.
+    template <class T, bool Checked, size_t Width, size_t Capacity, size_t Stride>
+    DNDS_FORCEINLINE T &BorrowElement(RowSpan<T, Checked, Width, Capacity, Stride> row DNDS_LIFETIME_BOUND, index column)
+    {
+        return row[column];
+    }
 
     /// Validate whole-array operands once at a numerical C++ entry boundary.
     /// Row views/spans deliberately carry no placement and cannot be used here.

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "DNDS/Core/Defines.hpp" // UnInitIndex
 #include "DNDS/Runtime/Execution/KernelViews.hpp"
 
 namespace DNDS::Cauchy

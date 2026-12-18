@@ -112,7 +112,7 @@ namespace DNDS::Geom::Cartesian
                                         {
                         const auto rows = result.leaves.Read();
                         for (size_t row = 0; row < frontier.size(); ++row)
-                            for (const auto &target : rows.View()[row])
+                            for (const auto &target : rows.BorrowRow(row))
                                 record(row, target, {}, 0); });
                 }
                 // The initial face layer already contains retained seam

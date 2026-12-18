@@ -13,7 +13,7 @@ namespace DNDS::Runtime
      * ValidateViewDevices by the enclosing kernel wrapper, never per element.
      */
     template <class Policy, class T, bool Checked, class SourcePolicy>
-    ArrayView<T, Checked, Policy> ProjectKernelView(ArrayView<T, Checked, SourcePolicy> source)
+    ArrayView<T, Checked, Policy> ProjectKernelView(ArrayView<T, Checked, SourcePolicy> source DNDS_LIFETIME_BOUND)
     {
         const auto view = source.DynamicView();
         using Traits = Detail::RowPolicyTraits<Policy>;
@@ -44,7 +44,7 @@ namespace DNDS::Runtime
 
     /// Same projection for disjoint owned/ghost storage, preserving each pitch.
     template <class Policy, class T, bool Checked, class SourcePolicy>
-    PairReadView<T, Checked, Policy> ProjectKernelPair(PairReadView<T, Checked, SourcePolicy> view)
+    PairReadView<T, Checked, Policy> ProjectKernelPair(PairReadView<T, Checked, SourcePolicy> view DNDS_LIFETIME_BOUND)
     {
         DNDS_check_throw_info(!view.ghost.rows || view.owned.width == view.ghost.width,
                               "kernel owned/ghost logical widths differ");
