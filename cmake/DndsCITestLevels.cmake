@@ -37,6 +37,7 @@ set(_critical_tests
     dnds_cauchy_jacobian_np2 dnds_cauchy_linear_solver_np2 dnds_cauchy_sgs_subpartitions_omp_np2
     dnds_cauchy_implicit_domain_np2 dnds_cauchy_polynomial_multigrid_np2
     dnds_cauchy_multidomain_np4 dnds_cauchy_checkpoint_np4 cauchy_frontend_np2
+    dnds_cauchy_static_overset_np2 dnds_cauchy_immersed_wall_np2
 
     # Device-enabled builds add one representative run per execution/transport path.
     dnds_runtime_cuda_engine dnds_device_packing_np2 dnds_nccl_transfer_np2

@@ -101,6 +101,16 @@ function(dnds_register_test owner name)
     cmake_parse_arguments(PARSE_ARGV 2 test "" "" "COMMAND")
     add_test(NAME ${name} COMMAND ${test_COMMAND})
     set_property(TEST ${name} PROPERTY DNDS_TEST_TARGET ${owner})
+    # Give script-launched and directly registered MPI tests the same slot
+    # accounting as the module helpers. Explicit properties may override it.
+    if(name MATCHES "_np([1-9][0-9]*)$")
+        set_property(TEST ${name} PROPERTY PROCESSORS ${CMAKE_MATCH_1})
+    endif()
+    # Multi-rank device fixtures select GPUs by local rank. Concurrent tests
+    # would reuse the same devices, including the AmgX and NCCL cases.
+    if(DNDS_USE_CUDA AND name MATCHES "(^|_)(cuda|nccl|amgx|device|reduction_backends)(_|$)")
+        set_property(TEST ${name} PROPERTY RESOURCE_LOCK dnds_gpu)
+    endif()
 endfunction()
 
 # --- helper: add a serial unit test executable (DNDS) ---
@@ -1480,6 +1490,14 @@ foreach(_dnds_test IN LISTS _dnds_cpp_tests)
         set(_dnds_tier extended)
     endif()
     set_property(TEST ${_dnds_test} APPEND PROPERTY LABELS "cpp;${_dnds_module};${_dnds_tier}")
+    # Cross-module contract suite. Reuse the existing MPI registrations so
+    # selecting by feature never schedules an additional copy in full CI.
+    if(_dnds_test STREQUAL "cauchy_frontend_np2" OR
+       _dnds_test MATCHES "^dnds_cauchy_(static_overset|overset_physics|immersed_wall|multidomain|interface_iteration|rigid_motion|control_and_boundary_flux)(_np[0-9]+)?$" OR
+       _dnds_test MATCHES "^geom_(tree_overset_assembly|tree_overset_partition|cartesian_solid|prepared_cartesian_wall|surface_point_map)_np[0-9]+$" OR
+       _dnds_test MATCHES "^cfv_(immersed_extension|cell_average_transfer)_np[0-9]+$")
+        set_property(TEST ${_dnds_test} APPEND PROPERTY LABELS moving-mesh)
+    endif()
     if(_dnds_test MATCHES "_np(4|8)$")
         set_property(TEST ${_dnds_test} APPEND PROPERTY LABELS "mpi-high")
     endif()

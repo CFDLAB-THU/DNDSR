@@ -31,6 +31,18 @@ case "$level" in
     *) printf 'Invalid CI test level: %s\n' "$level" >&2; exit 2 ;;
 esac
 
+# Full hosted qualification includes eight-rank cases on a smaller CPU
+# runner. Use CTest's per-registration MPI slot counts for concurrency.
+# Yield idle OpenMP and Open MPI workers when a test needs all the slots.
+if [[ "$level" == 2 && "${RUNNER_ENVIRONMENT:-}" == github-hosted ]] &&
+    grep -q '^DNDS_USE_CUDA:BOOL=OFF$' "$cache"; then
+    # OMP_NUM_THREADS sizes each child team and can cap nproc's answer.
+    slots="$(env -u OMP_NUM_THREADS nproc)"
+    export CTEST_PARALLEL_LEVEL="${CTEST_PARALLEL_LEVEL:-$((slots < 4 ? slots : 4))}"
+    export OMP_WAIT_POLICY="${OMP_WAIT_POLICY:-PASSIVE}"
+    export OMPI_MCA_mpi_yield_when_idle="${OMPI_MCA_mpi_yield_when_idle:-1}"
+fi
+
 ctest --test-dir "$DNDS_BUILD_DIR" -L "$labels" -LE '^python$' \
     --no-tests=error --output-on-failure --timeout 600
 

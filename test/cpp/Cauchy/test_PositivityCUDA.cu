@@ -69,6 +69,11 @@ namespace
         const auto context = nonDefaultStream.Context();
         auto faceRows = Table<I>(cells, 0, [](I, I)
                                  { return I(0); });
+        // Volume rows define the cell range for IsActive, even with no
+        // faces, a null activity mask and precomputed point bases.
+        auto volumes = Table<real>(cells, 1, [](I, I)
+                                   { return real(1); });
+        const auto volumeRead = volumes.Read();
         auto offsets = Table<DNDS::CFV::LocalIndex>(cells + 1, 1, [](I i, I)
                                                     { return 2 * i; });
         auto basis = Table<real>(2 * cells, old.modes, [](I q, I mode)
@@ -81,6 +86,7 @@ namespace
                    centRead = cellCent.Read(), scaleRead = cellScale.Read();
         C::FiniteVolumeStencilView stencil;
         stencil.topology.cellFaces = {faceRead.View(), {}};
+        stencil.metric.cellVolume = volumeRead.View<R::FixedRows<1>, false>();
         auto descriptors = Table<C::FiniteVolumeStencilView>(1, 1, [&](I, I)
                                                              { return stencil; });
         const auto descriptorRead = descriptors.Read();
@@ -110,6 +116,7 @@ namespace
         policy.modeEnd = {0, 2, 5, 9};
         auto dmeans = means.To(device), dbasis = basis.To(device);
         auto dfaces = faceRows.To(device);
+        auto dvolumes = volumes.To(device);
         auto doffsets = offsets.To(device);
         auto dpoints = points.To(device), dempty = empty.To(device), dcent = cellCent.To(device), dscale = cellScale.To(device);
         const auto deviceFaces = dfaces.Read(context);
@@ -117,7 +124,9 @@ namespace
         const auto deviceBasis = dbasis.Read(context), devicePoints = dpoints.Read(context), deviceEmpty = dempty.Read(context),
                    deviceCent = dcent.Read(context), deviceScale = dscale.Read(context);
         auto deviceStencil = stencil;
+        const auto deviceVolumes = dvolumes.Read(context);
         deviceStencil.topology.cellFaces.owned = deviceFaces.View();
+        deviceStencil.metric.cellVolume = deviceVolumes.View<R::FixedRows<1>, false>();
         auto deviceDescriptorSource = Table<C::FiniteVolumeStencilView>(1, 1, [&](I, I)
                                                                         { return deviceStencil; });
         auto deviceDescriptors = deviceDescriptorSource.To(device);
