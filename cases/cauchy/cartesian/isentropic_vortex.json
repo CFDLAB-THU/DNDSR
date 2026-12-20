@@ -1,0 +1,32 @@
+{
+  "defaults": {
+    "mesh": {
+      "kind": "cartesian", "dimension": 2,
+      "cartesian": {
+        "origin": [-5, -5, 0], "side": 10, "height": 12,
+        "baseSize": 0.3125, "minimumSide": 0.3125, "maximumLevel": 5,
+        "ordering": "hilbert", "balance": "face",
+        "periodicAxes": [true, true, false]
+      }
+    },
+    "equation": {"system": "compressible", "eos": "perfectGas", "transport": "inviscid"},
+    "initialPrimitive": [1, 1, 1, 0, 1],
+    "initialProfile": {"kind": "isentropicVortex", "strength": 5},
+    "numerics": {
+      "reconstruction": "variational", "flux": "Roe", "limiter": "none", "faceFallback": false,
+      "reconstructionIterations": 320, "reconstructionTolerance": 1e-11,
+      "cfv": {"maxOrder": 3, "intOrder": 6, "jacobiRelax": 0.8, "boundaryDerivativeWeights": [1, 0, 0, 0]}
+    },
+    "implicit": {
+      "nIterCellSmoothScale": 0,
+      "linear": {"method": "jacobi", "stopping": "fixedCount", "iterations": 8}
+    }
+  },
+  "time": {"method": "ssprk3", "dt": 0.01, "steps": 1000, "tEnd": 10, "wallSeconds": 600},
+  "output": {
+    "checkpointFullMesh": true,
+    "prefix": "data/cauchy/cartesian/isentropic_vortex/run",
+    "checkpointInterval": 0, "visualizationInterval": 0, "historyInterval": 20,
+    "visualizationIncludeHoles": false
+  }
+}

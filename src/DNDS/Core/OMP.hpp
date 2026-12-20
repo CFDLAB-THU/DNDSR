@@ -3,6 +3,7 @@
 /// @brief Helpers for OpenMP thread-count configuration at solver entry points.
 
 #include "DNDS/Core/Defines.hpp"
+#include "DNDS/Core/IndexBounds.hpp"
 #include "DNDS/Core/NumericalStatus.hpp"
 #include "DNDS/Core/Span.hpp"
 #include "Eigen/src/Core/products/Parallelizer.h"
@@ -69,9 +70,9 @@ namespace DNDS::OMP
      * count(i) and store(i, offset) must not throw. Static chunks preserve row
      * order; the controller scans only the bounded worker totals.
      */
-    template <class Count, class Store>
+    template <class Destination = index, class Count, class Store>
     index ExclusivePrefixRowsWithThreads(index rowNumber, int requestedThreads,
-                                         Count &&count, Store &&store)
+                                         Count &&count, Store &&store, const char *table = "row prefix")
     {
         DNDS_check_throw_info(rowNumber >= 0, "negative prefix row number");
         const int threads = int(std::min<index>(std::max(1, requestedThreads),
@@ -79,13 +80,10 @@ namespace DNDS::OMP
         std::vector<uint64_t> totals(size_t(threads), 0), bases(size_t(threads), 0);
         int invalid = 0;
 #if defined(DNDS_USE_OMP)
-#    pragma omp parallel num_threads(threads) reduction(| : invalid)
+#    pragma omp parallel for schedule(static) num_threads(threads) reduction(| : invalid)
 #endif
+        for (int worker = 0; worker < threads; ++worker)
         {
-            int worker = 0;
-#if defined(DNDS_USE_OMP)
-            worker = omp_get_thread_num();
-#endif
             const index common = rowNumber / threads;
             const index remainder = rowNumber % threads;
             const index begin = common * worker + std::min<index>(worker, remainder);
@@ -110,6 +108,8 @@ namespace DNDS::OMP
                                   "setup prefix total overflows index");
             total += totals[size_t(worker)];
         }
+        if constexpr (std::numeric_limits<Destination>::digits < std::numeric_limits<index>::digits)
+            IndexBounds::Cast<Destination>(total, table);
 #if defined(DNDS_USE_OMP)
 #    pragma omp parallel for schedule(static) num_threads(threads)
 #endif
@@ -130,12 +130,12 @@ namespace DNDS::OMP
         return index(total);
     }
 
-    template <class Count, class Store>
-    index ExclusivePrefixRows(index rowNumber, Count &&count, Store &&store)
+    template <class Destination = index, class Count, class Store>
+    index ExclusivePrefixRows(index rowNumber, Count &&count, Store &&store, const char *table = "row prefix")
     {
-        return ExclusivePrefixRowsWithThreads(
+        return ExclusivePrefixRowsWithThreads<Destination>(
             rowNumber, DistributedThreads(), std::forward<Count>(count),
-            std::forward<Store>(store));
+            std::forward<Store>(store), table);
     }
 
     template <class Count, class Store>

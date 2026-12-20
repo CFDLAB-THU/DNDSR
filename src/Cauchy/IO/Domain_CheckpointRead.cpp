@@ -1,3 +1,4 @@
+#include "Cauchy/IO/TemporalStatistics.hpp"
 #include "Cauchy/Core/Domain.hpp"
 #include "DNDS/MPI/Failure.hpp"
 #include "Cauchy/IO/StateArchive.hpp"
@@ -40,7 +41,9 @@ namespace DNDS::Cauchy
         const bool meansOnly = mode == CheckpointLoadMode::MeansOnly;
         std::unique_ptr<IO::DomainCheckpointRead> checkpoint;
         MPI::LocalStage(mpi, [&]
-                        { checkpoint = std::make_unique<IO::DomainCheckpointRead>(); });
+                        {
+            checkpoint = std::make_unique<IO::DomainCheckpointRead>();
+            checkpoint->trialClaim = _trialSlot.Acquire(); });
         auto serializer = std::make_shared<Serializer::SerializerH5>(mpi);
         serializer->OpenFile(path, true);
         int version = 0;
@@ -52,14 +55,25 @@ namespace DNDS::Cauchy
         serializer->ReadString("domain_name", name);
         serializer->ReadReal("accepted_time", time);
         serializer->ReadIndex("accepted_step", step);
-        DNDS_check_throw_info(version >= 2 && version <= 5, "unsupported Cauchy checkpoint format");
+        DNDS_check_throw_info(version >= 2 && version <= 6, "unsupported Cauchy checkpoint format");
         const auto rowCount = StoredRows(serializer, "cell_ids");
         const auto range = EvenSplitRange(mpi.rank, mpi.size, rowCount);
         const Serializer::ArrayGlobalOffset shard{range.second - range.first, range.first};
         auto ids = Runtime::ReadArray<index, Runtime::FixedRows<1>>(serializer, "cell_ids", mpi, shard);
-        auto topology = Runtime::ReadArray<index>(serializer, "mesh_topology", mpi, shard);
-        auto coordinates = Runtime::ReadArray<real>(serializer, "mesh_coordinates", mpi, shard);
-        auto transforms = Runtime::ReadArray<real>(serializer, "periodic_transforms", mpi, {1, 0});
+        std::optional<Runtime::Array<index>> topology;
+        std::optional<Runtime::Array<real>> coordinates, transforms;
+        const bool validateCoordinates = _problem.finiteVolume.Settings().restartCheckCoordinates;
+        const int checkingRanks = MPI::AllreduceValue<MPI::Reduction::Sum>(int(validateCoordinates), mpi.comm);
+        DNDS_check_throw_info(checkingRanks == 0 || checkingRanks == mpi.size, "restart coordinate validation option differs between ranks");
+        if (version < 6)
+        {
+            topology.emplace(Runtime::ReadArray<index>(serializer, "mesh_topology", mpi, shard));
+            if (validateCoordinates)
+            {
+                coordinates.emplace(Runtime::ReadArray<real>(serializer, "mesh_coordinates", mpi, shard));
+                transforms.emplace(Runtime::ReadArray<real>(serializer, "periodic_transforms", mpi, {1, 0}));
+            }
+        }
         std::optional<Runtime::Array<real>> flow;
         if (version < 5)
             flow.emplace(Runtime::ReadArray<real, Runtime::FixedRows<5>>(serializer, "flow", mpi, shard));
@@ -72,6 +86,26 @@ namespace DNDS::Cauchy
         }
         std::optional<Runtime::Array<real>> reconstruction;
         const auto entries = serializer->ListCurrentPath();
+        std::optional<Runtime::Array<real>> statistics;
+        if (_statistics && !meansOnly && !_problem.finiteVolume.Settings().statistics.resetOnRestart)
+        {
+            DNDS_check_throw_info(metadata.contains("statistics") == bool(entries.count("statistics")),
+                                  "incomplete statistics checkpoint");
+            if (metadata.contains("statistics"))
+            {
+                const auto &stats = metadata.at("statistics");
+                DNDS_check_throw_info(step >= 0 && stats.at("lastStep").get<uint64_t>() <= uint64_t(step) &&
+                                          stats.at("volume").at("lastTime").get<real>() <= time &&
+                                          stats.at("boundary").at("lastTime").get<real>() <= time,
+                                      "statistics exceed the accepted checkpoint clock");
+                statistics.emplace(Runtime::ReadArray<real>(serializer, "statistics", mpi, shard));
+            }
+        }
+        std::optional<Runtime::Array<index>> pressure, activity;
+        if (entries.count("pressure_components"))
+            pressure.emplace(Runtime::ReadArray<index, Runtime::FixedRows<4>>(serializer, "pressure_components", mpi, shard));
+        if (entries.count("overset_activity"))
+            activity.emplace(Runtime::ReadArray<index>(serializer, "overset_activity", mpi, shard));
         if (!meansOnly && entries.count("last_accepted_dt"))
             serializer->ReadReal("last_accepted_dt", lastDt);
         if (!meansOnly && entries.count("reconstruction_guess"))
@@ -88,7 +122,7 @@ namespace DNDS::Cauchy
                 history.emplace(Runtime::ReadArray<real, Runtime::FixedRows<5>>(serializer, "history_flow", mpi, shard));
         }
         std::optional<StateArchive> stateArchive, reconstructionArchive, historyArchive;
-        if (version == 5)
+        if (version >= 5)
         {
             std::string statePrefix = "state_field_";
             const Json *storage = &metadata.at("state_storage");
@@ -146,17 +180,23 @@ namespace DNDS::Cauchy
         const bool initialMeansOnly = step == 0 && time == 0 && lastDt == 0 &&
                                       !entries.count("cauchy_internal_format") && !history && !historyArchive &&
                                       !reconstruction && !reconstructionArchive && !limitedVRHistory;
-        const bool freshMeans = meansOnly || initialMeansOnly;
-        int valid = name == _problem.name && !storedConfig.is_discarded() && CompatibleConfig(storedConfig, mode) == CompatibleConfig(resolved, mode) && std::isfinite(time) && time >= 0 && step >= 0 &&
+        const bool latestIterate = metadata.is_object() && metadata.value("restart_scope", std::string{}) == "latest_iterate";
+        const bool freshMeans = meansOnly || initialMeansOnly || latestIterate;
+        const bool exactInternal = !meansOnly && entries.count("cauchy_internal_format");
+        bool configured = false;
+        MPI::LocalStage(mpi, [&]
+                        { configured = !storedConfig.is_discarded() && ConfigurationSelected(storedConfig, resolved, exactInternal); });
+        int valid = name == _problem.name && configured && std::isfinite(time) && time >= 0 && step >= 0 &&
                     (stateArchive ? stateArchive->Compatible(_state.trial) && stateArchive->fields[0].RowCount() == ids.RowCount()
                                   : flow && _state.trial.ComponentNumber() == 5 && _state.trial.PhysicalFieldNumber() == 1 &&
                                         flow->RowCount() == ids.RowCount() && flow->Layout().Width() == 5);
         valid = valid && (version < 4 || (metadata.is_object() && metadata.value("schema_version", 0) == 1 &&
-                                          CompatibleEquationMetadata(metadata.value("flow", Json())) == CompatibleEquationMetadata(EquationMetadata(_problem.equation)) &&
+                                          (exactInternal || !resolved.contains("domains") ? CompatibleEquationMetadata(metadata.value("flow", Json())) == CompatibleEquationMetadata(EquationMetadata(_problem.equation))
+                                                                                          : EquationStateIdentity(metadata.value("flow", Json())) == EquationStateIdentity(EquationMetadata(_problem.equation))) &&
                                           (freshMeans || !metadata.contains("update_policy") || metadata.at("update_policy") == UpdatePolicyMetadata())));
         valid = valid && CompatibleFrame(metadata, _problem.finiteVolume, std::isfinite(time) ? time : 0);
         valid = valid && (!limitedVRHistory || ((reconstruction || reconstructionArchive) && limitedVRHistory->RowCount() == ids.RowCount() &&
-                                                !limitedVRHistory->Layout().IsVariable() && limitedVRHistory->Layout().Width() == 2));
+                                                !limitedVRHistory->Layout().IsVariable() && (limitedVRHistory->Layout().Width() == 2 || limitedVRHistory->Layout().Width() == 3)));
         valid = valid && (meansOnly || version < 4 || (metadata.is_object() && metadata.value("limited_vr_history", false) == bool(limitedVRHistory) && (!limitedVRHistory || metadata.value("limited_vr_history_schema", 0) == 1)));
         valid = MPI::AllreduceValue<MPI::Reduction::Min>(valid, mpi.comm);
         if (!valid)
@@ -170,7 +210,7 @@ namespace DNDS::Cauchy
             DNDS_check_throw_info(false, message);
         }
         const int meshEnvelope = version >= 4 ? metadata.value("mesh_envelope", 1) : 1;
-        DNDS_check_throw_info(meshEnvelope == 1 || meshEnvelope == 2, "unsupported Cauchy mesh envelope");
+        DNDS_check_throw_info(version == 6 ? meshEnvelope == 3 : (meshEnvelope == 1 || meshEnvelope == 2), "unsupported Cauchy mesh envelope");
         auto context = std::make_shared<Runtime::CommunicationContext>(mpi.comm);
         const auto targetIds = CellIds(*this);
         const auto route = Runtime::BuildRowTransferById(context, ids, targetIds, true);
@@ -191,26 +231,104 @@ namespace DNDS::Cauchy
                 MPI::LocalStage(mpi, [&]
                                 { destination.CopyFrom(*host, _execution.ComputeStream().Context()).Wait(); });
         };
-        std::optional<MeshEnvelope> envelope;
-        std::optional<Runtime::Array<index>> mappedTopology;
-        std::optional<Runtime::Array<real>> mappedCoordinates;
+        if (_statistics)
+        {
+            const auto &fv = _problem.finiteVolume;
+            const auto boundary = fv.Settings().statistics.boundary ? fv.StatisticsBoundary() : nullptr;
+            MPI::LocalStage(mpi, [&]
+                            {
+                _statistics->Drain();
+                checkpoint->statistics = std::make_shared<TemporalStatistics>(fv, _state.accepted.ComponentNumber(), boundary); });
+            if (statistics)
+                checkpoint->statistics->Restore(metadata.at("statistics"), *statistics, route);
+        }
+        const auto currentActivity = OversetActivity(_problem.finiteVolume);
+        DNDS_check_throw_info(bool(currentActivity) == bool(activity), "restart changes overset participation");
+        if (activity)
+        {
+            Runtime::Array<index> mapped(route.DestinationLayout(activity->Layout()));
+            transfer(*activity, mapped);
+            MPI::LocalStage(mpi, [&]
+                            {
+                auto left=currentActivity->Read(),right=mapped.Read();
+                for (index i=0;i<mapped.RowCount();++i)
+                {
+                    const auto a=left.BorrowRow(i),b=right.BorrowRow(i);
+                    DNDS_check_throw_info(a.size()==b.size() && std::equal(a.begin(),a.end(),b.begin()),
+                                          "restart changes active cells or effective boundary roles");
+                } });
+        }
+        DNDS_check_throw_info(!pressure || _state.pressureComponents, "restart has an unexpected pressure graph");
+        if (_state.pressureComponents)
+        {
+            const auto &current = *_state.pressureComponents;
+            auto &mapped = checkpoint->pressureComponents.emplace(current.Layout());
+            if (pressure)
+            {
+                transfer(*pressure, mapped);
+                MPI::LocalStage(mpi, [&]
+                                {
+                    auto left=current.Read(),right=mapped.Read();
+                    for (index i=0;i<mapped.RowCount();++i)
+                    {
+                        real target;
+                        std::memcpy(&target, &right.View()(i,3), sizeof(target));
+                        DNDS_check_throw_info(left.View()(i,0)<0 || left.View()(i,2) || std::isfinite(target),
+                                              "nonfinite checkpoint pressure component target");
+                        for (int j=0;j<3;++j)
+                            DNDS_check_throw_info(left.View()(i,j)==right.View()(i,j),"restart changes pressure component membership or reference");
+                    } });
+            }
+            else
+            {
+                // Legacy surface archives store a scalar only on the anchor.
+                // Use it as a contribution to the coordinated target reduction.
+                DNDS_check_throw_info(!currentActivity, "overset checkpoint lacks its pressure graph");
+                auto left = current.Read();
+                auto right = mapped.Write();
+                for (index i = 0; i < mapped.RowCount(); ++i)
+                {
+                    for (int j = 0; j < 3; ++j)
+                        right.View()(i, j) = left.View()(i, j);
+                    const real value = metadata.value("acm_pressure_mean", std::numeric_limits<real>::quiet_NaN());
+                    std::memcpy(&right.View()(i, 3), &value, sizeof(value));
+                }
+            }
+        }
+        MeshEnvelope envelope;
         MPI::LocalStage(mpi, [&]
-                        { envelope.emplace(DescribeMesh(*this)); });
-        const auto topologyLayout = route.DestinationLayout(topology.Layout());
-        const auto coordinateLayout = route.DestinationLayout(coordinates.Layout());
-        MPI::LocalStage(mpi, [&]
-                        {
-            mappedTopology.emplace(topologyLayout);
-            mappedCoordinates.emplace(coordinateLayout); });
-        transfer(topology, *mappedTopology);
-        transfer(coordinates, *mappedCoordinates);
-        MPI::LocalStage(mpi, [&]
-                        {
-            const auto topologyDifference = TopologyDifference(*mappedTopology, envelope->topology, targetIds, meshEnvelope == 1);
-            const auto coordinateDifference = RowDifference(*mappedCoordinates, envelope->coordinates, targetIds);
-            DNDS_check_throw_info(topologyDifference.empty() && coordinateDifference.empty() && SameRows(transforms, envelope->periodicTransforms),
-                                  "Cauchy restart persistent-cell mesh topology/geometry mismatch: topology " + topologyDifference + "; coordinates " + coordinateDifference); });
-        _state.trialReady = false;
+                        { envelope = DescribeMesh(*this, version < 6); });
+        if (version == 6)
+        {
+            const auto &stored = metadata.at("mesh_hashes");
+            const auto current = GlobalMeshHashes(envelope, mpi);
+            for (const auto key : {"nodes", "cells", "boundaries"})
+                DNDS_check_throw_info(stored.at(key) == current.at(key), std::string("restart mesh count differs: ") + key);
+            DNDS_check_throw_info(stored.at("algorithm") == current.at("algorithm") &&
+                                      stored.at("topology") == current.at("topology"),
+                                  "restart mesh topology hash differs");
+            DNDS_check_throw_info(!validateCoordinates || stored.at("coordinates") == current.at("coordinates"),
+                                  "restart mesh coordinate hash differs");
+        }
+        else
+        {
+            Runtime::Array<index> mappedTopology(route.DestinationLayout(topology->Layout()));
+            transfer(*topology, mappedTopology);
+            MPI::LocalStage(mpi, [&]
+                            {
+                const auto difference = TopologyDifference(mappedTopology, envelope.topology, targetIds, meshEnvelope == 1);
+                DNDS_check_throw_info(difference.empty(), "restart persistent-cell topology mismatch: " + difference); });
+            if (validateCoordinates)
+            {
+                Runtime::Array<real> mappedCoordinates(route.DestinationLayout(coordinates->Layout()));
+                transfer(*coordinates, mappedCoordinates);
+                MPI::LocalStage(mpi, [&]
+                                {
+                    const auto difference = RowDifference(mappedCoordinates, envelope.coordinates, targetIds);
+                    DNDS_check_throw_info(difference.empty() && SameRows(*transforms, envelope.periodicTransforms),
+                                          "restart mesh geometry mismatch: " + difference); });
+            }
+        }
         // Extended state shares the same mesh/ID validation and publication
         // transaction as historical flow5. No accepted field is changed until
         // means, optional reconstruction and BDF history have all been checked.
@@ -223,7 +341,7 @@ namespace DNDS::Cauchy
                 const auto requested = _problem.finiteVolume.Settings().equation.acmPressureMean;
                 auto &engine = _execution.Engine();
                 const auto &lane = _execution.ComputeStream();
-                const NonlinearOperators operators(_problem.finiteVolume.Metrics(), *_problem.admissibility, lane.Context());
+                const NonlinearOperators operators(_problem.finiteVolume.Metrics(), *_problem.admissibility, lane.Context(), _problem.finiteVolume.Reductions());
                 DNDS_check_throw_info(freshMeans || !_problem.finiteVolume.HasInterfaces() || gauge != metadata.end(),
                                       "connected ACM checkpoint lacks the anchor domain pressure datum");
                 if (meansOnly || (freshMeans && !_problem.finiteVolume.HasInterfaces()) || gauge == metadata.end())
@@ -238,7 +356,7 @@ namespace DNDS::Cauchy
                     operators.ProjectPressureMean(engine, lane, _state.trial, *requested);
             }
             else
-                DNDS_check_throw_info(gauge == metadata.end(), "checkpoint specifies a pressure gauge on an anchored equation");
+                DNDS_check_throw_info(gauge == metadata.end() || (_state.pressureComponents && !pressure), "checkpoint specifies a pressure gauge on an anchored equation");
             DNDS_check_throw_info(Admissible(_state.trial), "Cauchy restart contains inadmissible equation states");
             std::optional<EquationDofs> guess;
             if (_problem.finiteVolume.PolynomialReconstruction())
@@ -256,7 +374,7 @@ namespace DNDS::Cauchy
                 if (needsLimitedVRHistory)
                 {
                     MPI::LocalStage(mpi, [&]
-                                    { mappedLimitedVRHistory.emplace(Runtime::RowLayout::Dense(_problem.finiteVolume.Metrics().NumCell(), 2), _state.trial.Device()); });
+                                    { mappedLimitedVRHistory.emplace(Runtime::RowLayout::Dense(_problem.finiteVolume.Metrics().NumCell(), limitedVRHistory->Layout().Width()), _state.trial.Device()); });
                     transfer(*limitedVRHistory, *mappedLimitedVRHistory);
                 }
             }
@@ -319,7 +437,7 @@ namespace DNDS::Cauchy
                 if (needsLimitedVRHistory)
                 {
                     MPI::LocalStage(mpi, [&]
-                                    { mappedLimitedVRHistory.emplace(Runtime::RowLayout::Dense(_problem.finiteVolume.Metrics().NumCell(), 2), _state.trial.Device()); });
+                                    { mappedLimitedVRHistory.emplace(Runtime::RowLayout::Dense(_problem.finiteVolume.Metrics().NumCell(), limitedVRHistory->Layout().Width()), _state.trial.Device()); });
                     transfer(*limitedVRHistory, *mappedLimitedVRHistory);
                 }
             }

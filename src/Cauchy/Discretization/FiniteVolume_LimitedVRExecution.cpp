@@ -5,6 +5,8 @@
 #include "Cauchy/Discretization/CPU/FiniteVolumeLimitedVRKernels.hpp"
 #include "Cauchy/Discretization/CUDA/FiniteVolumeLimitedVRKernels.hpp"
 #include "Cauchy/Discretization/CUDA/FiniteVolumeStateKernels.hpp"
+#include "Cauchy/Discretization/CPU/FiniteVolumeGradientKernels.hpp"
+#include "Cauchy/Discretization/CUDA/FiniteVolumeGradientKernels.hpp"
 #include "DNDS/Algebra/DofAlgebra.hpp"
 #include "DNDS/Runtime/Execution/EagerArray.hpp"
 #include "Cauchy/Physics/ReconstructionPositivity.hpp"
@@ -13,8 +15,6 @@
 namespace DNDS::Cauchy
 {
     namespace R = Runtime;
-    using FiniteVolumeDetail::Load;
-    using FiniteVolumeDetail::RotateState;
 
     namespace
     {
@@ -27,16 +27,27 @@ namespace DNDS::Cauchy
         }
     }
 
-    void FiniteVolume::LimitedVRWorkspace::Build(const Data &data, const CFV::FVField &mean, const CFV::FVField &selectedGradients,
+    void FiniteVolume::LimitedVRWorkspace::Build(const Data &data, const EquationDofs &state, const std::vector<CFV::FVField> &gradients,
+                                                 const CFV::FVField &rawFlowGradient, bool newStage,
                                                  R::Array<real> &previous,
-                                                 CFV::FaceCharacteristicTransformRef transform,
+                                                 std::vector<R::TransferBinding> &gradientHalo,
                                                  R::EagerEngine &engine,
                                                  const R::ExecutionStream &stream,
                                                  const R::ExecutionStream &communication)
     {
         const auto &geometry = *data.limitedVRGeometry;
         const auto &settings = data.settings.numerics.limitedVR;
-        const auto &controls = data.settings.numerics;
+        const auto flow = state.LocateBlock("flow");
+        const auto &mean = state.PhysicalField(flow.physicalField);
+        const auto &gradient = gradients[flow.physicalField];
+        const bool refreshWeak = settings.weakAlphaMax > 0 && (!settings.weakFreezeWithinImplicitStage || newStage);
+        auto seedSettings = settings;
+        if (!refreshWeak)
+            seedSettings.weakHaloLayers = 0;
+        auto parameters = CFV::LimitedVRKernelParameters::FromSettings(seedSettings);
+        if (!refreshWeak)
+            parameters.weakAlphaMax = 0;
+        const auto gateWidth = settings.GateWidth();
         const auto &gas = data.equation.Gas();
         const auto bounds = data.FixedFlowThermalBounds();
         const auto placement = data.metrics.Device();
@@ -46,6 +57,7 @@ namespace DNDS::Cauchy
         // The immutable shared publication pins topology, metric fields and
         // compact periodic maps through all CPU worker/device submissions.
         const auto stencil = std::make_shared<FiniteVolumeStencilStorage::ReadAccess>(data.stencil.Read({placement, nullptr}));
+        const auto metrics = std::make_shared<CFV::FiniteVolumeRead>(data.metrics.AcquireRead(stream.Context()));
         // Admission belongs before queued kernels and matched transfers. A
         // retained external history reader is a local access error, not a
         // numerical worker failure that should poison an otherwise reusable
@@ -67,6 +79,36 @@ namespace DNDS::Cauchy
             auto probe = previous.Write({placement, nullptr});
             probe.CancelUnmodified(); });
         OperatorSchedule schedule(engine, stream, communication, overlap);
+        // CFV holds inactive destinations. These private buffers belong to one
+        // immutable workspace publication, so initialize their inactive rows
+        // once; no repeated zero pass is needed on subsequent Build calls.
+        const bool initializeInactive = !inactiveInitialized && metrics->VisitTyped([&](const auto &view)
+                                                                                    {
+            if constexpr (std::is_same_v<std::decay_t<decltype(view)>, CFV::FiniteVolumeHostView>)
+                return view.active != nullptr;
+            else
+                return view.activeFaces.owned.RowCount() < data.metrics.NumCell(); });
+        if (initializeInactive)
+        {
+            const auto clear = [&](R::Array<real> &array)
+            {
+                R::SubmitArrays(engine, stream, [metrics](R::ExecutionContext context, auto output)
+                                { metrics->VisitCells([&](const auto &cells)
+                                                      {
+                                                          if (context.device == R::Device::Host())
+                                                              CPU::ZeroInactiveGradientRows(cells, 0, output);
+#ifdef DNDS_USE_CUDA
+                                                          else
+                                                              CUDA::ZeroInactiveGradientRows(context, cells, 0, AoS(output));
+#endif
+                                                      }); }, R::ReadWriteAs<R::UniformTableRows>(array));
+            };
+            for (auto &target : targetCoefficients)
+                clear(target.Owned());
+            clear(seeds.Owned());
+            clear(temporary.Owned());
+            // alpha is already initialized to zero by the workspace constructor.
+        }
         if (cuda)
         {
 #ifdef DNDS_USE_CUDA
@@ -74,15 +116,13 @@ namespace DNDS::Cauchy
             {
                 const index cells = data.metrics.NumCell(), ghosts = data.metrics.NumCellProc() - cells, faces = data.stencil.stencilFaces.RowCount();
                 device.emplace(DeviceStorage{
-                    R::Array<real>(R::RowLayout::Dense(faces, 3), placement),
+                    R::Array<real>(R::RowLayout::Dense(faces, gateWidth), placement),
                     R::Array<NumericalStatus>(R::RowLayout::Dense(cells, 1), placement),
                     R::Array<NumericalStatus>(R::RowLayout::Dense(ghosts, 1), placement),
                     R::Array<NumericalStatus>(R::RowLayout::Dense(faces, 1), placement),
                     R::Array<NumericalStatus>(R::RowLayout::Dense(CUDA::StateReductionScratchRows(std::max({cells, ghosts, faces}) + 1), 1), placement),
-                    R::Array<NumericalStatus>(R::RowLayout::Dense(1, 1), placement),
-                    R::Array<NumericalStatus>(R::RowLayout::Dense(std::min<index>((cells + 127) / 128, 1024), 1), placement)});
+                    R::Array<NumericalStatus>(R::RowLayout::Dense(1, 1), placement)});
                 device->sensors.SetName("Cauchy/LVR/faceSensors", DNDS_ALLOCATION_SITE());
-                device->targetStatus.SetName("Cauchy/LVR/targetBlockStatus", DNDS_ALLOCATION_SITE());
                 device->ownedStatus.SetName("Cauchy/LVR/ownedStatus", DNDS_ALLOCATION_SITE());
                 device->ghostStatus.SetName("Cauchy/LVR/ghostStatus", DNDS_ALLOCATION_SITE());
                 device->faceStatus.SetName("Cauchy/LVR/faceStatus", DNDS_ALLOCATION_SITE());
@@ -103,136 +143,174 @@ namespace DNDS::Cauchy
                                 { CUDA::ReduceNumericalStatus(context, rows, result.ConstView(), partial, result); }, R::ReadAs<R::FixedRows<1>>(rows), R::WriteAs<R::FixedRows<1>>(device->partialStatus), R::ReadWriteAs<R::FixedRows<1>>(device->resultStatus));
 #endif
         };
-        data.gradient.ConvertToCoefficients(engine, stream, selectedGradients, *data.reconstruction, targetCoefficients);
-        {
-            auto transfer = schedule.BeginAfterCompute(targetHalo);
-            if (overlap)
-                data.reconstruction->SubmitLimiterWBAP_3OrderTo(engine, stream, targetCoefficients, target, 1, transform,
-                                                                CFV::ReconstructionRegion::Core);
-            schedule.Await(transfer);
-            data.reconstruction->SubmitLimiterWBAP_3OrderTo(
-                engine, stream, targetCoefficients, target, 1, transform,
-                overlap ? CFV::ReconstructionRegion::HaloDependent : CFV::ReconstructionRegion::All);
-            data.reconstruction->SubmitCommitReconstruction(engine, stream, targetCoefficients, target);
-        }
-        // PP POLICY -- the accepted O2 target is guarded at face centers,
-        // independently of the high-order final modal PP point set. Sampling,
-        // scaling and final stored-state acceptance are fused in each cell.
+        auto gradientOperations = schedule.BeginAfterCompute(gradientHalo);
         auto &ownedStatus = cuda ? device->ownedStatus : emptyStatus;
-        R::SubmitArrays(engine, stream, [stencil, dimension, bounds, power = controls.positivityBetaPower, cutoff = controls.positivityBetaCutoff](R::ExecutionContext context, auto means, auto coefficients, auto status)
+        auto &ghostStatus = cuda ? device->ghostStatus : emptyStatus;
+        const auto fill = [&](bool ghost)
+        {
+            const auto &values = ghost ? mean.Ghost() : mean.Owned();
+            auto &out = ghost ? scalars.Ghost() : scalars.Owned();
+            auto &status = ghost ? ghostStatus : ownedStatus;
+            R::SubmitArrays(engine, stream, [metrics, gas, first = flow.firstComponent, offset = ghost ? data.metrics.NumCell() : index(0)](R::ExecutionContext context, auto means, auto output, auto status)
+                            { metrics->VisitCells([&](const auto &cells)
+                                                  {
+                                                      if (context.device == R::Device::Host())
+                                                          CPU::PrepareLVRScalars(cells, means, output, gas, first, offset);
+#ifdef DNDS_USE_CUDA
+                                                      else
+                                                          CUDA::PrepareLVRScalars(context, cells, AoS(means), AoS(output), gas, first, offset, status);
+#endif
+                                                  }); }, R::ReadAs<R::UniformTableRows>(values), R::WriteAs<R::UniformTableRows>(out), R::WriteAs<R::FixedRows<1>>(status));
+            accumulateStatus(status);
+        };
+        fill(false);
+        fill(true);
+        for (index field = 0; field < state.PhysicalFieldNumber(); ++field)
+            data.gradient.ConvertToCoefficients(engine, stream, gradients[field], *data.reconstruction, targetCoefficients[field]);
+
+        const index faceCount = data.stencil.stencilFaces.RowCount();
+        if (!cuda && !cpuSensors)
+        {
+            cpuSensors.emplace(R::RowLayout::Dense(faceCount, gateWidth));
+            cpuSensors->SetName("Cauchy/LVR/faceSensors", DNDS_ALLOCATION_SITE());
+        }
+        auto &sensors = cuda ? device->sensors : *cpuSensors;
+        auto &faceStatus = cuda ? device->faceStatus : emptyStatus;
+        const R::Array<real> empty(R::RowLayout::Dense(0, 1), placement);
+        const auto sample = [&](CFV::ReconstructionRegion region)
+        {
+            const bool core = region == CFV::ReconstructionRegion::Core;
+            const bool all = region == CFV::ReconstructionRegion::All;
+            const auto selection = all ? R::RowSelectionShape::AllRows(faceCount)
+                                       : data.stencil.auxiliaryRegions[size_t(core ? AuxiliaryRegion::Core : AuxiliaryRegion::Dependent)].faces;
+            R::SubmitArrays(engine, stream, [stencil, dimension, first = flow.firstComponent, gas, bounds, parameters, selection, all, core](R::ExecutionContext context, auto own, auto ghost, auto gradOwn, auto gradGhost, auto rawOwn, auto rawGhost, auto output, auto status)
+                            {
+                                const auto rows = stencil->VisitTyped([&](const auto &view)
+                                                                      { return LocalRowSelection{selection, all ? decltype(view.auxiliaryCoreFaces){} : (core ? view.auxiliaryCoreFaces : view.auxiliaryDependentFaces)}; });
+                                if (context.device == R::Device::Host())
+                                    stencil->VisitTyped([&](const auto &view)
+                                                        { RequireNumericalSuccess(CPU::BuildLVRFaceSensors(view, {own, ghost}, {gradOwn, gradGhost}, {rawOwn, rawGhost},
+                                                                                                           dimension, first, gas, bounds, parameters, output, rows),
+                                                                                  "BuildLVRFaceSensors"); });
+#ifdef DNDS_USE_CUDA
+                                else
+                                    stencil->VisitKernelDescriptor([&](const auto &descriptor)
+                                                                   { CUDA::BuildLVRFaceSensors(context, descriptor, {AoS(own), AoS(ghost)},
+                                                                                               {AoS(gradOwn), AoS(gradGhost)}, {AoS(rawOwn), AoS(rawGhost)}, dimension, first, gas, bounds, parameters, AoS(output), status, rows); });
+#endif
+                            },
+                            R::ReadAs<R::UniformTableRows>(mean.Owned()), R::ReadAs<R::UniformTableRows>(core ? empty : mean.Ghost()), R::ReadAs<R::UniformTableRows>(gradient.Owned()), R::ReadAs<R::UniformTableRows>(core ? empty : gradient.Ghost()), R::ReadAs<R::UniformTableRows>(refreshWeak ? rawFlowGradient.Owned() : empty), R::ReadAs<R::UniformTableRows>(refreshWeak && !core ? rawFlowGradient.Ghost() : empty), R::ReadWriteAs<R::UniformTableRows>(sensors), R::ReadWriteAs<R::FixedRows<1>>(faceStatus));
+        };
+        if (overlap)
+            sample(CFV::ReconstructionRegion::Core);
+        schedule.Await(gradientOperations);
+        sample(schedule.DependentRegion());
+        accumulateStatus(faceStatus);
+        R::SubmitArrays(engine, stream, [stencil](R::ExecutionContext context, auto sensors, auto faceStatus, auto branches, auto base, auto status)
                         {
                             if (context.device == R::Device::Host())
-                                RequireNumericalSuccess(CPU::LimitLVRTarget(stencil->View(), means, coefficients, dimension, bounds, power, cutoff), "LimitLVRTarget");
+                                stencil->VisitTyped([&](const auto &view)
+                                                    { CPU::GatherLVRBranches(view, sensors, branches, base); });
 #ifdef DNDS_USE_CUDA
                             else
-                                CUDA::LimitLVRTarget(context, stencil->KernelDescriptor(), AoS(means), AoS(coefficients), dimension, bounds, power, cutoff, status);
+                                stencil->VisitKernelDescriptor([&](const auto &descriptor)
+                                                               { CUDA::GatherLVRBranches(context, descriptor, AoS(sensors), faceStatus,
+                                                                                         AoS(branches), base, status); });
 #endif
                         },
-                        R::ReadAs<R::UniformTableRows>(mean.Owned()), R::ReadWriteAs<R::UniformTableRows>(targetCoefficients.Owned()), R::WriteAs<R::FixedRows<1>>(cuda ? device->targetStatus : emptyStatus));
-        accumulateStatus(cuda ? device->targetStatus : emptyStatus);
+                        R::ReadAs<R::UniformTableRows>(sensors), R::ReadAs<R::FixedRows<1>>(faceStatus), R::WriteAs<R::UniformTableRows>(branches.Owned()), R::WriteAs<R::FixedRows<2>>(base), R::WriteAs<R::FixedRows<1>>(ownedStatus));
+        accumulateStatus(ownedStatus);
+        const bool correctPressure = parameters.pressureCorrection && settings.alphaMax > 0;
+        const bool correctContact = parameters.contactCorrection && settings.contactAlphaMax > 0;
+        const auto buildSeeds = [&](CFV::ReconstructionRegion region)
         {
-            auto transfer = schedule.BeginAfterCompute(targetHalo);
-            // The mean halo is already observed. Derived mean scalars need no
-            // extra communication, including their ghost rows.
-            const auto fill = [&](const R::Array<real> &input, R::Array<real> &output, R::Array<NumericalStatus> &status)
-            {
-                R::SubmitArrays(engine, stream, [gas](R::ExecutionContext context, auto input, auto output, auto status)
-                                {
-                                    if (context.device == R::Device::Host())
-                                        CPU::FillLVRScalars(input, output, gas);
-#ifdef DNDS_USE_CUDA
-                                    else
-                                        CUDA::FillLVRScalars(context, AoS(input), AoS(output), gas, status);
-#endif
-                                },
-                                R::ReadAs<R::UniformTableRows>(input), R::WriteAs<R::UniformTableRows>(output), R::WriteAs<R::FixedRows<1>>(status));
-                accumulateStatus(status);
-            };
-            fill(mean.Owned(), scalars.Owned(), ownedStatus);
-            fill(mean.Ghost(), scalars.Ghost(), cuda ? device->ghostStatus : emptyStatus);
-            schedule.Await(transfer);
-        }
-        if (!cuda)
-        {
-            if (!cpuSensors)
-            {
-                cpuSensors.emplace(R::RowLayout::Dense(data.stencil.stencilFaces.RowCount(), 3));
-                cpuSensors->SetName("Cauchy/LVR/faceSensors", DNDS_ALLOCATION_SITE());
-            }
-            R::SubmitArrays(engine, stream, [stencil, dimension, gas, bounds, settings](R::ExecutionContext, auto own, auto ghost, auto targetOwn, auto targetGhost, auto sensors)
-                            { RequireNumericalSuccess(CPU::BuildLVRFaceSensors(stencil->View(), {own, ghost}, {targetOwn, targetGhost}, dimension, gas, bounds, settings, sensors), "BuildLVRFaceSensors"); }, R::ReadAs<R::UniformTableRows>(mean.Owned()), R::ReadAs<R::UniformTableRows>(mean.Ghost()), R::ReadAs<R::UniformTableRows>(targetCoefficients.Owned()), R::ReadAs<R::UniformTableRows>(targetCoefficients.Ghost()), R::WriteAs<R::UniformTableRows>(*cpuSensors));
-            R::SubmitArrays(engine, stream, [stencil](R::ExecutionContext, auto sensors, auto branches, auto base)
-                            { CPU::GatherLVRBranches(stencil->View(), sensors, branches, base); }, R::ReadAs<R::UniformTableRows>(*cpuSensors), R::WriteAs<R::UniformTableRows>(branches.Owned()), R::WriteAs<R::FixedRows<2>>(base));
-        }
-#ifdef DNDS_USE_CUDA
-        else
-        {
-            R::SubmitArrays(engine, stream, [stencil, dimension, gas, bounds, settings = CFV::LimitedVRKernelParameters::FromSettings(settings)](R::ExecutionContext context, auto own, auto ghost, auto targetOwn, auto targetGhost, auto sensors, auto status)
-                            { CUDA::BuildLVRFaceSensors(context, stencil->KernelDescriptor(), {own, ghost}, {targetOwn, targetGhost}, dimension, gas, bounds, settings, sensors, status); }, R::ReadAs<R::TableRows>(mean.Owned()), R::ReadAs<R::TableRows>(mean.Ghost()), R::ReadAs<R::TableRows>(targetCoefficients.Owned()), R::ReadAs<R::TableRows>(targetCoefficients.Ghost()), R::WriteAs<R::TableRows>(device->sensors), R::WriteAs<R::FixedRows<1>>(device->faceStatus));
-            accumulateStatus(device->faceStatus);
-            R::SubmitArrays(engine, stream, [stencil](R::ExecutionContext context, auto sensors, auto faceStatus, auto branches, auto base, auto status)
-                            { CUDA::GatherLVRBranches(context, stencil->KernelDescriptor(), sensors, faceStatus, branches, base, status); }, R::ReadAs<R::TableRows>(device->sensors), R::ReadAs<R::FixedRows<1>>(device->faceStatus), R::WriteAs<R::TableRows>(branches.Owned()), R::WriteAs<R::FixedRows<2>>(base), R::WriteAs<R::FixedRows<1>>(ownedStatus));
-            accumulateStatus(ownedStatus);
-        }
-#endif
+            geometry.gates.BuildExtremumSeeds(engine, stream, scalars, branches, previous, seeds, seedSettings, region);
+        };
+        if (correctPressure || correctContact)
         {
             auto transfer = schedule.BeginAfterCompute(branchHalo);
             if (overlap)
-                geometry.gates.BuildExtremumSeeds(engine, stream, scalars, branches, previous, seeds, settings, CFV::ReconstructionRegion::Core);
+                buildSeeds(CFV::ReconstructionRegion::Core);
             schedule.Await(transfer);
-            geometry.gates.BuildExtremumSeeds(engine, stream, scalars, branches, previous, seeds, settings, schedule.DependentRegion());
+            buildSeeds(schedule.DependentRegion());
         }
-        const auto maximum = [&](CFV::FVField &input, R::TransferBinding &halo, std::array<bool, 3> active, bool excludeBoundary, bool saturated)
+        else
+            buildSeeds(CFV::ReconstructionRegion::All);
+        CFV::FVField *gates = &seeds;
+        CFV::FVField *scratch = &temporary;
+        auto *gateHalo = &seedHalo;
+        auto *scratchHalo = &temporaryHalo;
+        const std::array<real, 4> caps{settings.alphaMax, settings.contactAlphaMax, 1, settings.weakAlphaMax};
+        const CFV::LimitedVRTemporalUpdate temporal{settings.alphaUpdateRelaxation, settings.weakAlphaUpdateRelaxation,
+                                                    settings.weakAlphaDecayRetention, newStage, refreshWeak};
+        const auto maximum = [&](std::array<bool, 4> active, bool excludeBoundary, bool saturated,
+                                 unsigned mergeMask, bool publish = false)
         {
-            auto transfer = schedule.BeginAfterCompute(halo);
+            auto transfer = schedule.BeginAfterCompute(*gateHalo);
+            const auto update = [&](CFV::ReconstructionRegion region)
+            {
+                if (publish)
+                    geometry.gates.PublishNeighborMaximum(engine, stream, *gates, active,
+                                                          excludeBoundary, saturated, caps, region, mergeMask ? &base : nullptr, mergeMask,
+                                                          previous, alpha, temporal);
+                else
+                    geometry.gates.NeighborMaximum(engine, stream, *gates, *scratch, active,
+                                                   excludeBoundary, saturated, caps, region, mergeMask ? &base : nullptr, mergeMask);
+            };
             if (overlap)
-                geometry.gates.NeighborMaximum(engine, stream, input, temporary, active, excludeBoundary, saturated,
-                                               {settings.alphaMax, settings.contactAlphaMax, 1}, CFV::ReconstructionRegion::Core);
+                update(CFV::ReconstructionRegion::Core);
             schedule.Await(transfer);
-            geometry.gates.NeighborMaximum(engine, stream, input, temporary, active, excludeBoundary, saturated,
-                                           {settings.alphaMax, settings.contactAlphaMax, 1}, schedule.DependentRegion());
-            Algebra::Copy(engine, stream, input, temporary);
+            update(schedule.DependentRegion());
+            if (!publish)
+            {
+                std::swap(gates, scratch);
+                std::swap(gateHalo, scratchHalo);
+            }
         };
         const auto merge = [&](int column)
         {
-            R::SubmitArrays(engine, stream, [column](R::ExecutionContext context, auto base, auto seeds)
-                            {
-                                if (context.device == R::Device::Host())
-                                    CPU::MergeLVRBase(base, seeds, column);
+            R::SubmitArrays(engine, stream, [column, metrics](R::ExecutionContext context, auto base, auto gates)
+                            { metrics->VisitCells([&](const auto &cells)
+                                                  {
+                                                      if (context.device == R::Device::Host())
+                                                          CPU::MergeLVRBase(cells, base, gates, column);
 #ifdef DNDS_USE_CUDA
-                                else
-                                    CUDA::MergeLVRBase(context, base, AoS(seeds), column);
+                                                      else
+                                                          CUDA::MergeLVRBase(context, cells, base, AoS(gates), column);
 #endif
-                            },
-                            R::ReadAs<R::FixedRows<2>>(base), R::ReadWriteAs<R::UniformTableRows>(seeds.Owned()));
+                                                  }); }, R::ReadAs<R::FixedRows<2>>(base), R::ReadWriteAs<R::UniformTableRows>(gates->Owned()));
         };
-        const int pressureLayers = settings.alphaMax > 0 ? 1 : 0;
-        const int contactLayers = settings.variant == "v3" && settings.contactAlphaMax > 0 ? settings.contactLayers : 0;
+        const int pressureLayers = correctPressure ? 1 : 0;
+        const int contactLayers = correctContact ? settings.contactLayers : 0;
+        const int weakLayers = refreshWeak ? settings.weakHaloLayers - int(parameters.weakFirstMaximum) : 0;
         if (!pressureLayers)
             merge(0);
         if (!contactLayers)
             merge(1);
-        for (int layer = 0; layer < std::max(pressureLayers, contactLayers); ++layer)
+        const int correctionLayers = std::max({pressureLayers, contactLayers, weakLayers});
+        for (int layer = 0; layer < correctionLayers; ++layer)
         {
-            maximum(seeds, seedHalo, {layer < pressureLayers, layer < contactLayers, false}, true, false);
-            if (layer + 1 == pressureLayers)
-                merge(0);
-            if (layer + 1 == contactLayers)
-                merge(1);
+            const unsigned mergeMask = unsigned(layer + 1 == pressureLayers) |
+                                       (unsigned(layer + 1 == contactLayers) << 1);
+            // Weak propagation includes boundary-adjacent cells; pressure
+            // and contact corrections exclude them.
+            maximum({layer < pressureLayers, layer < contactLayers, false, layer < weakLayers}, true, false,
+                    mergeMask, settings.neighborLayers == 0 && layer + 1 == correctionLayers);
         }
-        Algebra::Copy(engine, stream, branches, seeds);
         for (int layer = 0; layer < settings.neighborLayers; ++layer)
-            maximum(branches, branchHalo, {true, false, false}, false, settings.saturatedOnly);
-        R::SubmitArrays(engine, stream, [](R::ExecutionContext context, auto gates, auto history, auto penalty)
-                        {
-                            if (context.device == R::Device::Host())
-                                CPU::PublishLVRPenalty(gates, history, penalty);
+            maximum({true, false, false, false}, false, settings.saturatedOnly, 0,
+                    layer + 1 == settings.neighborLayers);
+        if (settings.neighborLayers == 0 && correctionLayers == 0)
+            R::SubmitArrays(engine, stream, [temporal, metrics](R::ExecutionContext context, auto gates, auto history, auto penalty)
+                            { metrics->VisitCells([&](const auto &cells)
+                                                  {
+                                                      if (context.device == R::Device::Host())
+                                                          CPU::PublishLVRPenalty(cells, gates, history, penalty, temporal);
 #ifdef DNDS_USE_CUDA
-                            else
-                                CUDA::PublishLVRPenalty(context, AoS(gates), history, penalty);
+                                                      else
+                                                          CUDA::PublishLVRPenalty(context, cells, AoS(gates), AoS(history), penalty, temporal);
 #endif
-                        },
-                        R::ReadAs<R::UniformTableRows>(branches.Owned()), R::WriteAs<R::FixedRows<2>>(previous), R::WriteAs<R::FixedRows<1>>(alpha));
+                                                  }); }, R::ReadAs<R::UniformTableRows>(gates->Owned()), R::ReadWriteAs<R::UniformTableRows>(previous), R::WriteAs<R::FixedRows<1>>(alpha));
         // Synchronous compound-operator return. Fixed neighborhood layers use
         // producer-prefix exchanges; no engine drain separates their kernels.
         schedule.Join();
@@ -241,5 +319,6 @@ namespace DNDS::Cauchy
             const auto status = device->resultStatus.To(R::Device::Host());
             RequireNumericalSuccess(status.Read().View()(0, 0), "limited VR preparation");
         }
+        inactiveInitialized = true;
     }
 }

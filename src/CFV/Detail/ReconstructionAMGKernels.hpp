@@ -1,4 +1,5 @@
 #pragma once
+#include "DNDS/Config/IndexWidths.hpp"
 
 #include "DNDS/Runtime/Array/ArrayView.hpp"
 #include "DNDS/Runtime/Storage/Buffer.hpp"
@@ -6,9 +7,13 @@
 namespace DNDS::CFV::Detail
 {
     namespace R = Runtime;
+    template <int dim>
+    struct CartesianReconstructionAMGGeometry;
     struct ReconstructionAMGGeometry
     {
-        R::ArrayView<const index> offsets, neighbors, boundaryOffsets;
+        R::ArrayView<const LocalIndex> offsets;
+        R::ArrayView<const index> neighbors;
+        R::ArrayView<const LocalIndex> boundaryOffsets;
         R::ArrayView<const real> vectors, injection;
         R::ArrayView<const int> matrixOffsets, matrixColumns;
         R::ArrayView<const real> matrixValues;
@@ -27,4 +32,13 @@ namespace DNDS::CFV::Detail
     void ScatterReconstructionAMGComponent(R::ExecutionContext, R::ArrayView<const real> input,
                                            R::ArrayView<const real> packed, R::ArrayView<real> output,
                                            index component, int modes);
+    template <int dim>
+    void BuildCartesianReconstructionAMGDefect(R::ExecutionContext,
+                                               const CartesianReconstructionAMGGeometry<dim> &hostDescriptor,
+                                               R::ArrayView<const CartesianReconstructionAMGGeometry<dim>>,
+                                               R::ArrayView<const real> mean, R::ArrayView<const real> input,
+                                               R::ArrayView<const real> boundary, R::ArrayView<real> defect);
+    void ScatterCartesianReconstructionAMGComponent(R::ExecutionContext, R::ArrayView<const uint8_t> active,
+                                                    R::ArrayView<const real> input, R::ArrayView<const real> packed,
+                                                    R::ArrayView<real> output, index component, int modes);
 }

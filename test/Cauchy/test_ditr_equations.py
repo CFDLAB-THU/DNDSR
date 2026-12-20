@@ -15,7 +15,7 @@ def test_queued_acm_stage_sources_and_stopping_residual():
     mpi = DNDS.MPIInfo()
     mpi.setWorld()
     root = Path(__file__).resolve().parents[2]
-    config = json.loads((root / "cases/cauchy/acm_translating_vortex_20.json").read_text())
+    config = json.loads((root / "cases/cauchy/acm/acm_translating_vortex_20.json").read_text())
     mesh = Geom.with_native_topology(
         Geom.read_native_cgns(mpi, str(root / "data/mesh/Uniform_3x3_wall.cgns"), 2))
     settings = config["defaults"]

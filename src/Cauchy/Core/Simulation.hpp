@@ -1,11 +1,17 @@
 #pragma once
 
 #include "Cauchy/Core/Domain.hpp"
+#include "Cauchy/Discretization/ImmersedDiagnostics.hpp"
 #include "Cauchy/Interface/InterfaceDiagnostics.hpp"
+#include "CFV/Transition/DerivedDataTransfer.hpp"
+#include "Cauchy/Geometry/PreparedDomainGeometry.hpp"
+#include "Cauchy/Geometry/StaticTreeOverset.hpp"
+#include "Cauchy/Geometry/GeometryRedistribution.hpp"
 
 namespace DNDS::Cauchy
 {
     class InterfaceCoupling;
+    class RankLinearSystem;
     class ConnectedPressureGauge;
     /// Controller-local elapsed times, measured without added rank/device sync.
     struct DomainSetupTimings
@@ -21,32 +27,150 @@ namespace DNDS::Cauchy
     /// A rejected StepResult certifies a collectively agreed numerical retry.
     class Simulation
     {
+    public:
+        /// A factory may perform collective mesh preparation and is responsible
+        /// for coordinating failures within that work. The shared setup loop
+        /// collectively validates its returned source before domain setup;
+        /// it does not wrap an MPI-containing callback in a local-only stage.
+        using MeshFactory = std::function<ssp<Geom::UnstructuredMesh>(index, const DomainConfig &, const MPIInfo &)>;
+        using GeometryFactory = std::function<PreparedDomainGeometry(index, const DomainConfig &, const MPIInfo &)>;
+
+    private:
+        /// Tagged ingress to distinguish archive-prepared geometry from
+        /// an arbitrary user factory, which must still use identity transforms.
+        struct CheckpointGeometry
+        {
+            GeometryFactory read;
+            std::shared_ptr<OversetResume> resume;
+            real time = 0;
+            PreparedDomainGeometry operator()(index id, const DomainConfig &domain, const MPIInfo &mpi) const
+            {
+                return read(id, domain, mpi);
+            }
+        };
+        struct GeometryFactoryTag
+        {
+        };
+        Simulation(SimulationConfig config, MPI_Comm comm, const GeometryFactory &factory, GeometryFactoryTag);
+        friend class OutputCoordinator;
         SimulationConfig _config;
         DomainPlacement _placement;
+        OversetDiagnostics _overset;
+        std::unique_ptr<TreeOversetRuntime> _tree;
+        bool _awaitingOversetRestart = false, _awaitingImmersedRestart = false;
+        ImmersedUpdate _immersedUpdate;
+        /// A crossing or AMR update owns a provisional tree, fields and
+        /// stage bindings. Keep the accepted domain intact through rejection.
+        class ImmersedTrial
+        {
+            Simulation &_simulation;
+            std::unique_ptr<Domain> _previous;
+            ImmersedUpdate _update;
+
+        public:
+            StepResult admission;
+            ImmersedTrial(Simulation &simulation, real dt, real end);
+            ~ImmersedTrial();
+            void Commit();
+        };
+        std::unique_ptr<Domain> BeginImmersedTrial(real dt, real end, ImmersedUpdate &update, StepResult &admission);
+        NumericalReductions _controlReductions{_placement.Control()};
         std::vector<std::unique_ptr<Domain>> _domains;
         std::vector<DomainSetupTimings> _setupTimings;
         std::unique_ptr<InterfaceCoupling> _interfaces;
+        std::unique_ptr<RankLinearSystem> _rankLinear;
         std::unique_ptr<ConnectedPressureGauge> _pressureGauge;
         std::shared_ptr<const UpdatePolicy> _updatePolicy;
         bool _nonlinearCollectiveChecks = false;
         real _time = 0;
         uint64_t _step = 0;
         std::optional<Json> _restoredOutputController;
+        std::function<bool(index stage, index completedIteration)> _stopAfterCorrection;
+        std::vector<std::optional<NonlinearSession>> *_activeSessions = nullptr;
+        struct PendingRedistribution
+        {
+            std::vector<DomainRedistributionInput> domains;
+            index afterIteration = 1;
+            int ghostLayers = 1;
+        };
+        std::optional<PendingRedistribution> _pendingRedistribution;
+        std::vector<std::vector<CFV::DerivedTransferRecord>> _redistributionRecords;
+        void ApplyPendingRedistribution(std::vector<std::optional<NonlinearSession>> &sessions);
+        int InitialTraceSweeps() const;
+        int AcceptedTraceSweeps() const;
+        static real EvaluateOversetContinuity(Domain &domain, EquationDofs &rate, real time);
+        StepResult CheckOversetEndpoint(real time);
+        void BindCoupling(std::vector<std::unique_ptr<Domain>> &domains, std::vector<VolumeConnection> volume,
+                          std::unique_ptr<InterfaceCoupling> &interfaces, std::unique_ptr<ConnectedPressureGauge> &gauge,
+                          std::unique_ptr<RankLinearSystem> &linear, OversetDiagnostics &diagnostics,
+                          const OversetUpdateRequest *update = nullptr);
+        void CheckOversetInitialRate(std::vector<std::unique_ptr<Domain>> &domains, ConnectedPressureGauge &gauge,
+                                     const std::function<void(bool)> &refresh, OversetInitialRateReport &report);
 
     public:
+        /// Queue a collective same-geometry redistribution of the complete
+        /// finest domain group. Call on every simulation rank, serialized with
+        /// stepping; inputs are in configuration order (unused on nonmembers).
+        /// It is consumed after the specified nonlinear round is published,
+        /// including pressure projection and completed interface exchanges.
+        /// No communication or allocations are added when no request is queued.
+        void QueueRedistribution(std::vector<Geom::ReorderInput> domains, index afterIteration = 1, int ghostLayers = 1);
+        /// Typed geometry selection through the same quiescent transaction.
+        /// Tree weights are per owned leaf; explicit cuts must be leaf edges.
+        void QueueRedistribution(GeometryRedistributionRequest request, index afterIteration = 1, int ghostLayers = 1);
+        const auto &RedistributionRecords() const { return _redistributionRecords; }
+        /// Supply domain controls before method overrides, on every control rank.
+        void ApplyLiveImplicitSettings(index domain, const ImplicitSettings &settings, bool updatePseudoCFL = false);
         const DomainSetupTimings &SetupTimings(index iDomain) const { return _setupTimings.at(size_t(iDomain)); }
-        using MeshFactory = std::function<ssp<Geom::UnstructuredMesh>(index, const DomainConfig &, const MPIInfo &)>;
         Simulation(SimulationConfig config, MPI_Comm comm, const MeshFactory &factory = {});
+        /// The constrained overload keeps legacy return-UnstructuredMesh
+        /// lambdas and an explicit empty third argument unambiguous. Both
+        /// factories feed the same setup and evolution schedule.
+        template <class Factory, std::enable_if_t<std::is_same_v<
+                                                      std::decay_t<std::invoke_result_t<Factory, index, const DomainConfig &, const MPIInfo &>>, PreparedDomainGeometry>,
+                                                  int> = 0>
+        Simulation(SimulationConfig config, MPI_Comm comm, const Factory &factory)
+            : Simulation(std::move(config), comm, GeometryFactory(factory), GeometryFactoryTag{}) {}
+        /// Read only checkpoint metadata and select controls before setup.
+        /// Collective on comm; supports direct archives and simulation manifests.
+        static SimulationConfig ResolveRestartConfiguration(const SimulationConfig &config,
+                                                            const std::string &path, MPI_Comm comm);
+        /// Optional authoritative Cartesian geometry ingress for a restart.
+        /// A complete embedded tree/solid snapshot is read before Domain setup;
+        /// otherwise ordinary configured ingress remains in force. Empty path
+        /// or unstructured-only input returns the ordinary empty factory.
+        static GeometryFactory RestartGeometryFactory(const SimulationConfig &config,
+                                                      const std::string &path, MPI_Comm comm,
+                                                      GeometryFactory material = {});
+        /// Capture small immutable assembly metadata on the solver thread.
+        /// The distributed masks and ages live in the domain checkpoints.
+        Json OversetCheckpoint() const;
         ~Simulation();
         const SimulationConfig &Config() const { return _config; }
+        const OversetDiagnostics &GetOversetDiagnostics() const { return _overset; }
+        /// Collective at an accepted boundary. Success replaces all domain
+        /// objects. Reacquire GetDomain references after a mesh update.
+        void UpdateTreeOverset(const OversetUpdateRequest &request);
+        /// Starts the next assembly if due. Return the maximum physical
+        /// step to the next reassembly, or infinity on fixed grids.
+        real PreparePhysicalInterval();
         const DomainPlacement &Placement() const { return _placement; }
         bool Local(index domain) const;
+        const ImmersedUpdate &LastImmersedUpdate() const { return _immersedUpdate; }
+        /// Collective at an idle accepted state. Integrated on the physical
+        /// wall, independent of the full-box boundary flux diagnostics.
+        ImmersedLoads MeasureImmersedLoads(std::optional<index> body = {});
+        /// Reacquire after a fitted reassembly or an immersed step that replaces the domain.
         Domain &GetDomain(index domain);
         const Domain &GetDomain(index domain) const;
         real Time() const { return _time; }
         uint64_t Step() const { return _step; }
         /// Collective coupling counters and projection gap; no state refresh.
         InterfaceDiagnostics GetInterfaceDiagnostics() const;
+        /// Quiescent snapshots on this rank. Independent solvers expose
+        /// their work through Domain::LocalLinearWork().
+        LinearWork RankLinearWork() const;
+        std::vector<InterfaceDonorRow> LocalInterfaceDonors() const;
         /// Prepare all stage inputs, refresh frozen traces, then solve local
         /// domains. All accepted destinations are reserved before any domain
         /// publishes. Process failure recovery is unsupported. DITR prepares

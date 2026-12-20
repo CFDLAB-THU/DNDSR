@@ -1,6 +1,7 @@
 #include "Geom/Interface/BoundaryInterface.hpp"
 #include "DNDS/MPI/CollectiveStage.hpp"
 #include "DNDS/Core/OMP.hpp"
+#include "Geom/Unstructured/UnstructuredMeshState.hpp"
 
 namespace DNDS::Geom
 {
@@ -142,11 +143,14 @@ namespace DNDS::Geom
         const auto map = SurfacePointMap::Match(donor.SurfaceGeometry(), points, queryIds, settings);
         auto data = std::make_shared<Detail::InterfacePointMapData>(donor);
         data->matches.resize(size_t(map.Size()));
+        const auto queryRead = points.Read();
         OMP::ForSetupRows(0, map.Size(), [&](index iQuery)
                           {
             const auto match = map.Get(iQuery);
             const auto record = donor.Element(match.element);
-            data->matches[size_t(iQuery)] = {match.queryId, match.element, record.boundary, record.cell, match.elementId, match.reference, match.projectedPoint, match.surfacePoint, match.distance}; });
+            auto &recorded = data->matches[size_t(iQuery)];
+            recorded = {match.queryId, match.element, record.boundary, record.cell, match.elementId, match.reference, match.projectedPoint, match.surfacePoint, match.distance};
+            for (int axis = 0; axis < 3; ++axis) recorded.queryPoint[axis] = queryRead.View()(iQuery, axis); });
         return InterfacePointMap(std::move(data));
     }
     void InterfacePointMap::Validate() const
@@ -212,15 +216,15 @@ namespace DNDS::Geom
         R::Array<index> links, received;
         coupling->LocalStage([&]
                              {
-            links = R::Array<index>(R::RowLayout::Dense(donor ? donor->Size() : 0, 5));
-            received = R::Array<index>(R::RowLayout::Dense(map.Size(), 5));
+            links = R::Array<index>(R::RowLayout::Dense(donor ? donor->Size() : 0, 6));
+            received = R::Array<index>(R::RowLayout::Dense(map.Size(), 6));
             auto write = links.Write();
             for (index iElement = 0; donor && iElement < donor->Size(); ++iElement)
             {
                 const auto record = donor->Element(iElement);
                 const auto global = donor->Cells().LocalToGlobal(record.cell);
-                const index row[]{record.boundary,record.cell,record.originalId,ownerRanks[donor->Cells().Owner(global)],donor->Cells().OwnerLocalRow(global)};
-                std::copy_n(row,5,write.View()[iElement].data());
+                const index row[]{record.boundary,record.cell,record.originalId,ownerRanks[donor->Cells().Owner(global)],donor->Cells().OwnerLocalRow(global),donor->OriginalCellId(record.cell)};
+                std::copy_n(row,6,write.View()[iElement].data());
             } });
         const auto route = map.BuildElementDataRoute();
         auto binding = R::PayloadPlan(route, links.Layout(), received.Layout(), R::ElementSchema::Arithmetic<index>()).Bind(links, received, R::TransferTransport::Direct, {R::TransferMode::Transient, route.Context(), 0});
@@ -231,13 +235,15 @@ namespace DNDS::Geom
             data = std::make_shared<Detail::DistributedInterfaceMapData>(coupling,donor);
             data->matches.resize(size_t(map.Size()));
             auto read = received.Read();
-            const auto rows = read.View<R::FixedRows<5>>();
+            const auto queries = points.Read();
+            const auto rows = read.View<R::FixedRows<6>>();
             OMP::ForSetupRows(0, map.Size(), [&](index iQuery)
             {
                 const auto match = map.Get(iQuery);
                 DNDS_check_throw_info(rows(iQuery,2) == match.elementId,"selected surface metadata ID mismatch");
                 data->matches[size_t(iQuery)] = {{match.queryId,match.element,rows(iQuery,0),rows(iQuery,1),match.elementId,
-                    match.reference,match.projectedPoint,match.surfacePoint,match.distance},match.geometryRank,int(rows(iQuery,3)),rows(iQuery,4)};
+                    match.reference,match.projectedPoint,match.surfacePoint,match.distance},match.geometryRank,int(rows(iQuery,3)),rows(iQuery,4),rows(iQuery,5)};
+                for (int axis=0;axis<3;++axis) data->matches[size_t(iQuery)].geometry.queryPoint[axis]=queries.View()(iQuery,axis);
             }); });
         return DistributedInterfacePointMap(std::move(data));
     }
@@ -270,5 +276,11 @@ namespace DNDS::Geom
         Validate();
         DNDS_check_throw_info(iQuery >= 0 && iQuery < Size(), "distributed interface query outside map");
         return _data->matches[size_t(iQuery)];
+    }
+    index BoundaryPatch::OriginalCellId(index localCell) const
+    {
+        Validate();
+        DNDS_check_throw_info(localCell >= 0 && localCell < Cells().NumLocal(), "boundary donor cell is outside its entity space");
+        return _data->mesh->CurrentNativeState()->OriginalEntityId(EntityKind::Cell, localCell);
     }
 }

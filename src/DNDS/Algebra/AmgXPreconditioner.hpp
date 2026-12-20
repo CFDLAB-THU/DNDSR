@@ -23,9 +23,6 @@ namespace DNDS::Algebra
         real relaxation = 0.75;
         AmgXBlockFormat blockFormat = AmgXBlockFormat::RowMajor;
         int aggregateSize = 2;
-        /// Use DNDSR's row-scaled partial-pivot LU / filtered SVD for every
-        /// FP64 ACM block-Jacobi level, including coefficient-only refresh.
-        bool robustACMInverse = false;
         /// Freeze aggregation from supplied face conductances and refresh only
         /// numeric coarse operators and smoother data on coefficient changes.
         bool geometricAggregation = false;
@@ -52,25 +49,42 @@ namespace DNDS::Algebra
         };
         std::optional<FirstCorrection> firstCorrection;
     };
-    /** @brief Explicit completed provider diagnostic snapshot.
+    struct AmgXHierarchySnapshot
+    {
+        std::vector<AmgXLevelMemory> levels;
+        AmgXCopyStatistics copies;
+        bool nativeStorage = false;
+    };
+
+    /** @brief Process allocator and device-pool accounting.
      * @details requestedLive/Peak are AmgX allocator requests, enabled by
      * AMGX_TRACK_ALLOCATIONS=1 before the first provider resource. They are not
      * physical completion peaks of asynchronous frees. CUDA-pool figures cover
      * this process/device's default CUDA pool, potentially shared with DNDS;
      * do not add them to level capacities or label all reserve as AmgX-owned.
      */
-    struct AmgXMemorySnapshot
+    struct AmgXAllocatorSnapshot
     {
-        std::vector<AmgXLevelMemory> levels;
-        AmgXCopyStatistics copies;
-        bool allocationTracking = false, nativeStorage = false, cudaPoolAvailable = false;
+        bool allocationTracking = false, cudaPoolAvailable = false;
         uint64_t requestedLive = 0, requestedPeak = 0, liveAllocations = 0;
         uint64_t devicePoolUsed = 0, devicePoolReserved = 0;
         uint64_t pinnedPoolUsed = 0, pinnedPoolReserved = 0;
         uint64_t cudaPoolUsed = 0, cudaPoolReserved = 0, cudaPoolUsedPeak = 0, cudaPoolReservedPeak = 0;
     };
+    struct AmgXMemorySnapshot : AmgXHierarchySnapshot, AmgXAllocatorSnapshot
+    {
+    };
+    struct AmgXProcessMemorySnapshot
+    {
+        Runtime::Device device;
+        AmgXAllocatorSnapshot allocator;
+        std::vector<AmgXHierarchySnapshot> hierarchies;
+    };
 
     /** Single-device FP64 AMG for one rank's owned-owned principal matrix.
+     * All hierarchies register the same application-owned guarded GJ / row-max
+     * LU-SVD inverse, including numeric refresh and runtime-selected widths.
+     * There is no native AmgX inversion fallback or equation-system selector.
      * DNDS owns the global operator and every MPI operation. This adapter never
      * receives a communicator. CSR includes all entries of coupled blocks;
      * callers must not discard off-rank contributions from their global operator.
@@ -149,6 +163,9 @@ namespace DNDS::Algebra
         AmgXMemorySnapshot MemorySnapshot() const;
         /// Diagnostic allocator/pool state, also valid after the last provider retires.
         static AmgXMemorySnapshot AllocatorMemorySnapshot(Runtime::Device device);
+        /// Report all live hierarchies and one process allocator at an output
+        /// boundary, using host metadata without a device join or MPI.
+        static std::optional<AmgXProcessMemorySnapshot> ProcessMemorySnapshot();
         /// Apply from zero with fixed cycles. Input/output are compact scalar
         /// tables (N x 1), never aliased. Completion is host-visible on return.
         void ApplyBorrowed(Runtime::ExecutionContext context,

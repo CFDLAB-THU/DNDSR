@@ -14,22 +14,21 @@ namespace DNDS::CFV
     {
         VariationalReconstructionPlan _reconstruction;
         Geom::InterfacePointMap _map;
-        Runtime::Array<index> _cells;
-        Runtime::Array<real> _points;
         std::optional<PolynomialSamplingPlan> _sampling;
 
     public:
         InterfaceSamplingPlan(VariationalReconstructionPlan reconstruction, Geom::InterfacePointMap map)
-            : _reconstruction(std::move(reconstruction)), _map(std::move(map)),
-              _cells(Runtime::RowLayout::Dense(_map.Size(), 1)), _points(Runtime::RowLayout::Dense(_map.Size(), 3))
+            : _reconstruction(std::move(reconstruction)), _map(std::move(map))
         {
             _map.Validate();
             _reconstruction.Validate();
             DNDS_check_throw_info(_map.Donor().Cells().SameOrder(_reconstruction.Metrics().Cells()),
                                   "interface donors and reconstruction belong to different mesh/order");
+            Runtime::Array<index> donorCells(Runtime::RowLayout::Dense(_map.Size(), 1));
+            Runtime::Array<real> coordinates(Runtime::RowLayout::Dense(_map.Size(), 3));
             {
-                auto cells = _cells.Write();
-                auto points = _points.Write();
+                auto cells = donorCells.Write();
+                auto points = coordinates.Write();
                 const auto c = cells.View<Runtime::FixedRows<1>>();
                 const auto p = points.View<Runtime::FixedRows<3>>();
                 for (index i = 0; i < _map.Size(); ++i)
@@ -40,7 +39,7 @@ namespace DNDS::CFV
                         p(i, d) = match.donorPoint[d];
                 }
             }
-            _sampling.emplace(_reconstruction, _cells, _points);
+            _sampling.emplace(_reconstruction, donorCells, coordinates);
         }
         index Size() const { return _map.Size(); }
         void Evaluate(const FVField &mean, const FVField &coefficients, Runtime::Array<real> &values) const

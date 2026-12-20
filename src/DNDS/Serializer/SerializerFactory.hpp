@@ -27,6 +27,9 @@ namespace DNDS::Serializer
         std::string type = "H5";
         /// @brief HDF5 gzip deflate level (0 = off, 9 = max).
         int hdfDeflateLevel = 0;
+        bool hdfBitshuffleLZ4 = false;
+        std::string hdfCompression = "none";
+        int hdfCompressionLevel = 1;
         /// @brief HDF5 chunk size
         int hdfChunkSize = 0;
         /// @brief Use collective HDF5 I/O for data arrays.
@@ -47,8 +50,13 @@ namespace DNDS::Serializer
             // clang-format off
             DNDS_FIELD(type,                    "Serializer backend: \"JSON\" or \"H5\"",
                        DNDS::Config::enum_values({"JSON", "H5"}));
-            DNDS_FIELD(hdfDeflateLevel,         "HDF5 deflate compression level",
+            DNDS_FIELD(hdfDeflateLevel,         "Legacy deflate level, with 0 leaving filter selection to hdfCompression",
                        DNDS::Config::range(0, 9));
+            DNDS_FIELD(hdfBitshuffleLZ4,        "Use the Bitshuffle + LZ4 HDF5 filter. Requires a positive hdfChunkSize and hdfDeflateLevel=0");
+            DNDS_FIELD(hdfCompression,          "HDF5 filter. Explicit filters require a positive hdfChunkSize and inactive legacy filter settings",
+                       DNDS::Config::enum_values({"none", "deflate", "bitshuffleLZ4", "zstd"}));
+            DNDS_FIELD(hdfCompressionLevel,     "Level for a named deflate (1..9) or Zstandard (1..22) filter",
+                       DNDS::Config::range(1, 22));
             DNDS_FIELD(hdfChunkSize,            "HDF5 chunk size",
                        DNDS::Config::range(0));
             DNDS_FIELD(hdfCollOnData,           "HDF5 collective I/O on data arrays");
@@ -73,7 +81,7 @@ namespace DNDS::Serializer
             else if (type == "H5")
             {
                 serializerP = std::make_shared<SerializerH5>(mpi);
-                std::dynamic_pointer_cast<SerializerH5>(serializerP)->SetChunkAndDeflate(hdfChunkSize, hdfDeflateLevel);
+                std::dynamic_pointer_cast<SerializerH5>(serializerP)->SetChunkAndCompression(hdfChunkSize, {hdfDeflateLevel, hdfBitshuffleLZ4, hdfCompression, hdfCompressionLevel});
                 std::dynamic_pointer_cast<SerializerH5>(serializerP)->SetCollectiveRW(hdfCollOnMeta, hdfCollOnData);
             }
             else

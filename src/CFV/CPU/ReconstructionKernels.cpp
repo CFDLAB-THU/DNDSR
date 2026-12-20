@@ -30,7 +30,9 @@ namespace DNDS::CFV::CPU
         const auto current = view.current, ghost = view.ghost, targetValues = view.target, penalty = view.penalty;
         const auto u = view.means;
         const auto bValues = view.boundary;
-        const auto offsets = view.offsets, neighbors = view.neighbors, bOffsets = view.boundaryOffsets;
+        const auto offsets = view.offsets;
+        const auto neighbors = view.neighbors;
+        const auto bOffsets = view.boundaryOffsets;
         const auto matrixRows = Algebra::MakeEigenRowMatrices(matrices, n, n);
         const auto vectorRows = Algebra::MakeEigenRowMatrices(vectors, n, 1);
         const auto injectionRows = Algebra::MakeEigenRowMatrices(injection, n, 1);
@@ -70,7 +72,6 @@ namespace DNDS::CFV::CPU
                     const bool rotatedEntry = view.rotated && rotationActive(iEntry, 0);
                     const index matrixRow = view.faceCoupling ? view.faces(iEntry, 0) : iEntry;
                     const bool transpose = view.faceCoupling && view.faceSides(iEntry, 0);
-                    const auto block = matrices[matrixRow];
                     // SOR reads completed predecessors from a separate output,
                     // leaving the whole input immutable for direct MPI sends.
                     const auto otherCoefficients = other < work.owned
@@ -79,19 +80,30 @@ namespace DNDS::CFV::CPU
                     // Component rotation is independent of spatial derivative
                     // pullback, already included in the prepared B block.
                     // Apply scalar columns directly, then correct vector blocks.
+                    const auto addRawProduct = [&](const auto &coefficients, index first)
+                    {
+                        const auto accumulate = [&](auto block)
+                        {
+                            for (index variable = 0; variable < coefficients.cols(); ++variable)
+                                for (index i = 0; i < n; ++i)
+                                {
+                                    real product = 0;
+                                    for (index j = 0; j < n; ++j)
+                                        product += real(block[transpose ? j + n * i : i + n * j]) * coefficients(j, variable);
+                                    rawRight(i, first + variable) += product;
+                                }
+                        };
+                        if (view.matrices32.data)
+                            accumulate(view.matrices32[matrixRow]);
+                        else
+                            accumulate(matrices[matrixRow]);
+                    };
                     if (view.raw)
                     {
                         // A same-frame periodic self-neighbor was subtracted
                         // from A at setup. Its shared face B must not reappear.
                         if (other != iCell || rotatedEntry)
-                            for (index variable = 0; variable < nv; ++variable)
-                                for (index i = 0; i < n; ++i)
-                                {
-                                    real product = 0;
-                                    for (index j = 0; j < n; ++j)
-                                        product += block[transpose ? j + n * i : i + n * j] * otherCoefficients(j, variable);
-                                    rawRight(i, variable) += product;
-                                }
+                            addRawProduct(otherCoefficients, 0);
                     }
                     else
                         output.noalias() += scale * matrixRows[iEntry] * otherCoefficients;
@@ -101,14 +113,7 @@ namespace DNDS::CFV::CPU
                             const Eigen::Map<const Geom::tGPoint> rotation(rotations[iEntry].data());
                             rotatedRec = otherCoefficients.middleCols(first, 3) * (rotation.transpose() - Geom::tGPoint::Identity());
                             if (view.raw)
-                                for (index variable = 0; variable < 3; ++variable)
-                                    for (index i = 0; i < n; ++i)
-                                    {
-                                        real product = 0;
-                                        for (index j = 0; j < n; ++j)
-                                            product += block[transpose ? j + n * i : i + n * j] * rotatedRec(j, variable);
-                                        rawRight(i, first + variable) += product;
-                                    }
+                                addRawProduct(rotatedRec, first);
                             else
                                 output.middleCols(first, 3).noalias() += scale * matrixRows[iEntry] * rotatedRec;
                         }
@@ -140,15 +145,21 @@ namespace DNDS::CFV::CPU
             }
             if (view.raw)
             {
-                const auto inverse = view.inverse[iCell];
-                for (index variable = 0; variable < nv; ++variable)
-                    for (index i = 0; i < n; ++i)
-                    {
-                        real value = 0;
-                        for (index j = 0; j < n; ++j)
-                            value += inverse[view.inverseTriangle ? Math::SymmetricTriangleEntry(i, j) : i + n * j] * rawRight(j, variable);
-                        output(i, variable) += scale * value;
-                    }
+                const auto applyInverse = [&](auto inverse)
+                {
+                    for (index variable = 0; variable < nv; ++variable)
+                        for (index i = 0; i < n; ++i)
+                        {
+                            real value = 0;
+                            for (index j = 0; j < n; ++j)
+                                value += real(inverse[view.inverseTriangle ? Math::SymmetricTriangleEntry(i, j) : i + n * j]) * rawRight(j, variable);
+                            output(i, variable) += scale * value;
+                        }
+                };
+                if (view.inverse32.data)
+                    applyInverse(view.inverse32[iCell]);
+                else
+                    applyInverse(view.inverse[iCell]);
             }
         };
         const index owned = work.owned;
@@ -160,9 +171,10 @@ namespace DNDS::CFV::CPU
         }
         else
         {
-            // OMP=1 is the canonical serial sweep. With multiple threads, each
-            // mesh subpartition is one ordered block; cross-block reads remain
-            // frozen input. A split call preserves core-first logical ordering.
+            // Explicit logical blocks never change with executor concurrency.
+            // Legacy zero-block-size behavior keeps OMP=1 as a serial sweep
+            // and otherwise uses mesh subpartitions. Cross-block reads remain
+            // frozen input; split calls preserve core-first logical ordering.
             const auto sweep = [&](WorkerRowRanges worker)
             {
                 const index coreCount = index(work.coreCount);
@@ -178,7 +190,7 @@ namespace DNDS::CFV::CPU
                 if (coreFirst && (work.all || !work.core))
                     run(false);
             };
-            if (OMP::DistributedThreads() == 1)
+            if (!work.fixedSORBlocks && OMP::DistributedThreads() == 1)
                 sweep({{0, owned}, {}});
             else
                 OMP::ForRows(0, index(work.workerRanges.size()), [&](index part)
@@ -216,7 +228,9 @@ namespace DNDS::CFV::CPU
         const auto scratch = view.scratch;
         const auto output = view.output;
         const auto rec = view.coefficients;
-        const auto offsets = view.offsets, neighbors = view.neighbors, faces = view.faces;
+        const auto offsets = view.offsets;
+        const auto neighbors = view.neighbors;
+        const auto faces = view.faces;
         const auto secondary = view.secondary, forwardView = view.forward, inverseView = view.inverse;
         const auto rotations = view.rotations;
         const auto rotationActive = view.rotationActive;
@@ -234,20 +248,23 @@ namespace DNDS::CFV::CPU
             if (view.hasIndicator && activation(iCell, 0) < threshold)
                 return;
             up.setConstant(view.centralWeight), down.setConstant(view.centralWeight), valid.setOnes();
+            index boundaryOrdinal = 0;
             for (index iEntry = offsets(iCell, 0); iEntry < offsets(iCell + 1, 0); ++iEntry)
             {
-                const index neighbor = neighbors(iEntry, 0);
-                if (neighbor == UnInitIndex)
+                const index opposite = neighbors(iEntry, 0);
+                const bool mirror = opposite == UnInitIndex;
+                if (mirror && !view.boundaryFlags.MirrorsNext(iCell, boundaryOrdinal))
                     continue;
+                const index neighbor = mirror ? iCell : opposite;
                 center = out.middleRows(begin, modes);
                 other.noalias() = ConstMap(secondary[iEntry].data(), n, n).middleRows(begin, modes) * recMatrices[neighbor];
                 const auto iFace = faces(iEntry, 0);
-                if (view.rotated && rotationActive(iEntry, 0))
+                if (mirror || (view.rotated && rotationActive(iEntry, 0)))
+                {
+                    const Geom::tGPoint rotation = mirror ? view.boundaryFlags.Reflection(iFace) : Geom::tGPoint(Eigen::Map<const Geom::tGPoint>(rotations[iEntry].data()));
                     for (auto first : work.vectorStarts)
-                    {
-                        const Eigen::Map<const Geom::tGPoint> rotation(rotations[iEntry].data());
                         other.middleCols(first, 3) = (other.middleCols(first, 3) * rotation.transpose()).eval();
-                    }
+                }
                 if (view.characteristicCount)
                 {
                     const index start = view.characteristicFirst, count = view.characteristicCount;
@@ -272,16 +289,20 @@ namespace DNDS::CFV::CPU
                     for (int mode = 0; mode < modes; ++mode)
                     {
                         const real value = limited(mode, v);
-                        const real ratio = out(begin + mode, v) / (std::abs(value) + epsilon) * ((value > 0) - (value < 0));
-                        up(mode, v) += ratio * ratio * ratio;
-                        down(mode, v) += sqr(sqr(ratio));
                         if (value == 0)
+                        {
                             valid(mode, v) = 0;
+                            continue;
+                        }
+                        const real ratio = Math::WBAPClampedRatio(out(begin + mode, v), value, epsilon);
+                        const real r2 = ratio * ratio;
+                        up(mode, v) += r2 * ratio;
+                        down(mode, v) += r2 * r2;
                     }
             }
             for (index v = 0; v < nv; ++v)
                 for (int mode = 0; mode < modes; ++mode)
-                    out(begin + mode, v) *= valid(mode, v) * up(mode, v) / down(mode, v);
+                    out(begin + mode, v) = valid(mode, v) == 0 ? 0 : out(begin + mode, v) * up(mode, v) / down(mode, v);
         };
         const auto rows = work.rows;
         const index count = rows.RowCount();

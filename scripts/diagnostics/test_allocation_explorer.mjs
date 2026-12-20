@@ -67,7 +67,48 @@ try {
     await call('Emulation.setDeviceMetricsOverride', {width: 1024, height: 900, deviceScaleFactor: 1, mobile: false});
     await call('Page.navigate', {url: pathToFileURL(input).href});
     await waitFor(`document.querySelector('.payload')&&document.querySelector('.tile')`);
-    check(await evaluate(`(()=>{const data=JSON.parse(document.querySelector('.payload').textContent);const snapshot=data.snapshots[0];const memory=document.querySelector('.device').value;const total=snapshot.allocations.filter(r=>memory==='all'||r.device===memory).reduce((sum,r)=>sum+r.bytes,0);return !window.openai&&document.querySelector('.count').textContent.includes(new Intl.NumberFormat().format(total))})()`), 'standalone file works without conversation APIs');
+    const initialAccounting = await evaluate(`(() => {
+        const snapshot = JSON.parse(document.querySelector('.payload').textContent).snapshots[0];
+        const registry = Object.fromEntries([...new Set(snapshot.allocations.map(r => r.device))]
+            .map(device => [device, snapshot.allocations.filter(r => r.device === device).reduce((sum, r) => sum + r.bytes, 0)]));
+        const a = snapshot.amgx?.allocator, retained = {};
+        if (a) {
+            retained[snapshot.amgx.device] = (a.requested_live ?? a.device_pool_used) + a.device_pool_unused;
+            retained['host:-1'] = a.pinned_pool_used + a.pinned_pool_unused;
+        }
+        return {registry, retained, device: snapshot.amgx?.device};
+    })()`);
+    const totalFor = (placement, values) => placement === 'all' ?
+        Object.values(values).reduce((sum, n) => sum + n, 0) : values[placement] ?? 0;
+    const initialPlacement = await evaluate(`document.querySelector('.device').value`);
+    const total = totalFor(initialPlacement, initialAccounting.registry) + totalFor(initialPlacement, initialAccounting.retained);
+    check(await evaluate(`!window.openai && document.querySelector('.count').textContent.includes(new Intl.NumberFormat().format(${total}))`),
+        'standalone file works without conversation APIs');
+    if (initialAccounting.device) {
+        for (const placement of ['all', initialAccounting.device, 'host:-1']) {
+            const bytes = totalFor(placement, initialAccounting.retained);
+            if (!bytes) continue;
+            await evaluate(`(() => {
+                const select = document.querySelector('.device');
+                select.value = ${JSON.stringify(placement)};
+                select.dispatchEvent(new Event('change'));
+            })()`);
+            const observed = totalFor(placement, initialAccounting.registry) + bytes;
+            await waitFor(`document.querySelector('.count').textContent.includes(new Intl.NumberFormat().format(${observed}) + ' bytes')`);
+            await evaluate(`Array.from(document.querySelectorAll('.tile')).find(tile => tile.querySelector('.tile-name').textContent === 'AmgX retained').click()`);
+            await waitFor(`document.querySelector('.crumbs [aria-current]')?.textContent === 'AmgX retained'`);
+            check(await evaluate(`document.querySelector('.count').textContent === '0 unique Runtime allocations · ' + new Intl.NumberFormat().format(${bytes}) + ' bytes'`),
+                `AmgX tile counts only disjoint provider capacity for ${placement}`);
+            if (placement === initialAccounting.device) {
+                await evaluate(`Array.from(document.querySelectorAll('.tile')).find(tile => /^(Live device requests|Used device pool)$/.test(tile.querySelector('.tile-name').textContent)).click()`);
+                await waitFor(`document.querySelector('.detail-title').textContent === 'Provider accounting'`);
+                check(await evaluate(`document.querySelector('.records').textContent.includes(${JSON.stringify(placement)})`),
+                    'AmgX drilldown shows provider accounting without a Runtime identity');
+            }
+            await evaluate(`document.querySelector('.crumbs button:nth-child(2)').click()`);
+            await waitFor(`document.querySelector('.crumbs [aria-current]')?.textContent === 'All allocations'`);
+        }
+    }
     await call('Page.addScriptToEvaluateOnNewDocument', {source: `window.__savedStates=[];window.openai={setWidgetState(s){window.__savedStates.push(s);return Promise.resolve()}};`});
     await call('Page.navigate', {url: pathToFileURL(input).href});
     await waitFor(`document.querySelector('.payload')&&document.querySelector('.tile')`);
@@ -105,7 +146,7 @@ try {
     report.navigation_ms = {samples: timings.length, median: [...timings].sort((a,b)=>a-b)[12], maximum: Math.max(...timings)};
     check(report.navigation_ms.median < 50 && report.navigation_ms.maximum < 200, 'navigation stays within the interactive frame budget');
     await evaluate(`(async()=>{for(let n=0;n<24&&!document.querySelector('section').classList.contains('is-leaf');n++){document.querySelector('.tile').click();await new Promise(requestAnimationFrame)}})()`);
-    check(await evaluate(`document.querySelector('section').classList.contains('is-leaf')&&document.querySelector('.details').open&&document.querySelector('.records').textContent.includes('Identity')`), 'leaf selection exposes exact allocation metadata');
+    check(await evaluate(`document.querySelector('section').classList.contains('is-leaf')&&document.querySelector('.details').open&&(document.querySelector('.records').textContent.includes('Identity')||document.querySelector('.detail-title').textContent==='Provider accounting')`), 'leaf selection exposes exact allocation metadata');
     await call('Input.dispatchKeyEvent', {type: 'keyDown', key: 'ArrowLeft', code: 'ArrowLeft'});
     await call('Input.dispatchKeyEvent', {type: 'keyUp', key: 'ArrowLeft', code: 'ArrowLeft'});
     await pause(40);

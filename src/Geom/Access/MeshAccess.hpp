@@ -46,6 +46,11 @@ namespace DNDS::Geom
     {
         bool persistentIdentity = true;
         bool closure = true;
+        /// Opt-in O(P^2) global owned-ID hash-shuffle uniqueness check during
+        /// routine publication. Explicit UnstructuredMeshState::Audit() always
+        /// runs it when persistentIdentity is true; routine FromNative runs the
+        /// sparse O(NumGhost) ghost-vs-owner check unless this flag is set.
+        bool globalOwnedIds = false;
     };
 
     /// Host owner of a plain host/CUDA query view. This scope retains both value
@@ -102,10 +107,10 @@ namespace DNDS::Geom
         MeshReadAccess(MeshReadAccess &&other) noexcept;
         MeshReadAccess &operator=(MeshReadAccess &&) = delete;
         ~MeshReadAccess();
-        UnstructuredMeshView HostView() const;
-        UnstructuredMeshView DeviceView() const;
-        UnstructuredMeshLegacyView LegacyHostView() const;
-        UnstructuredMeshLegacyView LegacyDeviceView() const;
+        UnstructuredMeshView HostView() const DNDS_LIFETIME_BOUND;
+        UnstructuredMeshView DeviceView() const DNDS_LIFETIME_BOUND;
+        UnstructuredMeshLegacyView LegacyHostView() const DNDS_LIFETIME_BOUND;
+        UnstructuredMeshLegacyView LegacyDeviceView() const DNDS_LIFETIME_BOUND;
         const Runtime::VersionStamp &Stamp() const { return _stamp; }
         /// Seal this scope after submitting its last use. Completion must cover
         /// the acquisition stream and joined other uses. No new view may be

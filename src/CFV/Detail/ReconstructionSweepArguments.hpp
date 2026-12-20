@@ -1,4 +1,5 @@
 #pragma once
+#include "CFV/Detail/LocalRows.hpp"
 
 #include "CFV/Detail/ReconstructionDeviceKernels.hpp"
 
@@ -10,7 +11,7 @@ namespace DNDS::CFV::Detail
     {
         R::ExecutionContext context;
         ReconstructionDeviceView plan;
-        Runtime::RowSelection selection;
+        LocalRowSelection selection;
         DevicePeriodicBlocks vectors;
         R::PairReadView<real> mean, input;
         R::ArrayView<const real> boundary;
@@ -23,7 +24,7 @@ namespace DNDS::CFV::Detail
     {
         R::ExecutionContext context;
         ReconstructionDeviceView plan;
-        Runtime::RowSelection selection;
+        LocalRowSelection selection;
         DevicePeriodicBlocks vectors;
         R::PairReadView<real> mean, input;
         R::ArrayView<const real> boundary;
@@ -77,6 +78,8 @@ namespace DNDS::CFV::Detail
                                   (!p.faceCoupling || (p.faces.RowCount() == p.neighbors.RowCount() && p.faceSide.RowCount() == p.neighbors.RowCount())),
                               "CUDA reconstruction matrix payload shape differs");
     }
+    ReconstructionSweepResources DispatchV2(const StagedSweepArguments &, ReconstructionSweepArithmetic);
+    ReconstructionSweepResources InspectGeneral(const GeneralSweepArguments &, bool limited);
     ReconstructionSweepResources RunStagedFP64(const StagedSweepArguments &, bool tensor);
     ReconstructionSweepResources RunMatrixShared(const StagedSweepArguments &);
     ReconstructionSweepResources RunQuantizedComparison(const StagedSweepArguments &, int policy);

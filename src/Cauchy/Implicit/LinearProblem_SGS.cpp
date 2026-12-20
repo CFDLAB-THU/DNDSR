@@ -69,7 +69,7 @@ namespace DNDS::Cauchy
                 }
         }
         template <bool Upper, class ForwardView>
-        void Scan(ForwardView forwardValues, WriteView destination, ReadView ghostValues, Runtime::RowSelection rows)
+        void Scan(ForwardView forwardValues, WriteView destination, ReadView ghostValues, LocalRowSelection rows)
         {
             const auto b = rhsRead.View<R::UniformTableRows>();
             const auto old = inputRead ? inputRead->View<R::UniformTableRows>() : b;

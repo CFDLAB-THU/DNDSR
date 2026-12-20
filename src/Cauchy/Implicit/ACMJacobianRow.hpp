@@ -1,4 +1,5 @@
 #pragma once
+#include "Cauchy/Implicit/JacobianAssemblyMap.hpp"
 #include "Cauchy/Boundary/ACMBoundary.hpp"
 #include "Cauchy/Discretization/FiniteVolumeStencil.hpp"
 #include "DNDS/Algebra/BlockMatrixStorage.hpp"
@@ -44,11 +45,11 @@ namespace DNDS::Cauchy::ACM
     /// derivative maps stored unknowns directly into the owning cell frame.
     /// Weight includes face measure and stage residual coefficient, with a
     /// positive sign because the integrated spatial residual is -div(F).
-    template <int C, class Evaluate, class Block>
+    template <int C, int Columns = C, class Evaluate, class Block>
     DNDS_DEVICE_CALLABLE NumericalStatus AddACMFluxDerivative(const std::array<real, C> &base, real weight,
                                                               const Evaluate &evaluate, Block &&matrix)
     {
-        for (int j = 0; j < C; ++j)
+        for (int j = 0; j < Columns; ++j)
         {
             const real step = 1e-7 * std::max(real(1), std::abs(base[j]));
             auto plus = base, minus = base;
@@ -70,14 +71,63 @@ namespace DNDS::Cauchy::ACM
         }
         return {};
     }
+    /// Passive scalar columns cannot change the mechanical continuity flux.
+    /// Reuse that flux, retaining the original centered perturbation and
+    /// subtraction order for the scalar convection/diffusion derivatives.
+    /// This is only valid for an independent, unrotated interior neighbor;
+    /// boundary and self-periodic composition stays in the general observer.
+    template <int C, class Normal, class LeftBlock, class RightBlock>
+    DNDS_DEVICE_CALLABLE NumericalStatus AddACMScalarColumns(const Parameters &physics,
+                                                             const std::array<real, C> &own,
+                                                             const std::array<real, C> &remote,
+                                                             const Normal &normal, real gridNormal,
+                                                             real viscous, real weight,
+                                                             LeftBlock &&diagonal, RightBlock &&block)
+    {
+        static_assert(C == 5 || C == 6);
+        std::array<real, C> baseFlux{};
+        NumericalFlux(physics, own, remote, normal, baseFlux, 4, gridNormal);
+        const real transport = baseFlux[3] - gridNormal;
+        const auto scalarFlux = [&](real left, real right)
+        { return TransportedScalarFlux(transport, left, right) - viscous * (right - left); };
+        for (int j = 4; j < C; ++j)
+        {
+            const real l = own[j], r = remote[j];
+            const real dl = 1e-7 * std::max(real(1), std::abs(l)), dr = 1e-7 * std::max(real(1), std::abs(r));
+            const real lp = l + dl, lm = l - dl, rp = r + dr, rm = r - dr;
+            const real vl = (weight / (lp - lm)) * (scalarFlux(lp, r) - scalarFlux(lm, r));
+            const real vr = (weight / (rp - rm)) * (scalarFlux(l, rp) - scalarFlux(l, rm));
+            if (!std::isfinite(vl) || !std::isfinite(vr))
+                return {NumericalError::InvalidState};
+            diagonal(j, j) += vl;
+            block(j, j) += vr;
+        }
+        return {};
+    }
     /// First-order matrix row in stored coordinates. The rank-local state view
     /// maps logical components; offsets and canonical incidence slots identify
     /// disjoint destination blocks. CPU rows and CUDA threads share the math.
-    template <int C, class Request>
-    DNDS_DEVICE_CALLABLE NumericalStatus AssembleRow(const Request &request, const FiniteVolumeStencilView &stencil, index cell)
+    /// Whole-cell holes get identity before state/tau/source reads; component
+    /// selection remains a separate projection of active physical rows.
+    template <int C, bool ScalarColumns = false, class Request, class Stencil>
+    DNDS_DEVICE_CALLABLE NumericalStatus AssembleRow(const Request &request, const Stencil &stencil, index cell, JacobianAssemblyMap mapping = {})
     {
         using State = std::array<real, C>;
         const auto &metric = stencil.metric;
+        const index target = mapping.Row(cell);
+        if (target < 0)
+            return {};
+        auto diagonal = DenseBlock<C>(request.diagonal[target], request.offDiagonal.rowMajorBlocks);
+        if (!stencil.IsActive(cell))
+        {
+            for (int j = 0; j < C; ++j)
+                for (int i = 0; i < C; ++i)
+                    diagonal(i, j) = real(i == j);
+            for (index slot = 0; slot < request.offDiagonal.BlockNumber(target); ++slot)
+                for (int k = 0; k < C * C; ++k)
+                    request.offDiagonal(target, slot)[k] = 0;
+            return {};
+        }
         const auto read = [&](index row)
         {
             State state{};
@@ -88,13 +138,14 @@ namespace DNDS::Cauchy::ACM
         const real volume = metric.GetCellVol(cell), tau = request.tau(cell, 0);
         if (!(std::isfinite(tau) && tau >= 0 && volume > 0))
             return NumericalStatus{NumericalError::InvalidState}.At(cell);
-        auto diagonal = DenseBlock<C>(request.diagonal[cell], request.offDiagonal.rowMajorBlocks);
         const auto own = read(cell);
-        // The centered source operator placed the RANS destruction entries in
-        // this row using the mean's phase-owned physical gradient.
-        std::array<real, C - 4> sourceDiagonal{};
-        for (int j = 4; j < C; ++j)
-            sourceDiagonal[j - 4] = diagonal(j, j);
+        // The source operator placed its contributions in this zeroed row
+        // (diagonal-only for centered destruction, full block for rhsQuadrature).
+        std::array<real, C * C> sourceBlock{};
+        if (C > 4 || request.sourcePrepared)
+            for (int i = 0; i < C; ++i)
+                for (int j = 0; j < C; ++j)
+                    sourceBlock[i * C + j] = diagonal(i, j);
         FillACMTemporalBlock<C>(own, volume, tau, request.physicalInverseDt, request.physics.alpha, request.physics.beta2, diagonal);
         if (request.frame.moving)
         {
@@ -103,14 +154,16 @@ namespace DNDS::Cauchy::ACM
                 for (int j = 0; j < 3; ++j)
                     diagonal(i, j) += request.residualScale * volume * negativeDerivative[i + 1 + 5 * (j + 1)];
         }
-        for (index slot = 0; slot < request.offDiagonal.BlockNumber(cell); ++slot)
+        for (index slot = 0; slot < request.offDiagonal.BlockNumber(target); ++slot)
             for (int k = 0; k < C * C; ++k)
-                request.offDiagonal(cell, slot)[k] = 0;
+                request.offDiagonal(target, slot)[k] = 0;
         for (index entry = stencil.jacobianOffsets(cell, 0); entry < stencil.jacobianOffsets(cell + 1, 0); ++entry)
         {
             const auto sample = stencil.JacobianSample(cell, entry);
-            const auto &bc = request.conditions[sample.condition];
+            const auto &bc = request.conditions[sample.zoneSlot];
             const bool boundary = sample.other == UnInitIndex;
+            if (boundary && mapping && bc.kind == BoundaryKind::Interface)
+                continue;
             const real weight = request.residualScale * metric.GetFaceArea(sample.face);
             if (boundary && !request.physicalBoundary)
             {
@@ -161,12 +214,12 @@ namespace DNDS::Cauchy::ACM
                 }
                 return {};
             };
+            const real gridNormal = ACM::NormalSpeed(request.frame.GridVelocity(sample.ownPoint), sample.normal);
             const auto flux = [&](const State &left, State right, State &result) -> NumericalStatus
             {
                 if (const auto status = exterior(left, right); !status)
                     return status;
-                const auto grid = request.frame.GridVelocity(sample.ownPoint);
-                ACM::NumericalFlux(request.physics, left, right, sample.normal, result, C, ACM::NormalSpeed(grid, sample.normal));
+                ACM::NumericalFlux(request.physics, left, right, sample.normal, result, C, gridNormal);
                 for (int j = 0; j < C; ++j)
                     if (j != 3)
                         result[j] -= viscous * (right[j] - left[j]);
@@ -175,6 +228,28 @@ namespace DNDS::Cauchy::ACM
             };
             const auto leftFlux = [&](const State &q, State &out)
             { return flux(q, remote, out); };
+            if constexpr (ScalarColumns)
+            {
+                static_assert(C == 5 || C == 6);
+                if (!boundary && !sample.changesFrame && sample.other != cell)
+                {
+                    if (sample.jacobianColumn < 0)
+                        return NumericalStatus{NumericalError::InvalidInput}.At(cell, sample.face);
+                    auto block = DenseBlock<C>(request.offDiagonal(target, mapping.Slot(cell, sample.jacobianColumn)), request.offDiagonal.rowMajorBlocks);
+                    const auto rightFlux = [&](const State &q, State &out)
+                    { return flux(own, q, out); };
+                    if (const auto st = AddACMFluxDerivative<C, 4>(own, weight, leftFlux, diagonal); !st)
+                        return st.At(cell, sample.face);
+                    if (const auto st = AddACMFluxDerivative<C, 4>(remote, weight, rightFlux, block); !st)
+                        return st.At(cell, sample.face);
+
+                    if (const auto st = AddACMScalarColumns<C>(request.physics, own, remote, sample.normal,
+                                                               gridNormal, viscous, weight, diagonal, block);
+                        !st)
+                        return st.At(cell, sample.face);
+                    continue;
+                }
+            }
             if (const auto status = AddACMFluxDerivative<C>(own, weight, leftFlux, diagonal); !status)
                 return status.At(cell, sample.face);
             if (boundary)
@@ -188,25 +263,27 @@ namespace DNDS::Cauchy::ACM
             }
             else
             {
-                if (sample.jacobianColumn == UnInitIndex)
+                if (sample.jacobianColumn < 0)
                     return NumericalStatus{NumericalError::InvalidInput}.At(cell, sample.face);
-                auto block = DenseBlock<C>(request.offDiagonal(cell, sample.jacobianColumn), request.offDiagonal.rowMajorBlocks);
+                auto block = DenseBlock<C>(request.offDiagonal(target, mapping.Slot(cell, sample.jacobianColumn)), request.offDiagonal.rowMajorBlocks);
                 if (const auto status = AddACMFluxDerivative<C>(remote, weight, rightFlux, block); !status)
                     return status.At(cell, sample.face);
             }
         }
-        for (int j = 4; j < C; ++j)
-            diagonal(j, j) += sourceDiagonal[j - 4];
+        if (C > 4 || request.sourcePrepared)
+            for (int i = 0; i < C; ++i)
+                for (int j = 0; j < C; ++j)
+                    diagonal(i, j) += sourceBlock[i * C + j];
         for (int j = 0; j < C; ++j)
             for (int i = 0; i < C; ++i)
                 if (!request.active[i] || !request.active[j])
                 {
                     diagonal(i, j) = real(i == j);
-                    for (index slot = 0; slot < request.offDiagonal.BlockNumber(cell); ++slot)
-                        request.offDiagonal.Element(cell, slot, i, j) = 0;
+                    for (index slot = 0; slot < request.offDiagonal.BlockNumber(target); ++slot)
+                        request.offDiagonal.Element(target, slot, i, j) = 0;
                 }
         for (int j = 0; j < C * C; ++j)
-            if (!std::isfinite(request.diagonal(cell, j)))
+            if (!std::isfinite(request.diagonal(target, j)))
                 return NumericalStatus{NumericalError::InvalidState}.At(cell);
         return {};
     }

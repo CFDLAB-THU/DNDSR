@@ -61,15 +61,16 @@ namespace DNDS::Runtime
 
     /// A borrowed explicit list or up to two intervals. Dispatch outside the numerical
     /// loop. The caller retains the explicit-index Array through completion on its stream.
-    struct RowSelection
+    template <class Index>
+    struct BasicRowSelection
     {
-        using Indices = ArrayView<const index, AccessBoundsChecks, FixedRows<1>>;
+        using Indices = ArrayView<const Index, AccessBoundsChecks, FixedRows<1>>;
         RowSelectionShape shape;
         Indices indices;
 
-        RowSelection() = default;
-        RowSelection(Indices ids) : indices(ids) {}
-        RowSelection(RowSelectionShape selection, Indices ids = {}) : shape(selection), indices(ids) {}
+        BasicRowSelection() = default;
+        BasicRowSelection(Indices ids) : indices(ids) {}
+        BasicRowSelection(RowSelectionShape selection, Indices ids = {}) : shape(selection), indices(ids) {}
 
         void ValidateDevice(Device device) const
         {
@@ -77,7 +78,7 @@ namespace DNDS::Runtime
                 indices.ValidateDevice(device);
         }
 
-        bool SameTraversal(const RowSelection &other) const
+        bool SameTraversal(const BasicRowSelection &other) const
         {
             if (shape.form != other.shape.form)
                 return false;
@@ -128,5 +129,6 @@ namespace DNDS::Runtime
                          { return rows(position); });
         }
     };
+    using RowSelection = BasicRowSelection<index>;
     static_assert(std::is_trivially_copyable_v<RowSelection>);
 }

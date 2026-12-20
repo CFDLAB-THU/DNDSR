@@ -2,7 +2,7 @@
 
 #include "DNDS/Runtime/Array/Array.hpp"
 #include "DNDS/Core/Span.hpp"
-#include "DNDS/Runtime/Array/RowSelection.hpp"
+#include "Cauchy/Config/LocalRows.hpp"
 #include <memory>
 
 namespace DNDS::Cauchy::CUDA
@@ -32,12 +32,12 @@ namespace DNDS::Cauchy::CUDA
     /// larger quadrature rules revisit those lanes in increasing point tiles.
     struct RHSFaceSegment
     {
-        index auxiliaryFace = 0, points = 0;
+        LocalIndex auxiliaryFace = 0, points = 0;
         int firstLane = 0, lanes = 0;
     };
     struct RHSFacePackage
     {
-        index firstSegment = 0;
+        LocalIndex firstSegment = 0;
         int faces = 0, tiles = 0, maximumLanes = 0;
         bool warpContained = true;
     };
@@ -45,7 +45,7 @@ namespace DNDS::Cauchy::CUDA
     {
         Runtime::ArrayView<const RHSFacePackage, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> packages;
         Runtime::ArrayView<const RHSFaceSegment, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> segments;
-        Runtime::RowSelection selection;
+        LocalRowSelection selection;
         RHSFaceStageShape shape;
         RHSFaceMapping mapping = RHSFaceMapping::Thread;
         int blockSize = 0, maximumFaces = 0;
@@ -77,7 +77,7 @@ namespace DNDS::Cauchy::CUDA
         /// on semantic operands, not their values or static instantiation.
         static RHSFaceStageShape StageShape(const RHSKernelControls &controls);
         static size_t LaneScratchBytes(const RHSKernelControls &controls);
-        static RHSFacePackages Prepare(const Runtime::Array<index> &selection, SpanView<const index> quadratureCountsByAux,
+        static RHSFacePackages Prepare(const Runtime::Array<LocalIndex> &selection, SpanView<const index> quadratureCountsByAux,
                                        const RHSKernelControls &controls, Runtime::ExecutionContext context, Runtime::RowSelectionShape shape = {});
         RHSFacePackageView View() const;
     };

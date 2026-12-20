@@ -7,12 +7,62 @@
 #include "Cauchy/Implicit/ACMPressureGauge.hpp"
 #include "Cauchy/Input/StateInput.hpp"
 #include "Cauchy/Boundary/BoundaryPointOperator.hpp"
+#include "Cauchy/Boundary/RANSWallFunction.hpp"
 #include "../CFV/ReconstructionFixture.hpp"
 
 namespace C = DNDS::Cauchy;
 namespace R = DNDS::Runtime;
 using I = DNDS::index;
 static DNDS::MPIInfo mpi;
+
+TEST_CASE("Equilibrium SA and SST wall functions recover independent wall-unit profiles" * doctest::test_suite("rank-local"))
+{
+    using Law = C::WallFunctionKind;
+    // SA references integrate dU+/dy+ directly (AJS eq. 30). SST references
+    // independently invert Spalding and blend the two curves (Knopp eq. 15).
+    const double y[] = {1, 10, 30, 100, 1000};
+    const double sa[] = {.9999842122926746, 8.954466961363435, 13.381478631828129, 16.32021607571029, 21.887511876791972};
+    const double sst[] = {.9998443943914377, 8.362799271617462, 13.001450104815714, 16.332073235024893, 21.948183607273506};
+    for (bool twoEquation : {false, true})
+        for (int i = 0; i < 5; ++i)
+        {
+            const auto result = C::EvaluateRANSWallFunction(Law::AllmarasKnopp, twoEquation, twoEquation ? sst[i] : sa[i],
+                                                            y[i], 1, 1, 1, 1, 1, 1, .72, false);
+            REQUIRE(result.valid);
+            CHECK(result.uTau == doctest::Approx(1).epsilon(1e-8));
+            CHECK(result.heat == 0);
+        }
+    const auto kader = C::EvaluateRANSWallFunction(Law::AllmarasKnopp, true, sst[2], 30, 1, 1, 1, 1.1, 1, 2, .72, true);
+    REQUIRE(kader.valid);
+    CHECK(kader.omega == doctest::Approx(.3598915989159892));
+    CHECK(kader.heat == doctest::Approx(.020273326109255637));
+    // Isobaric cold-wall case. The independent reference integrates
+    // (T/Tw)^(-1/2) in velocity and solves the implicit momentum law.
+    for (bool twoEquation : {false, true})
+    {
+        const auto result = C::EvaluateRANSWallFunction(Law::NicholsNelson, twoEquation, 240, .01, 1.1, 1e-5, 1.4e-5,
+                                                        340, 265, 1005, .72, true);
+        REQUIRE(result.valid);
+        CHECK(result.shear == doctest::Approx(90.11369216).epsilon(1e-8));
+        CHECK(result.heat == doctest::Approx(52768.60238).epsilon(1e-8));
+        if (twoEquation)
+        {
+            CHECK(result.k == doctest::Approx(241.0941051).epsilon(1e-8));
+            CHECK(result.omega == doctest::Approx(6658.886237).epsilon(1e-8));
+        }
+        else
+            CHECK(result.nuTilde == doctest::Approx(.03620637168).epsilon(1e-8));
+    }
+    for (auto law : {Law::AllmarasKnopp, Law::NicholsNelson})
+    {
+        const auto stationary = C::EvaluateRANSWallFunction(law, true, 0, .5, 1, .01, .01, 1, 2, 2, 1, true);
+        REQUIRE(stationary.valid);
+        CHECK(stationary.shear == 0);
+        CHECK(stationary.heat == doctest::Approx(-.02));
+        CHECK(stationary.omega == doctest::Approx(3.2));
+        CHECK_FALSE(C::EvaluateRANSWallFunction(law, false, 1, 0, 1, .01, .01, 1, 1, 1, 1, false).valid);
+    }
+}
 
 TEST_CASE("Analytic boundary numerical failures return status through both equation entries" * doctest::test_suite("rank-local"))
 {
@@ -39,6 +89,81 @@ TEST_CASE("Analytic boundary numerical failures return status through both equat
     CHECK(generic.code == DNDS::NumericalError::InvalidState);
     // Only the checked setup/binding convenience is allowed to throw.
     CHECK_THROWS(condition.Exterior(equation.Gas(), inside, normal));
+}
+
+TEST_CASE("Viscous penalty uses the stationary wall velocity and midpoints supplied interface rows" * doctest::test_suite("rank-local"))
+{
+    for (bool acm : {false, true})
+    {
+        CAPTURE(acm);
+        C::EquationSettings settings;
+        if (acm)
+        {
+            settings.system = "incompressibleACM";
+            settings.eos = "none";
+        }
+        const auto equation = C::EquationSystem::Resolve(settings);
+        C::BoundaryPointOperator boundary(equation);
+        auto evaluator = equation.MakePointEvaluator();
+        C::BoundaryCondition condition;
+        condition.kind = C::BoundaryKind::NoSlipWall;
+        std::vector<double> inside{2, -1, .5, 3}, wall{0, 0, 0, 3};
+        if (!acm)
+        {
+            condition.isothermal = true;
+            condition.temperature = 2 / equation.Gas().gasConstant;
+            const auto state = equation.Gas().Conservative({2, 2, -1, .5, 3});
+            const auto target = equation.Gas().Conservative({1.5, 0, 0, 0, 3});
+            inside.assign(state.begin(), state.end());
+            wall.assign(target.begin(), target.end());
+        }
+        auto point = inside;
+        REQUIRE(boundary.TryEvaluate(point, condition, 0, {1, 0, 0}, {}, evaluator, {}, 0,
+                                     C::BoundaryPointStateKind::ViscousPenaltyTrace));
+        for (size_t j = 0; j < point.size(); ++j)
+            CHECK(point[j] == doctest::Approx(wall[j]));
+
+        if (acm)
+        {
+            condition.acmState = {-.2, .4, .6, 1., 0., 0.};
+            for (auto kind : {C::BoundaryKind::VelocityInlet, C::BoundaryKind::PressureOutlet, C::BoundaryKind::Farfield})
+            {
+                CAPTURE(int(kind));
+                condition.kind = kind;
+                point = inside;
+                REQUIRE(boundary.TryEvaluate(point, condition, 0, {1, 0, 0}, {}, evaluator, {}, 0,
+                                             C::BoundaryPointStateKind::ViscousPenaltyTrace));
+                auto expected = inside;
+                if (kind == C::BoundaryKind::Farfield)
+                {
+                    // The characteristic solver already returns the physical state.
+                    REQUIRE(boundary.TryEvaluate(expected, condition, 0, {1, 0, 0}, {}, evaluator, {}, 0,
+                                                 C::BoundaryPointStateKind::ExteriorState));
+                    CHECK(expected != inside);
+                }
+                else if (kind == C::BoundaryKind::VelocityInlet)
+                    std::copy_n(condition.acmState.begin(), 3, expected.begin());
+                else
+                    expected[3] = condition.acmState[3];
+                for (size_t j = 0; j < point.size(); ++j)
+                    CHECK(point[j] == doctest::Approx(expected[j]));
+            }
+        }
+        condition.kind = C::BoundaryKind::Interface;
+        const int width = int(inside.size());
+        R::Array<double> packet(R::RowLayout::Dense(1, width));
+        {
+            auto write = packet.Write();
+            for (int j = 0; j < width; ++j)
+                write.View()(0, j) = wall[j];
+        }
+        const auto read = packet.Read();
+        point = inside;
+        REQUIRE(boundary.TryEvaluate(point, condition, 0, {1, 0, 0}, {}, evaluator, {}, 0,
+                                     C::BoundaryPointStateKind::ViscousPenaltyTrace, {}, 0, read.View<R::UniformTableRows>()));
+        for (int j = 0; j < width; ++j)
+            CHECK(point[j] == doctest::Approx(.5 * (inside[j] + wall[j])));
+    }
 }
 
 TEST_CASE("DMR bottom producer resolves prescribed and reflecting pieces in world coordinates" * doctest::test_suite("rank-local"))
@@ -95,7 +220,6 @@ TEST_CASE("VR wall target selection preserves the selected physical boundary equ
         settings.numerics.faceFallback = false;
         settings.numerics.reconstructionIterations = 1;
         settings.numerics.cfv.maxOrder = 3;
-        settings.numerics.cfv.boundaryDerivativeWeights = {1, 0, 0, 0};
         const auto equation = C::EquationSystem::Resolve(settings.equation);
         C::FiniteVolume fv(mesh, settings, equation);
         const auto plan = DNDS::CFV::VariationalReconstructionPlan::ConstructRecCoeff(fv.Metrics(), settings.numerics.cfv);
@@ -294,6 +418,7 @@ TEST_CASE("P1 least squares uses affine receiver face-center values from an inte
     settings.boundaries["7"].kind = "interface";
     settings.numerics.reconstruction = "gradient";
     settings.numerics.gradient = "leastSquares";
+    settings.numerics.p1Limiter = "none";
     const auto equation = C::EquationSystem::Resolve(settings.equation);
     C::FiniteVolume fv(mesh, settings, equation);
     const auto &metrics = fv.Metrics();
@@ -428,7 +553,7 @@ TEST_CASE("Published interface packets reproduce analytic P3 boundaries through 
         reference.PublishInterfaceDonor(equationA, *reconstructionA, *workA, false));
     const std::weak_ptr<const C::InterfaceDonorPublication> retainedDonor = source.localDonor;
     const auto sampledMeanVersions = source.localDonor->MeanVersions();
-    coupled.PublishBoundaryInputs(incoming, time, {0, 1, 2, 0, 0, 0},
+    coupled.PublishBoundaryInputs(incoming, time, {0, 1, 2, 0},
                                   {source});
     source.localDonor.reset();
     CHECK_FALSE(retainedDonor.expired());
@@ -446,7 +571,9 @@ TEST_CASE("Published interface packets reproduce analytic P3 boundaries through 
         const auto u = ar.template View<R::UniformTableRows>(), v = br.template View<R::UniformTableRows>();
         for (I iCell = 0; iCell < u.RowCount(); ++iCell)
             for (I j = 0; j < u.Width(); ++j)
-                CHECK(u(iCell, j) == v(iCell, j));
+                // The analytic and packet-fed paths evaluate their inputs
+                // independently. Compare their FV results to roundoff.
+                CHECK(u(iCell, j) == doctest::Approx(v(iCell, j)).epsilon(2e-13).scale(1));
     };
     compare(ra, rb);
     compare(reference.FluxReconstruction(*reconstructionA, *workA).CoupledField(),
@@ -633,8 +760,8 @@ TEST_CASE("Physical and interface gradient targets evaluate nonconstant fields a
             const I cell = stencil.topology.FaceCells(face)[0];
             const auto prepared = DNDS::CFV::Math::TaylorPointEvaluation::FromPoint(
                 std::array<double, 3>{location[0], location[1], location[2]},
-                std::array<double, 3>{stencil.metric.cells(cell, 1), stencil.metric.cells(cell, 2), stencil.metric.cells(cell, 3)},
-                stencil.metric.cells(cell, 7));
+                std::array<double, 3>{stencil.metric.cellCent(cell, 0), stencil.metric.cellCent(cell, 1), stencil.metric.cellCent(cell, 2)},
+                stencil.metric.GetCellScale(cell));
             const double centered = flow[0] + .2 * (polynomial.Derivative(0, int(quadratic + 1), prepared) - basis.moments(cell, quadratic + 1));
             if (kind == C::BoundaryKind::Extrapolate)
             {

@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "DNDS/Core/Defines.hpp"
+#include "DNDS/IO/CsvRecords.hpp"
 #include "DNDS/IO/OutputDir.hpp"
 
 namespace DNDS
@@ -122,6 +123,8 @@ namespace DNDS
             _cells[i] = std::move(value);
         }
         void Clear(const std::string &name) { _cells[_schema->Index(name)] = std::monostate{}; }
+        const std::vector<CsvColumn> &Columns() const { return _schema->Columns(); }
+        const std::vector<CsvCell> &Cells() const { return _cells; }
     };
 
     /**
@@ -203,7 +206,7 @@ namespace DNDS
             const auto &columns = schema->Columns();
             for (size_t i = 0; i < columns.size(); ++i)
             {
-                WriteText(output, columns[i].name);
+                Csv::WriteText(output, columns[i].name);
                 if (i + 1 != columns.size())
                     output << ',';
             }
@@ -236,19 +239,6 @@ namespace DNDS
                 resuming = false;
             }
             update_ofstream(path);
-        }
-        static void WriteText(std::ostream &output, const std::string &value)
-        {
-            const bool quote = value.find_first_of(",\"\r\n") != std::string::npos;
-            if (!quote)
-            {
-                output << value;
-                return;
-            }
-            output << '"';
-            for (const char c : value)
-                output << c << (c == '"' ? "\"" : "");
-            output << '"';
         }
 
     public:
@@ -328,7 +318,7 @@ namespace DNDS
                 else if (const auto value = std::get_if<double>(&cell))
                     (*pOs) << *value;
                 else if (const auto value = std::get_if<std::string>(&cell))
-                    WriteText(*pOs, *value);
+                    Csv::WriteText(*pOs, *value);
             }
             (*pOs) << '\n';
             RotateIfNeeded();
@@ -359,7 +349,7 @@ namespace DNDS
             const auto &columns = schema->Columns();
             for (size_t i = 0; i < columns.size(); i++)
             {
-                WriteText(*pOs, columns[i].name);
+                Csv::WriteText(*pOs, columns[i].name);
                 (*pOs) << ((i == (columns.size() - 1)) ? "" : ",");
             }
             (*pOs) << '\n';

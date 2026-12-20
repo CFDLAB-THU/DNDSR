@@ -49,7 +49,8 @@ namespace DNDS::Cauchy::CUDA
             if (!threadIdx.x)
                 output(row, 0) = reduced;
         }
-        __device__ NumericalResult<FlowState> CellAverage(FlowProfileQuadrature geometry, index iCell,
+        template <class Geometry>
+        __device__ NumericalResult<FlowState> CellAverage(Geometry geometry, index iCell,
                                                           FlowProfileParameters profile, FlowState primitive,
                                                           PerfectGas gas, RigidFrameParameters frame, real time)
         {
@@ -57,12 +58,14 @@ namespace DNDS::Cauchy::CUDA
                 return frame.LocalState(gas.Conservative(primitive));
             FlowState average{};
             real volume = 0;
-            const index begin = geometry.offsets(iCell, 0), end = geometry.offsets(iCell + 1, 0);
+            const index begin = geometry.Begin(iCell), end = geometry.End(iCell);
             for (index iPoint = begin; iPoint < end; ++iPoint)
             {
-                const Vector3 point{geometry.points(iPoint, 0), geometry.points(iPoint, 1), geometry.points(iPoint, 2)};
-                const real weight = geometry.points(iPoint, 3);
-                const auto exact = TryProfileValue(profile, primitive, gas, frame.WorldPoint(point), time);
+                const auto point = geometry.GetPoint(iPoint);
+                const real weight = geometry.GetWeight(iPoint);
+                if (!(isfinite(weight) && weight > 0))
+                    return NumericalStatus{NumericalError::InvalidInput, 1}.At(iCell, iPoint - begin);
+                const auto exact = TryProfileValue(profile, primitive, gas, frame.WorldPoint({point[0], point[1], point[2]}), time);
                 if (!exact)
                     return exact.status.At(iCell, iPoint - begin);
                 const auto local = frame.LocalState(exact.value);
@@ -76,7 +79,8 @@ namespace DNDS::Cauchy::CUDA
                 value /= volume;
             return average;
         }
-        __global__ void ErrorRows(FlowProfileQuadrature geometry, StateInput means, FlowProfileParameters profile,
+        template <class Geometry>
+        __global__ void ErrorRows(Geometry geometry, StateInput means, FlowProfileParameters profile,
                                   FlowState primitive, PerfectGas gas, RigidFrameParameters frame, real time,
                                   FlowErrorOutput scratch, FlowErrorOutput result, FlowErrorCounter completed)
         {
@@ -84,6 +88,8 @@ namespace DNDS::Cauchy::CUDA
             for (index iCell = index(blockIdx.x) * blockDim.x + threadIdx.x;
                  iCell < means.RowCount(); iCell += index(gridDim.x) * blockDim.x)
             {
+                if (!geometry.IsActive(iCell))
+                    continue;
                 const auto exact = CellAverage(geometry, iCell, profile, primitive, gas, frame, time);
                 if (!exact)
                 {
@@ -92,7 +98,7 @@ namespace DNDS::Cauchy::CUDA
                     continue;
                 }
                 FlowErrorReduction cell;
-                cell.volume = geometry.cells(iCell, 0);
+                cell.volume = geometry.GetCellVol(iCell);
                 for (int j = 0; j < 5; ++j)
                 {
                     const real error = fabs(means(iCell, j) - exact.value[j]);
@@ -117,7 +123,8 @@ namespace DNDS::Cauchy::CUDA
             StoreBlock(tail, result, 0);
         }
     }
-    void MeasureFlowError(R::ExecutionContext context, FlowProfileQuadrature geometry, StateInput means,
+    template <class Geometry>
+    void MeasureFlowError(R::ExecutionContext context, Geometry geometry, StateInput means,
                           FlowProfileParameters profile, FlowState primitive, PerfectGas gas, RigidFrameParameters frame,
                           real time, FlowErrorOutput scratch, FlowErrorOutput result, FlowErrorCounter completed)
     {
@@ -125,11 +132,11 @@ namespace DNDS::Cauchy::CUDA
         geometry.ValidateDevice(context.device);
         R::ValidateViewDevices(context.device, means, scratch, result, completed);
         DNDS_check_throw_info(means.kind == R::RowLayoutKind::Table && means.Width() >= 5 && means.Width() <= 7 &&
-                                  geometry.offsets.RowCount() == means.RowCount() + 1 && geometry.cells.RowCount() >= means.RowCount() &&
+                                  geometry.ParentCount() >= means.RowCount() &&
                                   scratch.RowCount() == StateReductionScratchRows(means.RowCount()) && result.RowCount() == 1 &&
                                   scratch.data != result.data && completed.RowCount() == 1 && std::isfinite(time),
                               "flow error reduction shape/placement differs");
-        R::CheckKernelArgumentBudget<FlowProfileQuadrature, StateInput, FlowProfileParameters, FlowState,
+        R::CheckKernelArgumentBudget<Geometry, StateInput, FlowProfileParameters, FlowState,
                                      PerfectGas, RigidFrameParameters, real, FlowErrorOutput, FlowErrorOutput, FlowErrorCounter>();
         const auto stream = ::DNDS::Runtime::CUDAStream(context);
         DNDS_check_throw_info(cudaMemsetAsync(completed.data, 0, sizeof(unsigned int), stream) == cudaSuccess, "CUDA flow error counter reset failed");
@@ -137,4 +144,17 @@ namespace DNDS::Cauchy::CUDA
             geometry, means, profile, primitive, gas, frame, time, scratch, result, completed);
         DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "CUDA flow error row launch failed");
     }
+    void MeasureFlowError(R::ExecutionContext context, FlowProfileQuadrature geometry, StateInput means,
+                          FlowProfileParameters profile, FlowState primitive, PerfectGas gas, RigidFrameParameters frame,
+                          real time, FlowErrorOutput scratch, FlowErrorOutput result, FlowErrorCounter completed)
+    {
+        DNDS_check_throw_info(geometry.cells.RowCount() >= means.RowCount(), "flow error legacy volume rows differ");
+        MeasureFlowError<FlowProfileQuadrature>(context, geometry, means, profile, primitive, gas, frame, time, scratch, result, completed);
+    }
+#define DNDS_INSTANTIATE_FLOW_ERROR(Quadrature) \
+    template void MeasureFlowError(R::ExecutionContext, TypedFlowProfileQuadrature<Quadrature>, StateInput, FlowProfileParameters, FlowState, PerfectGas, RigidFrameParameters, real, FlowErrorOutput, FlowErrorOutput, FlowErrorCounter);
+    DNDS_INSTANTIATE_FLOW_ERROR(CFV::StoredCellQuadratureView)
+    DNDS_INSTANTIATE_FLOW_ERROR(CFV::CartesianCellQuadratureView<2>)
+    DNDS_INSTANTIATE_FLOW_ERROR(CFV::CartesianCellQuadratureView<3>)
+#undef DNDS_INSTANTIATE_FLOW_ERROR
 }

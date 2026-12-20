@@ -1,6 +1,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest.h"
 #include "Solver/FAS.hpp"
+#include <cstring>
 
 namespace M = DNDS::Multigrid;
 namespace A = DNDS::Algebra;
@@ -217,6 +218,7 @@ TEST_CASE("FAS rejects ambiguous ownership controls aliases and stateful operato
 }
 TEST_CASE("Selected FAS solves principal equations and freezes other components across strided levels")
 {
+    const double frozenValue = -0.0;
     for (I rows : {I(0), I(3)})
     {
         const A::DofSpace fineSpace(rows), coarseSpace(rows);
@@ -227,7 +229,7 @@ TEST_CASE("Selected FAS solves principal equations and freezes other components 
             for (I iRow = 0; iRow < rows; ++iRow)
                 for (I j = 0; j < 3; ++j)
                 {
-                    u.View<R::UniformTableRows>()(iRow, j) = j == 1 ? -0. : .1 * (iRow + j);
+                    u.View<R::UniformTableRows>()(iRow, j) = j == 1 ? frozenValue : .1 * (iRow + j);
                     // The deliberately incompatible frozen equation must not
                     // enter the principal solve through a full block inverse.
                     b.View<R::UniformTableRows>()(iRow, j) = j == 1 ? 1000 : 1 + iRow + j;
@@ -297,7 +299,8 @@ TEST_CASE("Selected FAS solves principal equations and freezes other components 
             const double r0 = 1 + iRow - 4 * old0 - old2, r2 = 3 + iRow - old0 - 5 * old2;
             CHECK(u(iRow, 0) == doctest::Approx(old0 + (6 * r0 - r2) / 29).epsilon(1e-14));
             CHECK(u(iRow, 2) == doctest::Approx(old2 + (5 * r2 - r0) / 29).epsilon(1e-14));
-            CHECK(std::signbit(u(iRow, 1)));
+            // Frozen components must retain their exact bytes, even under unsafe math.
+            CHECK(std::memcmp(&u(iRow, 1), &frozenValue, sizeof(frozenValue)) == 0);
         }
     }
 }

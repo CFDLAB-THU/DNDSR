@@ -1,10 +1,19 @@
 # Native Cauchy cases
 
-The [SUBOFF AFF8-02 case guide](SUBOFF_AFF8_02.md) lists mesh and freestream assumptions, the P1 startup and P2/Q3 continuation inputs, and the exact means-only restart sequence.
+For a moving Cartesian example, run the [adaptive immersed pair](cartesian/acm_immersed_pair.json)
+with the ordinary Cauchy executable. See the [immersed-wall guide](../../docs/architecture/CartesianImmersedWall.md)
+for the body motion table, center masks and restart requirements. The
+[multidomain guide](../../docs/guides/cauchy_multidomain.md) gives the fitted
+TreeOverset alternative. Both use the same physical step controller.
+
+The [SUBOFF AFF8-01 and AFF8-02 case guide](acm/suboff/README.md) lists mesh and freestream assumptions, the P1 startup and P2/Q3 continuation inputs, and the exact means-only restart sequence.
 
 Run from the source root with `build/app/cauchy.exe cases/cauchy/<case>.json`.
 Equation, EOS and transport selection live inside each config. Validate without
-running with `--check-config`. These use the native DNDS/Geom/CFV solver and
+running with `--check-config`. For editor completion, set `"$schema": "../cauchy_schema.json"`
+in a case file in this directory. Regenerate the tracked schema with
+`bash cases/update_schemas.sh build cauchy` after rebuilding Cauchy.
+These use the native DNDS/Geom/CFV solver and
 SSPRK3 in the retained initial templates; they do not wrap legacy Euler.
 Native implicit BDF1/2, Trapz, ESDIRK2/3/4 and DITR are available through
 `time.method` and root `implicit` controls. The current implicit qualification
@@ -20,9 +29,9 @@ not resumed merely by the continued presence of its template here.
 | `cylinder_re20` | Full D=1, U=1, rho=1, mu=.05, M=.2, adiabatic no-slip | Steady Cd, wake, residual |
 | `cylinder_re200` | Full D=1, U=1, rho=1, mu=.005, M=.2, small transverse wake seed | Transient through t=200, several late CL/CD cycles, St |
 | `dmr_triangular_3wbap` | Mach-10, angle=60 deg, x0=1/6, UniformDM240U triangles, t=.25 | Fully active characteristic descending 3WBAP, shock/reflection morphology |
-| `acm_plate_sa` | Coarse TMR plate, 273×193 points, Re=5×10⁶, P1 LSQ, pseudo-CFL cap 20 | Wall friction, layer profiles and nonlinear residual history |
-| `acm_plate_sst` | Same plate and reconstruction, pseudo-CFL cap 100 | Wall friction, layer profiles and nonlinear residual history |
-| `acm_translating_vortex_20` | Constant-density inviscid vortex, periodic [0,10]², t=10, P3, BDF1 | Volume-weighted velocity and gauge-aligned pressure errors, continuity RMS |
+| `acm/acm_plate_sa` | Coarse TMR plate, 273×193 points, Re=5×10⁶, P1 LSQ, pseudo-CFL cap 20 | Wall friction, layer profiles and nonlinear residual history |
+| `acm/acm_plate_sst` | Same plate and reconstruction, pseudo-CFL cap 100 | Wall friction, layer profiles and nonlinear residual history |
+| `acm/acm_translating_vortex_20` | Constant-density inviscid vortex, periodic [0,10]², t=10, P3, BDF1 | Volume-weighted velocity and gauge-aligned pressure errors, continuity RMS |
 
 The ACM plate cases expect `data/mesh/flatplate_273x193.cgns`. Use the
 273×193 PLOT3D grid from the [TMR flat-plate grids](https://tmbwg.github.io/turbmodels/flatplate.html)
@@ -44,7 +53,7 @@ threads, and reads the existing SUBOFF mesh from the parent checkout.
 `SUBOFF_MESH` and `CAUCHY_EXE` can override those paths.
 Set `SUBOFF_CHECK_CONFIG=1` to print the resolved config.
 
-The [SUBOFF case](acm_suboff_p1_gg_amgx.json) uses ACM–SST at Re=12 million
+The [SUBOFF case](acm/suboff/acm_suboff_p1_gg_amgx.json) uses ACM–SST at Re=12 million
 with direct P1 Green–Gauss and a single native AmgX V-cycle per update.
 It allows 20,000 nonlinear updates, checkpoints every 2,000, and writes
 volume and boundary visualizations every 4,000. History is written every
@@ -93,6 +102,16 @@ Output is a compact accepted-state history, native persistent-ID restart,
 and collective volume and boundary VTKHDF. Set `output.boundaryFacialFluxes`
 to include numerical face fluxes. Histories and output
 use separate reconstruction scratch so cadence does not affect the trajectory.
+
+Cauchy's `output.hdfCompression`, `output.checkpointHdfCompression` and
+`mesh.hdfCompression` default to `auto`. The writer selects Zstandard level 1
+when all writer ranks can encode it, then Bitshuffle + LZ4, then contiguous
+storage. Compressed output defaults to 65,536 rows per VTKHDF chunk or 65,536
+elements per archive chunk. Use `none` for an unfiltered file, or set the
+corresponding chunk size to zero for contiguous storage.
+Readers of compressed files need the corresponding HDF5 plugin. Set
+`HDF5_PLUGIN_PATH` to the plugin directory if the reader cannot discover it.
+
 The C++ frontend uses DNDS MPI initialization/finalization and `argparse`:
 
 ```sh

@@ -1,6 +1,8 @@
 #define DOCTEST_CONFIG_IMPLEMENT
 #include "doctest.h"
+#include "Cauchy/Core/DomainRankGroup.hpp"
 #include "Cauchy/Core/Simulation.hpp"
+#include "Cauchy/Implicit/RankLinearSystem.hpp"
 #include "Cauchy/Interface/InterfaceCoupling.hpp"
 #include "CartesianFixture.hpp"
 #include "RotatingVortexFixture.hpp"
@@ -13,6 +15,23 @@ namespace C = DNDS::Cauchy;
 namespace R = DNDS::Runtime;
 using I = DNDS::index;
 static DNDS::MPIInfo mpi;
+
+TEST_CASE("Local domain validation preserves rank order and permits overlap between groups")
+{
+    const C::DomainRankGroup group{"fluid", {2, 0}};
+    CHECK(C::ValidDomainRankGroups({group, {"disk", {0, 1}}}, 3));
+    CHECK(C::RankInGroup(group, 2) == 0);
+    CHECK(C::RankInGroup(group, 0) == 1);
+    CHECK(C::RankInGroup(group, 1) == -1);
+    CHECK_FALSE(C::ValidDomainRankGroups({}, 3));
+    CHECK_FALSE(C::ValidDomainRankGroups({group, {"fluid", {1}}}, 3));
+    CHECK_FALSE(C::ValidDomainRankGroups({{"", {1}}}, 3));
+    CHECK_FALSE(C::ValidDomainRankGroups({{"empty", {}}}, 3));
+    CHECK_FALSE(C::ValidDomainRankGroups({{"dup", {2, 2}}}, 3));
+    CHECK_FALSE(C::ValidDomainRankGroups({{"negative", {-1}}}, 3));
+    CHECK_FALSE(C::ValidDomainRankGroups({group}, 2));
+}
+
 namespace
 {
     C::Json Domains(bool split)
@@ -43,7 +62,6 @@ namespace
                                            {{"donor", "disk"}, {"receiver", "outer"}, {"donorZone", 101}, {"receiverZone", 101}, {"maxGap", .03}, {"refreshCadence", "nonlinearIteration"}}})}};
         input["domains"][0]["overrides"]["boundaries"]["102"] = {{"kind", "pressureOutlet"}, {"state", ACMState(-2.)}};
         input["domains"][1]["overrides"] = {{"initialState", ACMState(-1.99)}, {"equation", {{"acmPressureMean", 7.}}}, {"motion", {{"angularVelocity", {0., 0., .02}}, {"center", {5., 5., 0.}}}}};
-        // Match the numerical choices on both backends, including the linear update.
         input["defaults"]["implicit"]["linear"] = {{"method", "jacobi"}, {"stopping", "fixedCount"}, {"iterations", 3}};
         input["defaults"]["numerics"]["viscousGradient"] = "polynomial";
         return input;
@@ -175,6 +193,305 @@ TEST_CASE("Multi-domain BDF2 restart reserves every domain and redistributes by 
         RemoveCheckpoint(path);
     }
 }
+TEST_CASE("Directed rank assembly matches frozen flux differences and manual lagged corrections")
+{
+    using Vector = Eigen::Matrix<double, 5, 1>;
+    using Block = Eigen::Matrix<double, 5, 5>;
+    const auto factory = [](I d, const auto &, const auto &comm)
+    { return CauchyTest::VortexPatch(comm, d == 1, 8, 20); };
+    const auto flux = [](const Vector &u, const C::Vector3 &n) -> Vector
+    {
+        const Eigen::Vector3d normal(n[0], n[1], n[2]);
+        const double speed = u.segment<3>(1).dot(normal) / u[0];
+        const double p = .4 * (u[4] - .5 * u.segment<3>(1).squaredNorm() / u[0]);
+        Vector f = speed * u;
+        f.segment<3>(1) += p * normal;
+        f[4] += p * speed;
+        return f;
+    };
+    for (const bool remote : {false, true})
+    {
+        if (remote && mpi.size < 2)
+            continue;
+        auto input = MovingACMInput();
+        input["linearCoupling"] = "rankLocal";
+        input["interfaces"].erase(1);
+        input["domains"] = Domains(false);
+        input["domains"][0]["ranks"] = {0};
+        input["domains"][1]["ranks"] = {int(remote)};
+        input["domains"][0]["overrides"]["boundaries"]["101"] = {{"kind", "slipWall"}};
+        auto &defaults = input["defaults"];
+        defaults.erase("equation");
+        defaults.erase("initialState");
+        defaults["initialPrimitive"] = {1., .1, .2, .03, 1.};
+        defaults["numerics"] = {{"reconstruction", "variational"}, {"flux", "rusanov"}, {"positivity", false}, {"cfv", {{"maxOrder", 2}, {"intOrder", 3}}}};
+        defaults["implicit"]["requireConvergedReconstruction"] = false;
+        const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+        C::Simulation simulation(config, mpi.comm, factory);
+        // All quadrature points choose one donor. This exercises repeated
+        // contributions, one-way graph structure, and empty control ranks.
+        std::vector<C::InterfaceDonorRow> edges;
+        std::vector<double> diagonal;
+        std::vector<Block> edgeBlock;
+        const Vector mean(1., .1, .2, .03, 2.5 + .5 * (.01 + .04 + .0009));
+        constexpr double scale = .37, convection = 2., diffusion = .125;
+        if (simulation.Local(1))
+        {
+            const auto &fv = simulation.GetDomain(1).Discretization();
+            diagonal.assign(fv.Metrics().NumCell(), 2.);
+            edgeBlock.assign(diagonal.size(), Block::Zero());
+            const auto points = fv.BoundaryPoints();
+            const auto geometry = fv.Metrics().AcquireRead();
+            const auto metric = geometry.HostView();
+            for (I q = 0; q < I(points.size()); ++q)
+            {
+                const auto &p = points[q];
+                if (!p.interface)
+                    continue;
+                edges.push_back({1, q, 0, 0, 0, false});
+                const double factor = .5 * scale * metric.GetFaceWeight(metric.FaceQuadratureBegin(p.face) + p.quadrature);
+                diagonal[p.cell] += factor * (convection + diffusion);
+                for (int j = 0; j < 5; ++j)
+                {
+                    Vector du = Vector::Zero();
+                    du[j] = 1.e-5;
+                    edgeBlock[p.cell].col(j) += factor * (flux(mean + du, p.normal) - flux(mean - du, p.normal) - 2 * (convection + diffusion) * du) / (2 * du[j]);
+                }
+            }
+            CHECK(edges.size() > size_t(std::count_if(diagonal.begin(), diagonal.end(), [](double d)
+                                                      { return d > 2.; })));
+        }
+        for (const std::string method : {"sgs", "ilu", "jacobi"})
+        {
+            CAPTURE(method);
+            CAPTURE(remote);
+            auto &linear = defaults["implicit"]["linear"];
+            linear["method"] = method;
+            linear["iterations"] = 1;
+            const auto controls = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+            C::RankLinearSystem system(controls, simulation.Placement(), edges);
+            std::array<C::AuxiliaryValues, 2> auxiliary;
+            std::vector<C::DomainLinearRows> rows;
+            C::LinearProblemContext *matrix = nullptr;
+            const auto first = simulation.Local(0) ? simulation.GetDomain(0).Discretization().Metrics().NumCell() : 0;
+            int iterations = 1;
+            for (I d : simulation.Placement().LocalDomains())
+            {
+                const auto &domain = simulation.GetDomain(d);
+                const auto &fv = domain.Discretization();
+                const auto count = fv.Metrics().NumCell();
+                auto &radius = auxiliary[d].faceSpectralRadius.emplace(R::RowLayout::Dense(fv.AuxiliaryFaces().size(), 2));
+                {
+                    auto write = radius.Write();
+                    for (I i = 0; i < radius.RowCount(); ++i)
+                    {
+                        write.View()(i, 0) = convection;
+                        write.View()(i, 1) = diffusion;
+                    }
+                }
+                rows.push_back({fv, domain.Dofs(), domain.Dofs(), auxiliary[d], controls.Domains()[d].settings.implicit, scale,
+                                [&, count](C::LinearProblemContext &target, C::JacobianAssemblyMap map)
+                                {
+                                    matrix = &target;
+                                    auto diag = target.Diagonal().Write();
+                                    auto off = target.OffDiagonal().Write();
+                                    for (I i = 0; i < count; ++i)
+                                    {
+                                        const auto row = map.Row(i);
+                                        for (int j = 0; j < 25; ++j)
+                                            diag.View()(row, j) = j % 6 == 0 ? 2. : 0.;
+                                        for (I b = 0; b < off.View().BlockNumber(row); ++b)
+                                            off.View()(row, b).setZero();
+                                    }
+                                },
+                                [&, d, count](const C::EquationDofs &x, const auto &report)
+                                {
+                                    CHECK(report.iterations == iterations);
+                                    const auto read = x.CoupledField().Owned().Read();
+                                    double error = 0;
+                                    for (I i = 0; i < count; ++i)
+                                    {
+                                        Vector expected = mean;
+                                        if (d && (iterations > 1 || (!remote && method != "jacobi")))
+                                            expected -= edgeBlock[i] * (.5 * mean);
+                                        expected /= d ? diagonal[i] : 2.;
+                                        for (int j = 0; j < 5; ++j)
+                                            error = std::max(error, std::abs(read.View()(i, j) - expected[j]));
+                                    }
+                                    CHECK(error < 1.e-9);
+                                }});
+            }
+            system.Correct(rows);
+            if (matrix)
+            {
+                const auto columns = matrix->Columns();
+                for (I i = 0; i < first; ++i)
+                    CHECK(std::all_of(columns[i].begin(), columns[i].end(), [&](I j)
+                                      { return j < first; }));
+                const auto off = matrix->OffDiagonal().Read();
+                for (I i = 0; i < I(diagonal.size()); ++i)
+                    if (diagonal[i] > 2.)
+                    {
+                        const auto &cols = columns[first + i];
+                        const auto col = remote ? I(columns.size()) : 0;
+                        const auto it = std::find(cols.begin(), cols.end(), col);
+                        REQUIRE(it != cols.end());
+                        CHECK((off.View()(first + i, it - cols.begin()) - edgeBlock[i]).norm() < 1.e-9);
+                    }
+            }
+            iterations = 2;
+            auto changed = controls.Domains()[0].settings.implicit.linear;
+            changed.iterations = iterations;
+            system.UpdateTolerances(changed);
+            system.Correct(rows);
+        }
+        // The real stage path must also use the quadrature receiver routes.
+        REQUIRE(simulation.Advance(.0001).accepted);
+    }
+}
+TEST_CASE("ACM defaults select relative pressure, velocity and continuity and allow capped solves")
+{
+    auto input = MovingACMInput();
+    auto &settings = input["defaults"]["implicit"];
+    settings.erase("rejectUnconvergedStages");
+    const auto resolve = [&]()
+    { return C::SimulationConfig::ResolveCollective(input, mpi.comm).Domains().front().settings.implicit; };
+    const auto defaults = resolve();
+    CHECK(defaults.residualComponents == std::vector<std::string>{"u", "v", "w", "p"});
+    CHECK(defaults.absoluteTolerance == 0);
+    CHECK(defaults.algebraicRateTolerance == 0);
+    CHECK(defaults.algebraicRateRelativeTolerance == .1);
+    CHECK_FALSE(defaults.rejectUnconvergedStages);
+    settings["convergenceConditions"] = C::Json::array({{{"components", {"u", "v", "w"}}, {"relativeTolerance", .0025}},
+                                                        {{"combine", "and"}, {"components", {"p"}}, {"relativeTolerance", .05}}});
+    const auto separate = resolve();
+    REQUIRE(separate.convergenceConditions.size() == 2);
+    CHECK(separate.convergenceConditions[0].relativeTolerance == .0025);
+    CHECK(separate.convergenceConditions[1].relativeTolerance == .05);
+    CHECK_FALSE(separate.convergenceConditions[1].absoluteTolerance);
+    settings["absoluteTolerance"] = .001;
+    settings["algebraicRateTolerance"] = .002;
+    settings["rejectUnconvergedStages"] = true;
+    const auto legacy = resolve();
+    CHECK(legacy.rejectUnconvergedStages);
+    CHECK(legacy.absoluteTolerance == .001);
+    CHECK(legacy.algebraicRateTolerance == .002);
+    CHECK(legacy.algebraicRateRelativeTolerance == 0);
+    settings["algebraicRateRelativeTolerance"] = 1;
+    CHECK_THROWS(resolve());
+    settings["algebraicRateRelativeTolerance"] = 0;
+    settings["algebraicRateTolerance"] = 0;
+    CHECK_THROWS(resolve());
+}
+
+TEST_CASE("Automatic linear coupling preserves explicit choices and requires a compatible interface")
+{
+    auto input = MovingACMInput();
+    input["domains"][1]["overrides"].erase("motion");
+    for (auto method : {"bdf1", "ditr"})
+    {
+        CAPTURE(method);
+        input["time"]["method"] = method;
+        const auto resolve = [](const auto &c)
+        { return C::SimulationConfig::ResolveCollective(c, mpi.comm); };
+        CHECK(resolve(input).RankLocalLinear());
+        auto separate = input;
+        separate["linearCoupling"] = "perDomain";
+        CHECK_FALSE(resolve(separate).RankLocalLinear());
+        auto frozen = input;
+        for (auto &edge : frozen["interfaces"])
+            edge["refreshCadence"] = "stageFrozen";
+        CHECK_FALSE(resolve(frozen).RankLocalLinear());
+        frozen["linearCoupling"] = "rankLocal";
+        CHECK_THROWS(resolve(frozen));
+        auto incompatible = input;
+        incompatible["domains"][0]["overrides"]["implicit"]["linear"]["iterations"] = 1;
+        CHECK_FALSE(resolve(incompatible).RankLocalLinear());
+        incompatible["linearCoupling"] = "rankLocal";
+        CHECK_THROWS(resolve(incompatible));
+    }
+}
+
+TEST_CASE("DITR couples directed surface rows on colocated and disjoint ranks")
+{
+    const auto factory = [](I d, const auto &, const auto &comm)
+    { return CauchyTest::VortexPatch(comm, d == 1, 8, 20, CauchyTest::VortexPointDistribution::JitteredGrid, false); };
+    for (bool split : {false, true})
+    {
+        if (split && mpi.size == 1)
+            continue;
+        auto input = MovingACMInput();
+        input["domains"][1]["overrides"].erase("motion");
+        input["time"]["method"] = "ditr";
+        input["defaults"]["implicit"]["algebraicRateTolerance"] = 1.;
+        input["defaults"]["implicit"]["minIterations"] = 3;
+        for (I i = 0; i < 2; ++i)
+            input["domains"][i]["ranks"] = Domains(split)[i]["ranks"];
+        for (auto method : {"ilu", "sgs", "jacobi"})
+        {
+            CAPTURE(method);
+            CAPTURE(split);
+            input["defaults"]["implicit"]["linear"]["method"] = method;
+            auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+            REQUIRE(config.RankLocalLinear());
+            C::Simulation simulation(config, mpi.comm, factory);
+            REQUIRE(simulation.Advance(.0001).accepted);
+            const auto work = simulation.RankLinearWork();
+            CHECK(work.solves == 6);
+            CHECK(work.iterations == 18);
+            CHECK(work.meanBytes == work.solves * work.haloRows * 4 * sizeof(double));
+            if (split)
+                CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(work.meanBytes, mpi.comm) > 0);
+        }
+    }
+}
+
+TEST_CASE("Rank-local correction uses static interface rows on shared and disjoint groups")
+{
+    const auto factory = [](I domain, const auto &, const auto &comm)
+    {
+        return CauchyTest::VortexPatch(comm, domain == 1, 8, 20,
+                                       CauchyTest::VortexPointDistribution::JitteredGrid, false);
+    };
+    auto input = MovingACMInput();
+    input["linearCoupling"] = "rankLocal";
+    CHECK_THROWS(C::SimulationConfig::ResolveCollective(input, mpi.comm));
+    input["domains"][1]["overrides"].erase("motion");
+    input["defaults"]["execution"]["device"] = "cuda";
+    CHECK_THROWS(C::SimulationConfig::ResolveCollective(input, mpi.comm));
+    input["defaults"]["execution"]["device"] = "cpu";
+    input["domains"][0]["overrides"]["implicit"]["linear"]["iterations"] = 1;
+    CHECK_THROWS(C::SimulationConfig::ResolveCollective(input, mpi.comm));
+    input["domains"][0]["overrides"].erase("implicit");
+    for (const bool split : {false, true})
+    {
+        if (split && mpi.size == 1)
+            continue;
+        CAPTURE(split);
+        const auto domains = Domains(split);
+        for (I d = 0; d < 2; ++d)
+            input["domains"][d]["ranks"] = domains[d]["ranks"];
+        for (const auto method : {"ilu", "sgs", "jacobi"})
+        {
+            CAPTURE(method);
+            input["defaults"]["implicit"]["linear"]["method"] = method;
+            C::Simulation simulation(C::SimulationConfig::ResolveCollective(input, mpi.comm), mpi.comm, factory);
+            REQUIRE(simulation.Advance(.001).accepted);
+            REQUIRE(simulation.Advance(.001).accepted);
+            CHECK(simulation.GetInterfaceDiagnostics().mapBuilds == 2);
+            for (I d = 0; d < 2; ++d)
+                if (simulation.Local(d))
+                {
+                    const auto &domain = simulation.GetDomain(d);
+                    const auto u = Values(domain);
+                    double speed = 0;
+                    for (size_t i = 0; i < u.size(); i += 4)
+                        speed = std::max(speed, std::hypot(u[i], u[i + 1]));
+                    CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Max>(speed, domain.Communicator()) > 1e-8);
+                }
+        }
+    }
+}
 TEST_CASE("Moving ACM disk follows the pressure datum of the connected outer domain through restart")
 {
     const auto factory = [](I iDomain, const auto &, const auto &domainMPI)
@@ -184,8 +501,12 @@ TEST_CASE("Moving ACM disk follows the pressure datum of the connected outer dom
     };
     auto input = MovingACMInput();
     bool expectMultigrid = false;
-    std::optional<C::SimulationConfig> cpuConfig;
-    if (std::getenv("DNDS_TEST_ACM_INTERFACE_CUDA"))
+    SUBCASE("DITR resumes from reconstructed direct P1 traces at the accepted pose")
+    {
+        input["time"]["method"] = "ditr";
+        input["defaults"]["implicit"]["algebraicRateTolerance"] = 1.;
+    }
+    if (mpi.size == 1)
     {
         SUBCASE("direct P1 with nonlinear packet refresh")
         {
@@ -235,8 +556,13 @@ TEST_CASE("Moving ACM disk follows the pressure datum of the connected outer dom
             modalWithCoarseLevel();
         }
         SUBCASE("SST direct P1 with nonlinear packets on a wall-free moving patch") { wallFreeRANS(true); }
-        cpuConfig.emplace(C::SimulationConfig::ResolveCollective(input, mpi.comm));
         input["defaults"]["execution"]["device"] = "cuda";
+        CHECK_THROWS(C::SimulationConfig::ResolveCollective(input, mpi.comm));
+        input["defaults"]["execution"]["device"] = "cpu";
+    }
+    else
+    {
+        SUBCASE("Distributed BDF direct P1 restart") {}
     }
     const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
     C::Simulation simulation(config, mpi.comm, factory);
@@ -275,25 +601,14 @@ TEST_CASE("Moving ACM disk follows the pressure datum of the connected outer dom
                 CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Max>(speed, resumed.GetDomain(d).Communicator()) > 1e-8);
             }
         }
-    if (cpuConfig)
+    if (mpi.size == 1)
     {
-        C::Simulation cpu(*cpuConfig, mpi.comm, factory);
-        REQUIRE(cpu.Advance(dt).accepted);
-        REQUIRE(cpu.Advance(dt).accepted);
-        for (I d = 0; d < 2; ++d)
-            if (simulation.Local(d))
+        if (expectMultigrid)
+            for (I d = 0; d < 2; ++d)
             {
-                REQUIRE(simulation.GetDomain(d).Dofs().Device() == R::Device::CUDA(0));
-                if (expectMultigrid)
-                {
-                    const auto &stages = simulation.GetDomain(d).LastImplicitStages();
-                    REQUIRE_FALSE(stages.empty());
-                    CHECK(stages.back().multigridCycles > 0);
-                }
-                const auto actual = Values(simulation.GetDomain(d)), reference = Values(cpu.GetDomain(d));
-                REQUIRE(actual.size() == reference.size());
-                for (size_t i = 0; i < actual.size(); ++i)
-                    CHECK(actual[i] == doctest::Approx(reference[i]).epsilon(1e-9).scale(1));
+                const auto &stages = simulation.GetDomain(d).LastImplicitStages();
+                REQUIRE_FALSE(stages.empty());
+                CHECK(stages.back().multigridCycles > 0);
             }
         // Perturb only the outer donor. The disk initial state, physical data
         // and topology are identical, so a response there requires an interface.
@@ -310,7 +625,7 @@ TEST_CASE("Moving ACM disk follows the pressure datum of the connected outer dom
             REQUIRE(changed.Advance(dt).accepted);
             if (changed.Local(1))
             {
-                const auto a = Values(cpu.GetDomain(1)), b = Values(changed.GetDomain(1));
+                const auto a = Values(simulation.GetDomain(1)), b = Values(changed.GetDomain(1));
                 REQUIRE(a.size() == b.size());
                 for (size_t j = 4; j < width; ++j)
                 {
@@ -334,8 +649,9 @@ TEST_CASE("Moving ACM disk shares one pressure shift across a closed interface")
     };
     auto input = MovingACMInput();
     input["domains"][0]["overrides"]["boundaries"]["102"] = {{"kind", "slipWall"}};
-    if (std::getenv("DNDS_TEST_ACM_INTERFACE_CUDA"))
-        input["defaults"]["execution"]["device"] = "cuda";
+    input["defaults"]["execution"]["device"] = "cuda";
+    CHECK_THROWS(C::SimulationConfig::ResolveCollective(input, mpi.comm));
+    input["defaults"]["execution"]["device"] = "cpu";
     SUBCASE("BDF with refreshed packets") {}
     SUBCASE("DITR with stage-frozen packets")
     {
@@ -379,10 +695,10 @@ TEST_CASE("Moving ACM disk shares one pressure shift across a closed interface")
         const auto &domain = original.GetDomain(0);
         const auto u = Values(domain);
         const auto &geometry = domain.Discretization().Metrics();
-        const auto &cells = geometry.CellMetrics();
+        const auto &cells = geometry.CellVolumes();
         const auto host = cells.GetDevice() == R::Device::Host() ? cells : cells.To(R::Device::Host());
         const auto read = host.Read();
-        const auto rows = read.View<R::FixedRows<8>>();
+        const auto rows = read.View<R::FixedRows<1>>();
         double pv = 0, volume = 0;
         for (I c = 0; c < geometry.NumCell(); ++c)
         {
@@ -472,6 +788,10 @@ TEST_CASE("P3 flow5 crosses a posed disk interface with dense and sparse distrib
             CAPTURE(omega);
             C::Json input{{"domains", Domains(split)}, {"time", {{"method", !split && omega == 0 ? "esdirk2" : "ssprk3"}}}, {"defaults", {{"initialPrimitive", {1, .1, .2, .03, 1}}, {"initialProfile", {{"kind", "isentropicVortex"}, {"strength", .5}, {"period", 10}}}, {"boundaries", {{"101", {{"kind", "interface"}}}}}, {"numerics", {{"reconstruction", "variational"}, {"flux", "rusanov"}, {"limiter", "none"}, {"positivity", false}, {"reconstructionIterations", 12}, {"cfv", {{"maxOrder", 3}, {"intOrder", 5}, {"jacobiRelax", .8}, {"boundaryDerivativeWeights", {1, 0, 0, 0}}}}}}}}, {"interfaces", C::Json::array({{{"donor", "outer"}, {"receiver", "disk"}, {"donorZone", 101}, {"receiverZone", 101}, {"maxGap", .02}}, {{"donor", "disk"}, {"receiver", "outer"}, {"donorZone", 101}, {"receiverZone", 101}, {"maxGap", .02}}})}};
             input["domains"][1]["overrides"] = {{"motion", {{"angularVelocity", {0, 0, omega}}, {"center", {5, 5, 0}}}}};
+            // This branch requests an exact accepted checkpoint after an
+            // intentionally rejected trial. Preserve its warm coefficients.
+            if (!split && omega != 0)
+                input["time"]["exactReconstructionRollback"] = true;
             const auto factory = [](I iDomain, const auto &, const auto &domainMPI)
             { return CauchyTest::VortexPatch(domainMPI, iDomain == 1, 12, 32); };
             const auto sparseConfig = C::SimulationConfig::ResolveCollective(input, mpi.comm);
@@ -825,6 +1145,150 @@ TEST_CASE("Split flow and SA fields cross a rotating interface as one equation p
             }
         }
 }
+TEST_CASE("Coupled redistribution preserves frozen interface rounds and nonlinear cadence")
+{
+    const auto snapshot = [](const C::Simulation &simulation)
+    {
+        struct Row
+        {
+            I domain, cell;
+            std::array<double, 4> values;
+        };
+        std::vector<Row> rows;
+        for (I d = 0; d < 2; ++d)
+            if (simulation.Local(d))
+            {
+                const auto &domain = simulation.GetDomain(d);
+                const auto read = domain.Dofs().CoupledField().Owned().Read();
+                for (I i = 0; i < domain.Discretization().Metrics().NumCell(); ++i)
+                {
+                    Row row{d, domain.Discretization().Mesh().OriginalEntityId(DNDS::Geom::EntityKind::Cell, i), {}};
+                    for (int j = 0; j < 4; ++j)
+                        row.values[j] = read.View()(i, j);
+                    rows.push_back(row);
+                }
+            }
+        const int bytes = int(rows.size() * sizeof(Row));
+        std::vector<int> sizes(size_t(mpi.size)), offsets(size_t(mpi.size));
+        MPI_Allgather(&bytes, 1, MPI_INT, sizes.data(), 1, MPI_INT, mpi.comm);
+        int total = 0;
+        for (int rank = 0; rank < mpi.size; ++rank)
+        {
+            offsets[rank] = total;
+            total += sizes[rank];
+        }
+        std::vector<Row> all(size_t(total / sizeof(Row)));
+        MPI_Allgatherv(rows.data(), bytes, MPI_BYTE, all.data(), sizes.data(), offsets.data(), MPI_BYTE, mpi.comm);
+        std::sort(all.begin(), all.end(), [](const auto &a, const auto &b)
+                  { return std::tie(a.domain, a.cell) < std::tie(b.domain, b.cell); });
+        return all;
+    };
+    for (const std::string method : {"bdf1", "ditr"})
+        for (const std::string cadence : {"stageFrozen", "nonlinearIteration"})
+        {
+            INFO(method);
+            INFO(cadence);
+            auto input = MovingACMInput();
+            input["time"]["method"] = method;
+            input["defaults"]["implicit"]["minIterations"] = 3;
+            // Fixed-work transport comparison, not an ACM constraint solve.
+            input["defaults"]["implicit"]["algebraicRateTolerance"] = 1.;
+            input["defaults"]["execution"]["redistributionSetup"] = "migrate";
+            for (auto &connection : input["interfaces"])
+                connection["refreshCadence"] = cadence;
+            const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+            const auto factory = [](I d, const auto &, const auto &domainMPI)
+            { return CauchyTest::VortexPatch(domainMPI, d == 1, 8, 20, CauchyTest::VortexPointDistribution::JitteredGrid, false); };
+            C::Simulation reference(config, mpi.comm, factory), changed(config, mpi.comm, factory);
+            for (int step = 0; step < 2; ++step)
+            {
+                std::vector<DNDS::Geom::ReorderInput> requests(2);
+                for (I d = 0; d < 2; ++d)
+                    if (changed.Local(d))
+                    {
+                        const auto &domain = changed.GetDomain(d);
+                        const DNDS::MPIInfo domainMPI(domain.Communicator());
+                        requests[d].explicitMaps.push_back({DNDS::Geom::EntityKind::Cell,
+                                                            std::vector<DNDS::MPI_int>(size_t(domain.Discretization().Metrics().NumCell()), (domainMPI.rank + 1) % domainMPI.size)});
+                    }
+                changed.QueueRedistribution(std::move(requests), 1);
+                REQUIRE(reference.Advance(1e-4).accepted);
+                REQUIRE(changed.Advance(1e-4).accepted);
+                const auto a = snapshot(reference), b = snapshot(changed);
+                REQUIRE(a.size() == b.size());
+                for (size_t i = 0; i < a.size(); ++i)
+                {
+                    CHECK(a[i].domain == b[i].domain);
+                    CHECK(a[i].cell == b[i].cell);
+                    for (int j = 0; j < 4; ++j)
+                        CHECK(b[i].values[j] == doctest::Approx(a[i].values[j]).epsilon(5e-9).scale(1));
+                }
+            }
+        }
+}
+TEST_CASE("Directed pressure information must reach every island from an outlet")
+{
+    const auto factory = [](I d, const auto &, const auto &comm)
+    { return CauchyTest::VortexPatch(comm, d == 1, 8, 20, CauchyTest::VortexPointDistribution::JitteredGrid, false); };
+    for (const bool reverse : {false, true})
+    {
+        auto input = MovingACMInput();
+        input["domains"][1]["overrides"].erase("motion");
+        const size_t donor = reverse ? 1 : 0;
+        input["interfaces"].erase(1 - donor);
+        input["domains"][donor]["overrides"]["boundaries"]["101"] = {{"kind", "slipWall"}};
+        const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+        if (reverse)
+        {
+            CHECK_THROWS(C::Simulation(config, mpi.comm, factory));
+            continue;
+        }
+        C::Simulation simulation(config, mpi.comm, factory);
+        REQUIRE(simulation.Advance(.001).accepted);
+        if (simulation.Local(1))
+        {
+            const auto values = Values(simulation.GetDomain(1));
+            for (size_t i = 3; i < values.size(); i += 4)
+                CHECK(values[i] < 0);
+        }
+    }
+}
+
+TEST_CASE("Two closed surface components retain independent pressure targets")
+{
+    const auto factory = [](I d, const auto &, const auto &comm)
+    { return CauchyTest::VortexPatch(comm, d % 2 == 1, 8, 20, CauchyTest::VortexPointDistribution::JitteredGrid, false); };
+    auto input = MovingACMInput();
+    input["domains"][1]["overrides"].erase("motion");
+    input["domains"][0]["overrides"]["boundaries"]["102"] = {{"kind", "slipWall"}};
+    auto outer = input["domains"][0], inner = input["domains"][1];
+    outer["name"] = "secondOuter";
+    inner["name"] = "secondDisk";
+    outer["overrides"]["equation"]["acmPressureMean"] = 4.;
+    input["domains"].push_back(outer);
+    input["domains"].push_back(inner);
+    for (int i = 0; i < 2; ++i)
+    {
+        auto edge = input["interfaces"][i];
+        edge["donor"] = i ? "secondDisk" : "secondOuter";
+        edge["receiver"] = i ? "secondOuter" : "secondDisk";
+        input["interfaces"].push_back(edge);
+    }
+    input["linearCoupling"] = "rankLocal";
+    C::Simulation simulation(C::SimulationConfig::ResolveCollective(input, mpi.comm), mpi.comm, factory);
+    REQUIRE(simulation.Advance(.001).accepted);
+    for (int d = 0; d < 2; ++d)
+        if (simulation.Local(d))
+        {
+            const auto a = Values(simulation.GetDomain(d)), b = Values(simulation.GetDomain(d + 2));
+            REQUIRE(a.size() == b.size());
+            double maximum = 0;
+            for (size_t i = 0; i < a.size(); ++i)
+                maximum = std::max(maximum, std::abs(a[i] - b[i] - (i % 4 == 3 ? 5. : 0.)));
+            CHECK(maximum < 1.e-10);
+        }
+}
+
 int main(int argc, char **argv)
 {
     if (DNDS::MPI::Init_thread(&argc, &argv) != MPI_SUCCESS)

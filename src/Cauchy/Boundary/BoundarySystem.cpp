@@ -107,7 +107,7 @@ namespace DNDS::Cauchy
         DNDS_check_throw_info((kind != BoundaryKind::Analytic && kind != BoundaryKind::DoubleMachBottom) || prepared.kind != FlowProfileKind::Unsupported,
                               "analytic boundary has no CUDA profile implementation");
         return {kind, farfield, prescribedPrimitive, velocity, temperature, isothermal, wallMovesWithMesh,
-                prepared, prescribedRANS, totalRANSPrimitive, totalCondition};
+                prepared, prescribedRANS, totalRANSPrimitive, totalCondition, wallFunction};
     }
     Vector3 BoundaryCondition::WallVelocityAt(
         const Vector3 &point, OptionalRef<const RigidFrame> frame) const
@@ -129,6 +129,8 @@ namespace DNDS::Cauchy
             return TryTotalInletValue(*this, gas, inside, normal, frame);
         if (kind == BoundaryKind::Extrapolate)
             return inside;
+        if (const auto checked = TryPerfectGasPoint(gas, inside, false); !checked)
+            return checked.status;
         const auto p = gas.Primitive(inside);
         const auto wallVelocity = WallVelocity(*this, point, frame);
         FlowState face{p.density, p.velocity[0], p.velocity[1], p.velocity[2], p.pressure};
@@ -164,6 +166,8 @@ namespace DNDS::Cauchy
             return TryTotalInletValue(*this, gas, inside, normal, frame);
         if (kind == BoundaryKind::Extrapolate)
             return inside;
+        if (const auto checked = TryPerfectGasPoint(gas, inside, false); !checked)
+            return checked.status;
         const auto p = gas.Primitive(inside);
         const auto wallVelocity = WallVelocity(*this, point, frame);
         FlowState exterior{p.density, p.velocity[0], p.velocity[1], p.velocity[2], p.pressure};
@@ -378,6 +382,14 @@ namespace DNDS::Cauchy
         for (const auto &[zone, source] : settings)
         {
             auto &condition = _conditions.at(std::stoi(zone));
+            if (condition.wallFunction != WallFunctionKind::Resolved)
+            {
+                using Model = Physics::RANS::ModelKind;
+                DNDS_check_throw_info(condition.kind == BoundaryKind::NoSlipWall && equation.Viscous() &&
+                                          equation.HasRANS() && (equation.RANS().Kind() == Model::SA || equation.RANS().Kind() == Model::KOmegaSST) &&
+                                          !equation.HasMixture() && (!equation.IsACM() || condition.wallFunction == WallFunctionKind::AllmarasKnopp),
+                                      "unsupported wall function for the equation and boundary in zone " + zone);
+            }
             if (equation.IsACM())
             {
                 if (condition.kind == BoundaryKind::Farfield || condition.kind == BoundaryKind::PressureOutlet ||
@@ -454,6 +466,12 @@ namespace DNDS::Cauchy
             condition.wallMovesWithMesh = source.wallVelocityFrame == "mesh";
             condition.temperature = source.temperature;
             condition.isothermal = source.thermal == "isothermal";
+            if (source.wallFunction == "nicholsNelson")
+                condition.wallFunction = WallFunctionKind::NicholsNelson;
+            else if (source.wallFunction == "allmarasKnopp")
+                condition.wallFunction = WallFunctionKind::AllmarasKnopp;
+            else
+                DNDS_check_throw_info(source.wallFunction == "resolved", "unknown wallFunction " + source.wallFunction);
             _conditions.emplace(std::stoi(zone), condition);
         }
     }

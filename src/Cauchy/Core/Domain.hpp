@@ -2,7 +2,6 @@
 
 #include "Cauchy/Core/StepResult.hpp"
 #include "Cauchy/Core/DomainComponents.hpp"
-#include "Cauchy/Core/CoordinatedSchedule.hpp"
 #include "Cauchy/Core/DomainStateSnapshot.hpp"
 #include "Cauchy/Physics/PhysicsResources.hpp"
 #include "Cauchy/State/RANSState.hpp"
@@ -13,6 +12,7 @@
 namespace DNDS::Cauchy
 {
     struct ResolvedPhysicalInputs;
+    struct ImmersedExecution;
     /// One participating domain. Placement/context ownership belongs to the
     /// simulation; this object owns only local mesh, equation, fields and
     /// numerical workspace. Simulation coordinates its accepted clock;
@@ -23,21 +23,35 @@ namespace DNDS::Cauchy
     class Domain
     {
         friend class DomainStateSnapshot;
+        friend class Simulation;
+        std::shared_ptr<TemporalStatistics> _statistics;
+        void RecordStatistics(real previousTime);
+        void InitializeStatistics();
+        void InheritAcceptedControls(const Domain &source);
         friend class AsyncOutput;
         friend class ConnectedPressureGauge;
-        PreparedCheckpoint CaptureCheckpoint(std::shared_ptr<Runtime::CommunicationContext>, CheckpointPreparation, OutputStaging &staging) const;
+        PreparedCheckpoint CaptureCheckpoint(std::shared_ptr<Runtime::CommunicationContext>, CheckpointPreparation,
+                                             OutputStaging &staging, bool latestIterate = false) const;
         PreparedCheckpoint CaptureInternalCheckpoint(std::shared_ptr<Runtime::CommunicationContext>,
-                                                     const NonlinearSolveState &, bool detach, OutputStaging &staging) const;
+                                                     const NonlinearSolveState &, bool detach, bool exact, OutputStaging &staging) const;
         PreparedVisualization CaptureInternalVisualization(int hdfDeflateLevel, OutputStaging &);
         PreparedVisualization CaptureVisualization(int hdfDeflateLevel, OutputStaging &);
-        PreparedVisualization PackObservationVisualization(real time, int hdfDeflateLevel, OutputStaging &);
-        FiniteVolume::WorkspaceOptions ObservationWorkspaceOptions() const;
         DomainProblem _problem;
         DomainState _state;
         DomainExecution _execution;
+        // Stepping, checkpoint staging and idle recomputation reuse one trial.
+        Runtime::SessionAccess _trialSlot;
+        Runtime::SessionAccess::Lease _stepClaim;
+        std::optional<BoundaryFluxOrigin> _acceptedFlux;
+        std::vector<uint64_t> _fluxMeanEpochs;
+        void PublishFluxOrigin(bool fromTrial);
+        TimeSettings _timeSettings;
         std::vector<NonlinearIterationReport> _lastImplicit;
         std::function<void(const NonlinearProgress &)> _progressObserver;
         index _stateBoundsHistoryInterval = 0;
+        index _boundaryFluxHistoryInterval = 0;
+        std::vector<int> _boundaryFluxZones;
+        bool _reportReconstructionPositivity = false;
         std::function<void(const NonlinearSolveState &)> _quiescentObserver;
         index _lastCoupledIterations = 0;
         real _lastCoupledTargetRatio = 0;
@@ -48,8 +62,13 @@ namespace DNDS::Cauchy
         /// time method needs no independent multistage constraint check.
         index _algebraicRateComponent = -1;
         std::array<real, 2> _coupledAlgebraicRateRMS{};
-        real AlgebraicRateRMS(const EquationDofs &rate) const;
-        StepResult ValidateAlgebraicRate(const EquationDofs &rate, const char *point) const;
+        real AlgebraicRateRMS(const EquationDofs &rate, int stage = -1) const;
+        real AlgebraicRateRatio(real rms, int stage) const;
+        bool AcceptsCappedRate() const;
+        StepResult ValidateAlgebraicRate(const EquationDofs &rate, const char *point, int stage = -1) const;
+        std::shared_ptr<ImmersedExecution> _immersed;
+        void PrepareImmersedStage();
+        NonlinearSolver &StageSolver(int stage) const;
         std::optional<DomainCoupledStageOperator> _coupledMiddle;
         PhysicalTimePositivitySettings _timePP;
         int _timeCompressionPower = 1;
@@ -62,10 +81,9 @@ namespace DNDS::Cauchy
         index _lastCharacteristicFallbacks = 0;
         StepResult UpdateStage(real dt, real historyWeight, real stageWeight, real stageTime);
         void ChemicalHalfStep(const EquationDofs &input, EquationDofs &output, real dt);
-        void FinishChemicalStep();
+        [[nodiscard]] StepResult FinishChemicalStep();
         void PublishTrial(real time, StateEpoch epoch);
-        void EvaluateObservation(const DomainStateSnapshot &snapshot);
-        void InitializeImplicit(const DomainSettings &settings, const TimeSettings &time, const ssp<Geom::UnstructuredMesh> &mesh);
+        void InitializeImplicit(const DomainSettings &settings, const TimeSettings &time);
         void ConfigureTimeStep(const TimeSettings &time, int compressionPower);
         void PrepareGroupOperators(bool resume);
         NonlinearSession CreateCoupledNonlinearSession(
@@ -77,13 +95,23 @@ namespace DNDS::Cauchy
         bool RecordImplicitStage(NonlinearIterationReport report);
         Json UpdatePolicyMetadata() const;
         bool Admissible(const EquationDofs &state) const;
-        Domain(std::string name, ssp<Geom::UnstructuredMesh> mesh, const DomainSettings &settings, const TimeSettings &time, PhysicsResources setup,
+        Domain(std::string name, PreparedDomainGeometry geometry, const DomainSettings &settings, const TimeSettings &time, PhysicsResources setup,
                Diagnostics::SetupProgress progress);
-        Domain(std::string name, ssp<Geom::UnstructuredMesh> mesh, const ResolvedPhysicalInputs &inputs, const TimeSettings &time, PhysicsResources setup,
+        Domain(std::string name, PreparedDomainGeometry geometry, const ResolvedPhysicalInputs &inputs, const TimeSettings &time, PhysicsResources setup,
                Diagnostics::SetupProgress progress);
         void BeginTrial(real dt);
+        struct MigrationTag
+        {
+        };
+        Domain(MigrationTag, const Domain &, FiniteVolume, CFV::DerivedDataTransfer &, BoundaryMigrationCache &, Diagnostics::SetupProgress);
 
     public:
+        /// Detached same-geometry migration, entered collectively only after
+        /// the complete finest nonlinear group has published. No live owner is
+        /// modified. Caller publishes the returned owner and rebinds its active
+        /// session in the same serialized controller boundary.
+        std::unique_ptr<Domain> PrepareRedistribution(CFV::DerivedDataTransfer &, BoundaryMigrationCache &,
+                                                      Diagnostics::SetupProgress = {}) const;
         /// Domain-local preparation operations used by the simulation's
         /// selected update policy. None owns a cross-domain iteration loop.
         [[nodiscard]] StepResult BeginStep(real dt);
@@ -135,13 +163,15 @@ namespace DNDS::Cauchy
             CandidateReservation &operator=(const CandidateReservation &) = delete;
             ~CandidateReservation();
         };
-        /// Detached persistent-ID checkpoint candidate. File I/O and mapping
-        /// finish before return; accepted state changes only on CommitCheckpoint.
+        /// Persistent-ID candidate holding the exclusive trial slot until
+        /// CommitCheckpoint or destruction. Reservations may be retried.
         class CheckpointCandidate
         {
             struct Data;
             std::unique_ptr<Data> _data;
             explicit CheckpointCandidate(std::unique_ptr<Data> data);
+            friend class ConnectedPressureGauge;
+            Runtime::Array<index> &PressureComponents();
             friend class Domain;
 
         public:
@@ -186,12 +216,17 @@ namespace DNDS::Cauchy
         InternalCheckpointCandidate PrepareInternalCheckpoint(
             const std::string &path, const Json &resolved);
         InterfaceDonorPublication PrepareCheckpointInterfaceDonor(
-            CheckpointCandidate &candidate);
+            CheckpointCandidate &candidate, bool reconstructed = false);
         void ReserveCheckpoint(CheckpointCandidate &candidate, bool collectiveChecks = true);
         void CommitCheckpoint(CheckpointCandidate &candidate);
         void CommitInternalCheckpoint(InternalCheckpointCandidate &candidate);
 
         Domain(std::string name, ssp<Geom::UnstructuredMesh> mesh, const DomainSettings &settings, const TimeSettings &time = {},
+               Diagnostics::SetupProgress progress = {});
+        /// Geometry ownership adapter. Cartesian time/state/implicit consumers
+        /// remain a separate acceptance gate from public FiniteVolume Execute;
+        /// unsupported profiles reject before allocating numerical state.
+        Domain(std::string name, PreparedDomainGeometry geometry, const DomainSettings &settings, const TimeSettings &time = {},
                Diagnostics::SetupProgress progress = {});
         /// Pin one accepted generation for synchronous or asynchronous output.
         /// The returned zero-copy snapshot blocks accepted-state publication
@@ -213,6 +248,9 @@ namespace DNDS::Cauchy
         /// Domain-wide (min,max) pairs for all owned cell-mean components.
         /// A trial observation uses the active endpoint for coupled DITR.
         std::vector<real> MeasureStateBounds(bool trial);
+        /// Domain-wide integrated conservative flux, tangential force, and area
+        /// for each requested boundary zone from the last completed RHS evaluation.
+        std::vector<BoundaryFluxIntegral> MeasureBoundaryFluxes(const std::vector<int> &zones);
         /// Synchronous local point refresh using this domain's explicit worker
         /// capacity. No halo exchange; caller ensures ready ghosts when used.
         bool RefreshDerived(DerivedFields &fields, bool onlyIfStale = false) const;
@@ -226,21 +264,43 @@ namespace DNDS::Cauchy
         /// simulation selects Strang for its chemical domains.
         bool UsesStrangSource() const { return _sourceStrang; }
         const StateEpoch &Epoch() const { return _state.epoch; }
+        LinearWork LocalLinearWork() const { return _execution.implicit ? _execution.implicit->Work() : LinearWork{}; }
         const std::vector<NonlinearIterationReport> &LastImplicitStages() const { return _lastImplicit; }
         /// Synchronous sink-neutral nonlinear progress callback. The callback
         /// may buffer/report locally but must not enter unrelated collectives.
-        void SetProgressObserver(std::function<void(const NonlinearProgress &)> observer, index stateBoundsHistoryInterval = 0)
+        void PrepareStateBounds();
+        void SetProgressObserver(std::function<void(const NonlinearProgress &)> observer, index stateBoundsHistoryInterval = 0,
+                                 bool reportReconstructionPositivity = false,
+                                 std::vector<int> boundaryFluxZones = {},
+                                 index boundaryFluxHistoryInterval = 0)
         {
             _progressObserver = std::move(observer);
             _stateBoundsHistoryInterval = stateBoundsHistoryInterval;
+            if (_stateBoundsHistoryInterval > 0)
+                PrepareStateBounds();
+            _reportReconstructionPositivity = reportReconstructionPositivity;
+            _boundaryFluxZones = std::move(boundaryFluxZones);
+            _boundaryFluxHistoryInterval = boundaryFluxHistoryInterval;
+        }
+        void UpdateProgressCadence(index stateBoundsHistoryInterval,
+                                   index boundaryFluxHistoryInterval,
+                                   bool reportReconstructionPositivity)
+        {
+            _stateBoundsHistoryInterval = stateBoundsHistoryInterval;
+            if (_stateBoundsHistoryInterval > 0)
+                PrepareStateBounds();
+            _boundaryFluxHistoryInterval = boundaryFluxHistoryInterval;
+            _reportReconstructionPositivity = reportReconstructionPositivity;
         }
         void SetQuiescentObserver(std::function<void(const NonlinearSolveState &)> observer)
         {
             _quiescentObserver = std::move(observer);
         }
+        /// Apply runtime-steered implicit controls for subsequent and active solves.
+        void UpdateImplicitSettings(const ImplicitSettings &settings);
         index LastCoupledIterations() const { return _lastCoupledIterations; }
-        /// Shared nonlinear policy's selected-component ratio for I+H after
-        /// the two DITR updates. Identical to its single solve report's ratio;
+        /// Maximum of the selected I+H component ratios and the ACM stage
+        /// continuity ratios. Identical to the single solve report's ratio;
         /// <=1 passes the residual check. Zero for other time methods.
         real LastCoupledTargetRatio() const { return _lastCoupledTargetRatio; }
         index LastFaceFallbacks() const { return _lastFallbacks; }
@@ -273,15 +333,22 @@ namespace DNDS::Cauchy
         /// backend/access/allocation exceptions must reach a fail-fast MPI
         /// boundary; catching and continuing to MPI/finalization is unsafe.
         [[nodiscard]] StepResult PrepareStep(real dt);
+        /// Detached snapshot of the most recent completed accepted step.
+        std::optional<StatisticsFrame> ReadStatistics() const;
+        void ResetStatistics();
         void CommitStep();
         void DiscardStep() noexcept
         {
+            if (!_stepClaim)
+                return;
+            _problem.finiteVolume.InvalidateSpatialObservation(*_execution.workspace);
             _state.trialReady = false;
             _state.internalResume = false;
             _state.coordinatedPrepared = false;
             _state.stageGroup.reset();
             if (_state.timeStepper)
                 _state.timeStepper->Discard();
+            _stepClaim.reset();
         }
         [[nodiscard]] StepResult Advance(real dt)
         {
@@ -292,21 +359,20 @@ namespace DNDS::Cauchy
                 DiscardStep();
             return result;
         }
-        /// Recompute an owned integrated residual for inspection. The returned
-        /// workspace is overwritten at the next residual/stage; share/copy
-        /// explicitly if it must outlive that operation. Invalidates any
-        /// prepared trial because the reconstruction/trial workspace is reused.
-        /// Full logical integrated residual; shares overwriteable workspace
-        /// and invalidates any prepared candidate.
+        /// Recompute an integrated residual on an idle domain. May advance VR
+        /// warm work and returns overwriteable scratch. Commit or discard an
+        /// active step first. Use Diagnostics for passive observation.
         const EquationDofs &Residual();
-        /// Collective diagnostics of the accepted state. Recomputes its RHS;
+        /// Collective diagnostics of accepted means and the last evaluated spatial RHS;
         /// no state/time update. Returns mass, energy, rho/p minima, residual L2,
         /// force xyz, VR sweeps/update, density L1/L2/Linf analytic errors, Tmin.
         std::array<real, 14> Diagnostics(const DomainSettings &settings, const std::vector<int> &forceZones);
+        /// Local provenance for the same snapshot used by both output paths.
+        std::optional<BoundaryFluxOrigin> VisualizationFluxOrigin(bool internal) const;
         void WriteVisualization(const std::string &prefix, int hdfDeflateLevel = 0);
         /// Observe the current nonlinear trial at a synchronous progress
         /// boundary. This uses the stage's already-finalized reconstruction and
-        /// never rebuilds or mutates the accepted observation workspace.
+        /// packs primary fields and available finest RHS fluxes on the compute lane.
         void WriteInternalVisualization(const std::string &prefix, int hdfDeflateLevel = 0);
         /// Native parallel restart with persistent cell IDs and per-cell mesh
         /// validation. Default omits reconstruction; opt in for compatible
@@ -328,7 +394,7 @@ namespace DNDS::Cauchy
                                              CheckpointPreparation options = {}) const;
         /// Detached output values from the canonical observation pipeline.
         PreparedVisualization PrepareVisualization(int hdfDeflateLevel);
-        /// Exact nonlinear-iteration snapshot. The caller invokes this only at
+        /// Nonlinear-iteration snapshot using output.implicit.exactCheckpoint. Call only at
         /// the quiescent callback published by the nonlinear controller.
         void WriteInternalCheckpoint(const std::string &path, const Json &resolved,
                                      const NonlinearSolveState &state,

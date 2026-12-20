@@ -6,7 +6,7 @@ checkout=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
 data_root=$(dirname -- "$(git -C "$checkout" rev-parse --path-format=absolute --git-common-dir)")
 mesh=${SUBOFF_MESH:-$data_root/data/mesh/SUBOFF_AFF8-01.cgns}
 exe=${CAUCHY_EXE:-$checkout/build-acm-cuda/app/cauchy.exe}
-config=$checkout/cases/cauchy/acm_suboff_p1_gg_amgx.json
+config=$checkout/cases/cauchy/acm/suboff/acm_suboff_p1_gg_amgx.json
 if [[ ! -r $mesh || ! -x $exe ]]; then
     printf 'Need readable SUBOFF mesh and executable. Checked %s and %s\n' "$mesh" "$exe" >&2
     exit 2

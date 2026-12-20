@@ -1,8 +1,11 @@
+#include "Cauchy/Config/BuildFeatures.hpp"
 #include "Cauchy/Config/LinearProvider.hpp"
 #include "Cauchy/Config/SimulationConfig.hpp"
 #include "Cauchy/Input/StateInput.hpp"
+#include "Cauchy/IO/HDFOutputCompression.hpp"
 #include "DNDS/Config/JsonSchema.hpp"
 #include "DNDS/Algebra/AmgXPreconditioner.hpp"
+#include "DNDS/Runtime/Communication/NCCLTransfer.hpp"
 #include "Geom/Quadratures/QuadratureBase.hpp"
 #include <set>
 
@@ -21,7 +24,11 @@ namespace DNDS::Cauchy
     void SimulationConfig::ValidateDomain(const DomainConfig &domain, int size)
     {
         const auto &settings = domain.settings;
+        RequireBuiltEquation(settings.equation.system == "incompressibleACM", settings.mesh.dimension);
         settings.motion.Validate(settings.mesh.dimension);
+        settings.bodyForcing.Validate();
+        DNDS_check_throw_info(!settings.bodyForcing.enabled || settings.mesh.kind == "cartesian",
+                              "body forcing requires Cartesian solid classification");
         DNDS_check_throw_info(!settings.implicit.requireConvergedReconstruction || settings.numerics.reconstruction != "variational" || settings.numerics.reconstructionTolerance > 0,
                               "strict implicit VR acceptance requires a positive reconstructionTolerance");
         DNDS_check_throw_info(!domain.placement.name.empty() && !domain.placement.ranks.empty(), "Cauchy domain needs a name and ranks");
@@ -42,6 +49,21 @@ namespace DNDS::Cauchy
         else
             settings.implicit.ValidateControls(std::nullopt);
         DNDS_check_throw_info(settings.mesh.dimension == 2 || settings.mesh.dimension == 3, "Cauchy geometric dimension must be 2 or 3");
+        DNDS_check_throw_info(settings.mesh.kind == "unstructured" || settings.mesh.kind == "cartesian", "unknown domain mesh kind");
+        if (settings.mesh.kind == "cartesian")
+        {
+            settings.mesh.cartesian.Validate(settings.mesh.dimension);
+            DNDS_check_throw_info(settings.mesh.file.empty() && settings.mesh.boundaryIds.empty() &&
+                                      settings.mesh.elevation == 0 && settings.mesh.bisect == 0 && !settings.mesh.repartition &&
+                                      settings.mesh.scale == 1 && settings.mesh.rotationZDegrees == 0 &&
+                                      settings.mesh.periodicLengths == (std::array<real, 3>{0, 0, 0}),
+                                  "Cartesian ingress uses cartesian root/size/wall controls; unstructured import, transform and periodic controls are unsupported");
+        }
+        const auto meshCompression = ConfiguredHDFCompression(settings.mesh.hdfDeflateLevel, settings.mesh.hdfBitshuffleLZ4,
+                                                              settings.mesh.hdfCompression, settings.mesh.hdfCompressionLevel);
+        DNDS_check_throw_info(meshCompression.Valid() && settings.mesh.hdfChunkSize >= 0 &&
+                                  (!meshCompression.Enabled() || settings.mesh.hdfChunkSize > 0),
+                              "invalid mesh archive chunk/compression settings");
         DNDS_check_throw_info(settings.initialField.integrationOrder >= 0 &&
                                   settings.initialField.integrationOrder <= Geom::Elem::INT_ORDER_MAX,
                               "initialField.integrationOrder must be in the supported range [0,6]");
@@ -51,6 +73,33 @@ namespace DNDS::Cauchy
         DNDS_check_throw_info(settings.execution.device != "cuda" || settings.execution.deviceOrdinal >= 0,
                               "invalid CUDA device ordinal");
         const auto &numerics = settings.numerics;
+        const auto &wallModel = numerics.wallModel;
+        if (wallModel.search.enabled || !wallModel.archive.empty())
+        {
+            if (wallModel.search.enabled)
+            {
+                DNDS_check_throw_info(wallModel.archive.empty(), "choose either native wall-ray search or a legacy archive");
+                wallModel.search.Validate();
+            }
+            const auto weightValid = [](std::optional<real> weight)
+            { return !weight || (std::isfinite(*weight) && *weight >= 0 && *weight <= 1); };
+            DNDS_check_throw_info(std::isfinite(wallModel.referenceLength) && wallModel.referenceLength > 0 &&
+                                      std::isfinite(wallModel.heatFluxFloor) && wallModel.heatFluxFloor > 0 &&
+                                      weightValid(wallModel.eta) && weightValid(wallModel.lambda),
+                                  "wallModel needs finite positive reference scales and weights in [0,1]");
+            const bool fu = wallModel.eta == 0 && wallModel.lambda == 0;
+            const bool supportedReconstruction = numerics.reconstruction == "gradient" ||
+                                                 (numerics.reconstruction == "variational" &&
+                                                  (fu || (numerics.limiter == "LVR" && numerics.limitedVR.Active())));
+            DNDS_check_throw_info(!settings.execution.overlap &&
+                                      settings.mesh.dimension == 3 && equation.system == "compressible" &&
+                                      equation.eos == "perfectGas" && equation.rans.model == "none" && equation.viscosity > 0 &&
+                                      equation.transport != "inviscid" && supportedReconstruction &&
+                                      numerics.viscousGradient == "polynomial" && !numerics.firstOrderConvection &&
+                                      numerics.isothermalWallInviscidMirror && !numerics.noRsOnWall &&
+                                      settings.implicit.multigrid.levels == 0,
+                                  "wallModel needs nonoverlapping 3-D perfect-gas Navier–Stokes, conservative viscosity, and isothermal wall mirroring; mixed variational reconstruction requires LVR's limited P1 gradient");
+        }
         DNDS_check_throw_info(std::isfinite(numerics.wallDistanceFloor) && numerics.wallDistanceFloor >= 0,
                               "wallDistanceFloor must be finite and nonnegative");
         DNDS_check_throw_info(numerics.vrBoundaryValue == "physicalTrace" || numerics.vrBoundaryValue == "physicalMirrored",
@@ -67,12 +116,24 @@ namespace DNDS::Cauchy
         numerics.cfv.Validate();
         numerics.limitedVR.Validate();
         const auto &riemann = numerics.riemann;
-        DNDS_check_throw_info((numerics.flux != "Roe_M3" && numerics.flux != "Roe_M5") || riemann.fixScale > 0,
+        DNDS_check_throw_info(riemann.rotation == "none" || riemann.rotation == "velocityJump" || riemann.rotation == "faceNormal",
+                              "unknown Cauchy Riemann rotation " + riemann.rotation);
+        DNDS_check_throw_info(riemann.secondaryFlux.empty() ||
+                                  (riemann.rotation != "none" && Riemann::RiemannFlux::Available(riemann.secondaryFlux)),
+                              "a secondary Riemann solver requires rotation and a supported solver name");
+        DNDS_check_throw_info((numerics.flux != "Roe_M3" && numerics.flux != "Roe_M5" &&
+                               riemann.secondaryFlux != "Roe_M3" && riemann.secondaryFlux != "Roe_M5") ||
+                                  riemann.fixScale > 0,
                               "low-dissipation Roe flux requires a positive fixScale divisor");
         DNDS_check_throw_info(std::isfinite(riemann.fixScale) && riemann.fixScale >= 0 && std::isfinite(riemann.incrementScale) && riemann.incrementScale >= 0 &&
                                   std::isfinite(riemann.dLambda) && riemann.dLambda >= 0 && std::isfinite(riemann.referenceMach) && riemann.referenceMach > 0 &&
                                   std::isfinite(riemann.pressureStencilMin) && riemann.pressureStencilMin > 0,
                               "invalid Cauchy Riemann controls");
+        DNDS_check_throw_info(std::isfinite(riemann.pressureRatioStart) && riemann.pressureRatioStart >= 1 &&
+                                  std::isfinite(riemann.pressureRatioFull) && riemann.pressureRatioFull > riemann.pressureRatioStart,
+                              "pressure ramp requires finite ratios with 1 <= start < full");
+        riemann.ValidateDissipation(equation.system == "compressible", equation.rans.model, equation.rans.desScale);
+        riemann.ValidatePressureBlend(equation.system == "compressible", equation.eos == "perfectGas");
         PrimitiveValid(settings.initialPrimitive);
         DNDS_check_throw_info(std::isfinite(settings.initialTemperature) && settings.initialTemperature >= 0 &&
                                   (equation.eos != "perfectGas" || settings.initialMassFractions.empty()),
@@ -102,6 +163,17 @@ namespace DNDS::Cauchy
                                       (equation.eos != "perfectGas" && (condition.kind == "farfield" || condition.kind == "analytic")),
                                   "boundary mass fractions require a prescribed mixture state");
             validateProfile(condition.profile);
+            if (condition.wallFunction != "resolved")
+            {
+                const bool acm = equation.system == "incompressibleACM";
+                DNDS_check_throw_info(condition.wallFunction == "allmarasKnopp" ||
+                                          (condition.wallFunction == "nicholsNelson" && !acm),
+                                      "zone " + zone + ": invalid wallFunction for this equation family");
+                DNDS_check_throw_info(condition.kind == "noSlipWall" &&
+                                          (equation.rans.model == "SA" || equation.rans.model == "KOmegaSST") &&
+                                          (acm || equation.eos == "perfectGas") && equation.viscosity > 0,
+                                      "zone " + zone + ": wallFunction requires a viscous SA or SST no-slip wall");
+            }
             if (condition.kind == "totalConditionInlet")
                 DNDS_check_throw_info(!condition.state.is_null() &&
                                           Physics::StateInput::Parse(condition.state).form == Physics::StateInput::Form::TotalPT,
@@ -119,6 +191,26 @@ namespace DNDS::Cauchy
                                   "wall thermal/velocity parameters supplied to a non-wall condition");
         }
     }
+    void RiemannSettings::ValidatePressureBlend(bool compressible, bool perfectGas) const
+    {
+        using Flux = Riemann::PressureBlendFlux;
+        DNDS_check_throw_info(pressureBlendFlux == Flux::None || pressureBlendFlux == Flux::LLF || pressureBlendFlux == Flux::HLLE || pressureBlendFlux == Flux::HLL,
+                              "unknown pressure blend flux");
+        DNDS_check_throw_info(pressureBlendFlux == Flux::None || compressible, "pressure flux blending requires compressible flow");
+        DNDS_check_throw_info(pressureBlendFlux != Flux::HLLE || perfectGas, "HLLE pressure flux blending requires a perfect-gas equation");
+    }
+    void RiemannSettings::ValidateDissipation(bool compressible, std::string_view ransModel, real desScale) const
+    {
+        DNDS_check_throw_info(dissipationMode >= Riemann::DissipationMode::FullUpwind && dissipationMode <= Riemann::DissipationMode::DES,
+                              "riemann.dissipationMode must be fullUpwind, constant, or DES");
+        DNDS_check_throw_info(std::isfinite(dissipationCoefficient) && dissipationCoefficient >= 0 && dissipationCoefficient <= 1,
+                              "riemann.dissipationCoefficient must lie in [0,1]");
+        DNDS_check_throw_info(dissipationMode == Riemann::DissipationMode::FullUpwind || compressible,
+                              "Riemann dissipation control requires a compressible equation");
+        DNDS_check_throw_info(dissipationMode != Riemann::DissipationMode::DES ||
+                                  ((ransModel == "SA" || ransModel == "KOmegaSST") && desScale > 0 && desScale <= 100),
+                              "DES dissipation requires active SA or SST hybrid RANS (0 < desScale <= 100)");
+    }
     void NumericsSettings::ValidatePositivity() const
     {
         DNDS_check_throw_info(std::isfinite(temperatureFloor) && temperatureFloor > 0 && std::isfinite(densityFloor) && densityFloor > 0 &&
@@ -133,7 +225,7 @@ namespace DNDS::Cauchy
     }
     void DITRTimeSettings::Validate() const
     {
-        DNDS_check_throw_info((variant == "U2R2" || variant == "U2R1") && std::isfinite(fraction) && fraction > 0 && fraction < real(2) / 3 &&
+        DNDS_check_throw_info(confirmations >= 0 && (variant == "U2R2" || variant == "U2R1") && std::isfinite(fraction) && fraction > 0 && fraction < real(2) / 3 &&
                                   std::isfinite(theta) && theta > 0 && (!iterations || *iterations > 0) && (!minIterations || *minIterations >= 0) &&
                                   (!iterations || !minIterations || *minIterations <= *iterations) &&
                                   (!relativeTolerance || (std::isfinite(*relativeTolerance) && *relativeTolerance >= 0)) &&
@@ -164,6 +256,17 @@ namespace DNDS::Cauchy
                                   std::isfinite(increaseLimit) && increaseLimit >= 1,
                               "invalid Euler physical timestep positivity/growth controls");
     }
+    real ImplicitSettings::AlgebraicRateRatio(real rms, std::optional<real> reference) const
+    {
+        DNDS_check_throw_info(std::isfinite(rms) && rms >= 0 &&
+                                  (!reference || (std::isfinite(*reference) && *reference >= 0)),
+                              "invalid algebraic rate or reference");
+        if (!reference && !algebraicRateTolerance)
+            return 0; // No relative test before the first stage observation.
+        const real target = std::max(algebraicRateTolerance, algebraicRateRelativeTolerance * reference.value_or(0));
+        constexpr real limit = std::numeric_limits<real>::max();
+        return target > 0 ? std::min(rms / target, limit) : (rms == 0 ? real(0) : limit);
+    }
     void ImplicitSettings::Validate() const
     {
         ValidateComponents(5);
@@ -177,6 +280,7 @@ namespace DNDS::Cauchy
     {
         DNDS_check_throw_info(nIterCellSmoothScale >= 0, "nIterCellSmoothScale must be nonnegative");
         DNDS_check_throw_info(linear.amgxAggregateSize == 0 || linear.amgxAggregateSize == 2 || linear.amgxAggregateSize == 4 || linear.amgxAggregateSize == 8, "amgxAggregateSize must be 0, 2, 4 or 8");
+        DNDS_check_throw_info(linear.amgMaxLevels >= 1, "amgMaxLevels must be at least 1");
         const auto validMatrixTable = [](const ImplicitMatrixTableSettings &table)
         {
             const size_t alignment = table.allocationAlignmentBytes;
@@ -184,22 +288,26 @@ namespace DNDS::Cauchy
                    table.rowStridePaddingMultiple > 0 && (!alignment || !(alignment & (alignment - 1)));
         };
         const index width = components.value_or(0); // Only used for a known equation width.
-        const bool usesAMG = EffectiveLinearProvider(linear) == "amgx";
+        const auto provider = EffectiveLinearProvider(linear);
+        const bool usesAMGX = provider == "amgx";
         DNDS_check_throw_info(validMatrixTable(linear.matrixStorage.diagonal) && validMatrixTable(linear.matrixStorage.inverse) &&
                                   validMatrixTable(linear.matrixStorage.offDiagonal) &&
                                   (linear.matrixStorage.indices == "auto" || linear.matrixStorage.indices == "int32" || linear.matrixStorage.indices == "int64"),
                               "invalid independent linear matrix storage settings");
-        DNDS_check_throw_info((linear.matrixStorage.amgxStorage == "upload" || linear.matrixStorage.amgxStorage == "native") &&
-                                  (linear.matrixStorage.amgxStorage != "native" || (usesAMG &&
-                                                                                    linear.matrixStorage.diagonal.rowStridePaddingMultiple == 1 && linear.matrixStorage.offDiagonal.rowStridePaddingMultiple == 1)),
-                              "native AmgX storage requires the AmgX backend with compact block rows");
-        DNDS_check_throw_info(!usesAMG || (linear.matrixStorage.indices != "int64" && linear.matrixStorage.diagonal.layout == "aos" &&
-                                           linear.matrixStorage.offDiagonal.layout == "aos" &&
-                                           (!components || ((width * width) % linear.matrixStorage.diagonal.rowStridePaddingMultiple == 0 &&
-                                                            (width * width) % linear.matrixStorage.offDiagonal.rowStridePaddingMultiple == 0))),
+        DNDS_check_throw_info(linear.matrixStorage.amgxStorage == "upload" || linear.matrixStorage.amgxStorage == "native",
+                              "unknown AMG fine-matrix storage mode");
+        DNDS_check_throw_info(!usesAMGX || (ResolveLinearIndices(linear.matrixStorage.indices) == LinearIndexStorage::Int32 && linear.matrixStorage.diagonal.layout == "aos" &&
+                                            linear.matrixStorage.offDiagonal.layout == "aos" &&
+                                            (!components || ((width * width) % linear.matrixStorage.diagonal.rowStridePaddingMultiple == 0 &&
+                                                             (width * width) % linear.matrixStorage.offDiagonal.rowStridePaddingMultiple == 0))),
                               "copy-free AmgX requires primary int32 sparse indices and aos diagonal/off-diagonal blocks");
+        if ((usesAMGX || provider == "amg") && linear.matrixStorage.amgxStorage == "native")
+            DNDS_check_throw_info(linear.matrixStorage.diagonal.layout == "aos" && linear.matrixStorage.offDiagonal.layout == "aos" &&
+                                      linear.matrixStorage.diagonal.rowStridePaddingMultiple == 1 && linear.matrixStorage.offDiagonal.rowStridePaddingMultiple == 1,
+                                  "native AMG fine-matrix storage requires compact AoS block rows");
         DNDS_check_throw_info((normOrder == 1 || normOrder == 2) &&
-                                  (residualReference == "initial" || residualReference == "runningMaximum"),
+                                  (residualReference == "initial" || residualReference == "runningMaximum" ||
+                                   residualReference == "stepRunningMaximum"),
                               "invalid implicit residual norm/reference/components");
         std::vector<std::string> selected;
         for (const auto &component : residualComponents)
@@ -209,6 +317,17 @@ namespace DNDS::Cauchy
         }
         const auto nonnegative = [](real value)
         { return std::isfinite(value) && value >= 0; };
+        for (const auto &term : convergenceConditions)
+        {
+            DNDS_check_throw_info((term.combine == "and" || (term.combine == "or" && &term != &convergenceConditions.front())) &&
+                                      !term.components.empty() && (!term.relativeTolerance || nonnegative(*term.relativeTolerance)) &&
+                                      (!term.absoluteTolerance || nonnegative(*term.absoluteTolerance)),
+                                  "invalid residual condition, connector or tolerance");
+            std::set<std::string> names;
+            for (const auto &name : term.components)
+                DNDS_check_throw_info(!name.empty() && name != "auto" && names.insert(name).second,
+                                      "convergence conditions require distinct explicit component names");
+        }
         std::vector<int> updated;
         for (const auto component : multigrid.updateComponents)
         {
@@ -221,9 +340,11 @@ namespace DNDS::Cauchy
                                   !updatePolicy.empty() &&
                                   iterations > 0 && minIterations >= 0 && minIterations <= iterations && consoleInterval >= 0 &&
                                   nonnegative(relativeTolerance) && nonnegative(absoluteTolerance) &&
-                                  std::isfinite(algebraicRateTolerance) && algebraicRateTolerance > 0 &&
+                                  nonnegative(algebraicRateTolerance) && nonnegative(algebraicRateRelativeTolerance) &&
+                                  algebraicRateRelativeTolerance < 1 && (algebraicRateTolerance > 0 || algebraicRateRelativeTolerance > 0) &&
                                   std::isfinite(pseudoCFL) && pseudoCFL > 0 && std::isfinite(maxPseudoCFL) && maxPseudoCFL >= pseudoCFL &&
-                                  std::isfinite(pseudoGrowth) && pseudoGrowth >= 1 && std::isfinite(relaxation) && relaxation > 0 && relaxation <= 1 &&
+                                  std::isfinite(pseudoGrowth) && pseudoGrowth >= 1 && pseudoGrowthStart >= 0 &&
+                                  std::isfinite(relaxation) && relaxation > 0 && relaxation <= 1 &&
                                   std::isfinite(ransRelaxation) && ransRelaxation > 0 && ransRelaxation <= 1,
                               "invalid implicit nonlinear/diagonal/pseudo-time controls");
         DNDS_check_throw_info((linear.cudaJacobiMapping == "thread" || linear.cudaJacobiMapping == "componentGroup") &&
@@ -238,7 +359,7 @@ namespace DNDS::Cauchy
                                   (linear.stopping == "residual" || (linear.stopping == "fixedCount" && linear.method != "gmres")) &&
                                   linear.iterations > 0 && linear.residualCheckInterval > 0 && linear.subspace > 0 && linear.subspace < INT_MAX &&
                                   nonnegative(linear.relativeTolerance) && nonnegative(linear.absoluteTolerance) && sgs.sweeps > 0 && ilu.fill >= -1 && ilu.fill <= 5 && ilu.preconditionerCorrections > 0 &&
-                                  (ilu.ordering == "natural" || ilu.ordering == "rcm") &&
+                                  (ilu.ordering == "natural" || ilu.ordering == "rcm" || ilu.ordering == "boostRcm" || ilu.ordering == "boostMmd" || ilu.ordering == "metis") &&
                                   (!sgs.exchangeBetweenSweeps || EffectiveLinearProvider(linear) == "sgs"),
                               "invalid implicit linear/SGS/ILU controls");
         DNDS_check_throw_info((positivity.rhsFPPMode == "none" || positivity.rhsFPPMode == "rhs" || positivity.rhsFPPMode == "dTau") &&
@@ -311,6 +432,12 @@ namespace DNDS::Cauchy
             return Kernel::FP64MatrixShared;
         if (reconstructionKernel == "floatFloatPipelined")
             return Kernel::FloatFloatPipelined;
+        if (reconstructionKernel == "fp64V2")
+            return Kernel::FP64V2;
+        if (reconstructionKernel == "fp64V2SIMT")
+            return Kernel::FP64V2SIMT;
+        if (reconstructionKernel == "fp64V2MMA")
+            return Kernel::FP64V2MMA;
         if (reconstructionKernel == "fp64Pipelined")
             return Kernel::FP64Pipelined;
         if (reconstructionKernel == "fp64TensorAsync")
@@ -350,9 +477,10 @@ namespace DNDS::Cauchy
         const auto reconstructionKernel = s.execution.ReconstructionKernel();
         const auto &storage = s.numerics.cfv.storage;
         require(!(storage.PackedRawB() || storage.PackedInverse()) ||
-                    (cuda && storage.Raw() && s.numerics.reconstruction == "variational" && !amgVR &&
-                     (s.execution.reconstructionKernel == "auto" || reconstructionKernel == CFV::ReconstructionDeviceKernel::FP64Pipelined)),
-                "FP32 raw matrix storage requires CUDA variational relaxation with reconstructionKernel=auto or fp64Pipelined");
+                    (storage.Raw() && s.numerics.reconstruction == "variational" && !amgVR &&
+                     (!cuda || reconstructionKernel == CFV::ReconstructionDeviceKernel::FP64 ||
+                      IsV2Sweep(reconstructionKernel) || reconstructionKernel == CFV::ReconstructionDeviceKernel::FP64Pipelined)),
+                "FP32 raw matrix storage requires variational relaxation with a compatible CPU or CUDA sweep");
         require(cuda || reconstructionKernel == CFV::ReconstructionDeviceKernel::FP64,
                 "nondefault reconstruction kernel requires CUDA");
 #ifndef DNDS_USE_CCCL_COMPUTE
@@ -405,7 +533,7 @@ namespace DNDS::Cauchy
                         "one RHS launch requires one common reduced arithmetic type");
                 reducedArithmetic = *precision;
             }
-        require(s.numerics.limiter != "LVR" || reconstructionKernel == CFV::ReconstructionDeviceKernel::FP64 ||
+        require(s.numerics.limiter != "LVR" || IsV2Sweep(reconstructionKernel) || reconstructionKernel == CFV::ReconstructionDeviceKernel::FP64 ||
                     reconstructionKernel == CFV::ReconstructionDeviceKernel::FP64Pipelined,
                 "LVR currently requires the fp64 or fp64Pipelined reconstruction kernel");
         require(s.execution.device == "cpu" || cuda, "residual/BC/reconstruction backend " + s.execution.device);
@@ -413,7 +541,11 @@ namespace DNDS::Cauchy
         require(!cuda, "backend cuda requires a CUDA-enabled build");
 #endif
         require(s.execution.layout == "aos" || s.execution.layout == "soa" || s.execution.layout == "aosoa32", "flow layout " + s.execution.layout);
-        require(s.execution.communication == "mpi-direct", "transport " + s.execution.communication);
+        require(s.execution.nonlinearReduction == "mpi" || (cuda && s.execution.nonlinearReduction == "nccl"), "nonlinear reduction " + s.execution.nonlinearReduction);
+        require(s.execution.communication == "mpi-direct" || (cuda && s.execution.communication == "nccl"), "transport " + s.execution.communication);
+        require((s.execution.communication != "nccl" && s.execution.nonlinearReduction != "nccl") ||
+                    Runtime::NCCLTransferProvider::Available(),
+                "NCCL communication requires an NCCL-enabled build");
         require(s.execution.communicationExecution == "caller" || s.execution.communicationExecution == "worker", "communication execution " + s.execution.communicationExecution);
         if (s.execution.communicationExecution == "worker")
         {
@@ -429,7 +561,9 @@ namespace DNDS::Cauchy
             require(s.numerics.limiter == "none" || s.numerics.limiter == "Barth",
                     "ACM supports unlimited reconstruction or Barth limiting of P1 gradients");
             require(!s.numerics.positivity, "ACM has relative pressure and no thermodynamic positivity limiter");
-            require(s.implicit.sourceJacobianMode == "center", "ACM source Jacobian uses the cell mean");
+            require(s.implicit.sourceJacobianMode == "center" ||
+                        (s.bodyForcing.enabled && s.equation.rans.model == "none"),
+                    "ACM source records currently require laminar body forcing; RANS uses the cell mean");
             require(s.numerics.flux == "Roe" || s.numerics.flux == "rusanov", "ACM Roe or rusanov flux");
             require(s.equation.rans.model != "RealizableKE", "ACM RANS requires SA, Wilcox or SST");
             require(!s.equation.rans.useQCR, "ACM RANS uses linear eddy-viscosity stress");
@@ -445,8 +579,10 @@ namespace DNDS::Cauchy
                 full(s.implicit.ResolveCoarseLevel(l));
         }
         const bool mixture = s.equation.eos == "idealGasMixture";
+        const auto &riemann = s.numerics.riemann;
+        require(riemann.rotation == "none" || (!acm && !mixture), "rotated Riemann flux requires a perfect-gas compressible equation");
         const bool rans = s.equation.rans.model != "none", extended = mixture || rans;
-        const bool comparisonSweep = reconstructionKernel != CFV::ReconstructionDeviceKernel::FP64 &&
+        const bool comparisonSweep = !IsV2Sweep(reconstructionKernel) && reconstructionKernel != CFV::ReconstructionDeviceKernel::FP64 &&
                                      reconstructionKernel != CFV::ReconstructionDeviceKernel::FP64Pipelined;
         require(!comparisonSweep || (s.mesh.dimension == 3 && s.numerics.reconstruction == "variational" &&
                                      s.numerics.cfv.maxOrder == 3 && !extended && !acm &&
@@ -463,6 +599,12 @@ namespace DNDS::Cauchy
             const auto solver = Riemann::RiemannFlux::Resolve(s.numerics.flux).Kind();
             require(solver >= Riemann::Solver::Roe && solver <= Riemann::Solver::Roe_M9,
                     "reduced dissipation currently requires the Roe family");
+            if (!riemann.secondaryFlux.empty())
+            {
+                const auto secondary = Riemann::RiemannFlux::Resolve(riemann.secondaryFlux).Kind();
+                require(secondary >= Riemann::Solver::Roe && secondary <= Riemann::Solver::Roe_M9,
+                        "reduced dissipation requires a Roe-family secondary flux");
+            }
         }
         const auto requireLinear = [&](const ImplicitSettings &implicit, const std::string &level)
         {
@@ -471,8 +613,8 @@ namespace DNDS::Cauchy
             if (provider == "amg")
                 require(!cuda && assembledBlocks, level + " CPU AMG requires assembled host full blocks");
             if (provider == "amgx")
-                require(cuda && assembledBlocks && Algebra::AmgXPreconditioner::Available() && domain.placement.ranks.size() == 1,
-                        level + " AmgX requires assembled CUDA full blocks, one rank and the single-device provider in this build");
+                require(cuda && assembledBlocks && Algebra::AmgXPreconditioner::Available(),
+                        level + " AmgX requires assembled CUDA full blocks and a compiled provider");
             if (cuda)
             {
                 require(DeviceLinearProvider(provider), level + " CUDA linear solve requires Jacobi, AmgX defect correction or GMRES with Jacobi/AmgX");
@@ -526,41 +668,67 @@ namespace DNDS::Cauchy
                         s.equation.viscosityReferenceTemperature == 1 && s.equation.sutherlandConstant == 0,
                     "mixture transport uses its material, not a perfect-gas viscosity law");
         }
+        require(Riemann::RiemannFlux::Available(s.numerics.flux), "numerical flux " + s.numerics.flux);
         if (extended && !acm)
         {
             require(s.initialProfile.kind == "constant", "nonconstant extended equation initialization");
             const auto flux = Riemann::RiemannFlux::Resolve(s.numerics.flux);
             require((!mixture || flux.Kind() == Riemann::Solver::Rusanov) && !s.numerics.faceFallback,
                     "extended equation thermodynamic flux preparation/face fallback");
-            require(!s.numerics.riemann.useStencil || (!flux.UsesTransverseSignal() && !flux.UsesPressureStencil()),
+            require(!mixture || !riemann.useStencil || (!flux.UsesTransverseSignal() && !flux.UsesPressureStencil()),
                     "extended equation wave/pressure stencil auxiliary inputs");
-            require(s.numerics.limiter == "none" || s.numerics.limiter == "Barth" || s.numerics.limiter == "WBAP",
+            require(NumericsSettings::IsP1Limiter(s.numerics.limiter) ||
+                        (!mixture && s.numerics.limiter == "LVR"),
                     "extended equation limiter");
             require(s.equation.transport != "NewtonianFourier" || s.numerics.viscousGradient == "polynomial", "extended equation viscous gradient");
             require(!s.implicit.roeDissipation, "extended equation Roe Jacobian");
         }
         require(s.initialField.Empty() || s.initialProfile.kind == "constant", "spatial overrides require a constant background profile");
-        require(Riemann::RiemannFlux::Available(s.numerics.flux), "numerical flux " + s.numerics.flux);
         require(s.numerics.reconstruction == "constant" || s.numerics.reconstruction == "gradient" || s.numerics.reconstruction == "variational", "reconstruction " + s.numerics.reconstruction);
         require(!s.numerics.ransP1Overlay || (rans && s.numerics.reconstruction == "variational"),
                 "RANS P1 overlay requires RANS and variational reconstruction");
         require(!s.numerics.ransCellCenterViscosity || rans, "cell-center turbulent viscosity requires RANS");
         require(s.implicit.sourceJacobianMode == "center" || s.implicit.sourceJacobianMode == "rhsQuadrature", "source Jacobian mode " + s.implicit.sourceJacobianMode);
-        require(s.implicit.sourceJacobianMode != "rhsQuadrature" || s.numerics.reconstruction == "variational", "rhsQuadrature source Jacobian requires variational reconstruction");
-        require(s.implicit.sourceJacobianMode != "rhsQuadrature" || s.equation.source != "none" || rans, "rhsQuadrature source Jacobian requires an active volume source");
+        require(s.implicit.sourceJacobianMode != "rhsQuadrature" || s.numerics.reconstruction == "variational" || s.bodyForcing.enabled,
+                "rhsQuadrature source Jacobian requires variational reconstruction or mean body forcing");
+        require(s.implicit.sourceJacobianMode != "rhsQuadrature" || s.equation.source != "none" || rans || s.bodyForcing.enabled,
+                "rhsQuadrature source Jacobian requires an active volume source");
         require(s.numerics.gradient == "leastSquares" || s.numerics.gradient == "greenGauss" || s.numerics.gradient == "ggmp", "gradient " + s.numerics.gradient);
         require(s.numerics.viscousGradient == "primitive" || s.numerics.viscousGradient == "polynomial", "viscous gradient " + s.numerics.viscousGradient);
-        require(s.numerics.limiter == "none" || s.numerics.limiter == "Barth" ||
-                    s.numerics.limiter == "WBAP" || s.numerics.limiter == "LVR",
+        require(NumericsSettings::IsP1Limiter(s.numerics.limiter) || s.numerics.limiter == "LVR",
                 "limiter " + s.numerics.limiter);
-        require(s.numerics.limiter != "Barth" || s.numerics.reconstruction == "gradient" || s.numerics.UsesRANSGradientBarth(),
-                "Barth requires direct gradient reconstruction or a variational RANS P1 overlay");
+        require(!NumericsSettings::IsP1OnlyLimiter(s.numerics.limiter) ||
+                    s.numerics.reconstruction == "gradient" || s.numerics.UsesRANSGradientLimiterAlias(),
+                "Barth and WBAP_Barth require direct gradient reconstruction or a variational RANS P1 overlay");
         require(s.numerics.limiter != "WBAP" || s.numerics.reconstruction != "constant",
                 "WBAP needs gradient or variational reconstruction");
         require(s.numerics.limiter != "LVR" || (s.numerics.reconstruction == "variational" && s.numerics.cfv.maxOrder >= 2), "LVR needs degree2/3 variational reconstruction");
+        require(NumericsSettings::IsP1Limiter(s.numerics.p1Limiter), "P1 limiter");
+        require(s.numerics.gradientCharacteristics != GradientCharacteristics::Unknown, "gradient characteristic representation");
+        require(s.numerics.gradientCharacteristics != GradientCharacteristics::MatrixFree || s.equation.eos == "perfectGas",
+                "matrixFree gradient characteristics require perfectGas");
+        require(s.numerics.limiter != "LVR" || s.numerics.P1Limiter() != "none", "LVR requires a P1 slope limiter");
+        require(!acm || !s.numerics.P1UsesWBAP() ||
+                    (s.numerics.reconstruction != "gradient" && !s.numerics.ransP1Overlay),
+                "ACM direct P1 limiter supports Barth or none");
         require(!s.implicit.multigrid.levels || (s.numerics.reconstruction == "variational" && s.numerics.cfv.maxOrder >= 2), "polynomial FAS requires high-order variational reconstruction");
+        const auto &coarseLimiter = s.implicit.multigrid.coarseGradientLimiter;
+        require(coarseLimiter.empty() || NumericsSettings::IsP1Limiter(coarseLimiter), "coarse P1 limiter");
+        require(!acm || coarseLimiter.empty() || coarseLimiter == "none" || coarseLimiter == "Barth",
+                "ACM coarse P1 limiter supports Barth or none");
+        const auto &mirror = s.numerics.wbapMirrorBoundaries;
+        for (const auto &kind : mirror.kinds)
+            require(kind == "slipWall", "WBAP mirror kind must be slipWall");
+        for (const auto &[zone, selected] : mirror.zones)
+            require(s.boundaries.count(zone) != 0, "WBAP mirror selector references unknown boundary zone " + zone);
         for (const auto &[zone, condition] : s.boundaries)
         {
+            if (mirror.Selected(zone, condition.kind))
+            {
+                require(condition.kind == "slipWall", "WBAP mirror requires a uniform slip wall in zone " + zone);
+                require(condition.velocity == Vector3{} && s.motion.translationVelocity == Vector3{} && s.motion.angularVelocity == Vector3{},
+                        "WBAP mirror supports stationary walls in a stationary frame in zone " + zone);
+            }
             const bool common = condition.kind == "extrapolate" || condition.kind == "farfield" ||
                                 condition.kind == "slipWall" || condition.kind == "noSlipWall" || condition.kind == "interface";
             const bool familyBC = acm ? condition.kind == "velocityInlet" || condition.kind == "pressureOutlet" : condition.kind == "totalConditionInlet" || condition.kind == "analytic" || condition.kind == "doubleMachBottom";
@@ -587,6 +755,6 @@ namespace DNDS::Cauchy
                                                                       : "perfectGas/flow5") +
                      (rans ? "+" + s.equation.rans.model : ""),
                  backend + s.numerics.flux, backend + s.equation.transport,
-                 "cfv/" + s.numerics.reconstruction, "cfv/" + s.numerics.limiter, "runtime/mpi-direct"}};
+                 "cfv/" + s.numerics.reconstruction, "cfv/" + s.numerics.limiter, "runtime/" + s.execution.communication}};
     }
 }

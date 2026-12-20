@@ -9,7 +9,7 @@ namespace DNDS::Cauchy::CPU
                                              EquationBlockArrayView<const real> species, EquationBlockArrayView<real> target,
                                              Physics::Thermodynamics::IdealGasMixture::PointEvaluator &evaluator, int independent,
                                              real dt, const Physics::Chemistry::ReactorStepSettings &controls, real sourceScale,
-                                             index begin, index end) noexcept
+                                             index begin, index end, Runtime::ArrayView<const uint8_t> activity) noexcept
         {
             auto rhoY = evaluator.SpeciesInput();
             for (index iCell = begin; iCell < end; ++iCell)
@@ -17,7 +17,7 @@ namespace DNDS::Cauchy::CPU
                 for (index iBlock = 0; iBlock < index(from.size()); ++iBlock)
                     for (index j = 0; j < from[iBlock].ComponentNumber(); ++j)
                         to[iBlock](iCell, j) = from[iBlock](iCell, j);
-                if (dt == 0 || sourceScale == 0)
+                if ((activity.RowCount() && !activity(iCell, 0)) || dt == 0 || sourceScale == 0)
                     continue;
                 FlowState stateFlow;
                 for (int j = 0; j < 5; ++j)
@@ -38,17 +38,19 @@ namespace DNDS::Cauchy::CPU
                                         SpanView<const EquationBlockArrayView<real>> to, EquationBlockArrayView<const real> flow,
                                         EquationBlockArrayView<const real> species, EquationBlockArrayView<real> target,
                                         Physics::Thermodynamics::IdealGasMixture::PointEvaluator &evaluator, int independent,
-                                        real dt, const Physics::Chemistry::ReactorStepSettings &controls, real sourceScale) noexcept
+                                        real dt, const Physics::Chemistry::ReactorStepSettings &controls, real sourceScale,
+                                        Runtime::ArrayView<const uint8_t> activity) noexcept
     {
         // A caller explicitly lending one mutable reactor context requests one
         // serial range. The pool overload supplies actual private OMP workers.
-        return AdvanceChemicalRange(from, to, flow, species, target, evaluator, independent, dt, controls, sourceScale, 0, flow.RowCount());
+        return AdvanceChemicalRange(from, to, flow, species, target, evaluator, independent, dt, controls, sourceScale, 0, flow.RowCount(), activity);
     }
     NumericalStatus AdvanceChemicalRows(SpanView<const EquationBlockArrayView<const real>> from,
                                         SpanView<const EquationBlockArrayView<real>> to, EquationBlockArrayView<const real> flow,
                                         EquationBlockArrayView<const real> species, EquationBlockArrayView<real> target,
                                         SpanView<Physics::Thermodynamics::IdealGasMixture::PointEvaluator> workers, int independent,
-                                        real dt, const Physics::Chemistry::ReactorStepSettings &controls, real sourceScale) noexcept
+                                        real dt, const Physics::Chemistry::ReactorStepSettings &controls, real sourceScale,
+                                        Runtime::ArrayView<const uint8_t> activity) noexcept
     {
         if (workers.empty())
             return {NumericalError::InvalidInput, 1, -1};
@@ -56,7 +58,7 @@ namespace DNDS::Cauchy::CPU
                                   {
             const index begin = part * (flow.RowCount() / workers.size()) + std::min(part, flow.RowCount() % workers.size());
             const index end = begin + flow.RowCount() / workers.size() + (part < flow.RowCount() % workers.size());
-            return AdvanceChemicalRange(from, to, flow, species, target, workers[part], independent, dt, controls, sourceScale, begin, end); });
+            return AdvanceChemicalRange(from, to, flow, species, target, workers[part], independent, dt, controls, sourceScale, begin, end, activity); });
     }
     NumericalStatus EvaluateChemicalRows(EquationBlockArrayView<const real> flow, EquationBlockArrayView<const real> rhoY,
                                          EquationBlockArrayView<real> sourceSpecies, SpanView<const EquationBlockArrayView<real>> nonchemical,

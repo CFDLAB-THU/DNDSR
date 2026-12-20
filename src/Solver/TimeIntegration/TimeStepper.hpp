@@ -56,7 +56,7 @@ namespace DNDS::ODE
         /// restore recreates bindings against the caller-provided trial.
         struct ActiveCheckpoint
         {
-            int schemaVersion = 2;
+            int schemaVersion = 3;
             std::string method;
             /// Mathematical method parameters, not stopping/output controls.
             /// Active stages cannot be interpreted using another DITR tableau.
@@ -83,6 +83,7 @@ namespace DNDS::ODE
         bool _pending = false, _pendingSteady = false;
         LocalStage _local;
         DITRSettings _ditrSettings;
+        RateHistory _rateHistory;
         std::unique_ptr<DITR> _ditr;
         bool _stagesActive = false, _stagePrepared = false;
         std::optional<TimeEquationCoefficients> _preparedEquation;
@@ -135,15 +136,16 @@ namespace DNDS::ODE
         }
 
     public:
-        StateTimeStepper(const Field &prototype, std::string method, LocalStage local = {}, DITRSettings ditr = {}, Operations operations = {})
-            : _operations(std::move(operations)), _method(std::move(method)), _local(std::move(local)), _ditrSettings(ditr)
+        StateTimeStepper(const Field &prototype, std::string method, LocalStage local = {}, DITRSettings ditr = {}, Operations operations = {},
+                         RateHistory history = RateHistory::Full)
+            : _operations(std::move(operations)), _method(std::move(method)), _local(std::move(local)), _ditrSettings(ditr), _rateHistory(history)
         {
             if (_method == "bdf1" || _method == "bdf2")
                 _bdf = std::make_unique<BDFMethod<State, Operations>>(prototype, _method == "bdf2" ? 2 : 1, _operations);
             else if (_method == "ditr")
-                _ditr = std::make_unique<DITR>(prototype, ditr.fraction, ditr.theta, ditr.variant, _local, _operations);
+                _ditr = std::make_unique<DITR>(prototype, ditr.fraction, ditr.theta, ditr.variant, _local, _operations, history);
             else
-                _dirk = std::make_unique<DIRKMethod<State, Operations>>(prototype, _method, _operations);
+                _dirk = std::make_unique<DIRKMethod<State, Operations>>(prototype, _method, _operations, history);
         }
         StateTimeStepper(const StateTimeStepper &) = delete;
         StateTimeStepper &operator=(const StateTimeStepper &) = delete;
@@ -161,10 +163,46 @@ namespace DNDS::ODE
         /// replacing the live accepted history.
         std::unique_ptr<StateTimeStepper> Fresh() const
         {
-            return std::make_unique<StateTimeStepper>(Prototype(), _method, _local, _ditrSettings, _operations);
+            return std::make_unique<StateTimeStepper>(Prototype(), _method, _local, _ditrSettings, _operations, _rateHistory);
         }
         bool HasHistory() const { return _bdf && _bdf->HasHistory(); }
         bool HasPendingTrial() const { return _pending; }
+        /// Transfer live method payloads directly to this freshly prepared
+        /// destination. No checkpoint clones or third set of stage fields.
+        /// copy must preserve each field's meaning while remapping owned rows;
+        /// all asynchronous writes finish before return. The caller replaces
+        /// its old StageGroup ticket with ActiveGroup() after publication.
+        template <class Copy>
+        void TransferFrom(const StateTimeStepper &source, Field &trial, Copy &&copy, bool currentRateReady = false)
+        {
+            DNDS_check_throw_info(_method == source._method && bool(_ditr) == bool(source._ditr) &&
+                                      _rateHistory == source._rateHistory,
+                                  "time migration changed method or rate history");
+            const bool active = source._stagesActive || source._pending;
+            if (_bdf)
+                _bdf->TransferFrom(*source._bdf, active, copy);
+            if (_dirk)
+                _dirk->TransferFrom(*source._dirk, active, source._nextStage + int(source._stagePrepared && currentRateReady), copy);
+            if (_ditr)
+                _ditr->TransferFrom(*source._ditr, trial, copy);
+            _pendingDt = source._pendingDt;
+            _startTime = source._startTime;
+            _pending = source._pending;
+            _pendingSteady = source._pendingSteady;
+            _stagesActive = source._stagesActive;
+            _stagePrepared = source._stagePrepared;
+            _nextStage = source._nextStage;
+            _preparedEquation = source._preparedEquation;
+            _preparedSource.reset();
+            _preparedState.reset();
+            if (_stagePrepared)
+            {
+                _preparedState.emplace(trial);
+                if (!_ditr)
+                    _preparedSource.emplace(Source());
+            }
+            ++_stageGeneration;
+        }
         /// Serialized group count: DIRK tableau stages, otherwise one group.
         int GroupNumber() const { return _dirk ? _dirk->StageNumber() : 1; }
         int CoupledStageNumber() const { return _ditr ? 2 : 1; }
@@ -324,6 +362,16 @@ namespace DNDS::ODE
                          : OptionalRef<const Field>{};
         }
 
+        /// DIRK owns a persistent rate for each stage. The terminal nonlinear
+        /// observer fills this slot before any exact internal checkpoint.
+        OptionalRef<Field> ImplicitStageRate(const StageGroup &group, const Field &trial)
+        {
+            ValidateGroup(group, trial);
+            if (_dirk && group.implicit)
+                return std::ref(_dirk->Rate(_nextStage));
+            return {};
+        }
+
         /// Finish one update's mathematical dependency publication. DITR
         /// refreshes the corrected stage rate; DIRK needs its final rate only
         /// when CompleteGroup is called after convergence.
@@ -338,11 +386,11 @@ namespace DNDS::ODE
         /// Method-specific coupled stopping residual. Ordinary one-stage
         /// defects are assembled by the common spatial/mass operator instead.
         void AssembleStoppingResidual(const StageGroup &group,
-                                      const Field &trial, Field &residual)
+                                      const Field &trial, Field &residual, Field *middle = nullptr)
         {
             ValidateGroup(group, trial);
             DNDS_check_throw_info(_ditr, "this group uses the ordinary stage defect");
-            _ditr->AssembleStoppingResidual(trial, residual);
+            _ditr->AssembleStoppingResidual(trial, residual, middle);
         }
 
         /// Complete a successful group, publishing only method-owned stage
@@ -414,7 +462,11 @@ namespace DNDS::ODE
             _bdf->RestoreHistory(previous, dt);
         }
 
-        ActiveCheckpoint CaptureActive(const Field &trial) const
+        struct CheckpointStorage
+        {
+            bool storeInitial = true, storePrevious = true, storeCurrentRate = true;
+        };
+        ActiveCheckpoint CaptureActive(const Field &trial, CheckpointStorage storage = {}) const
         {
             ActiveCheckpoint checkpoint;
             checkpoint.method = _method;
@@ -437,12 +489,12 @@ namespace DNDS::ODE
                     const auto control = _ditr->CheckpointControl();
                     checkpoint.ditrTime = control.time;
                     checkpoint.ditrDt = control.dt;
-                    append("ditr_initial", _ditr->InitialState());
+                    if (storage.storeInitial)
+                        append("ditr_initial", _ditr->InitialState());
                     append("ditr_middle", _ditr->IntermediateState());
                     append("ditr_initial_rate", _ditr->InitialRate());
                     append("ditr_middle_rate", _ditr->IntermediateRate());
                     append("ditr_end_rate", _ditr->EndpointRate());
-                    append("ditr_res_other", _ditr->ResidualOther());
                     return;
                 }
                 DNDS_check_throw_info(_stagesActive && _stagePrepared && _preparedEquation,
@@ -455,15 +507,16 @@ namespace DNDS::ODE
                 {
                     checkpoint.bdfHistory = _bdf->HasHistory();
                     checkpoint.bdfPreviousDt = _bdf->PreviousDt();
-                    append("time_initial", _bdf->InitialState());
-                    append("time_source", _bdf->PreparedSource());
-                    append("bdf_previous", _bdf->PreviousStorage());
+                    if (storage.storeInitial)
+                        append("time_initial", _bdf->InitialState());
+                    if (storage.storePrevious && checkpoint.bdfHistory)
+                        append("bdf_previous", _bdf->PreviousState());
                 }
                 else
                 {
-                    append("time_initial", _dirk->InitialState());
-                    append("time_source", _dirk->Source());
-                    for (index stage = 0; stage < index(_dirk->Rates().size()); ++stage)
+                    if (storage.storeInitial)
+                        append("time_initial", _dirk->InitialState());
+                    for (int stage = 0; stage < _nextStage + int(storage.storeCurrentRate); ++stage)
                         append("dirk_rate_" + std::to_string(stage), _dirk->Rates()[size_t(stage)]);
                 } });
             return checkpoint;
@@ -473,7 +526,7 @@ namespace DNDS::ODE
         {
             RunLocal([&]
                      {
-                DNDS_check_throw_info(checkpoint.schemaVersion == 2 && checkpoint.method == _method &&
+                DNDS_check_throw_info((checkpoint.schemaVersion == 2 || checkpoint.schemaVersion == 3) && checkpoint.method == _method &&
                                           checkpoint.names.size() == checkpoint.fields.size(),
                                       "time checkpoint method or payload schema differs");
                 // Check the mathematical signature before mutating trial or
@@ -506,7 +559,7 @@ namespace DNDS::ODE
                     _ditr->RestoreActive(trial, {checkpoint.ditrTime, checkpoint.ditrDt},
                                          payload("ditr_initial"), payload("ditr_middle"),
                                          payload("ditr_initial_rate"), payload("ditr_middle_rate"),
-                                         payload("ditr_end_rate"), payload("ditr_res_other"));
+                                         payload("ditr_end_rate"));
                     _stagesActive = _stagePrepared = true;
                     _nextStage = 0;
                     _preparedState.emplace(trial);
@@ -518,19 +571,25 @@ namespace DNDS::ODE
                                           checkpoint.nextStage >= 0 && checkpoint.nextStage < GroupNumber(),
                                       "serialized time checkpoint has no prepared stage");
                 checkpoint.equation.Validate();
+                _nextStage = checkpoint.nextStage;
                 if (_bdf)
-                    _bdf->RestoreActive(payload("time_initial"), payload("bdf_previous"), payload("time_source"),
-                                        checkpoint.bdfHistory, checkpoint.bdfPreviousDt);
+                {
+                    _bdf->RestoreActive(payload("time_initial"), checkpoint.bdfHistory ? &payload("bdf_previous") : nullptr,
+                                        checkpoint.bdfPreviousDt);
+                    _bdf->PrepareSource(_startTime, _pendingDt, _pendingSteady);
+                }
                 else
                 {
                     std::vector<std::reference_wrapper<const Field>> rates;
-                    for (index stage = 0; stage < index(_dirk->Rates().size()); ++stage)
+                    const auto current = "dirk_rate_" + std::to_string(_nextStage);
+                    const bool hasCurrent = std::find(checkpoint.names.begin(), checkpoint.names.end(), current) != checkpoint.names.end();
+                    for (int stage = 0; stage < _nextStage + int(hasCurrent); ++stage)
                         rates.push_back(std::cref(payload("dirk_rate_" + std::to_string(stage))));
-                    _dirk->RestoreActive(payload("time_initial"), payload("time_source"), rates);
+                    _dirk->RestoreActive(payload("time_initial"), rates);
+                    _dirk->PrepareSource(_nextStage, _startTime, _pendingDt);
                 }
                 _stagesActive = true;
                 _stagePrepared = true;
-                _nextStage = checkpoint.nextStage;
                 _preparedEquation = checkpoint.equation;
                 _preparedState.emplace(trial);
                 _preparedSource.emplace(Source());

@@ -16,5 +16,6 @@ namespace DNDS::Cauchy::CPU
     void PrepareOutputFields(EquationLayoutView<const real> state, int species,
                              Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::TableRows> output,
                              Runtime::ArrayView<NumericalStatus, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> status,
-                             SpanView<OutputFieldsWorker> workers) noexcept;
+                             SpanView<OutputFieldsWorker> workers,
+                             Runtime::ArrayView<const uint8_t> active = {}) noexcept;
 }

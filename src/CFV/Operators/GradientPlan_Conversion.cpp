@@ -1,5 +1,6 @@
 #include "CFV/Plans/GradientPlan.hpp"
 #include "CFV/Detail/GradientKernels.hpp"
+#include "CFV/Detail/CartesianGradient.hpp"
 #include "DNDS/Runtime/Execution/EagerArray.hpp"
 #include "Geom/Access/MeshAccess.hpp"
 #include "DNDS/Runtime/Execution/CUDAExecution.hpp"
@@ -14,7 +15,7 @@ namespace DNDS::CFV
         const index gradientWidth = toCoefficients ? source.Width() : destination.Width();
         const index coefficientWidth = toCoefficients ? destination.Width() : source.Width();
         DNDS_check_throw_info(gradientWidth > 0 && gradientWidth % dimension == 0 && modes >= dimension &&
-                                  coefficientWidth == (gradientWidth / dimension) * modes && reconstruction.Space().Same(_data->metrics.Space()) &&
+                                  coefficientWidth == (gradientWidth / dimension) * modes && reconstruction.MigrationMetrics().SameNumericalDomain(_data->metrics) &&
                                   (!toCoefficients || !ghost),
                               "linear gradient conversion has incompatible shape or row space");
         _data->metrics.ValidateField(source, source.Width());
@@ -23,7 +24,11 @@ namespace DNDS::CFV
         const auto &output = ghost ? destination.Ghost() : destination.Owned();
         DNDS_check_throw_info(input.Identity() != output.Identity() && !Algebra::Detail::Overlaps(input.Storage(), output.Storage()),
                               "linear gradient conversion output overlaps input");
-        if (Device().space == R::MemorySpace::CUDA)
+        // Reconstruction supplies logical metadata only. The gradient owner
+        // supplies all placed geometry used by synchronous or queued conversion.
+        DNDS_check_throw_info(reconstruction.MigrationMetrics().IsCartesian() == IsCartesian(),
+                              "gradient conversion reconstruction backend differs");
+        if (Device().space == R::MemorySpace::CUDA && !IsCartesian())
             DNDS_check_throw_info(input.Layout().Kind() == R::RowLayoutKind::Table && output.Layout().Kind() == R::RowLayoutKind::Table,
                                   "CUDA linear gradient conversion requires AoS tables");
     }
@@ -31,6 +36,15 @@ namespace DNDS::CFV
                                      bool toCoefficients, bool ghost) const
     {
         ValidateConversion(source, destination, reconstruction, toCoefficients, ghost);
+        if (IsCartesian())
+        {
+            R::EagerEngine engine;
+            const auto stream = Device() == R::Device::Host() ? engine.CreateCPUStream()
+                                                              : engine.CreateStream(std::make_shared<R::CUDALauncher>(Device().ordinal));
+            ConvertFields(engine, stream, source, destination, reconstruction, toCoefficients, ghost);
+            engine.Close();
+            return;
+        }
         if (Device() != R::Device::Host())
         {
 #ifndef DNDS_USE_CUDA
@@ -46,7 +60,7 @@ namespace DNDS::CFV
         const auto geometry = _data->metrics.AcquireRead();
         const auto input = (ghost ? source.Ghost() : source.Owned()).Read();
         auto output = (ghost ? destination.Ghost() : destination.Owned()).Write();
-        Detail::ConvertGradient(geometry.View().cells, input.View<R::UniformTableRows>(), output.View<R::UniformTableRows>(),
+        Detail::ConvertGradient(geometry.View().cellScale, input.View<R::UniformTableRows>(), output.View<R::UniformTableRows>(),
                                 ghost ? _data->metrics.NumCell() : 0, _data->metrics.Dimension(), reconstruction.NRecDOF(), toCoefficients);
     }
     void GradientPlan::ConvertFields(R::EagerEngine &engine, const R::ExecutionStream &stream,
@@ -62,6 +76,12 @@ namespace DNDS::CFV
 #ifndef DNDS_USE_CUDA
         DNDS_check_throw_info(Device() == R::Device::Host(), "CUDA gradient conversion is not built");
 #endif
+        if (IsCartesian())
+        {
+            Detail::SubmitCartesianGradientConversion(_data->Cartesian(), _data->metrics, engine, stream,
+                                                      source, destination, reconstruction.NRecDOF(), toCoefficients, ghost, firstComponent, componentCount);
+            return;
+        }
         auto geometry = std::make_shared<Geom::MeshReadAccess>(_data->metrics.AcquireMeshRead());
         const int dimension = _data->metrics.Dimension();
         const index firstCell = ghost ? _data->metrics.NumCell() : 0, modes = reconstruction.NRecDOF();
@@ -77,7 +97,7 @@ namespace DNDS::CFV
                                 Detail::LaunchGradientConversion(context, cells, input, output, firstCell, dimension, modes, toCoefficients, firstComponent, componentCount);
 #endif
                         },
-                        R::ReadAs<R::FixedRows<8>>(_data->metrics.CellMetrics()), R::ReadAs<R::UniformTableRows>(ghost ? source.Ghost() : source.Owned()), outputOperand);
+                        R::ReadAs<R::FixedRows<1>>(_data->metrics.CellScales()), R::ReadAs<R::UniformTableRows>(ghost ? source.Ghost() : source.Owned()), outputOperand);
     }
     void GradientPlan::ConvertToCoefficients(const FVField &gradient, const VariationalReconstructionPlan &reconstruction, FVField &coefficients) const
     {

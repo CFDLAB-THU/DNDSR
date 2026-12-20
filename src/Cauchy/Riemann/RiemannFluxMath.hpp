@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Cauchy/Riemann/RiemannFlux.hpp"
+#include "Physics/RiemannRotation.hpp"
 #include <algorithm>
 
 /** @file RiemannFluxMath.hpp
@@ -19,7 +20,10 @@ namespace DNDS::Cauchy::Riemann::Math
     template <class Scalar>
     DNDS_DEVICE_CALLABLE inline Scalar DenominatorGuard() noexcept
     {
-        return DNDS::Math::ScalarMax(Scalar(verySmallReal), DNDS::Math::ScalarMinPositive<Scalar>());
+        if constexpr (sizeof(Scalar) < sizeof(double))
+            return DNDS::Math::ScalarMinPositive<Scalar>();
+        else
+            return DNDS::Math::ScalarMax(Scalar(verySmallReal), DNDS::Math::ScalarMinPositive<Scalar>());
     }
     template <class Scalar>
     DNDS_DEVICE_CALLABLE inline Scalar ScalarSignTol(Scalar value, Scalar tolerance) noexcept
@@ -41,12 +45,17 @@ namespace DNDS::Cauchy::Riemann::Math
         return result;
     }
     template <class Scalar>
-    DNDS_DEVICE_CALLABLE inline Vector3T<Scalar> Velocity(const AcousticStateT<Scalar> &state)
+    DNDS_DEVICE_CALLABLE inline Vector3T<Scalar> Velocity(const FlowStateT<Scalar> &state)
     {
         Vector3T<Scalar> result;
         for (int d = 0; d < 3; ++d)
-            result[d] = state.flow.conservative[1 + d] / state.flow.conservative[0];
+            result[d] = state[1 + d] / state[0];
         return result;
+    }
+    template <class Scalar>
+    DNDS_DEVICE_CALLABLE inline Vector3T<Scalar> Velocity(const AcousticStateT<Scalar> &state)
+    {
+        return Velocity(state.flow.conservative);
     }
     template <class Scalar>
     DNDS_DEVICE_CALLABLE inline Vector3T<Scalar> Relative(Vector3T<Scalar> velocity, const Vector3T<Scalar> &grid)
@@ -59,8 +68,64 @@ namespace DNDS::Cauchy::Riemann::Math
     DNDS_DEVICE_CALLABLE inline Scalar NormalSpeed(const AcousticStateT<Scalar> &state, const FluxInputT<Scalar> &input) { return Dot(Relative(Velocity(state), input.gridVelocity), input.normal); }
     template <class Scalar>
     DNDS_DEVICE_CALLABLE inline const AcousticStateT<Scalar> &Mean(const FluxInputT<Scalar> &input, bool left) { return left ? (input.leftMean ? *input.leftMean : input.left) : (input.rightMean ? *input.rightMean : input.right); }
-    DNDS_DEVICE_CALLABLE inline bool AUSM(Solver kind) { return kind >= Solver::AUSMPWPlus; }
     DNDS_DEVICE_CALLABLE inline bool Roe(Solver kind) { return kind >= Solver::Roe && kind <= Solver::Roe_M9; }
+
+    /// The secondary solver acts along the rotation axis, and the primary
+    /// solver along the orthogonal remainder of the quadrature normal.
+    /// EvaluateDirection prepares any direction-dependent thermodynamics
+    /// and dispatches the solver for that direction.
+    template <class Scalar, class EvaluateDirection>
+    DNDS_DEVICE_CALLABLE inline FluxResultT<Scalar> EvaluateDirections(
+        Solver primary, Rotation rotation, const FlowStateT<Scalar> &leftMean, const FlowStateT<Scalar> &rightMean,
+        const Vector3T<Scalar> &normal, const Vector3T<Scalar> &faceNormal, EvaluateDirection evaluate) noexcept
+    {
+        if (!rotation.Enabled())
+            return evaluate(primary, normal);
+
+        const auto leftVelocity = Velocity(leftMean), rightVelocity = Velocity(rightMean);
+        Vector3T<Scalar> velocityJump{};
+        for (int d = 0; d < 3; ++d)
+            velocityJump[d] = rightVelocity[d] - leftVelocity[d];
+        const Scalar jump = DNDS::Math::ScalarSqrt(Dot(velocityJump, velocityJump));
+        const Scalar speed = DNDS::Math::ScalarSqrt(Dot(leftVelocity, leftVelocity)) +
+                             DNDS::Math::ScalarSqrt(Dot(rightVelocity, rightVelocity));
+        if (DNDS::Physics::RiemannRotationSmallJump(jump, speed))
+            return evaluate(primary, normal);
+
+        const auto axis = rotation.mode == RotationMode::VelocityJump
+                              ? DNDS::Physics::RiemannVelocityJumpAxis<3>(velocityJump, jump, speed, faceNormal)
+                              : faceNormal;
+        const Scalar secondaryWeight = Dot(axis, normal);
+        Vector3T<Scalar> tangent{};
+        for (int d = 0; d < 3; ++d)
+            tangent[d] = normal[d] - secondaryWeight * axis[d];
+        const Scalar primaryWeight = DNDS::Math::ScalarSqrt(Dot(tangent, tangent));
+        // At alignment the remainder has no flux contribution or usable
+        // direction. Evaluate on the actual normal to retain a unit vector.
+        if (primaryWeight <= Scalar(8) * DNDS::Math::ScalarEpsilon<Scalar>())
+        {
+            auto aligned = evaluate(rotation.secondary, normal);
+            aligned.rotated = true;
+            return aligned;
+        }
+        for (auto &value : tangent)
+            value /= primaryWeight;
+        const auto secondary = evaluate(rotation.secondary, axis);
+        auto result = evaluate(primary, tangent);
+        for (int j = 0; j < 5; ++j)
+            result.flux[j] = primaryWeight * result.flux[j] + secondaryWeight * secondary.flux[j];
+        const auto acoustic = [](const FluxResultT<Scalar> &waves)
+        {
+            return DNDS::Math::ScalarMax(DNDS::Math::ScalarAbs(waves.acousticMinus - waves.contact),
+                                         DNDS::Math::ScalarAbs(waves.acousticPlus - waves.contact));
+        };
+        const Scalar sound = DNDS::Math::ScalarMax(acoustic(result), acoustic(secondary));
+        result.contact = DNDS::Math::ScalarSqrt(result.contact * result.contact + secondary.contact * secondary.contact);
+        result.acousticMinus = DNDS::Math::ScalarAbs(result.contact - sound);
+        result.acousticPlus = result.contact + sound;
+        result.rotated = true;
+        return result;
+    }
     template <class Scalar>
     DNDS_DEVICE_CALLABLE inline void EntropyFix(int scheme, Scalar aL, Scalar aR, Scalar a, Scalar uL, Scalar uR, Scalar u, Scalar velocityMagnitude, const FluxSettingsT<Scalar> &settings, FluxResultT<Scalar> &result)
     {
@@ -289,28 +354,78 @@ namespace DNDS::Cauchy::Riemann::Math
     }
 
     template <class Scalar>
+    DNDS_DEVICE_CALLABLE inline WaveBoundsT<Scalar> HLLBounds(Scalar uL, Scalar uR, Scalar aL, Scalar aR) noexcept
+    {
+        return {DNDS::Math::ScalarMin(uL - aL, uR - aR), DNDS::Math::ScalarMax(uL + aL, uR + aR)};
+    }
+
+    /// Clip the wave speeds at zero so the same formula covers both
+    /// supersonic limits and the intermediate HLL state.
+    template <class Scalar>
+    DNDS_DEVICE_CALLABLE inline FlowStateT<Scalar> TwoWaveFlux(
+        const AcousticStateT<Scalar> &left, const AcousticStateT<Scalar> &right,
+        const FlowStateT<Scalar> &fluxLeft, const FlowStateT<Scalar> &fluxRight, WaveBoundsT<Scalar> bounds) noexcept
+    {
+        const Scalar sl = DNDS::Math::ScalarMin(bounds.left, Scalar(0));
+        const Scalar sr = DNDS::Math::ScalarMax(bounds.right, Scalar(0));
+        const Scalar span = sr - sl;
+        const Scalar denominator = span > 0 ? span : Scalar(1);
+        const Scalar weightL = span > 0 ? sr / denominator : Scalar(.5);
+        const Scalar weightR = span > 0 ? -sl / denominator : Scalar(.5);
+        const Scalar jumpWeight = weightL * sl;
+        FlowStateT<Scalar> flux;
+        for (int j = 0; j < 5; ++j)
+            flux[j] = weightL * fluxLeft[j] + weightR * fluxRight[j] +
+                      jumpWeight * (right.flow.conservative[j] - left.flow.conservative[j]);
+        return flux;
+    }
+
+    template <class Scalar>
     DNDS_DEVICE_CALLABLE inline FluxResultT<Scalar> Evaluate(Solver solver, const FluxInputT<Scalar> &input, const FluxSettingsT<Scalar> &settings) noexcept
     {
         const auto &left = input.left.flow.conservative, &right = input.right.flow.conservative;
         const auto fluxLeft = PhysicalFlux(input.left.flow, input.normal, input.gridVelocity), fluxRight = PhysicalFlux(input.right.flow, input.normal, input.gridVelocity);
-        const auto &meanL = Mean(input, true), &meanR = Mean(input, false);
-        const Scalar uL = NormalSpeed(meanL, input), uR = NormalSpeed(meanR, input);
         FluxResultT<Scalar> result{};
+        const Scalar alpha = settings.dissipationScale;
+        const auto blendWithCentral = [&]()
+        {
+            if (alpha != Scalar(1))
+                for (int j = 0; j < 5; ++j)
+                {
+                    const Scalar central = Scalar(.5) * (fluxLeft[j] + fluxRight[j]);
+                    result.flux[j] = alpha == Scalar(0) ? central : central + alpha * (result.flux[j] - central);
+                }
+            return result;
+        };
         if (solver == Solver::Rusanov || solver == Solver::Roe_M2)
         {
             const auto dissipation = RusanovDissipation(input, result);
             for (int j = 0; j < 5; ++j)
-                result.flux[j] = Scalar(.5) * (fluxLeft[j] + fluxRight[j] - dissipation[j]);
+                result.flux[j] = Scalar(.5) * (fluxLeft[j] + fluxRight[j] - alpha * dissipation[j]);
             return result;
         }
-        if (AUSM(solver))
+        if (solver == Solver::HLL || solver == Solver::HLLE)
+        {
+            const Scalar uL = NormalSpeed(input.left, input), uR = NormalSpeed(input.right, input);
+            const auto bounds = solver == Solver::HLLE
+                                    ? *input.outerWaves
+                                    : HLLBounds(uL, uR, input.left.soundSpeed, input.right.soundSpeed);
+            result.flux = TwoWaveFlux(input.left, input.right, fluxLeft, fluxRight, bounds);
+            result.acousticMinus = DNDS::Math::ScalarAbs(bounds.left);
+            result.contact = DNDS::Math::ScalarAbs(Scalar(.5) * (uL + uR));
+            result.acousticPlus = DNDS::Math::ScalarAbs(bounds.right);
+            return blendWithCentral();
+        }
+        const auto &meanL = Mean(input, true), &meanR = Mean(input, false);
+        const Scalar uL = NormalSpeed(meanL, input), uR = NormalSpeed(meanR, input);
+        if (IsAUSM(solver))
         {
             result.flux = AUSMFlux(solver, input, settings);
             const Scalar u = Scalar(.5) * (uL + uR), a = DNDS::Math::ScalarMax(meanL.soundSpeed, meanR.soundSpeed);
             result.acousticMinus = DNDS::Math::ScalarAbs(u - a);
             result.contact = DNDS::Math::ScalarAbs(u);
             result.acousticPlus = DNDS::Math::ScalarAbs(u + a);
-            return result;
+            return blendWithCentral();
         }
         if (solver == Solver::HLLC)
         {
@@ -325,39 +440,40 @@ namespace DNDS::Cauchy::Riemann::Math
             if (sl >= 0)
             {
                 result.flux = fluxLeft;
-                return result;
+                return blendWithCentral();
             }
             if (sr <= 0)
             {
                 result.flux = fluxRight;
-                return result;
+                return blendWithCentral();
             }
-            const Scalar denominator = left[0] * (sl - uL) - right[0] * (sr - uR);
             const Scalar faceL = NormalSpeed(input.left, input), faceR = NormalSpeed(input.right, input);
-            const Scalar contact = DNDS::Math::ScalarAbs(denominator) > DenominatorGuard<Scalar>() ? (input.right.flow.pressure - input.left.flow.pressure + left[0] * faceL * (sl - uL) - right[0] * faceR * (sr - uR)) / denominator : 0;
+            const Scalar gridNormal = Dot(input.gridVelocity, input.normal);
+            const Scalar denominator = left[0] * (sl - faceL) - right[0] * (sr - faceR);
+            const Scalar contact = DNDS::Math::ScalarAbs(denominator) > DenominatorGuard<Scalar>() ? (input.right.flow.pressure - input.left.flow.pressure + left[0] * faceL * (sl - faceL) - right[0] * faceR * (sr - faceR)) / denominator : 0;
             const bool upstream = contact >= 0;
             const auto &state = upstream ? left : right, &physical = upstream ? fluxLeft : fluxRight;
-            const Scalar wave = upstream ? sl : sr, velocity = upstream ? uL : uR, pressure = upstream ? input.left.flow.pressure : input.right.flow.pressure;
+            const Scalar wave = upstream ? sl : sr, velocity = upstream ? faceL : faceR, pressure = upstream ? input.left.flow.pressure : input.right.flow.pressure;
             const Scalar div = wave - contact;
             if (DNDS::Math::ScalarAbs(div) < DenominatorGuard<Scalar>())
             {
                 result.flux = physical;
-                return result;
+                return blendWithCentral();
             }
             const Scalar starPressure = pressure + state[0] * (wave - velocity) * (contact - velocity);
             for (int j = 0; j < 5; ++j)
             {
-                const Scalar direction = j == 0 ? 0 : j == 4 ? contact
+                const Scalar direction = j == 0 ? 0 : j == 4 ? contact + gridNormal
                                                              : input.normal[j - 1];
                 result.flux[j] = ((state[j] * wave - physical[j]) * contact + direction * starPressure * wave) / div;
             }
-            return result;
+            return blendWithCentral();
         }
         if (Roe(solver))
         {
             const auto dissipation = RoeDissipation(solver, input, settings, result);
             for (int j = 0; j < 5; ++j)
-                result.flux[j] = Scalar(.5) * (fluxLeft[j] + fluxRight[j] - dissipation[j]);
+                result.flux[j] = Scalar(.5) * (fluxLeft[j] + fluxRight[j] - alpha * dissipation[j]);
             return result;
         }
         const auto &roe = *input.roe;
@@ -377,6 +493,7 @@ namespace DNDS::Cauchy::Riemann::Math
                                                                : roe.velocity[j - 1];
                 result.flux[j] = (sp * fluxLeft[j] - sm * fluxRight[j]) / div + (sp * sm / div) * (right[j] - left[j] - dfix * contactMode * waves.contact);
             }
+            return blendWithCentral();
         }
         else
         {
@@ -385,7 +502,7 @@ namespace DNDS::Cauchy::Riemann::Math
             result.acousticPlus = DNDS::Math::ScalarAbs(((sp + sm) * (u + a) - 2 * sp * sm) / (sp - sm));
             const auto dissipation = Dissipation(input, waves, result);
             for (int j = 0; j < 5; ++j)
-                result.flux[j] = Scalar(.5) * (fluxLeft[j] + fluxRight[j] - dissipation[j]);
+                result.flux[j] = Scalar(.5) * (fluxLeft[j] + fluxRight[j] - alpha * dissipation[j]);
         }
         return result;
     }

@@ -6,16 +6,6 @@ namespace DNDS::CFV
 {
     namespace R = Runtime;
 
-    PolynomialSamplingPlan PolynomialSamplingPlan::FromSharedBasis(
-        FiniteVolumePlan metrics, VariationalReconstructionPlan reconstruction,
-        const R::Array<index> &cells, const R::Array<real> &points,
-        const R::Array<real> &basis, const R::Array<index> &rows,
-        int derivatives, bool cacheDerivatives, R::ExecutionContext sourceContext)
-    {
-        return PolynomialSamplingPlan(metrics, reconstruction, cells, points, cacheDerivatives,
-                                      sourceContext, SharedBasisInput{basis, rows, derivatives});
-    }
-
     PolynomialSamplingPlan PolynomialSamplingPlan::WithOutputRows(const R::Array<index> &rows, index totalRows) const
     {
         Validate();
@@ -25,7 +15,8 @@ namespace DNDS::CFV
                               "sampling output scatter map needs host query rows and sufficient output extent");
         auto result = *this;
         result._outputSize = totalRows;
-        result._outputRows = R::Array<index>(R::RowLayout::Dense(QueryNumber(), 1));
+        IndexBounds::Cast<LocalIndex>(totalRows, "CFV sampling output rows");
+        result._outputRows = R::Array<LocalIndex>(R::RowLayout::Dense(QueryNumber(), 1));
         const auto read = rows.Read();
         const auto input = read.View<R::FixedRows<1>>();
         auto write = result._outputRows.Write();
@@ -55,13 +46,14 @@ namespace DNDS::CFV
         DNDS_check_throw_info(derivatives - 1 <= _maximumDerivative, "sampling derivative restriction cannot widen the original contract");
         auto result = *this;
         result._maximumDerivative = derivatives - 1;
-        if (_cachedDerivatives >= derivatives && (_points.RowCount() || _moments.RowCount() || _cellGeometry.RowCount()))
+        if (!IsCartesian() && _cachedDerivatives >= derivatives && (_points.RowCount() || Unstructured().moments.RowCount() || Unstructured().cellCent.RowCount() || Unstructured().cellScale.RowCount()))
         {
             // These are metadata-only empty arrays on the same backend. Basis
             // and maps retain their original allocations; no payload is copied.
             result._points = R::Array<real>(R::RowLayout::Dense(0, 3), Device());
-            result._moments = R::Array<real>(R::RowLayout::Dense(0, 0), Device());
-            result._cellGeometry = R::Array<real>(R::RowLayout::Dense(0, 8), Device());
+            result.Unstructured().moments = R::Array<real>(R::RowLayout::Dense(0, 0), Device());
+            result.Unstructured().cellCent = R::Array<real>(R::RowLayout::Dense(0, 3), Device());
+            result.Unstructured().cellScale = R::Array<real>(R::RowLayout::Dense(0, 1), Device());
         }
         result.NameOwnedBuffers();
         result.FreezeBasis();
@@ -74,8 +66,8 @@ namespace DNDS::CFV
         _points.SetName(_name + "/points", DNDS_ALLOCATION_SITE());
         _basisRows.SetName(_name + "/basisRows", DNDS_ALLOCATION_SITE());
         _outputRows.SetName(_name + "/outputRows", DNDS_ALLOCATION_SITE());
-        if (_ownsBasis)
-            _basis.SetName(_name + "/basis", DNDS_ALLOCATION_SITE());
+        if (!IsCartesian() && Unstructured().ownsBasis)
+            Unstructured().basis.SetName(_name + "/basis", DNDS_ALLOCATION_SITE());
         _empty.SetName(_name + "/empty", DNDS_ALLOCATION_SITE());
         // Moments and cell geometry retain their shared owner names. Borrowed
         // face/source basis keeps its publication name, regardless of consumers.

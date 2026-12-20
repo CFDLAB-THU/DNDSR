@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Cauchy/Physics/FlowState.hpp"
+#include "DNDS/Config/IndexWidths.hpp"
 #include "DNDS/Runtime/Array/Array.hpp"
 
 namespace DNDS::Cauchy
@@ -8,7 +9,7 @@ namespace DNDS::Cauchy
     /// A row of the extracted boundary mesh, expressed in the source FV order.
     struct BoundaryOutputRow
     {
-        index face, cell, auxiliary, boundaryBegin, quadratureBegin, count;
+        LocalIndex face, cell, auxiliary, boundaryBegin, quadratureBegin, count;
         Vector3 normal;
         real area;
         int zone;

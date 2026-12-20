@@ -4,14 +4,15 @@
 #include "Cauchy/Implicit/CUDA/FrozenJacobianKernels_Point.hpp"
 #include "DNDS/Runtime/Execution/KernelArguments.hpp"
 #include <cuda_runtime.h>
+#include <cuda_pipeline.h>
 
 namespace DNDS::Cauchy::CUDA
 {
     namespace R = Runtime;
     namespace
     {
-        template <int N>
-        __device__ NumericalStatus AddPoint(const FrozenJacobianInput &s, index iCell,
+        template <int N, class Stencil>
+        __device__ NumericalStatus AddPoint(const FrozenJacobianInputT<Stencil> &s, index iCell,
                                             const JacobianPointRecord &point,
                                             const std::array<real, N> &input, std::array<real, N> &result)
         {
@@ -34,40 +35,172 @@ namespace DNDS::Cauchy::CUDA
                                                      s.pressure(point.other, 0), s.radius(point.auxiliary, 0), s.radius(point.auxiliary, 1), magnitudes, input, result);
         }
 
-        template <int N>
-        __global__ void Assemble(FrozenJacobianInput s, Runtime::RowSelection selected,
+        /// Load each single-incidence block's operands once, then write its
+        /// analytic columns in their original order. General incidence sums,
+        /// periodic frames and Roe dissipation retain the common action path.
+        template <int N, class Stencil>
+        __global__ void Assemble(FrozenJacobianInputT<Stencil> s, LocalRowSelection selected,
                                  Algebra::BlockMatrixArrayView<real> output, FrozenJacobianStatus status)
         {
+            // Two private banks per thread overlap the next neighbor's fixed
+            // state loads with this block's algebra. The odd FP64 stride avoids
+            // even-stride bank aliasing; no persistent/global cache is added.
+            constexpr int pitch = 2 * N + 1;
+            extern __shared__ real cached[];
+            const auto cacheRow = [&](int slot)
+            { return cached + (index(slot) * blockDim.x + threadIdx.x) * pitch; };
             for (index iRow = index(blockIdx.x) * blockDim.x + threadIdx.x;
                  iRow < selected.RowCount(); iRow += index(gridDim.x) * blockDim.x)
             {
-                const index iCell = selected.RowAt(iRow);
+                const index cell = selected.RowAt(iRow);
                 NumericalStatus checked{};
-                for (index iBlock = 0; iBlock < s.geometry.columns.RowSize(iCell) && checked; ++iBlock)
+                if (!s.geometry.IsActive(cell))
                 {
-
+                    status(cell, 0) = checked;
+                    continue;
+                }
+                const index blockCount = s.geometry.columns.RowSize(cell);
+                const index firstIncidence = s.geometry.blockOffsets(cell, 0);
+                const auto stage = [&](index nextBlock, int slot)
+                {
+                    if (nextBlock < blockCount)
+                    {
+                        const auto nextIncidences = s.geometry.incidences[firstIncidence + nextBlock];
+                        if (nextIncidences.size() == 1)
+                        {
+                            const auto next = s.geometry.Point(cell, nextIncidences[0]);
+                            const auto mean = s.means[next.other];
+                            const auto derivative = s.pressureDerivative[next.other];
+                            for (int j = 0; j < N; ++j)
+                            {
+                                __pipeline_memcpy_async(cacheRow(slot) + j, &mean[j], sizeof(real));
+                                __pipeline_memcpy_async(cacheRow(slot) + N + j, &derivative[j], sizeof(real));
+                            }
+                        }
+                    }
+                    __pipeline_commit();
+                };
+                stage(0, 0);
+                for (index block = 0; block < blockCount && checked; ++block)
+                {
+                    __pipeline_wait_prior(0);
+                    stage(block + 1, int((block + 1) & 1));
+                    const auto incidences = s.geometry.incidences[firstIncidence + block];
+                    const auto destination = output(cell, block);
+                    const auto store = [&](int i, int j, real value)
+                    {
+                        destination[Algebra::DenseBlockEntry<N>(i, j, N, output.rowMajorBlocks)] = value;
+                    };
+                    if (incidences.size() != 1)
+                    {
+                        for (int j = 0; j < N; ++j)
+                        {
+                            std::array<real, N> direction{}, product{};
+                            direction[j] = 1;
+                            for (const auto incidence : incidences)
+                            {
+                                checked = AddPoint<N>(s, cell, s.geometry.Point(cell, incidence), direction, product);
+                                if (!checked)
+                                    break;
+                            }
+                            for (int i = 0; i < N; ++i)
+                                store(i, j, product[i]);
+                            if (!checked)
+                                break;
+                        }
+                        continue;
+                    }
+                    const auto point = s.geometry.Point(cell, incidences[0]);
+                    std::array<real, N> state{}, dp{};
+                    for (int i = 0; i < N; ++i)
+                    {
+                        state[i] = cacheRow(int(block & 1))[i];
+                        dp[i] = cacheRow(int(block & 1))[N + i];
+                    }
+                    FlowState left{};
+                    Vector3 magnitudes{};
+                    if (s.parameters.roe)
+                    {
+                        for (int i = 0; i < 5; ++i)
+                            left[i] = s.means(cell, i);
+                        for (int i = 0; i < 3; ++i)
+                            magnitudes[i] = s.magnitudes(point.sample, i);
+                    }
+                    const real pressure = s.pressure(point.other, 0);
+                    const real convection = s.radius(point.auxiliary, 0), diffusion = s.radius(point.auxiliary, 1);
+                    if (!point.changesFrame && !s.parameters.roe)
+                    {
+                        const auto grid = s.parameters.frame.GridVelocity(point.location);
+                        Vector3 velocity{};
+                        real normalVelocity = 0, normalGrid = 0, speed = 0;
+                        for (int d = 0; d < 3; ++d)
+                        {
+                            velocity[d] = state[1 + d] / state[0];
+                            normalVelocity += velocity[d] * point.normal[d];
+                            normalGrid += grid[d] * point.normal[d];
+                            speed += (velocity[d] - grid[d]) * point.normal[d];
+                        }
+                        const real relativeVelocity = normalVelocity - normalGrid;
+                        const real factor = .5 * s.parameters.scale * point.weight, lambda = convection + diffusion;
+                        for (int j = 0; j < N; ++j)
+                        {
+                            const bool active = s.parameters.active[j];
+                            const real drho = active && j == 0 ? 1 : 0;
+                            real du = 0, pressureDerivative = 0;
+                            // Preserve the action's summation and zero-direction
+                            // operations, including its nonfinite-input behavior.
+                            for (int k = 0; k < N; ++k)
+                                if (s.parameters.active[k])
+                                    pressureDerivative += dp[k] * real(k == j);
+                            for (int d = 0; d < 3; ++d)
+                                du += (real(active && j == d + 1) - velocity[d] * drho) / state[0] * point.normal[d];
+                            for (int i = 0; i < N; ++i)
+                            {
+                                real result = 0;
+                                if (s.parameters.active[i])
+                                {
+                                    const real delta = active && i == j ? 1 : 0;
+                                    real value;
+                                    if (i == 0)
+                                        value = drho * relativeVelocity + state[0] * du;
+                                    else if (i < 4)
+                                        value = delta * relativeVelocity + state[i] * du + pressureDerivative * point.normal[i - 1];
+                                    else if (i == 4)
+                                        value = delta * relativeVelocity + (state[4] + pressure) * du + pressureDerivative * normalVelocity;
+                                    else
+                                        value = real(i == j) * speed + state[i] * du;
+                                    result += factor * (value - lambda * delta);
+                                    if (!std::isfinite(result))
+                                        checked = NumericalStatus{NumericalError::InvalidState, 2, cell, point.sample};
+                                }
+                                store(i, j, result);
+                            }
+                            if (!checked)
+                                break;
+                        }
+                        continue;
+                    }
                     for (int j = 0; j < N; ++j)
                     {
                         std::array<real, N> direction{}, product{};
                         direction[j] = 1;
-                        for (const auto incidence : s.geometry.Points(iCell, iBlock))
-                        {
-                            checked = AddPoint<N>(s, iCell, s.geometry.Point(iCell, incidence), direction, product);
-                            if (!checked)
-                                break;
-                        }
+                        checked = Detail::AddFrozenJacobianPoint<N>(s.parameters, cell, point, left, state, dp,
+                                                                    pressure, convection, diffusion, magnitudes, direction, product);
                         for (int i = 0; i < N; ++i)
-                            output.Element(iCell, iBlock, i, j) = product[i];
+                            store(i, j, product[i]);
                         if (!checked)
                             break;
                     }
                 }
-                status(iCell, 0) = checked;
+                // A numerical failure can leave the next copy outstanding.
+                // Drain it before this thread reuses its banks for another row.
+                __pipeline_wait_prior(0);
+                status(cell, 0) = checked;
             }
         }
 
-        template <int N, bool Jacobi>
-        __global__ void Apply(FrozenJacobianInput s, Runtime::RowSelection selected, MatrixReadRows diagonal,
+        template <int N, bool Jacobi, class Stencil>
+        __global__ void Apply(FrozenJacobianInputT<Stencil> s, LocalRowSelection selected, MatrixReadRows diagonal,
                               bool fullDiagonal, VectorReadRows rhs, VectorReadRows owned,
                               VectorReadRows ghost, LinearWriteRows output, FrozenJacobianStatus status, bool rowMajorBlocks)
         {
@@ -81,6 +214,12 @@ namespace DNDS::Cauchy::CUDA
                 {
                     for (int i = 0; i < N; ++i)
                         output(iCell, i) = std::numeric_limits<real>::quiet_NaN();
+                    continue;
+                }
+                if (!s.geometry.IsActive(iCell))
+                {
+                    for (int i = 0; i < N; ++i)
+                        output(iCell, i) = Jacobi ? rhs(iCell, i) : owned(iCell, i);
                     continue;
                 }
                 for (int i = 0; i < N; ++i)
@@ -149,7 +288,8 @@ namespace DNDS::Cauchy::CUDA
                                        (view.kind == R::RowLayoutKind::TiledColMajorTable && view.stride == 32)),
                                   "frozen CUDA vector requires matching AoS or tiled32 input");
         }
-        void Check(R::ExecutionContext context, const FrozenJacobianInput &s, Runtime::RowSelection selected, FrozenJacobianStatus status)
+        template <class Stencil>
+        void Check(R::ExecutionContext context, const FrozenJacobianInputT<Stencil> &s, LocalRowSelection selected, FrozenJacobianStatus status)
         {
             const auto &p = s.parameters;
             DNDS_check_throw_info(context.device.space == R::MemorySpace::CUDA && p.components >= 5 && p.components <= 7 &&
@@ -172,7 +312,8 @@ namespace DNDS::Cauchy::CUDA
             }
         }
     }
-    void AssembleFrozenJacobian(R::ExecutionContext context, const FrozenJacobianInput &s, Runtime::RowSelection selected,
+    template <class Stencil>
+    void AssembleFrozenJacobian(R::ExecutionContext context, const FrozenJacobianInputT<Stencil> &s, LocalRowSelection selected,
                                 Algebra::BlockMatrixArrayView<real> output, FrozenJacobianStatus status)
     {
         Check(context, s, selected, status);
@@ -184,20 +325,22 @@ namespace DNDS::Cauchy::CUDA
                                                       output.values.data != s.pressureDerivative.data && output.values.data != s.radius.data &&
                                                       output.values.data != s.magnitudes.data),
                               "frozen CUDA Jacobian blocks alias a snapshot input");
-        R::CheckKernelArgumentBudget<FrozenJacobianInput, Runtime::RowSelection, Algebra::BlockMatrixArrayView<real>, FrozenJacobianStatus>();
+        R::CheckKernelArgumentBudget<FrozenJacobianInputT<Stencil>, LocalRowSelection, Algebra::BlockMatrixArrayView<real>, FrozenJacobianStatus>();
         if (!selected.RowCount())
             return;
-        const unsigned blocks = unsigned(std::min<index>(65535, (selected.RowCount() + 127) / 128));
+        const unsigned blocks = unsigned(std::min<index>(65535, (selected.RowCount() + 63) / 64));
         const auto stream = ::DNDS::Runtime::CUDAStream(context);
+        const size_t sharedBytes = size_t(2) * 64 * (2 * s.parameters.components + 1) * sizeof(real);
         if (s.parameters.components == 5)
-            Assemble<5><<<blocks, 128, 0, stream>>>(s, selected, output, status);
+            Assemble<5><<<blocks, 64, sharedBytes, stream>>>(s, selected, output, status);
         else if (s.parameters.components == 6)
-            Assemble<6><<<blocks, 128, 0, stream>>>(s, selected, output, status);
+            Assemble<6><<<blocks, 64, sharedBytes, stream>>>(s, selected, output, status);
         else
-            Assemble<7><<<blocks, 128, 0, stream>>>(s, selected, output, status);
+            Assemble<7><<<blocks, 64, sharedBytes, stream>>>(s, selected, output, status);
         DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "frozen CUDA Jacobian assembly launch failed");
     }
-    void ApplyFrozenJacobian(R::ExecutionContext context, const FrozenJacobianInput &s, Runtime::RowSelection selected,
+    template <class Stencil>
+    void ApplyFrozenJacobian(R::ExecutionContext context, const FrozenJacobianInputT<Stencil> &s, LocalRowSelection selected,
                              MatrixReadRows diagonal, bool fullDiagonal, VectorReadRows rhs, VectorReadRows owned,
                              VectorReadRows ghost, LinearWriteRows output, FrozenJacobianStatus status, bool jacobi, bool rowMajorBlocks)
     {
@@ -222,7 +365,7 @@ namespace DNDS::Cauchy::CUDA
                                                output.data != s.pressure.data && output.data != s.pressureDerivative.data &&
                                                output.data != s.radius.data && output.data != s.magnitudes.data),
                               "frozen CUDA Jacobian output aliases an input");
-        R::CheckKernelArgumentBudget<FrozenJacobianInput, Runtime::RowSelection, MatrixReadRows, bool, VectorReadRows,
+        R::CheckKernelArgumentBudget<FrozenJacobianInputT<Stencil>, LocalRowSelection, MatrixReadRows, bool, VectorReadRows,
                                      VectorReadRows, VectorReadRows, LinearWriteRows, FrozenJacobianStatus, bool>();
         if (!selected.RowCount())
             return;
@@ -248,4 +391,11 @@ namespace DNDS::Cauchy::CUDA
         }
         DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "frozen CUDA Jacobian action launch failed");
     }
+#define DNDS_INSTANTIATE_FROZEN_JACOBIAN(Stencil)                                                                                                                                   \
+    template void AssembleFrozenJacobian(R::ExecutionContext, const FrozenJacobianInputT<Stencil> &, LocalRowSelection, Algebra::BlockMatrixArrayView<real>, FrozenJacobianStatus); \
+    template void ApplyFrozenJacobian(R::ExecutionContext, const FrozenJacobianInputT<Stencil> &, LocalRowSelection, MatrixReadRows, bool, VectorReadRows, VectorReadRows, VectorReadRows, LinearWriteRows, FrozenJacobianStatus, bool, bool);
+    DNDS_INSTANTIATE_FROZEN_JACOBIAN(FiniteVolumeStencilView)
+    DNDS_INSTANTIATE_FROZEN_JACOBIAN(CartesianFiniteVolumeStencilView<2>)
+    DNDS_INSTANTIATE_FROZEN_JACOBIAN(CartesianFiniteVolumeStencilView<3>)
+#undef DNDS_INSTANTIATE_FROZEN_JACOBIAN
 }

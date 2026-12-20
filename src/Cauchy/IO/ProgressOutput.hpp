@@ -1,6 +1,8 @@
 #pragma once
 
 #include "Cauchy/Config/SimulationConfig.hpp"
+#include "Cauchy/Discretization/BoundaryFluxIntegral.hpp"
+#include "Cauchy/IO/BoundaryName.hpp"
 #include "Cauchy/Implicit/NonlinearSolver.hpp"
 #include "DNDS/IO/CsvLog.hpp"
 
@@ -37,10 +39,12 @@ namespace DNDS::Cauchy
         std::vector<std::string> _columns;
         CsvLog _log;
         int _precision = 10;
+        std::function<void(const CsvRow &)> _retain;
 
     public:
         ProgressHistory(CsvSchema schema, std::string bare, index segmentRows, int precision,
-                        std::optional<CsvLogPosition> resume = std::nullopt);
+                        std::optional<CsvLogPosition> resume = std::nullopt,
+                        std::function<void(const CsvRow &)> retain = {});
         ProgressRow NewRow() const { return ProgressRow(_log.MakeRow()); }
         void Write(const ProgressRow &row);
         void Flush();
@@ -84,6 +88,7 @@ namespace DNDS::Cauchy
 
     std::vector<std::string> EquationComponentNames(const EquationSchema &schema);
     CsvSchema DetailedHistorySchema(const EquationSchema &schema, bool stateBounds = true);
+    CsvSchema BoundaryFluxHistorySchema(const EquationSchema &schema);
     std::vector<std::string> DetailedHistoryColumns(const EquationSchema &schema);
 
     enum class ProgressRecordStatus : index
@@ -99,6 +104,18 @@ namespace DNDS::Cauchy
         real time = 0, dt = 0, wall = 0;
         bool steady = false;
     };
+    /// Assembly totals are global and repeated per domain. Linear work is
+    /// the domain writer's rank-local count on its current graph.
+    struct MovingStepProgress
+    {
+        index owned = 0, active = 0, fresh = 0, retired = 0, refined = 0, coarsened = 0;
+        std::optional<uint64_t> oversetEpoch;
+        real initialRMS = 0, endpointRMS = 0;
+        index repairIterations = 0;
+        bool repartitioned = false;
+        uint64_t migratedForegroundCells = 0;
+    };
+
     struct AcceptedStepProgress
     {
         std::array<real, 14> diagnostics{};
@@ -107,6 +124,8 @@ namespace DNDS::Cauchy
         real pseudoCFL = 0;
         index faceFallbacks = 0, retries = 0, implicitStages = 0, nonlinearIterations = 0, linearIterations = 0;
         index cappedStages = 0;
+        std::optional<MovingStepProgress> motion;
+        std::optional<uint64_t> rankSolves;
         index coupledIterations = 0, timePPLimitedCells = 0;
         std::array<real, 5> positivity{};
         real coupledResidualTargetRatio = 0, timePPMinimumAlpha = 1;
@@ -115,6 +134,15 @@ namespace DNDS::Cauchy
         /// diagnostics. This is not a collective maximum or a device timer.
         real stepWallSeconds = 0;
         bool timeGrowthLimited = false;
+        std::vector<BoundaryFluxIntegral> boundaryFluxes;
+    };
+
+    struct BoundaryFluxSinkConfig
+    {
+        BoundaryIntegrationSpec spec;
+        std::string barePath;
+        std::optional<CsvLogPosition> resume;
+        std::function<void(int zone, const CsvRow &)> retain;
     };
 
     /// The one construction point for detailed CSV and ordinary CLI progress.
@@ -134,6 +162,12 @@ namespace DNDS::Cauchy
         bool _writer = false;
         std::shared_ptr<OperationalLogger> _logger;
         std::unique_ptr<ProgressHistory> _history;
+        struct BoundarySink
+        {
+            BoundaryIntegrationSpec spec;
+            std::unique_ptr<ProgressHistory> history;
+        };
+        std::vector<BoundarySink> _boundarySinks;
         ProgressLocation _attempt;
         std::vector<Captured> _captured;
         std::map<std::tuple<uint64_t, index, index>, std::pair<real, index>> _stageTiming;
@@ -141,6 +175,8 @@ namespace DNDS::Cauchy
         void FillResiduals(ProgressRow &row, const std::vector<real> &residual) const;
         void FillStateBounds(ProgressRow &row, const std::vector<real> &bounds) const;
         void FillNonlinear(ProgressRow &row, const NonlinearProgress &progress) const;
+        void WriteBoundaryFluxes(const ProgressLocation &location, ProgressRecordStatus status,
+                                 const std::vector<BoundaryFluxIntegral> &fluxes);
         void ConsoleNonlinear(const ProgressLocation &location, const NonlinearProgress &progress,
                               real stageAverage) const;
 
@@ -148,7 +184,10 @@ namespace DNDS::Cauchy
         ProgressOutputController(EquationSchema schema, OutputSettings settings, std::string domain,
                                  std::string bareHistory, bool writer,
                                  std::shared_ptr<OperationalLogger> logger,
-                                 std::optional<CsvLogPosition> resume = std::nullopt);
+                                 std::optional<CsvLogPosition> resume = std::nullopt,
+                                 std::function<void(const CsvRow &)> retain = {},
+                                 std::vector<BoundaryFluxSinkConfig> boundarySinks = {});
+        void UpdateSettings(const OutputSettings &settings) { _settings = settings; }
         void BeginAttempt(ProgressLocation location);
         /// Capture the frontend's elapsed wall time at observation, not the
         /// attempt-start time or the later sink-flush time.
@@ -162,5 +201,6 @@ namespace DNDS::Cauchy
         void Flush();
         /// Valid only on the designated history writer after Flush.
         CsvLogPosition HistoryPosition() const;
+        std::map<std::string, CsvLogPosition> BoundaryHistoryPositions() const;
     };
 }

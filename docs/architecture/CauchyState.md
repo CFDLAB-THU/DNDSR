@@ -896,7 +896,7 @@ pressure/temperature and full-state residual norms. The equation RHS also
 publishes a boundary-quadrature momentum-flux array. `LastBoundaryForce` sums
 selected wall zones, then reduces across domain ranks, using the actual
 numerical pressure and viscous/RANS traction, in mesh axes. It reads only a
-completed observation workspace and rejects use before a successful RHS call.
+workspace of the last completed spatial evaluation and rejects use before a successful RHS call.
 The sign is pressure times the outward fluid normal minus viscous traction,
 matching the flow5 diagnostic. No full spatial-flame or RANS acceptance is implied.
 
@@ -996,6 +996,35 @@ output rows were filled. Owned refresh acquires no ghost input lease and can
 run while separate ghost storage is being written. Public stale-temperature
 read scopes remain guess-only and do not expose stale pressure/transport fields.
 
+For Cartesian numerical domains, construct an optional cache with
+`DerivedFields(metrics, request, ghostPart)`. The cache retains the finite-volume
+geometry and exact solid-activity publication; `ValidateFor(metrics)` rejects a
+different publication or placement even if its row count matches. The legacy
+`DofSpace` constructor remains an all-active unstructured interface and cannot
+be attached to Cartesian auxiliary preparation. Owned rows use local cell
+indices starting at zero; ghost rows use the same activity view with an offset
+of `metrics.NumCell()`. Refresh skips inactive rows before reading their state
+or a temperature guess and writes zero auxiliary columns there. These zeros
+are neutral storage values, not physical thermodynamic states. Consumers still
+test activity before numerical evaluation.
+
+Both immediate and queued CPU refreshes retain a finite-volume read for the
+operation; cache read scopes retain that geometry alongside their value lease.
+The optional `DerivedFields` cache supports the existing CPU perfect-gas and
+ideal-mixture property profiles. CUDA auxiliary preparation instead uses its
+resident direct mean-thermodynamics packet and rejects an optional derived
+cache. It does not refresh the cache on the CPU or insert a device drain.
+This distinction concerns property storage, not a second execution schedule.
+
+Cartesian primitive boundary targets use the shared typed boundary operator
+and arithmetic face geometry. A physical solid boundary may have its active
+cell in either raw parent slot; the numerical stencil supplies that cell and
+the corresponding outward normal. No per-cell Cartesian metric arrays are
+introduced by boundary or derived-property preparation. The selected
+equation and mesh mode determine which source and wall-distance operators
+are available. For [fitted RANS](../guides/cauchy_multidomain.md#equation-fields-and-interface-reconstruction)
+the Cartesian wall search includes posed FG no-slip facets at assembly.
+
 Focused MPI tests cover all three layouts, tile crossings, empty owners,
 direct halo overlap, exact field/segment oracles, rejected bindings and failed
 writer reservations, retained lifetimes, explicit device rejection, and exact
@@ -1015,15 +1044,19 @@ fields and scatters logical blocks locally. This conversion belongs to restart,
 not numerical kernels. Every component range must cover its parent exactly,
 without overlap or holes; matching the total component count is insufficient.
 
-Extended Domains write `cauchy_format=5`. The top-level metadata and mesh
-envelope retain the format-4 conventions, with `state_storage` and optional
-`reconstruction_storage` descriptors added to `metadata_json`. Native arrays
-are named `state_field_0`, `state_field_1`, etc.; optional arrays use
-`reconstruction_field_` and `history_field_`. The history uses the mean-state
-block map. BDF2's previous state includes every equation block and its previous
-dt. `cell_ids`, topology, coordinates, periodic transforms, accepted time/step
-and last dt retain their existing meanings. Existing perfect-gas flow5 files
-continue to use format 4 and read formats 2 through 4.
+Domain checkpoint format 6 stores persistent `cell_ids`, owned `state_field_N` arrays,
+and method-specific history. The `metadata_json` block describes field grouping,
+time and frame state, global node/cell/boundary counts, and independent topology
+and coordinate fingerprints. The topology fingerprint preserves element-slot
+order, persistent node IDs, physical zones, neighbor IDs and periodic incidence.
+Owned cells contribute once, keyed by persistent cell ID, using a commutative
+XOR across ranks. The coordinate fingerprint includes periodic transforms.
+Both fingerprints use the native scalar representation and are intended to
+detect accidental mesh changes. Formats 2 through 5 remain readable.
+Set `output.restartCheckCoordinates=false` to accept intentionally moved or
+re-rounded coordinates. Counts, topology and cell-ID correspondence are still
+checked. Set `output.checkpointFullMesh=true` to include a recoverable Geom
+archive under `native_mesh`. Solver startup currently supplies the mesh.
 
 The default still omits reconstruction. An explicitly saved compatible guess
 restores every block; missing guesses or changed polynomial metadata/widths
@@ -1072,6 +1105,17 @@ uncommitted destructor cancels untouched writers. `FiniteVolume` uses the same
 reservation, keeping its schema/finite-value rules in one implementation.
 The public reserved handle retains the workspace, source reads and destination
 writes; committing consumes it once and executes prevalidated scalar copies.
+A Cartesian reconstruction restore validates finite values and any component
+caps on active rows only, retaining that immutable activity publication through
+the transaction. Hole coefficients may contain arbitrary held payloads, which
+are copied without numerical interpretation. New warm and finalized fields
+start at zero; an explicitly supplied finalized field may hold different hole
+bytes from the warm field. Active-only commits and positivity preserve their
+destination hole bytes. Cartesian checkpoint loading also validates the
+geometry and activity publication. For a fitted restart, [prepare the saved
+assembly](../guides/cauchy_multidomain.md#solution-restart-shape) before
+restoring fields. An [immersed restart](CartesianImmersedWall.md#output-and-restart)
+uses the accepted tree and wall mask.
 A held debug/Python reader on a later domain rejects the coordinated restore
 before any domain's means, history, warm guess or accepted version changes.
 Accepted allocations and `Domain` objects remain the same, preserving aliases.
@@ -1084,8 +1128,8 @@ The C++ and Python frontends share these methods. Several domains have separate
 histories and `_domainN` visualization prefixes; timestep selection uses their
 minimum and steady termination requires every domain to meet its criterion.
 
-`WriteVisualization` uses a separate observation reconstruction, so output
-cadence does not overwrite the production warm-start guess. Volume VTKHDF
+`WriteVisualization` borrows the requested primary state and the last published finest RHS.
+Packing proceeds on the compute stream before the writer receives detached host fields. Volume VTKHDF
 contains all conservative component names (including transported `rhoY:name`),
 plus `p`, `T`, `u`, `v`, `w`, `Mach` and all `Y:name` fractions, including the
 dependent species. Derived properties are evaluated once per cell into an

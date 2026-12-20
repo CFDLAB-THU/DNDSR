@@ -2,6 +2,7 @@
 #include "CFV/Detail/CellRegionRows.hpp"
 
 #include "CFV/Plans/FiniteVolumePlan.hpp"
+#include <variant>
 
 namespace DNDS::CFV
 {
@@ -10,6 +11,7 @@ namespace DNDS::CFV
         struct GradientIdentity
         {
         };
+        struct CartesianGradientData;
     }
     enum class GradientMethod
     {
@@ -55,8 +57,9 @@ namespace DNDS::CFV
         Runtime::Array<real> empty;
         index components = 0;
         uint64_t vectorIdentity = 0, vectorVersion = 0, vectorShapeVersion = 0;
-        /// Optional CPU worker scratch, allocated only for limiter workspaces.
-        /// CUDA uses bounded local scratch; this table has zero rows there.
+        /// Optional worker scratch, allocated only for limiter workspaces.
+        /// Cartesian CUDA uses a fixed worker count with dynamic component
+        /// width. It is independent of mesh cell count and reused on submission.
         Runtime::Array<real> limiterScratch;
         bool withLimiter = false;
         /// Sticky device validation status, only allocated for CUDA limiting.
@@ -65,25 +68,51 @@ namespace DNDS::CFV
 
     /// Independent cell-centered FV gradient preparation. BC inputs are physical
     /// face-center values, not reflected ghost states. Each owned cell-face
-    /// incidence has one weight and boundary-ID entry, independent of the RHS
+    /// incidence in the stored backend has one weight and boundary-ID entry, independent of the RHS
     /// quadrature degree. LS minimizes residuals
     /// with configurable area and distance weights using the design matrix SVD (not
     /// normal equations). GGMP eliminates face values from the coupled corrected
-    /// Green-Gauss equations. No legacy VR owner or boundary callback is used.
+    /// Green-Gauss equations. Cartesian retains shared normalized stencil
+    /// weights and arithmetic geometry, without per-cell numerical caches.
+    /// No legacy VR owner or boundary callback is used.
     class GradientPlan
     {
         struct Data
         {
+            struct Stored
+            {
+                Runtime::Array<LocalIndex> boundaryIds;
+                Runtime::Array<real> weights;
+                std::vector<BoundaryQuadraturePoint> boundary;
+            };
+            using CartesianPayload = std::shared_ptr<const Detail::CartesianGradientData>;
             std::shared_ptr<const Detail::GradientIdentity> identity =
                 std::make_shared<const Detail::GradientIdentity>();
             FiniteVolumePlan metrics;
             Geom::EntityWorkPartition partition;
-            Runtime::Array<index> offsets, boundaryIds;
             Detail::ReconstructionRegionRows regionRows;
-            Runtime::Array<real> weights;
-            std::vector<BoundaryQuadraturePoint> boundary;
+            std::variant<Stored, CartesianPayload> backend;
             index boundaryCount = 0;
-            Data(FiniteVolumePlan plan) : metrics(std::move(plan)), partition(metrics.CellWorkPartition()), regionRows(partition, metrics.NumCell()) {}
+            Data(FiniteVolumePlan plan) : metrics(std::move(plan)), partition(metrics.CellWorkPartition()), regionRows(partition, metrics.NumCell(), metrics.OversetRows()), backend(Stored{}) {}
+            bool IsCartesian() const { return std::holds_alternative<CartesianPayload>(backend); }
+            Stored &Unstructured()
+            {
+                auto *value = std::get_if<Stored>(&backend);
+                DNDS_check_throw_info(value, "gradient payload is not stored unstructured data");
+                return *value;
+            }
+            const Stored &Unstructured() const
+            {
+                const auto *value = std::get_if<Stored>(&backend);
+                DNDS_check_throw_info(value, "gradient payload is not stored unstructured data");
+                return *value;
+            }
+            const CartesianPayload &Cartesian() const
+            {
+                const auto *value = std::get_if<CartesianPayload>(&backend);
+                DNDS_check_throw_info(value && *value, "gradient payload is not prepared Cartesian data");
+                return *value;
+            }
         };
         std::shared_ptr<const Data> _data;
         explicit GradientPlan(std::shared_ptr<const Data> data) : _data(std::move(data)) {}
@@ -101,11 +130,18 @@ namespace DNDS::CFV
                            bool toCoefficients, bool ghost, index firstComponent = 0, index componentCount = -1) const;
 
     public:
+        static GradientPlan Prepare(FiniteVolumePlan metrics,
+                                    GradientMethod method = GradientMethod::LeastSquares, real relativeCutoff = 1e-13,
+                                    Diagnostics::SetupProgress progress = {}, LeastSquaresWeights leastSquares = {},
+                                    const std::vector<int> &extrapolatedZones = {});
         static GradientPlan Prepare(Geom::UnstructuredMesh &mesh, FiniteVolumePlan metrics,
                                     GradientMethod method = GradientMethod::LeastSquares, real relativeCutoff = 1e-13,
                                     Diagnostics::SetupProgress progress = {}, LeastSquaresWeights leastSquares = {},
                                     const std::vector<int> &extrapolatedZones = {});
         Runtime::Device Device() const { return _data->metrics.Device(); }
+        bool IsCartesian() const { return _data->IsCartesian(); }
+        const FiniteVolumePlan &Metrics() const { return _data->metrics; }
+        ReconstructionStorageReport StorageReport() const;
         /// Synchronous setup placement. The overload accepting placed metrics
         /// shares that publication with the caller instead of duplicating it.
         /// Device plans retain no CPU boundary-coordinate vector; obtain those
@@ -122,6 +158,10 @@ namespace DNDS::CFV
         /// Mutable backend matrices. Caller orders producer then limiting.
         /// Numerical inverse checking is a separate opt-in diagnostic.
         GradientFaceCharacteristicTransform BuildQueuedFaceTransform(index first, index count) const;
+        /// Share a queued modal transform on the same face ordering and placement.
+        /// The gradient descriptor retains the arrays and its own plan identity.
+        std::pair<FaceCharacteristicTransform, GradientFaceCharacteristicTransform>
+        BuildSharedQueuedFaceTransforms(const VariationalReconstructionPlan &modalPlan, index first, index count) const;
         /// Opt-in diagnostic, not called automatically by a limiter.
         void SubmitValidateFaceTransform(Runtime::EagerEngine &, const Runtime::ExecutionStream &,
                                          const GradientFaceCharacteristicTransform &, GradientWorkspace &) const;
@@ -166,6 +206,17 @@ namespace DNDS::CFV
         void Evaluate(Runtime::EagerEngine &engine, const Runtime::ExecutionStream &stream,
                       const FVField &mean, const Runtime::Array<real> &boundaryValues, FVField &gradient,
                       const GradientWorkspace &workspace, ReconstructionRegion region = ReconstructionRegion::All) const;
+        /// Produce raw and componentwise Barth-limited physical gradients in
+        /// one cell traversal. The raw result remains available to viscous and
+        /// turbulence consumers. Bounds use neighboring means (mapped through
+        /// periodic rotations); increments use every face center about the cell
+        /// barycenter. No gradient halo, thermal PP, or communication is added.
+        /// Stored kernels support combined 4--6 component fields in 2D/3D;
+        /// Cartesian kernels admit any positive component count. Outputs are distinct.
+        void EvaluateBarth(Runtime::EagerEngine &engine, const Runtime::ExecutionStream &stream,
+                           const FVField &mean, const Runtime::Array<real> &boundaryValues,
+                           FVField &gradient, FVField &limited, const GradientWorkspace &workspace,
+                           ReconstructionRegion region = ReconstructionRegion::All) const;
         /// Apply one physical-gradient 3WBAP level. Neighbor gradients are first
         /// mapped into the center cell's periodic spatial/component frame. A
         /// nonempty characteristic range is transformed per spatial direction;

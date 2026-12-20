@@ -53,9 +53,9 @@ namespace DNDS::Cauchy
         work->CheckPreparedResidual(state, *reconstruction, finalized, time);
         if (!auxiliary && work->rhsAuxiliary)
             auxiliary.Emplace(*work->rhsAuxiliary);
-        DNDS_check_throw_info(work->meanOnly || !_data->settings.numerics.ransCellCenterViscosity ||
+        DNDS_check_throw_info((!_data->fluxPolicy.UsesDESDissipation() && (work->meanOnly || !_data->settings.numerics.ransCellCenterViscosity)) ||
                                   (auxiliary && auxiliary->cellTurbulentViscosity),
-                              "prepared residual is missing the cell turbulent viscosity");
+                              "prepared residual is missing cell turbulence for RANS viscosity or DES dissipation");
         if (auxiliary)
         {
             ValidateAuxValues(state, *auxiliary, time);
@@ -78,18 +78,22 @@ namespace DNDS::Cauchy
             std::shared_ptr<ReconstructionState> reconstruction;
             R::SessionAccess::Lease workspaceLease, reconstructionLease;
             std::shared_ptr<Workspace::RHSSubmission> flux;
+            std::optional<EquationDofs> observedResidual;
             bool success = false;
         };
         auto held = std::make_shared<Submission>(Submission{work, reconstruction, workspaceLease, reconstructionLease, {}});
+        if (work->observeSpatialResidual)
+            held->observedResidual.emplace(residual.NumericAlias());
         auto active = work->BindReconstruction(*reconstruction);
         work->boundaryMomentumCurrent = work->boundaryFacialFluxCurrent = false;
         try
         {
             work->BeginNumericalStatus(engine, stream, true);
             constexpr auto all = CFV::ReconstructionRegion::All;
-            held->flux = work->SubmitRHS(engine, stream, state, residual, all, time, {}, auxiliary, {}, incoming);
+            held->flux = work->SubmitRHS(engine, stream, state, residual, all, time, {}, auxiliary, {}, incoming,
+                                         work->incoming ? work->incoming->InterfaceShield(_data->stencil.quadratureBoundaryValues) : nullptr);
             work->SubmitVolumeSource(engine, stream, state, residual, time, all, {},
-                                     work->lowOrderResidual ? OptionalRef<EquationDofs>(*work->lowOrderResidual) : OptionalRef<EquationDofs>{}, sourceDerivative);
+                                     work->lowOrderResidual ? OptionalRef<EquationDofs>(*work->lowOrderResidual) : OptionalRef<EquationDofs>{}, sourceDerivative, held->flux);
             work->StagePreparedStatus(engine, stream);
             // Retirement distinguishes successful device completion from a rejected
             // or failed prefix. The following cleanup runs on either outcome.
@@ -111,6 +115,7 @@ namespace DNDS::Cauchy
             if (held->success)
             {
                 w.PublishRHS(held->flux);
+                if (held->observedResidual) w.PublishSpatialObservation(*held->observedResidual);
                 w.PublishQueuedPhases();
                 w.boundaryMomentumCurrent = true;
                 w.boundaryFacialFluxCurrent = w.captureBoundaryFlux;

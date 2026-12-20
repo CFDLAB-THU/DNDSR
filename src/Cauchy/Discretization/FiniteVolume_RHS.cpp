@@ -81,13 +81,13 @@ namespace DNDS::Cauchy
             scope.lowOrder.emplace(lowOrderResidual->PhysicalField(0).Owned().Write());
             scope.output.lowOrder = scope.lowOrder->View<RHSFlowRows>();
         }
-        if (faceOutput || captureBoundaryFlux)
+        if (faceOutput || captureBoundaryFlux || hostWallColumns)
         {
             scope.face.emplace((faceOutput ? *faceOutput : faceFlux).Write());
             scope.output.faceFlux = scope.face->View<RHSFlowRows>();
             scope.output.boundaryFacesOnly = !faceOutput;
         }
-        if (captureBoundaryFlux)
+        if (captureBoundaryFlux || hostWallColumns)
         {
             scope.boundaryMomentum.emplace(boundaryMomentumFlux.Write());
             scope.output.boundaryMomentum = scope.boundaryMomentum->View<R::FixedRows<3>>();
@@ -133,8 +133,6 @@ namespace DNDS::Cauchy
                                                    EquationLayoutView<real> destination, EquationLayoutView<real> lowDestination, bool produceLow,
                                                    OptionalRef<R::Array<real>> faceOutput, RHSScalarView incoming)
     {
-        auto geometry = owner->metrics.AcquireRead();
-        const auto metric = geometry.HostView();
         std::optional<CFV::ReconstructionBasisRead> basisRead;
         const bool direct = owner->settings.numerics.reconstruction != "variational";
         if (!direct)
@@ -230,13 +228,15 @@ namespace DNDS::Cauchy
 
         const auto stencilRead = owner->stencil.Read();
         std::optional<WallDistanceRead> wallRead;
-        if (owner->wallDistance)
-            wallRead.emplace(owner->wallDistance->AcquireRead());
-        CPU::EquationRHSRequest request;
-        request.stencil = stencilRead.View();
-        request.metric = metric;
+        if (owner->metrics.WallDistance())
+            wallRead.emplace(owner->metrics.WallDistance()->AcquireRead());
+        stencilRead.VisitTyped([&](const auto &stencil)
+                               {
+        CPU::EquationRHSRequestT<std::decay_t<decltype(stencil)>> request;
+        request.stencil = stencil;
+        request.metric = stencil.metric;
         if (basisRead)
-            request.basis = basisRead->EvaluationView();
+                request.basis = ReadStencilHostBasis<std::decay_t<decltype(stencil)>>(*basisRead);
         request.conditions = {owner->boundaryConditions.data(), index(owner->boundaryConditions.size())};
         const R::MetadataBuffer<EquationBlockReadView> meanMetadata(meanBlocks), recMetadata(recBlocks), viscousMetadata(viscousRecBlocks);
         const R::MetadataBuffer<EquationBlockLocation> locationMetadata(directLocations);
@@ -252,16 +252,24 @@ namespace DNDS::Cauchy
         if (owner->equation.HasRANS())
             request.ransMean = mean.Block("rans");
         std::optional<R::Array<real>::ReadLease> viscosityRead;
-        if (owner->settings.numerics.ransCellCenterViscosity && auxiliary && auxiliary->cellTurbulentViscosity)
+        const bool useCenterViscosity = owner->settings.numerics.ransCellCenterViscosity;
+        if ((useCenterViscosity || owner->fluxPolicy.UsesDESDissipation()) && auxiliary && auxiliary->cellTurbulentViscosity)
         {
             viscosityRead.emplace(auxiliary->cellTurbulentViscosity->Read());
-            request.centerViscosity = CellCenterViscosityView::From(viscosityRead->View<R::UniformTableRows>());
+            request.centerViscosity = CellCenterViscosityView::From(viscosityRead->View<R::UniformTableRows>(), useCenterViscosity);
         }
         request.preparedMean = preparedMean;
         request.waveJump = waveJump;
         request.pressureMinimum = pressureMinimum;
         request.primitiveGradientValues = primitiveGradientValues;
         request.incoming = incoming;
+        std::optional<R::Array<real>::ReadLease> shield;
+        if (this->incoming)
+            if (const auto *buffer = this->incoming->InterfaceShield(owner->stencil.quadratureBoundaryValues))
+            {
+                shield.emplace(buffer->Read());
+                request.interfaceShield = shield->View<R::UniformTableRows>();
+            }
         request.faceValues = faceValues;
         request.lowFaceValues = lowFaceValues;
         request.wallFlux = wallFlux;
@@ -300,6 +308,6 @@ namespace DNDS::Cauchy
         const index slot = region == CFV::ReconstructionRegion::HaloDependent ? 1 : 0;
         faceFallbacks[slot] = result.value;
         if (region == CFV::ReconstructionRegion::All)
-            faceFallbacks[1] = 0;
+            faceFallbacks[1] = 0; });
     }
 }

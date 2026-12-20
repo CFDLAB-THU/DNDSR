@@ -796,8 +796,13 @@ namespace DNDS::Euler
             minDist.dint.d = dist;
             minDist.dint.i = mpi.rank;
             MPI::Allreduce(&minDist, &minDistall, 1, MPI_DOUBLE_INT, MPI_MINLOC, mpi.comm);
-            // std::cout << minDistall.dint.d << std::endl;
-            MPI::Bcast(val.data(), val.size(), DNDS_MPI_REAL, minDistall.dint.i, mpi.comm);
+            index valSize = index(val.size());
+            MPI::Bcast(&valSize, 1, DNDS_MPI_INDEX, minDistall.dint.i, mpi.comm);
+            if constexpr (nVarsFixed == Eigen::Dynamic)
+                if (val.size() != valSize)
+                    val.resize(valSize);
+            if (valSize > 0)
+                MPI::Bcast(val.data(), valSize, DNDS_MPI_REAL, minDistall.dint.i, mpi.comm);
         }
     };
 
@@ -950,6 +955,18 @@ namespace DNDS::Euler
         template <class TU>
         void AddSimpleInterval(TU vmean, real divV, real lV, real rV)
         {
+            if (nodes.size() < 2)
+                return;
+            if (rV <= lV)
+            {
+                if (lV < nodes[0] || lV > nodes[Size()])
+                    return;
+                index iCell = (std::upper_bound(nodes.begin(), nodes.end(), lV) - nodes.begin()) - index(1);
+                iCell = std::min(Size() - 1, std::max(index(0), iCell));
+                div[iCell] += divV;
+                v(EigenAll, iCell) += vmean * divV;
+                return;
+            }
             index iCL = (std::lower_bound(nodes.begin(), nodes.end(), lV) - nodes.begin()) - index(1);
             iCL = std::min(Size() - 1, std::max(index(0), iCL));
             index iCR = std::upper_bound(nodes.begin(), nodes.end(), rV) - nodes.begin(); // max is Size() + 1
@@ -1036,7 +1053,7 @@ namespace DNDS::Euler
                 o << "\n";
             }
             o << std::scientific << std::setprecision(precision);
-            for (index iN = 0; iN < v.cols(); iN++)
+            for (index iN = 0; iN < index(nodes.size()); iN++)
             {
                 o << nodes[iN];
                 auto val = GetPlain(nodes[iN]);

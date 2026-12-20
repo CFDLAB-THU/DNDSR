@@ -2,9 +2,9 @@
 """Parse process-local Runtime AllocationSnapshot dumps; render offline drilldown.
 
 Allocation identity is deduplicated within one process/snapshot, never across
-processes or successive snapshots. Aliases do not add bytes. Provider-private
-memory absent from the registry remains unknown and is never inferred from GPU
-usage reported by another tool or another process.
+processes or successive snapshots. Aliases do not add bytes. Recorded AmgX
+allocator counters supplement the registry. Other provider-private capacity
+remains unknown and is never inferred from external GPU measurements.
 """
 from __future__ import annotations
 import argparse
@@ -15,9 +15,12 @@ import json
 from pathlib import Path
 import re
 
-HEADER = re.compile(r"Runtime allocation ownership:\s+live_bytes=(\d+)\s+peak_bytes=(\d+)\s+pinned_host_bytes=(\d+)(?:\s+pid=(\d+))?")
+HEADER = re.compile(
+    r"Runtime allocation ownership:\s+live_bytes=(\d+)\s+peak_bytes=(\d+)\s+pinned_host_bytes=(\d+)(?:\s+pid=(\d+))?")
 RECORD = re.compile(r"^\s*(\d+)\s+(cuda|host):(-?\d+)\s+bytes=(\d+)(.*)$")
-FIELD = re.compile(r"\s+(provider|stream_ordered|pinned_host|pending_reads|pending_writes|name|site)=")
+FIELD = re.compile(
+    r"\s+(provider|stream_ordered|pinned_host|pending_reads|pending_writes|name|site)=")
+AMGX_REPORT = "AmgX memory accounting: "
 
 
 def parse_snapshots(text: str, label: str, source: str = "") -> list[dict]:
@@ -36,9 +39,11 @@ def parse_snapshots(text: str, label: str, source: str = "") -> list[dict]:
     def finish():
         if current is None:
             return
-        current["allocations"] = sorted(records.values(), key=lambda r: (-r["bytes"], r["identity"]))
+        current["allocations"] = sorted(
+            records.values(), key=lambda r: (-r["bytes"], r["identity"]))
         current["unique_bytes"] = sum(r["bytes"] for r in records.values())
-        current["summary_difference_bytes"] = current["reported_live_bytes"] - current["unique_bytes"]
+        current["summary_difference_bytes"] = current["reported_live_bytes"] - \
+            current["unique_bytes"]
         current["unknown_provider_bytes"] = None
         current["creation_stacks_embedded"] = False
         current["id"] = f"{label}:{len(snapshots)}:pid{current['pid']}"
@@ -62,6 +67,9 @@ def parse_snapshots(text: str, label: str, source: str = "") -> list[dict]:
             if line.strip() == "end_allocation_stack":
                 in_stack = False
             continue
+        if current is not None and line.startswith(AMGX_REPORT):
+            current["amgx"] = json.loads(line[len(AMGX_REPORT):])
+            continue
         match = RECORD.match(line) if current is not None else None
         if not match:
             continue
@@ -70,7 +78,8 @@ def parse_snapshots(text: str, label: str, source: str = "") -> list[dict]:
         parsed: dict[str, list[str]] = {}
         for i, field in enumerate(fields):
             end = fields[i + 1].start() if i + 1 < len(fields) else len(tail)
-            parsed.setdefault(field[1], []).append(tail[field.end():end].strip())
+            parsed.setdefault(field[1], []).append(
+                tail[field.end():end].strip())
         record = {"identity": int(match[1]), "device": f"{match[2]}:{match[3]}", "bytes": int(match[4]),
                   "provider": parsed.get("provider", ["unknown"])[0],
                   "names": list(dict.fromkeys(parsed.get("name", []))),
@@ -82,7 +91,8 @@ def parse_snapshots(text: str, label: str, source: str = "") -> list[dict]:
         if old:
             for key in ("bytes", "device", "provider"):
                 if old[key] != record[key]:
-                    raise ValueError(f"{label}: conflicting {key} for allocation {record['identity']}")
+                    raise ValueError(
+                        f"{label}: conflicting {key} for allocation {record['identity']}")
             old["names"] = list(dict.fromkeys(old["names"] + record["names"]))
             if old["site"] and record["site"] and old["site"] != record["site"]:
                 old.setdefault("additional_sites", []).append(record["site"])
@@ -92,7 +102,8 @@ def parse_snapshots(text: str, label: str, source: str = "") -> list[dict]:
             records[record["identity"]] = record
     finish()
     if not snapshots:
-        raise ValueError(f"{label}: no Runtime AllocationSnapshot header found")
+        raise ValueError(
+            f"{label}: no Runtime AllocationSnapshot header found")
     return snapshots
 
 
@@ -113,17 +124,20 @@ button:focus-visible,summary:focus-visible{outline:2px solid var(--foreground);o
 @media(pointer:coarse){.btn,.form-select{min-height:44px}}
 """
 SCRIPT = Path(__file__).with_name("explorer.js").read_text()
-STANDALONE_TOOLTIPS = Path(__file__).with_name("standalone-tooltips.js").read_text()
+STANDALONE_TOOLTIPS = Path(__file__).with_name(
+    "standalone-tooltips.js").read_text()
 
 
 def render_html(data: dict, fragment: bool = False, max_embedded_bytes: int = 1_000_000) -> str:
     """Self-contained HTML or embeddable fragment, with no network requests."""
     payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
     if len(payload.encode()) > max_embedded_bytes:
-        raise ValueError("allocation payload exceeds embedding budget; select fewer snapshots, never silently drop bytes")
+        raise ValueError(
+            "allocation payload exceeds embedding budget; select fewer snapshots, never silently drop bytes")
     root = "allocation-explorer-" + uuid.uuid4().hex[:12]
     # A source path/name can contain HTML, so JSON must not terminate its script.
-    safe_payload = payload.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+    safe_payload = payload.replace("<", "\\u003c").replace(
+        ">", "\\u003e").replace("&", "\\u0026")
     title = html.escape(data.get("title", "Runtime allocation explorer"))
     body = f'''<style>{STYLE.replace('ROOT', root)}</style>
 <section id="{root}" aria-label="{title}">
@@ -133,7 +147,8 @@ def render_html(data: dict, fragment: bool = False, max_embedded_bytes: int = 1_
 <div class="inspect"><span class="inspect-path"></span><span class="inspect-values text-small tabular-nums"></span></div>
 <div class="map" role="group" aria-label="Immediate allocation children"></div>
 <p class="warning" role="status"></p><details class="details"><summary class="detail-title">Allocation details</summary><div class="records"></div></details>
-<div class="provenance text-small">Shared aliases counted once. Provider, pool, driver and other-process memory excluded.
+<details class="amgx-accounting" hidden><summary>AmgX memory accounting</summary><div class="amgx-report"></div></details>
+<div class="provenance text-small">The treemap counts registered allocations and shared aliases once. Provider-private memory and pools are reported separately when available.
 <details><summary>Snapshot provenance</summary><div class="registry"></div><div class="source source-path"></div></details></div>
 <span class="announcement sr-announcement" aria-live="polite"></span>
 <script type="application/json" class="payload">{safe_payload}</script></section><script>{SCRIPT.replace('ROOT', root)}</script>'''
@@ -151,12 +166,17 @@ def read_text(path: Path) -> str:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
-    source.add_argument("--input", action="append", metavar="LABEL=LOG", help="Repeat for full/triangle or other actual snapshots")
-    source.add_argument("--data", type=Path, help="Render an existing exact snapshot JSON or JSON.gz")
+    source.add_argument("--input", action="append", metavar="LABEL=LOG",
+                        help="Repeat for full/triangle or other actual snapshots")
+    source.add_argument(
+        "--data", type=Path, help="Render an existing exact snapshot JSON or JSON.gz")
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--json", type=Path, help="Save deduplicated exact identity records")
-    parser.add_argument("--fragment", action="store_true", help="Emit scoped HTML fragment for inline display")
-    parser.add_argument("--synthetic", action="store_true", help="Mark parser/UI fixture; never solver evidence")
+    parser.add_argument("--json", type=Path,
+                        help="Save deduplicated exact identity records")
+    parser.add_argument("--fragment", action="store_true",
+                        help="Emit scoped HTML fragment for inline display")
+    parser.add_argument("--synthetic", action="store_true",
+                        help="Mark parser/UI fixture; never solver evidence")
     parser.add_argument("--title", default="Runtime allocation explorer")
     args = parser.parse_args()
     if args.data:
@@ -173,8 +193,10 @@ def main():
             if not separator:
                 parser.error("--input requires LABEL=LOG")
             path = Path(filename)
-            snapshots.extend(parse_snapshots(read_text(path), label, str(path)))
-        data = {"format": "dndsr-allocation-explorer-v1", "title": args.title, "synthetic": args.synthetic, "snapshots": snapshots}
+            snapshots.extend(parse_snapshots(
+                read_text(path), label, str(path)))
+        data = {"format": "dndsr-allocation-explorer-v1", "title": args.title,
+                "synthetic": args.synthetic, "snapshots": snapshots}
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(render_html(data, args.fragment), encoding="utf-8")
     if args.json:
@@ -183,7 +205,9 @@ def main():
         with opener(args.json, 'wt', encoding="utf-8") as stream:
             json.dump(data, stream, indent=2)
             stream.write("\n")
-    print(f"Wrote {args.output}: {len(snapshots)} snapshots; {sum(len(s['allocations']) for s in snapshots)} unique snapshot identities")
+    print(
+        f"Wrote {args.output}: {len(snapshots)} snapshots; {sum(len(s['allocations']) for s in snapshots)} unique snapshot identities")
+
 
 if __name__ == "__main__":
     main()

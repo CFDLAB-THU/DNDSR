@@ -1,5 +1,7 @@
+#include "Cauchy/Core/DomainMesh.hpp"
 #include "Cauchy/Core/Simulation.hpp"
 #include "Cauchy/Core/StepResult.hpp"
+#include "Cauchy/IO/ControlServer.hpp"
 #include "Cauchy/IO/OutputCoordinator.hpp"
 #include "DNDS/MPI/CollectiveStage.hpp"
 #include "DNDS/MPI/Failure.hpp"
@@ -12,8 +14,52 @@
 #include <optional>
 #include <vector>
 
+#ifndef _WIN32
+#    include <pthread.h>
+#    include <signal.h>
+#endif
+
+namespace
+{
+    // Block before MPI or the solver can start threads. Check for the pending
+    // process-directed signal synchronously on the solver thread.
+    class UserStopSignal
+    {
+#ifndef _WIN32
+        sigset_t _signals{};
+#endif
+
+    public:
+        bool Block()
+        {
+#ifndef _WIN32
+            return sigemptyset(&_signals) == 0 && sigaddset(&_signals, SIGUSR1) == 0 &&
+                   pthread_sigmask(SIG_BLOCK, &_signals, nullptr) == 0;
+#else
+            return true;
+#endif
+        }
+        void Poll(DNDS::Cauchy::RunControl &control) const
+        {
+#ifndef _WIN32
+            sigset_t pending;
+            DNDS_check_throw_info(sigpending(&pending) == 0, "cannot read pending Cauchy stop signal");
+            if (sigismember(&pending, SIGUSR1) == 1)
+            {
+                int signal = 0;
+                DNDS_check_throw_info(sigwait(&_signals, &signal) == 0 && signal == SIGUSR1,
+                                      "cannot consume pending Cauchy stop signal");
+                control.EnqueueStop();
+            }
+#else
+            (void)control;
+#endif
+        }
+    };
+}
+
 /// Keep every MPI-owning solver object inside this scope, before DNDS Finalize.
-static int Run(int argc, char **argv, double started)
+static int Run(int argc, char **argv, double started, const UserStopSignal &signals)
 {
     // The designated reader and serial partitioner may use a node-wide team.
     // Simulation switches to the per-rank team only after distribution.
@@ -34,6 +80,7 @@ static int Run(int argc, char **argv, double started)
             arguments.add_argument("--check-config")
                 .flag()
                 .help("Print resolved configuration without constructing a mesh");
+            arguments.add_argument("--partition-mesh-only").flag().help("Write each domain's partitioned H5 mesh and exit before FV setup");
             arguments.add_argument("--emit-schema")
                 .flag()
                 .help("Print the canonical raw-input JSON schema without reading a case");
@@ -50,6 +97,15 @@ static int Run(int argc, char **argv, double started)
             arguments.add_argument("--bold")
                 .default_value(std::string{})
                 .help("Terminal emphasis: auto, always or never; overrides output.consoleBold");
+            arguments.add_argument("--no-control")
+                .flag()
+                .help("Disable the embedded rank-0 HTTP query and live steering server");
+            arguments.add_argument("--control-host")
+                .default_value(std::string{})
+                .help("Bind address for embedded HTTP control server; overrides output.control.host");
+            arguments.add_argument("--control-port")
+                .default_value(std::string{})
+                .help("Starting port for embedded HTTP control server; overrides output.control.port");
             arguments.add_argument("-k", "--overwrite_key")
                 .append()
                 .default_value<std::vector<std::string>>({})
@@ -83,7 +139,6 @@ static int Run(int argc, char **argv, double started)
             DNDS::MPI::LocalStage(mpi, [&]
                                   {
                 DNDS_check_throw_info(!configPath.empty(), "provide a Cauchy config file or --help");
-                DNDS_check_throw_info(!checkConfig || restartPath.empty(), "--check-config and --restart are mutually exclusive");
                 DNDS_check_throw_info(!meansOnly || !restartPath.empty(), "--restart-mode meansOnly requires --restart");
                 std::ifstream stream(configPath);
                 DNDS_check_throw_info(bool(stream), "cannot open Cauchy config");
@@ -97,11 +152,19 @@ static int Run(int argc, char **argv, double started)
                     overrides.push_back({keys[i], DNDS::Cauchy::Json::parse(values[i])});
                 }
                 for (const auto &[flag, key] : std::vector<std::pair<std::string, std::string>>{
-                         {"--color", "/output/consoleColor"}, {"--bold", "/output/consoleBold"}})
+                         {"--color", "/output/consoleColor"},
+                         {"--bold", "/output/consoleBold"},
+                         {"--control-host", "/output/control/host"}})
                     if (const auto value = arguments.get<std::string>(flag); !value.empty())
-                        overrides.push_back({key, value}); });
+                        overrides.push_back({key, value});
+                if (arguments.get<bool>("--no-control"))
+                    overrides.push_back({"/output/control/enabled", false});
+                if (const auto portText = arguments.get<std::string>("--control-port"); !portText.empty())
+                    overrides.push_back({"/output/control/port", std::stoi(portText)}); });
             auto config = DNDS::Cauchy::SimulationConfig::ResolveCollective(
                 input, mpi.comm, overrides);
+            if (!restartPath.empty())
+                config = DNDS::Cauchy::Simulation::ResolveRestartConfiguration(config, restartPath, mpi.comm);
             if (checkConfig)
             {
                 if (mpi.rank == 0)
@@ -109,14 +172,26 @@ static int Run(int argc, char **argv, double started)
                 return 0;
             }
 
-            DNDS::Cauchy::Simulation simulation(config, mpi.comm);
+            if (arguments.get<bool>("--partition-mesh-only") || config.Time().partitionMeshOnly)
+            {
+                DNDS_check_throw_info(restartPath.empty(), "partition-only mesh output cannot load a solution checkpoint");
+                DNDS::Cauchy::WritePartitionedMeshes(config, mpi.comm);
+                return 0;
+            }
+            DNDS::Cauchy::Simulation simulation(config, mpi.comm,
+                                                DNDS::Cauchy::Simulation::RestartGeometryFactory(config, restartPath, mpi.comm));
             if (!restartPath.empty())
                 simulation.ReadCheckpoint(restartPath, meansOnly ? DNDS::Cauchy::CheckpointLoadMode::MeansOnly
                                                                  : DNDS::Cauchy::CheckpointLoadMode::Resume);
+            DNDS::Cauchy::RunControl control(config, mpi.rank);
             DNDS::Cauchy::OutputCoordinator outputs(simulation, config, mpi,
-                                                    started);
-            const auto &output = config.Output();
-            const auto &time = config.Time();
+                                                    started, &control,
+                                                    [&]
+                                                    { signals.Poll(control); });
+            DNDS::Cauchy::ControlServer controlServer(
+                control, config.Output().control, config.Output().prefix,
+                outputs.RunManifestPath(), mpi.rank, outputs.Logger());
+            controlServer.Start();
             const auto domainCount = DNDS::index(config.Domains().size());
             std::vector<DNDS::Cauchy::PhysicalStepLimit> limits(
                 static_cast<size_t>(domainCount));
@@ -127,25 +202,32 @@ static int Run(int argc, char **argv, double started)
                         action(iDomain, simulation.GetDomain(iDomain));
             };
 
-            bool wallStop = false, reached = false;
-            for (DNDS::index step = 0;
-                 time.tEnd > 0
-                     ? !DNDS::Cauchy::EquationTimeStepper::ReachedTimeTarget(
-                           simulation.Time(), time.tEnd)
-                     : step < time.steps;
-                 ++step)
+            using DNDS::Cauchy::RunStop;
+            auto stop = RunStop::None;
+            bool reached = false;
+            for (DNDS::index step = 0;; ++step)
             {
-                int stop = time.wallSeconds > 0 &&
-                           MPI_Wtime() - started >= time.wallSeconds;
-                stop = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Max>(
-                    stop, mpi.comm);
-                if (stop)
                 {
-                    wallStop = true;
-                    break;
+                    const auto &liveTime = outputs.LiveTime();
+                    const bool done = liveTime.tEnd > 0
+                                          ? DNDS::Cauchy::EquationTimeStepper::ReachedTimeTarget(
+                                                simulation.Time(), liveTime.tEnd)
+                                          : step >= liveTime.steps;
+                    if (done)
+                        break;
                 }
+                stop = outputs.PollStop(outputs.LiveTime().wallSeconds > 0 &&
+                                        MPI_Wtime() - started >= outputs.LiveTime().wallSeconds);
+                if (stop != RunStop::None)
+                    break;
+                const auto &time = outputs.LiveTime();
+                if (time.tEnd > 0
+                        ? DNDS::Cauchy::EquationTimeStepper::ReachedTimeTarget(
+                              simulation.Time(), time.tEnd)
+                        : step >= time.steps)
+                    break;
 
-                DNDS::real dt = time.dt;
+                DNDS::real dt = std::min(time.dt, simulation.PreparePhysicalInterval());
                 if (time.cfl > 0)
                     visitDomains([&](DNDS::index, auto &domain)
                                  { dt = std::min(dt, domain.StableStep(time.cfl)); });
@@ -180,7 +262,15 @@ static int Run(int argc, char **argv, double started)
                             : exactTarget.value_or(simulation.Time() + dt));
                     const auto result = simulation.Advance(dt, exactTarget);
                     outputs.FlushPending();
+                    if (result.interrupted)
+                    {
+                        stop = RunStop::Requested;
+                        break;
+                    }
                     if (result)
+                        break;
+                    stop = outputs.PollStop();
+                    if (stop == RunStop::Requested)
                         break;
                     if (retries++ >= time.maxRetries)
                         DNDS::MPI::Abort(
@@ -191,7 +281,10 @@ static int Run(int argc, char **argv, double started)
                     dt *= .5;
                     exactTarget.reset();
                 }
+                if (stop != RunStop::None)
+                    break;
 
+                const auto &output = outputs.LiveOutput();
                 const bool printStep =
                     output.consoleInterval > 0 &&
                     simulation.Step() % uint64_t(output.consoleInterval) == 0;
@@ -202,7 +295,10 @@ static int Run(int argc, char **argv, double started)
                 if (reached)
                     break;
             }
-            status = outputs.Finalize(wallStop, reached);
+            if (stop == RunStop::None)
+                stop = outputs.PollStop();
+            status = outputs.Finalize(stop, reached);
+            controlServer.Stop();
         }
         catch (const std::exception &exception)
         {
@@ -224,6 +320,12 @@ static int Run(int argc, char **argv, double started)
 
 int main(int argc, char **argv)
 {
+    UserStopSignal signals;
+    if (!signals.Block())
+    {
+        std::cerr << "Cauchy: cannot block SIGUSR1 before starting worker threads\n";
+        return 1;
+    }
     if (DNDS::MPI::Init_thread(&argc, &argv) != MPI_SUCCESS)
     {
         // Initialization failed: no MPI clock, solver construction or finalize.
@@ -231,7 +333,7 @@ int main(int argc, char **argv)
         return 1;
     }
     // Include import/partition/setup in the external wall-time budget.
-    const int status = Run(argc, argv, MPI_Wtime());
+    const int status = Run(argc, argv, MPI_Wtime(), signals);
     DNDS::MPI::Finalize();
     return status;
 }

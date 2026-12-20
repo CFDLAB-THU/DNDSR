@@ -1,9 +1,9 @@
-#include "DNDS/Runtime/Storage/AllocationDiagnostics.hpp"
+#include "DNDS/Runtime/Storage/AllocationReport.hpp"
 #include "DNDS/Core/CheckedSize.hpp"
-#include <algorithm>
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <forward_list>
 #include <mutex>
 #include <unordered_map>
 #if defined(__unix__) || defined(__APPLE__)
@@ -25,6 +25,9 @@ namespace DNDS::Runtime
             std::atomic<bool> captureStacks{false};
             std::mutex mutex;
             std::unordered_map<uint64_t, TrackedAllocation> records;
+            // Stable references for the program lifetime, independent of Enable().
+            const AllocationSite empty{};
+            std::forward_list<AllocationSite> sites;
             size_t live = 0, peak = 0;
         };
         Registry &GetRegistry()
@@ -35,6 +38,24 @@ namespace DNDS::Runtime
             return *registry;
         }
     }
+
+    AllocationSite::AllocationSite(const char *source, const char *caller, int number)
+        : file(source ? source : ""), function(caller ? caller : ""), line(number)
+    {
+    }
+
+    const AllocationSite &AllocationSite::Empty() { return GetRegistry().empty; }
+
+    const AllocationSite &Detail::RetainAllocationSite(const char *source, const char *caller, int line)
+    {
+        auto &registry = GetRegistry();
+        std::lock_guard<std::mutex> lock(registry.mutex);
+        return registry.sites.emplace_front(source, caller, line);
+    }
+
+#if defined(__unix__) || defined(__APPLE__)
+    long Detail::AllocationProcessId() noexcept { return ::getpid(); }
+#endif
 
     void AllocationDiagnostics::Enable(bool enabled)
     {
@@ -98,7 +119,7 @@ namespace DNDS::Runtime
             registry.records.erase(found);
         }
     }
-    void Detail::NameAllocation(uint64_t identity, const std::string &name, AllocationSite site)
+    void Detail::NameAllocation(uint64_t identity, const std::string &name, const AllocationSite &site)
     {
         auto &registry = GetRegistry();
         if (!registry.enabled.load(std::memory_order_acquire))
@@ -107,15 +128,7 @@ namespace DNDS::Runtime
         const auto found = registry.records.find(identity);
         if (found == registry.records.end())
             return;
-        auto &record = found->second.record;
-        if (!name.empty() && std::find(record.names.begin(), record.names.end(), name) == record.names.end())
-            record.names.push_back(name);
-        if (record.file.empty() && site.file && *site.file)
-        {
-            record.file = site.file;
-            record.function = site.function ? site.function : "";
-            record.line = site.line;
-        }
+        ApplyAllocationName(found->second.record, name, site);
     }
     AllocationSnapshot AllocationDiagnostics::Snapshot()
     {
@@ -141,36 +154,7 @@ namespace DNDS::Runtime
                 result.pinnedHostBytes = CheckedSize::Add(result.pinnedHostBytes, entry.record.bytes);
             result.allocations.push_back(std::move(entry.record));
         }
-        std::sort(result.allocations.begin(), result.allocations.end(), [](const auto &a, const auto &b)
-                  { return a.bytes != b.bytes ? a.bytes > b.bytes : a.identity < b.identity; });
+        Detail::SortAllocations(result.allocations);
         return result;
-    }
-    void AllocationSnapshot::Dump(std::ostream &output) const
-    {
-        output << "Runtime allocation ownership: live_bytes=" << liveBytes << " peak_bytes=" << peakBytes
-               << " pinned_host_bytes=" << pinnedHostBytes;
-#if defined(__unix__) || defined(__APPLE__)
-        output << " pid=" << ::getpid();
-#endif
-        output << '\n';
-        for (const auto &entry : allocations)
-        {
-            output << entry.identity << ' ' << (entry.device.space == MemorySpace::SYCL ? "sycl:" : entry.device.space == MemorySpace::CUDA ? "cuda:"
-                                                                                                                                            : "host:")
-                   << entry.device.ordinal << " bytes=" << entry.bytes
-                   << " provider=" << (entry.externalProvider ? "external" : "native")
-                   << " stream_ordered=" << entry.streamOrderedMemory
-                   << " pinned_host=" << entry.pinnedHostMemory
-                   << " pending_reads=" << entry.activity.pendingReaders
-                   << " pending_writes=" << entry.activity.pendingWriters;
-            for (const auto &name : entry.names)
-                output << " name=" << name;
-            if (!entry.file.empty())
-                output << " site=" << entry.file << ':' << entry.line << ' ' << entry.function;
-            output << '\n';
-            if (!entry.creationStack.empty())
-                output << "allocation_stack identity=" << entry.identity << '\n'
-                       << entry.creationStack << "end_allocation_stack\n";
-        }
     }
 }

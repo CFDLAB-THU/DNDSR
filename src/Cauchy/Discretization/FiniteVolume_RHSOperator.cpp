@@ -54,20 +54,21 @@ namespace DNDS::Cauchy
             }
             data->partition.Validate();
         }
-        CPU::FlowRHSRequest Request(real time) const
+        template <class Stencil>
+        CPU::FlowRHSRequestT<Stencil> Request(real time, const Stencil &stencilView) const
         {
-            CPU::FlowRHSRequest request;
-            request.stencil = stencil.View();
-            request.metric = geometry.HostView();
+            CPU::FlowRHSRequestT<Stencil> request;
+            request.stencil = stencilView;
+            request.metric = stencilView.metric;
             if (basis)
-                request.basis = basis->EvaluationView();
+                request.basis = ReadStencilHostBasis<Stencil>(*basis);
             request.conditions = {data->boundaryConditions.data(), index(data->boundaryConditions.size())};
             request.fluxPolicy = data->fluxPolicy;
             request.thermalBounds = data->FixedFlowThermalBounds();
             request.frame = data->motion.At(time);
             request.ownedCells = data->metrics.NumCell();
             request.allCells = data->metrics.NumCellProc();
-            request.forceSlots = index(data->forceZones.size());
+            request.forceSlots = index(data->zoneIds.size());
             request.dimension = data->metrics.Dimension();
             request.modes = data->reconstruction ? data->reconstruction->NRecDOF() : 0;
             const auto &settings = data->settings.numerics;
@@ -104,12 +105,17 @@ namespace DNDS::Cauchy
     }
 
     RHSKernelDiagnostics FiniteVolume::RHSOperator::ApplyFluxBorrowedFatal(const RHSReadViews &input, const RHSWriteViews &output,
-                                                                           CFV::ReconstructionRegion region, real time) const
+                                                                           CFV::ReconstructionRegion region, real time, OptionalRef<NumericalStatus> result) const
     {
-        auto diagnostics = ApplyFluxImpl<FailurePolicy::Abort>(input, output, region, time);
+        auto diagnostics = ApplyFluxImpl<FailurePolicy::Abort>(input, output, region, time, result);
         const auto &settings = _read->data->settings.numerics;
         if (!((settings.faceFallback && !settings.positivity) || diagnostics.FaceFallbacks() == 0))
-            std::abort();
+        {
+            if (!result)
+                std::abort();
+            if (*result)
+                *result = NumericalStatus{NumericalError::InvalidState};
+        }
         return diagnostics;
     }
 
@@ -122,26 +128,31 @@ namespace DNDS::Cauchy
     template <FiniteVolume::RHSOperator::FailurePolicy policy>
     RHSKernelDiagnostics FiniteVolume::RHSOperator::ApplyFluxImpl(
         const RHSReadViews &input, const RHSWriteViews &output,
-        CFV::ReconstructionRegion region, real time) const
+        CFV::ReconstructionRegion region, real time, OptionalRef<NumericalStatus> result) const
     {
         return WithRHSFailurePolicy<policy == FailurePolicy::Abort>([&]
                                                                     {
             DNDS_check_throw_info(_read, "RHS operator was moved");
             Runtime::ValidateViewDevices(Runtime::Device::Host(), input, output);
-            const auto request = _read->Request(time);
-            const index count = region == CFV::ReconstructionRegion::All ? request.ownedCells :
-                (region == CFV::ReconstructionRegion::Core ? request.stencil.coreCells.RowCount() : request.stencil.dependentCells.RowCount());
-            const index threads = output.faceFlux ? 1 : std::min<index>(OMP::DistributedThreads(), std::max<index>(1, count));
+            return _read->stencil.VisitTyped([&](const auto &stencil)
+            {
+            const auto request = _read->Request(time, stencil);
+            const index count = request.stencil.RHSRows(region, false, request.ownedCells).RowCount();
+            // Only full face output revisits an interior face from both parents.
+            // Each boundary flux has one writer, so surface capture can use all cell workers.
+            const index threads = output.faceFlux && !output.boundaryFacesOnly ? 1 : std::min<index>(OMP::DistributedThreads(), std::max<index>(1, count));
             std::vector<RHSKernelDiagnostics> diagnostics;
             diagnostics.reserve(size_t(threads));
             for (index worker = 0; worker < threads; ++worker)
                 diagnostics.emplace_back(request.forceSlots);
             std::vector<NumericalStatus> status(size_t(threads), NumericalStatus{});
-            RequireNumericalSuccess(CPU::EvaluateFlowFlux(request, _read->data->equation, _read->data->flux,
-                input, output, region, {{diagnostics.data(), threads}, {status.data(), threads}}), "EvaluateFlowFlux");
+            const auto evaluated = CPU::EvaluateFlowFlux(request, _read->data->equation, _read->data->flux,
+                input, output, region, {{diagnostics.data(), threads}, {status.data(), threads}});
+            if (result) *result = evaluated;
+            else RequireNumericalSuccess(evaluated, "EvaluateFlowFlux");
             for (index worker = 1; worker < threads; ++worker)
                 diagnostics[0].Merge(diagnostics[worker]);
-            return std::move(diagnostics[0]); });
+            return std::move(diagnostics[0]); }); });
     }
     void FiniteVolume::RHSOperator::AddSource(const RHSReadViews &input, const RHSWriteViews &output,
                                               CFV::ReconstructionRegion region, real time) const
@@ -157,6 +168,7 @@ namespace DNDS::Cauchy
                                                              {
             DNDS_check_throw_info(_read, "RHS operator was moved");
             Runtime::ValidateViewDevices(Runtime::Device::Host(), input, output);
-            RequireNumericalSuccess(CPU::AddFlowRotationSource(_read->Request(time), input, output, region), "AddFlowRotationSource"); });
+            _read->stencil.VisitTyped([&](const auto &stencil)
+            { RequireNumericalSuccess(CPU::AddFlowRotationSource(_read->Request(time, stencil), input, output, region), "AddFlowRotationSource"); }); });
     }
 }

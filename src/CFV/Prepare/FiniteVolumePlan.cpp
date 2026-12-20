@@ -4,17 +4,70 @@
 #include "DNDS/MPI/CollectiveStage.hpp"
 #include "DNDS/Math/HardEigen.hpp"
 #include "DNDS/Core/OMP.hpp"
+#include "DNDS/Core/Algorithm.hpp"
+#include "CFV/Transition/DerivedDataTransfer.hpp"
 
 namespace DNDS::CFV
 {
+    const ssp<Geom::UnstructuredMesh> &FiniteVolumePlan::MeshOwner() const { return _data->Unstructured().mesh; }
     namespace R = Runtime;
     using namespace Geom;
     using namespace Geom::Elem;
     const Algebra::DofSpace &FiniteVolumePlan::Space() const { return _data->dofs; }
     std::shared_ptr<R::CommunicationContext> FiniteVolumePlan::Communication() const { return _data->communication; }
+    int FiniteVolumePlan::IntegrationOrder() const { return _data->intOrder; }
+    int FiniteVolumePlan::FaceIntegrationOrder() const { return _data->faceIntOrder; }
 
     namespace
     {
+        void ConstructFacePenaltyDistances(const FiniteVolumePlan &plan, R::Array<real> &values)
+        {
+            const auto topologyRead = plan.AcquireTopologyRead();
+            const auto topology = topologyRead.View();
+            const auto metricRead = plan.AcquireRead();
+            const auto metric = metricRead.HostView();
+            values = R::Array<real>(R::RowLayout::Dense(plan.FaceQuadrature().RowCount(), 1));
+            values.SetName("CFV/metrics/facePenaltyDistances", DNDS_ALLOCATION_SITE());
+            auto write = values.Write();
+            const auto distance = write.View<R::FixedRows<1>>();
+            OMP::ForRows(0, distance.RowCount(), [&](index row)
+                         { distance(row, 0) = 0; });
+            OMP::ForSetupRows(0, plan.NumFaceProc(), [&](index iFace)
+                              {
+                const auto raw = topology.FaceCells(iFace);
+                const bool reverse = raw[0] == UnInitIndex && raw[1] >= 0;
+                const std::array<index, 2> parents{raw[reverse], raw[!reverse]};
+                // Generic CFV permits outer ghost faces with unavailable parents.
+                // Cauchy requests full parent closure before metric preparation.
+                if (parents[0] < 0 || (parents[1] < 0 && parents[1] != UnInitIndex))
+                    return;
+                real area = 0;
+                Geom::tPoint center = Geom::tPoint::Zero();
+                for (index q = metric.FaceQuadratureBegin(iFace); q < metric.FaceQuadratureEnd(iFace); ++q)
+                {
+                    area += metric.GetFaceWeight(q);
+                    center += metric.GetFaceWeight(q) * metric.GetFacePoint(q);
+                }
+                DNDS_check_throw_info(std::isfinite(area) && area >= 0, "invalid viscous face area");
+                center = area > 0 ? Geom::tPoint(center / area) : metric.GetFaceCent(iFace);
+                const auto leftBary = metric.GetCellBary(parents[0]);
+                const Geom::tPoint delta = parents[1] == UnInitIndex ? Geom::tPoint(2 * (center - leftBary)) :
+                    Geom::tPoint(metric.periodic.OtherPoint(iFace, 0, metric.GetCellBary(parents[1])) - leftBary);
+                // Preserve the quadrature-normal centroid projection and its
+                // original two-cell volume/area clamp. Zero weighted-area axis
+                // faces contribute no flux; their valid positive length avoids
+                // an otherwise meaningless divide by zero.
+                const real scale = area > 0 ? 2 * std::min(metric.GetCellVol(parents[0]),
+                    metric.GetCellVol(parents[1] == UnInitIndex ? parents[0] : parents[1])) / area : metric.GetCellScale(parents[0]);
+                for (index q = metric.FaceQuadratureBegin(iFace); q < metric.FaceQuadratureEnd(iFace); ++q)
+                {
+                    distance(q, 0) = std::max(.25 * scale, std::min(2 * scale, std::abs(delta.dot(metric.GetFaceNorm(q)))));
+                    // A boundary jump ends at the physical face, halfway to the virtual neighbor.
+                    if (parents[1] == UnInitIndex)
+                        distance(q, 0) *= .5;
+                    DNDS_check_throw_info(std::isfinite(distance(q, 0)) && distance(q, 0) > 0, "invalid viscous distance");
+                } });
+        }
         void ConstructCellSmoothScale(const FiniteVolumePlan &plan, R::Array<real> &factors, int iterations)
         {
             const auto communication = plan.Communication();
@@ -24,7 +77,6 @@ namespace DNDS::CFV
             std::vector<real> next;
             communication->LocalStage([&]
                                       {
-                factors.SetName("CFV/metrics/cellSmoothScaleFactors", DNDS_ALLOCATION_SITE());
                 scale.emplace(plan.Space(), factors.Layout(), R::Device::Host());
                 next.resize(ownedCount);
                 topology.emplace(plan.AcquireTopologyRead());
@@ -98,7 +150,7 @@ namespace DNDS::CFV
         // No degree+1 rule guarantees exact integration of the full functional.
         // Keep the supported-rule range; SVD handles the chosen discrete system.
         DNDS_check_throw_info(maxOrder >= 1 && maxOrder <= 3 && intOrder >= 1 && intOrder <= INT_ORDER_MAX &&
-                                  cacheDiffBaseOrder >= 0 && cacheDiffBaseOrder <= 3 &&
+                                  cacheDiffBaseOrder >= 0 && cacheDiffBaseOrder <= 3 && sorBlockCells >= 0 &&
                                   std::isfinite(jacobiRelax) && jacobiRelax > 0 && jacobiRelax < 2 &&
                                   std::isfinite(bcWeight) && bcWeight >= 0 &&
                                   std::isfinite(svdTolerance) && svdTolerance >= 0 && svdTolerance <= 1 &&
@@ -113,11 +165,17 @@ namespace DNDS::CFV
     }
     FiniteVolumePlan FiniteVolumePlan::ConstructMetrics(ssp<UnstructuredMesh> mesh, FiniteVolumeMetricOptions options)
     {
+        return ConstructMetricsImpl(std::move(mesh), std::move(options), nullptr, nullptr);
+    }
+    FiniteVolumePlan FiniteVolumePlan::ConstructMetricsImpl(ssp<UnstructuredMesh> mesh, FiniteVolumeMetricOptions options,
+                                                            const FiniteVolumePlan *source, DerivedDataTransfer *transfer)
+    {
         auto setupStage = options.progress.Stage("FV/metrics");
         DNDS_check_throw_info(mesh, "finite-volume metrics require a mesh");
         const auto mpi = mesh->getMPI();
         const int intOrder = options.integrationOrder;
         const int faceIntOrder = options.faceIntegrationOrder ? options.faceIntegrationOrder : intOrder;
+        const int geomOrder = options.geometryOrder ? options.geometryOrder : INT_ORDER_MAX;
         const bool axisymmetric = options.axisymmetric;
         const auto meshCommunication = mesh->PreparationCommunication();
         auto communication = meshCommunication
@@ -128,10 +186,13 @@ namespace DNDS::CFV
         communication->LocalStage([&]
                                   {
             DNDS_check_throw_info(intOrder >= 1 && intOrder <= INT_ORDER_MAX, "invalid FV integration order");
+            DNDS_check_throw_info(geomOrder >= 1 && geomOrder <= INT_ORDER_MAX, "invalid FV geometry integration order");
             DNDS_check_throw_info(faceIntOrder == 1 || faceIntOrder == intOrder, "FV face integration must be midpoint or the metric order");
             DNDS_check_throw_info(options.nIterCellSmoothScale >= 0, "negative FV cell smooth scale iteration count");
             auto read = mesh->AcquireRead(MeshReadRequirements::CellFlux());
             const auto view = read.HostView();
+            IndexBounds::Cast<LocalIndex>(view.NumCellProc(), "CFV owned and ghost cell slots", mpi.rank);
+            IndexBounds::Cast<LocalIndex>(view.NumFaceProc(), "CFV owned and ghost face slots", mpi.rank);
             DNDS_check_throw_info(view.Dimension() == 2 || view.Dimension() == 3, "FV requires 2D/3D geometry");
             DNDS_check_throw_info(!axisymmetric || view.Dimension() == 2, "axisymmetric metrics require planar 2D geometry, radius=y");
             if (axisymmetric && view.IsPeriodic())
@@ -144,93 +205,146 @@ namespace DNDS::CFV
                                               std::abs(view.Periodic().translation[frame].map()[1]) < 1e-12,
                                           "axisymmetric periodic transforms must preserve radius=y");
                 }
-            data = std::make_shared<Detail::FiniteVolumeData>(mesh, intOrder, axisymmetric, communication);
-            data->cell = R::Array<real>(R::RowLayout::Dense(view.NumCellProc(), 8));
-            data->cell.SetName("CFV/metrics/cell", DNDS_ALLOCATION_SITE());
+            data = std::make_shared<Detail::FiniteVolumeData>(mesh, intOrder, faceIntOrder, geomOrder, axisymmetric, communication);
+            data->options = options;
+            if (options.activity)
+            {
+                auto &topology = data->Unstructured().topology;
+                topology = topology->ActiveProjection(*options.activity, options.interfaceZone);
+            }
+            const index nCellProc = view.NumCellProc();
+            data->Unstructured().cellVolume = R::Array<real>(R::RowLayout::Dense(nCellProc, 1));
+            data->Unstructured().cellCent = R::Array<real>(R::RowLayout::Dense(nCellProc, 3));
+            data->Unstructured().cellBary = R::Array<real>(R::RowLayout::Dense(nCellProc, 3));
+            data->Unstructured().cellScale = R::Array<real>(R::RowLayout::Dense(nCellProc, 1));
+            data->Unstructured().cellMaxLenScale = R::Array<real>(R::RowLayout::Dense(nCellProc, 1));
+            data->Unstructured().cellVolume.SetName("CFV/metrics/cellVolume", DNDS_ALLOCATION_SITE());
+            data->Unstructured().cellCent.SetName("CFV/metrics/cellCent", DNDS_ALLOCATION_SITE());
+            data->Unstructured().cellBary.SetName("CFV/metrics/cellBary", DNDS_ALLOCATION_SITE());
+            data->Unstructured().cellScale.SetName("CFV/metrics/cellScale", DNDS_ALLOCATION_SITE());
+            data->Unstructured().cellMaxLenScale.SetName("CFV/metrics/cellMaxLenScale", DNDS_ALLOCATION_SITE());
             const index scaleRows = options.nIterCellSmoothScale ? view.NumCell() : 0;
-            data->cellSmoothScaleFactors = R::Array<real>(R::RowLayout::Dense(scaleRows, 1));
-            data->radialMoment = R::Array<real>(R::RowLayout::Dense(view.NumCellProc(), 3));
-            auto radialWrite = data->radialMoment.Write();
+            data->Unstructured().cellSmoothScaleFactors = R::Array<real>(R::RowLayout::Dense(scaleRows, 1));
+            data->Unstructured().cellSmoothScaleFactors.SetName("CFV/metrics/cellSmoothScaleFactors", DNDS_ALLOCATION_SITE());
+            data->Unstructured().radialMoment = R::Array<real>(R::RowLayout::Dense(axisymmetric ? nCellProc : 0, 3));
+            data->Unstructured().radialMoment.SetName("CFV/metrics/radialMoment", DNDS_ALLOCATION_SITE());
+            auto radialWrite = data->Unstructured().radialMoment.Write();
             const auto radial = radialWrite.View<R::FixedRows<3>>();
-            data->faceOffsets = R::Array<index>(R::RowLayout::Dense(view.NumFaceProc() + 1, 1));
-            auto offsets = data->faceOffsets.Write();
+            data->Unstructured().faceOffsets = R::Array<LocalIndex>(R::RowLayout::Dense(view.NumFaceProc() + 1, 1));
+            data->Unstructured().faceOffsets.SetName("CFV/metrics/faceOffsets", DNDS_ALLOCATION_SITE());
+            auto offsets = data->Unstructured().faceOffsets.Write();
             auto offset = offsets.View<R::FixedRows<1>>();
             std::vector<index> facePointCounts(static_cast<size_t>(view.NumFaceProc()));
             OMP::ForSetupRows(0, view.NumFaceProc(), [&](index iFace)
                               { facePointCounts[size_t(iFace)] = Quadrature(view.GetFaceElement(iFace), faceIntOrder).GetNumPoints(); });
-            const index count = OMP::ExclusivePrefixRows(
+            const index count = OMP::ExclusivePrefixRows<LocalIndex>(
                 view.NumFaceProc(), [&](index iFace) noexcept { return facePointCounts[size_t(iFace)]; },
-                [&](index iFace, index value) noexcept { offset(iFace, 0) = value; });
-            data->faceQuadrature = R::Array<real>(R::RowLayout::Dense(count, 7));
-            auto cells = data->cell.Write();
-            const auto cell = cells.View<R::FixedRows<8>>();
+                [&](index iFace, index value) noexcept { offset(iFace, 0) = value; }, "CFV face quadrature offsets");
+            data->Unstructured().faceQuadrature = R::Array<real>(R::RowLayout::Dense(count, 7));
+            data->Unstructured().faceQuadrature.SetName("CFV/metrics/faceQuadrature", DNDS_ALLOCATION_SITE());
+            auto volWrite = data->Unstructured().cellVolume.Write();
+            auto centWrite = data->Unstructured().cellCent.Write();
+            auto baryWrite = data->Unstructured().cellBary.Write();
+            auto scaleWrite = data->Unstructured().cellScale.Write();
+            auto maxLenWrite = data->Unstructured().cellMaxLenScale.Write();
+            const auto cellVol = volWrite.View<R::FixedRows<1>>();
+            const auto cellCent = centWrite.View<R::FixedRows<3>>();
+            const auto cellBary = baryWrite.View<R::FixedRows<3>>();
+            const auto cellScale = scaleWrite.View<R::FixedRows<1>>();
+            const auto cellMaxLen = maxLenWrite.View<R::FixedRows<1>>();
             // Immutable process-wide shape tables are fully constructed before
             // this setup. Each worker owns coordinates and integration scratch.
-            OMP::ForSetupRows(0, view.NumCellProc(), [&](index iCell)
+            OMP::ForSetupRows(source ? view.NumCell() : 0, nCellProc, [&](index iCell)
             {
                 tSmallCoords coords;
                 view.GetCoordsOnCell(iCell, coords);
                 const auto element = view.GetCellElement(iCell);
-                // A midpoint RHS/VR rule does not reduce the geometric
-                // measure and centroid to one sample on a curved cell.
-                const int geometryOrder = intOrder == 1 ? INT_ORDER_MAX : intOrder;
-                Quadrature quadrature(element, geometryOrder), exact(element, INT_ORDER_MAX);
+                const tPoint cent = PPhysicsCoordD01Nj(coords, Geom::Elem::GetCachedShapeAtQuadrature(element.type, 1, 0));
+                // Single quadrature loop at geomOrder (default INT_ORDER_MAX) computes
+                // volume, barycenter, axisymmetric radial moment, and principal-axis inertia
+                // in cell-center-shifted coordinates (avoiding origin-offset cancellation).
+                const Quadrature geomQuad(element, geomOrder);
                 real volume = 0.;
-                real plainVolume = 0;
-                tPoint bary = tPoint::Zero(), plainMoment = tPoint::Zero();
-                for (int iG = 0; iG < exact.GetNumPoints(); ++iG)
+                real plainVolume = 0.;
+                tPoint baryRel = tPoint::Zero();
+                tPoint plainMomentRel = tPoint::Zero();
+                tJacobi rawInertiaRel = tJacobi::Zero();
+                for (int iG = 0; iG < geomQuad.GetNumPoints(); ++iG)
                 {
-                    const auto &shape = Geom::Elem::GetCachedShapeAtQuadrature(element.type, INT_ORDER_MAX, iG);
+                    const auto &shape = Geom::Elem::GetCachedShapeAtQuadrature(element.type, geomOrder, iG);
                     const real det = CellJacobianDet(view.Dimension(), coords, shape);
                     DNDS_check_throw_info(std::isfinite(det) && det > 0, "FV cell has nonpositive Jacobian");
                     const tPoint p = PPhysicsCoordD01Nj(coords, shape);
                     DNDS_check_throw_info(!axisymmetric || p[1] >= 0, "negative axisymmetric radius");
-                    const real weight = det * exact.GetWeight(iG);
-                    plainVolume += weight;
-                    plainMoment += p * weight;
-                    volume += weight * (axisymmetric ? p[1] : 1.);
-                }
-                for (int iG = 0; iG < quadrature.GetNumPoints(); ++iG)
-                {
-                    const auto &shape = Geom::Elem::GetCachedShapeAtQuadrature(element.type, geometryOrder, iG);
-                    const tPoint p = PPhysicsCoordD01Nj(coords, shape);
-                    bary += p * CellJacobianDet(view.Dimension(), coords, shape) * quadrature.GetWeight(iG) * (axisymmetric ? p[1] : 1.);
+                    const real plainWeight = det * geomQuad.GetWeight(iG);
+                    const real weighted = plainWeight * (axisymmetric ? p[1] : 1.);
+                    const tPoint q = p - cent;
+                    plainVolume += plainWeight;
+                    plainMomentRel += q * plainWeight;
+                    // Legacy inertia uses geometric Jacobian even in radial integration.
+                    rawInertiaRel += (q * q.transpose()) * plainWeight;
+                    volume += weighted;
+                    baryRel += q * weighted;
                 }
                 DNDS_check_throw_info(std::isfinite(volume) && volume > 0, "nonpositive FV cell volume");
-                bary /= volume;
-                for (int d = 0; d < 3; ++d)
-                    radial(iCell, d) = axisymmetric ? (plainMoment[d] - plainVolume * bary[d]) / volume : 0;
-                const auto cent = PPhysicsCoordD01Nj(coords, Geom::Elem::GetCachedShapeAtQuadrature(element.type, 1, 0));
-                const tPoint box = (coords.colwise() - bary).array().abs().rowwise().maxCoeff();
+                const tPoint baryOffset = baryRel / volume;
+                const tPoint bary = cent + baryOffset;
+                if (axisymmetric)
+                    for (int d = 0; d < 3; ++d)
+                        radial(iCell, d) = (plainMomentRel[d] - plainVolume * baryOffset[d]) / volume;
+                const tSmallCoords coordsFromBary = coords.colwise() - bary;
+                const tPoint box = coordsFromBary.array().abs().rowwise().maxCoeff();
                 const real scale = box.head(view.Dimension()).maxCoeff();
-                DNDS_check_throw_info(std::isfinite(volume) && scale > 0, "invalid FV cell geometry");
-                cell(iCell, 0) = volume;
-                for (int d = 0; d < 3; ++d) cell(iCell, 1 + d) = cent[d], cell(iCell, 4 + d) = bary[d];
-                cell(iCell, 7) = scale;
+                // Parallel-axis shift from cent to bary (all terms O(h^2)).
+                tJacobi inertia = (rawInertiaRel - plainMomentRel * baryOffset.transpose() -
+                                   baryOffset * plainMomentRel.transpose() +
+                                   plainVolume * (baryOffset * baryOffset.transpose())) /
+                                  volume;
+                inertia = 0.5 * (inertia + inertia.transpose());
+                tJacobi frame = tJacobi::Identity();
+                if (view.Dimension() == 3)
+                    frame = HardEigen::Eigen3x3RealSymPrincipalFrame(inertia);
+                else
+                    frame({0, 1}, {0, 1}) = HardEigen::Eigen2x2RealSymPrincipalFrame(inertia({0, 1}, {0, 1}));
+                const tSmallCoords centered = frame.transpose() * coordsFromBary;
+                const tPoint halfBox = centered.array().abs().rowwise().maxCoeff();
+                const real maxLenScale = 2.0 * halfBox.head(view.Dimension()).maxCoeff();
+                DNDS_check_throw_info(std::isfinite(volume) && scale > 0 &&
+                                          std::isfinite(maxLenScale) && maxLenScale > 0,
+                                      "invalid FV cell geometry");
+                cellVol(iCell, 0) = volume;
+                for (int d = 0; d < 3; ++d)
+                    cellCent(iCell, d) = cent[d], cellBary(iCell, d) = bary[d];
+                cellScale(iCell, 0) = scale;
+                cellMaxLen(iCell, 0) = maxLenScale;
             });
-            auto points = data->faceQuadrature.Write();
+            auto points = data->Unstructured().faceQuadrature.Write();
             const auto point = points.View<R::FixedRows<7>>();
-            data->faceMean = R::Array<real>(R::RowLayout::Dense(view.NumFaceProc(), 7));
-            data->facePeriodicCodes = R::Array<uint8_t>(R::RowLayout::Dense(view.IsPeriodic() ? view.NumFaceProc() : 0, 1));
-            data->periodicParameters = R::Array<FacePeriodicParameters>(R::RowLayout::Dense(1, 1));
-            data->neighborCenters = R::Array<real>(R::RowLayout::Dense(view.NumFaceProc(), 6));
-            data->facePeriodicCodes.SetName("CFV/metrics/facePeriodicCodes", DNDS_ALLOCATION_SITE());
-            data->periodicParameters.SetName("CFV/metrics/periodicParameters", DNDS_ALLOCATION_SITE());
-            data->neighborCenters.SetName("CFV/metrics/neighborCenters", DNDS_ALLOCATION_SITE());
-            auto periodicWrite = data->periodicParameters.Write();
-            auto codesWrite = data->facePeriodicCodes.Write();
-            auto neighborWrite = data->neighborCenters.Write();
+            data->Unstructured().faceCent = R::Array<real>(R::RowLayout::Dense(view.NumFaceProc(), 3));
+            data->Unstructured().faceMeanNorm = R::Array<real>(R::RowLayout::Dense(view.NumFaceProc(), 3));
+            data->Unstructured().faceArea = R::Array<real>(R::RowLayout::Dense(view.NumFaceProc(), 1));
+            data->Unstructured().faceCent.SetName("CFV/metrics/faceCent", DNDS_ALLOCATION_SITE());
+            data->Unstructured().faceMeanNorm.SetName("CFV/metrics/faceMeanNorm", DNDS_ALLOCATION_SITE());
+            data->Unstructured().faceArea.SetName("CFV/metrics/faceArea", DNDS_ALLOCATION_SITE());
+            data->Unstructured().facePeriodicCodes = R::Array<uint8_t>(R::RowLayout::Dense(view.IsPeriodic() ? view.NumFaceProc() : 0, 1));
+            data->Unstructured().periodicParameters = R::Array<FacePeriodicParameters>(R::RowLayout::Dense(1, 1));
+            data->Unstructured().facePeriodicCodes.SetName("CFV/metrics/facePeriodicCodes", DNDS_ALLOCATION_SITE());
+            data->Unstructured().periodicParameters.SetName("CFV/metrics/periodicParameters", DNDS_ALLOCATION_SITE());
+            auto periodicWrite = data->Unstructured().periodicParameters.Write();
+            auto codesWrite = data->Unstructured().facePeriodicCodes.Write();
             const auto parameters = periodicWrite.View<R::FixedRows<1>, false>();
             const auto codes = codesWrite.View<R::FixedRows<1>, false>();
-            const auto neighbor = neighborWrite.View<R::FixedRows<6>, false>();
             parameters(0, 0).generators = view.Periodic();
             parameters(0, 0).rotatedGenerators = 0;
             for (int generator = 1; generator <= 3; ++generator)
                 if (!(view.Periodic().rotation[generator].map().array() == tGPoint::Identity().array()).all())
                     parameters(0, 0).rotatedGenerators |= uint8_t(1) << (generator - 1);
-            const FacePeriodicView periodic{codes.ConstView(), parameters.ConstView()};
-            auto meanWrite = data->faceMean.Write();
-            const auto mean = meanWrite.View<R::FixedRows<7>>();
+            auto faceCentWrite = data->Unstructured().faceCent.Write();
+            auto faceNormWrite = data->Unstructured().faceMeanNorm.Write();
+            auto faceAreaWrite = data->Unstructured().faceArea.Write();
+            const auto fCent = faceCentWrite.View<R::FixedRows<3>>();
+            const auto fNorm = faceNormWrite.View<R::FixedRows<3>>();
+            const auto fArea = faceAreaWrite.View<R::FixedRows<1>>();
             OMP::ForSetupRows(0, view.NumFaceProc(), [&](index iFace)
             {
                 if (view.IsPeriodic())
@@ -243,16 +357,6 @@ namespace DNDS::CFV
                     DNDS_check_throw_info(codes(iFace, 0) < uint8_t(FacePeriodicCode::Composed),
                                           "a composed face transform requires an explicit shared registry");
                 }
-                const auto parents = view.FaceCells(iFace);
-                for (int side = 0; side < 2; ++side)
-                {
-                    const index other = parents[1 - side] == UnInitIndex ? parents[side] : parents[1 - side];
-                    tPoint position = tPoint::Zero();
-                    if (other >= 0 && other < view.NumCellProc())
-                        position = periodic.OtherPoint(iFace, side, tPoint{cell(other, 1), cell(other, 2), cell(other, 3)});
-                    for (int d = 0; d < 3; ++d)
-                        neighbor(iFace, 3 * side + d) = position[d];
-                }
                 tSmallCoords coords;
                 view.GetCoordsOnFace(iFace, coords);
                 const auto element = view.GetFaceElement(iFace);
@@ -261,11 +365,11 @@ namespace DNDS::CFV
                 {
                     // With midpoint RHS, put the integrated area and mean
                     // normal into its one sample, including curved faces.
-                    const int geometryOrder = intOrder == 1 ? INT_ORDER_MAX : intOrder;
-                    const Quadrature measure(element, geometryOrder);
+                    const int faceMeasureOrder = intOrder == 1 ? geomOrder : intOrder;
+                    const Quadrature measure(element, faceMeasureOrder);
                     for (int iG = 0; iG < measure.GetNumPoints(); ++iG)
                     {
-                        const auto &shape = Geom::Elem::GetCachedShapeAtQuadrature(element.type, geometryOrder, iG);
+                        const auto &shape = Geom::Elem::GetCachedShapeAtQuadrature(element.type, faceMeasureOrder, iG);
                         const auto jacobian = ShapeJacobianCoordD01Nj(coords, shape);
                         const tPoint normal = view.Dimension() == 2 ? FacialJacobianToNormVec<2>(jacobian) : FacialJacobianToNormVec<3>(jacobian);
                         const auto position = PPhysicsCoordD01Nj(coords, shape);
@@ -298,8 +402,8 @@ namespace DNDS::CFV
                 DNDS_check_throw_info(std::isfinite(normalLength) && normalLength > 0, "degenerate FV mean face normal");
                 integratedNormal /= normalLength;
                 for (int d = 0; d < 3; ++d)
-                    mean(iFace, d) = center[d], mean(iFace, 3 + d) = integratedNormal[d];
-                mean(iFace, 6) = integratedArea;
+                    fCent(iFace, d) = center[d], fNorm(iFace, d) = integratedNormal[d];
+                fArea(iFace, 0) = integratedArea;
                 if (faceIntOrder == 1)
                 {
                     const index iPoint = offset(iFace, 0);
@@ -308,41 +412,153 @@ namespace DNDS::CFV
                     point(iPoint, 6) = integratedArea;
                 }
             }); });
-        // Smoothing determines how many halo exchanges will be posted.
+        if (source)
+        {
+            const auto move = [&](const R::Array<real> &old, R::Array<real> &next, index width, const char *name)
+            { transfer->CopyCells(old, next, width, name); };
+            move(source->_data->Unstructured().cellVolume, data->Unstructured().cellVolume, 1, "FV/cellVolume");
+            move(source->_data->Unstructured().cellCent, data->Unstructured().cellCent, 3, "FV/cellCent");
+            move(source->_data->Unstructured().cellBary, data->Unstructured().cellBary, 3, "FV/cellBary");
+            move(source->_data->Unstructured().cellScale, data->Unstructured().cellScale, 1, "FV/cellScale");
+            move(source->_data->Unstructured().cellMaxLenScale, data->Unstructured().cellMaxLenScale, 1, "FV/cellMaxLenScale");
+            if (axisymmetric)
+                move(source->_data->Unstructured().radialMoment, data->Unstructured().radialMoment, 3, "FV/radialMoment");
+        }
+        if (!options.wbapMirrorZones.empty())
+        {
+            // Every physical face counts toward the canonical boundary row, including excluded zones.
+            const auto read = data->Unstructured().topology->AcquireRead();
+            const auto view = read.View();
+            DNDS::SortUnique(options.wbapMirrorZones);
+            std::vector<std::uint8_t> flags;
+            std::vector<LocalIndex> starts(data->cells.NumOwned());
+            bool selected = false;
+            for (index cell = 0; cell < data->cells.NumOwned(); ++cell)
+            {
+                starts[cell] = IndexBounds::Cast<LocalIndex>(flags.size(), "CFV boundary flag rows", mpi.rank);
+                const auto faces = view.CellFaces(cell);
+                for (rowsize slot = 0; slot < faces.size(); ++slot)
+                {
+                    const auto face = faces[slot];
+                    if (view.CellFaceOther(cell, face, slot) != UnInitIndex)
+                        continue;
+                    const bool mirror = std::binary_search(options.wbapMirrorZones.begin(), options.wbapMirrorZones.end(), view.GetFaceZone(face));
+                    selected |= mirror;
+                    flags.push_back(WithBoundaryFlag(0, BoundaryFaceFlag::WBAPMirror, mirror));
+                }
+            }
+            if (selected)
+            {
+                const auto rows = IndexBounds::Cast<LocalIndex>(flags.size(), "CFV boundary flag rows", mpi.rank);
+                R::Array<std::uint8_t> values(R::RowLayout::Dense(rows, 1));
+                R::Array<LocalIndex> first(R::RowLayout::Dense(starts.size(), 1));
+                {
+                    auto v = values.Write();
+                    auto f = first.Write();
+                    std::copy(flags.begin(), flags.end(), v.View().data);
+                    std::copy(starts.begin(), starts.end(), f.View().data);
+                }
+                data->Unstructured().boundaryFlags = std::make_shared<Detail::FiniteVolumeData::BoundaryFlags>(
+                    std::move(options.wbapMirrorZones), std::move(values), std::move(first), data->Unstructured().faceMeanNorm, R::ExecutionContext::Host());
+            }
+        }
+        // Optional owned-payload transfers and first-layer/smoothing halos
+        // require one setup schedule even on ranks with no owned entities.
         if (options.collectivePreflight)
         {
-            std::array<int, 2> passExtrema{options.nIterCellSmoothScale, -options.nIterCellSmoothScale};
-            MPI::AllreduceInPlace<MPI::Reduction::Max>(passExtrema, mpi.comm);
-            DNDS_check_throw_info(passExtrema[0] == -passExtrema[1], "FV smoothing pass counts differ across ranks");
+            constexpr size_t count = 4 + INT_ORDER_MAX;
+            std::array<int, 2 * count> schedule{};
+            schedule[0] = options.nIterCellSmoothScale;
+            schedule[1] = bool(source);
+            if (options.wallDistance)
+            {
+                const auto &wall = *options.wallDistance;
+                schedule[2] = wall.integrationOrder;
+                schedule[3] = int(wall.replaceFirstLayerSamples) | (int(wall.retainFirstLayer) << 1);
+            }
+            communication->LocalStage([&]
+                                      {
+                for (const auto &rule : options.cellQuadratures)
+                {
+                    DNDS_check_throw_info(rule.order >= 1 && rule.order <= INT_ORDER_MAX, "invalid FV cell quadrature request");
+                    schedule[3 + rule.order] |= 1 | (int(rule.fullLocal) << 1) | (int(rule.coordinates) << 2) | (int(rule.weights) << 3);
+                } });
+            for (size_t i = 0; i < count; ++i)
+                schedule[count + i] = -schedule[i];
+            MPI::AllreduceInPlace<MPI::Reduction::Max>(schedule, mpi.comm);
+            for (size_t i = 0; i < count; ++i)
+                DNDS_check_throw_info(schedule[i] == -schedule[count + i], "FV optional-geometry setup schedules differ across ranks");
         }
         data->halo.emplace(data->cells.BuildRowTransferPlan(communication));
         FiniteVolumePlan plan(data);
+        auto quadratureRequests = options.cellQuadratures;
+        if (options.wallDistance)
+            quadratureRequests.push_back({options.wallDistance->integrationOrder, true, false, false});
+        plan.Communication()->LocalStage([&]
+                                         { PrepareCellQuadratures(*data, quadratureRequests, source ? plan.NumCell() : 0); });
+        if (source)
+            for (auto &[order, quadrature] : data->Unstructured().cellQuadratures)
+            {
+                const auto &old = source->VolumeQuadrature(order);
+                const auto oldOffsets = old.Offsets().To(R::Device::Host());
+                const auto read = oldOffsets.Read();
+                std::vector<index> prefix(size_t(source->NumCell()) + 1);
+                for (index i = 0; i <= source->NumCell(); ++i)
+                    prefix[i] = read.View()(i, 0);
+                const auto &ranges = transfer->CellChildren("FV/volumeQ" + std::to_string(order), std::move(prefix));
+                const auto move = [&](const auto &input, auto &output, index width, const char *name)
+                {
+                    ranges.Copy(input, output, width);
+                    transfer->Record("FV/volumeQ" + std::to_string(order) + "/" + name,
+                                     IndexBounds::Multiply<uint64_t>(ranges.DestinationOffsets().back(), width * sizeof(real), "volume sample bytes"), true);
+                };
+                if (quadrature._request.coordinates)
+                    move(old.Points(), quadrature._points, 3, "points");
+                if (quadrature._request.weights)
+                    move(old.Weights(), quadrature._weights, 1, "weights");
+            }
+        if (transfer)
+        {
+            if (!source)
+                transfer->Record("FV/cellGeometry", 0, false, "rebuild policy");
+            transfer->Record("FV/faceGeometry", 0, false, "rebuild canonical face order and active sides");
+        }
+        if (options.facePenaltyDistances)
+            plan.Communication()->LocalStage([&]
+                                             { ConstructFacePenaltyDistances(plan, data->Unstructured().facePenaltyDistances); });
         if (options.nIterCellSmoothScale)
-            ConstructCellSmoothScale(plan, data->cellSmoothScaleFactors, options.nIterCellSmoothScale);
+        {
+            if (source)
+                transfer->CopyCells(source->_data->Unstructured().cellSmoothScaleFactors, data->Unstructured().cellSmoothScaleFactors, 1, "FV/cellSmoothScaleFactors");
+            else
+                ConstructCellSmoothScale(plan, data->Unstructured().cellSmoothScaleFactors, options.nIterCellSmoothScale);
+        }
+        if (options.wallDistance)
+        {
+            const auto &wall = *options.wallDistance;
+            std::optional<R::ArrayPair<uint8_t>> firstLayer;
+            if (wall.replaceFirstLayerSamples || wall.retainFirstLayer)
+                firstLayer.emplace(WallDistanceSamples::BuildFirstLayerMask(*data->Unstructured().mesh, plan.Communication(),
+                                                                            [&](int zone)
+                                                                            { return std::find(wall.wallZones.begin(), wall.wallZones.end(), zone) != wall.wallZones.end(); }));
+            const auto prepareWall = [&]
+            { data->Unstructured().wallDistance.emplace(WallDistanceSamples::Construct(data->Unstructured().mesh, wall.integrationOrder, wall.minimumDistance,
+                                                                                       firstLayer ? OptionalRef<const R::ArrayPair<uint8_t>>(*firstLayer) : OptionalRef<const R::ArrayPair<uint8_t>>{},
+                                                                                       wall.firstLayerMethod, wall.retainFirstLayer, wall.replaceFirstLayerSamples, wall.centerQuadratureSamples,
+                                                                                       &data->Unstructured().cellQuadratures.at(wall.integrationOrder).PointLayout(),
+                                                                                       wall.integrationOrder == data->faceIntOrder ? &data->Unstructured().faceOffsets : nullptr,
+                                                                                       source ? &*source->WallDistance() : nullptr, transfer)); };
+            if (transfer)
+                prepareWall();
+            else
+                plan.Communication()->LocalStage(prepareWall);
+        }
         return plan;
     }
     void FiniteVolumePlan::Validate() const
     {
-        DNDS_check_throw_info(_data && _data->stamp.Valid(), "finite-volume plan is stale; reconstruct metrics");
-        _data->cells.Validate();
-    }
-    FiniteVolumeRead::FiniteVolumeRead(std::shared_ptr<const Detail::FiniteVolumeData> data, R::ExecutionContext context)
-        : _data(std::move(data)),
-          _meshRead(std::make_shared<MeshReadAccess>(_data->mesh->AcquireRead(MeshReadRequirements::CellFlux()))),
-          _cells(_data->cell.Read(context)), _quadrature(_data->faceQuadrature.Read(context)), _radialMoment(_data->radialMoment.Read(context)), _faceMean(_data->faceMean.Read(context)),
-          _neighborCenters(_data->neighborCenters.Read(context)), _periodicCodes(_data->facePeriodicCodes.Read(context)),
-          _periodicParameters(_data->periodicParameters.Read(context)), _offsets(_data->faceOffsets.Read(context))
-    {
-        DNDS_check_throw_info(_data->stamp.Valid(), "finite-volume metrics changed before acquisition");
-    }
-    FiniteVolumeHostView FiniteVolumeRead::HostView() const
-    {
-        DNDS_check_throw_info(_data->cell.GetDevice() == R::Device::Host(), "HostView requested from device FV metrics");
-        return View();
-    }
-    FiniteVolumeHostView FiniteVolumeRead::View() const
-    {
-        return {_cells.View<R::FixedRows<8>>(), _offsets.View<R::FixedRows<1>>(), _quadrature.View<R::FixedRows<7>>(), _radialMoment.View<R::FixedRows<3>>(), _faceMean.View<R::FixedRows<7>>(), {_periodicCodes.View<R::FixedRows<1>, false>(), _periodicParameters.View<R::FixedRows<1>, false>()}, _neighborCenters.View<R::FixedRows<6>, false>()};
+        DNDS_check_throw_info(_data, "finite-volume plan was moved");
+        _data->Validate();
     }
     FiniteVolumeRead FiniteVolumePlan::AcquireRead(R::ExecutionContext context) const
     {
@@ -350,24 +566,81 @@ namespace DNDS::CFV
         DNDS_check_throw_info(context.device == Device(), "FV metric read context differs from placement");
         return FiniteVolumeRead(_data, context);
     }
-    const R::Array<real> &FiniteVolumePlan::CellMetrics() const { return _data->cell; }
-    const R::Array<real> &FiniteVolumePlan::CellSmoothScaleFactors() const { return _data->cellSmoothScaleFactors; }
-    const R::Array<real> &FiniteVolumePlan::FaceQuadrature() const { return _data->faceQuadrature; }
-    const R::Array<real> &FiniteVolumePlan::FaceMetrics() const { return _data->faceMean; }
-    const R::Array<real> &FiniteVolumePlan::RadialMoments() const { return _data->radialMoment; }
-    const R::Array<index> &FiniteVolumePlan::FaceOffsets() const { return _data->faceOffsets; }
-    const R::Array<uint8_t> &FiniteVolumePlan::FacePeriodicCodes() const { return _data->facePeriodicCodes; }
-    const R::Array<FacePeriodicParameters> &FiniteVolumePlan::PeriodicParameters() const { return _data->periodicParameters; }
-    const R::Array<real> &FiniteVolumePlan::NeighborCenters() const { return _data->neighborCenters; }
-    FiniteVolumeTopologyRead::FiniteVolumeTopologyRead(std::shared_ptr<const Detail::FiniteVolumeData> data)
-        : _data(std::move(data)), _source(std::make_shared<CellFaceIncidenceRead>(_data->topology->AcquireRead()))
+    const R::Array<real> &FiniteVolumePlan::CellVolumes() const { return _data->Unstructured().cellVolume; }
+    const R::Array<real> &FiniteVolumePlan::CellCenters() const { return _data->Unstructured().cellCent; }
+    const R::Array<real> &FiniteVolumePlan::CellBarycenters() const { return _data->Unstructured().cellBary; }
+    const R::Array<real> &FiniteVolumePlan::CellScales() const { return _data->Unstructured().cellScale; }
+    const R::Array<real> &FiniteVolumePlan::CellMaxLenScale() const { return _data->Unstructured().cellMaxLenScale; }
+    const R::Array<real> &FiniteVolumePlan::CellSmoothScaleFactors() const
     {
-        DNDS_check_throw_info(_data->stamp.Valid(), "FV topology changed before acquisition");
+        static const R::Array<real> absent;
+        return _data->IsUnstructured() ? _data->Unstructured().cellSmoothScaleFactors : absent;
     }
-    CellFaceIncidenceView FiniteVolumeTopologyRead::View() const
+    int FiniteVolumePlan::CellSmoothScaleIterations() const { return _data->options.nIterCellSmoothScale; }
+    const R::Array<real> &FiniteVolumePlan::FacePenaltyDistances() const { return _data->Unstructured().facePenaltyDistances; }
+    const std::optional<WallDistanceSamples> &FiniteVolumePlan::WallDistance() const
     {
-        return _source->View();
+        return std::visit([](const auto &payload) -> const std::optional<WallDistanceSamples> &
+                          { return payload.wallDistance; }, _data->payload);
     }
+    const R::Array<LocalIndex> &FiniteVolumePlan::CellFaceOffsets() const
+    {
+        Validate();
+        std::call_once(_data->Unstructured().cellFaceOffsetsOnce, [&]
+                       {
+            if (_data->Unstructured().cellFaceOffsets)
+                return;
+            const auto meshRead = _data->Unstructured().mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux());
+            const auto mesh = meshRead.HostView();
+            std::optional<Geom::TreeOverset::ActiveCellFaces::Read> active;
+            if (_data->options.activity)
+                active.emplace(_data->options.activity->AcquireRead());
+            const auto activity = active ? active->HostView() : Geom::TreeOverset::ActiveCellFacesView{};
+            R::Array<LocalIndex> offsets(R::RowLayout::Dense(NumCell() + 1, 1));
+            {
+                auto write = offsets.Write();
+                const auto values = write.View<R::FixedRows<1>>();
+                OMP::ExclusivePrefixRows<LocalIndex>(NumCell(),
+                    [&](index row) -> index { return active ? index(activity.CellFaces(row).size()) : index(mesh.CellFaces(row).size()); },
+                    [&](index row, index value) { values(row, 0) = value; },
+                    "CFV owned cell-face incidence offsets");
+            }
+            if (Device() != R::Device::Host())
+                offsets = offsets.To(Device(), {Device(), nullptr});
+            offsets.SetName("CFV/metrics/cellFaceOffsets", DNDS_ALLOCATION_SITE());
+            _data->Unstructured().cellFaceOffsets.emplace(std::move(offsets)); });
+        return *_data->Unstructured().cellFaceOffsets;
+    }
+    const R::Array<real> &FiniteVolumePlan::FaceQuadrature() const { return _data->Unstructured().faceQuadrature; }
+    const R::Array<real> &FiniteVolumePlan::FaceCenters() const { return _data->Unstructured().faceCent; }
+    const R::Array<real> &FiniteVolumePlan::FaceMeanNormals() const { return _data->Unstructured().faceMeanNorm; }
+    BoundaryFaceFlagsView FiniteVolumePlan::BoundaryFlags() const
+    {
+        return _data->Unstructured().boundaryFlags ? _data->Unstructured().boundaryFlags->View() : BoundaryFaceFlagsView{};
+    }
+    bool FiniteVolumePlan::SameBoundaryFlags(const FiniteVolumePlan &other) const
+    {
+        if (IsCartesian() || other.IsCartesian())
+            return IsCartesian() && other.IsCartesian() && _data->options.wbapMirrorZones == other._data->options.wbapMirrorZones;
+        const auto &a = _data->Unstructured().boundaryFlags;
+        const auto &b = other._data->Unstructured().boundaryFlags;
+        return a == b || (a && b && a->zones == b->zones);
+    }
+    const R::Array<real> &FiniteVolumePlan::FaceAreas() const { return _data->Unstructured().faceArea; }
+    const R::Array<real> &FiniteVolumePlan::RadialMoments() const { return _data->Unstructured().radialMoment; }
+    const R::Array<LocalIndex> &FiniteVolumePlan::FaceOffsets() const { return _data->Unstructured().faceOffsets; }
+    const R::Array<uint8_t> &FiniteVolumePlan::FacePeriodicCodes() const { return _data->Unstructured().facePeriodicCodes; }
+    std::optional<R::Array<index>> FiniteVolumePlan::SharedFaceNeighbors() const
+    {
+        Validate();
+        return _data->Unstructured().topology->SharedOwnedNeighbors();
+    }
+    R::Array<index> FiniteVolumePlan::PackedFaceNeighbors(index incidences) const
+    {
+        Validate();
+        return _data->Unstructured().topology->PackedOwnedNeighbors(incidences);
+    }
+    const R::Array<FacePeriodicParameters> &FiniteVolumePlan::PeriodicParameters() const { return _data->Unstructured().periodicParameters; }
     FiniteVolumeTopologyRead FiniteVolumePlan::AcquireTopologyRead() const
     {
         Validate();
@@ -377,35 +650,73 @@ namespace DNDS::CFV
     {
         auto requirements = MeshReadRequirements::CellFlux();
         requirements.wallDistance = wallDistance;
-        auto guard = _data->mesh->AcquireRead(requirements);
+        auto guard = _data->Unstructured().mesh->AcquireRead(requirements);
         Validate(); // The retained generation excludes mutation during validation.
         return guard;
     }
-    R::Device FiniteVolumePlan::Device() const { return _data->cell.GetDevice(); }
+    R::Device FiniteVolumePlan::Device() const { return _data->Device(); }
+    FiniteVolumePlan FiniteVolumePlan::PlacedReconstructionGeometry(R::Device device, R::ExecutionContext context,
+                                                                    bool full, bool centers, bool facePrefix, bool mirror) const
+    {
+        if (full)
+            return Placed(device, context);
+        (void)CellFaceOffsets();
+        auto selected = std::make_shared<Detail::FiniteVolumeData>(*_data);
+        const auto clear = [](auto &array)
+        { array = R::Array<typename std::decay_t<decltype(array)>::value_type>(array.Layout().WithRowCount(0)); };
+        clear(selected->Unstructured().cellVolume);
+        clear(selected->Unstructured().cellBary);
+        clear(selected->Unstructured().cellMaxLenScale);
+        clear(selected->Unstructured().cellSmoothScaleFactors);
+        clear(selected->Unstructured().radialMoment);
+        clear(selected->Unstructured().faceQuadrature);
+        clear(selected->Unstructured().faceCent);
+        clear(selected->Unstructured().faceArea);
+        clear(selected->Unstructured().facePenaltyDistances);
+        clear(selected->Unstructured().facePeriodicCodes);
+        clear(selected->Unstructured().periodicParameters);
+        if (!centers)
+        {
+            clear(selected->Unstructured().cellCent);
+            clear(selected->Unstructured().cellScale);
+        }
+        if (!facePrefix)
+            selected->Unstructured().faceOffsets = R::Array<LocalIndex>(R::RowLayout::Dense(0, 1));
+        if (!mirror)
+        {
+            selected->Unstructured().boundaryFlags.reset();
+            clear(selected->Unstructured().faceMeanNorm);
+        }
+        selected->Unstructured().wallDistance.reset();
+        selected->Unstructured().cellQuadratures.clear();
+        selected->Unstructured().topology.reset();
+        // This private publication is used only through the requested VR
+        // capabilities. It owns exactly their geometry, including the shared
+        // incidence prefix; a sweep-only placement does not upload full FV.
+        return FiniteVolumePlan(std::move(selected)).Placed(device, context);
+    }
     FiniteVolumePlan FiniteVolumePlan::Placed(R::Device device, R::ExecutionContext context) const
     {
         Validate();
+        DNDS_check_throw_info(!_data->options.activity || device == R::Device::Host(), "overset metrics require CPU execution");
         if (device == Device())
+        {
+            DNDS_check_throw_info(context.device == device, "FV placement context differs from unchanged placement");
             return *this;
+        }
+        if (IsCartesian())
+            (void)CellWorkPartition();
         auto data = std::make_shared<Detail::FiniteVolumeData>(*_data, device, context);
-        DNDS_check_throw_info(data->stamp.Valid(), "FV geometry changed during metric placement");
+        data->Validate();
         return FiniteVolumePlan(std::move(data));
     }
     index FiniteVolumePlan::NumCell() const { return _data->cells.NumOwned(); }
     MPI_Comm FiniteVolumePlan::Communicator() const { return _data->communication->Communicator(); }
     index FiniteVolumePlan::NumCellProc() const { return _data->cells.NumLocal(); }
-    index FiniteVolumePlan::NumFaceProc() const { return _data->faceOffsets.RowCount() - 1; }
+    index FiniteVolumePlan::NumFaceProc() const { return _data->NumFaces(); }
     int FiniteVolumePlan::Dimension() const { return _data->dim; }
     bool FiniteVolumePlan::Axisymmetric() const { return _data->axisymmetric; }
     const EntitySpace &FiniteVolumePlan::Cells() const { return _data->cells; }
-    EntityWorkPartition FiniteVolumePlan::CellWorkPartition() const
-    {
-        Validate();
-        std::call_once(_data->partitionOnce, [&]
-                       { if (!_data->workPartition) _data->workPartition.emplace(EntityWorkPartition::CellNodeCell(*_data->mesh)); });
-        _data->workPartition->Validate();
-        return *_data->workPartition;
-    }
     FVField FiniteVolumePlan::BuildField(index width) const
     {
         Validate();
@@ -438,64 +749,92 @@ namespace DNDS::CFV
     {
         _data->communication->LocalStage([&]
                                          { ValidateField(field, field.Width()); });
+        const auto transport = options.provider ? R::TransferTransport::DevicePacked : R::TransferTransport::Direct;
         return R::PayloadPlan(*_data->halo, field.Owned().Layout(), field.Ghost().Layout(), R::ElementSchema::Arithmetic<real>())
-            .Bind(field.Owned(), field.Ghost(), R::TransferTransport::Direct, std::move(options));
+            .Bind(field.Owned(), field.Ghost(), transport, std::move(options));
     }
     Algebra::DofHalo<> FiniteVolumePlan::BindTrackedHalo(FVField &field, R::TransferOptions options) const
     {
         _data->communication->LocalStage([&]
                                          { ValidateField(field, field.Width()); });
-        return Algebra::DofHalo<>(field, *_data->halo, std::move(options));
+        const auto transport = options.provider ? R::TransferTransport::DevicePacked : R::TransferTransport::Direct;
+        return Algebra::DofHalo<>(field, *_data->halo, std::move(options), transport);
     }
-    real FiniteVolumePlan::GetCellVol(index iCell) const
+    real FiniteVolumePlan::GetCellVol(index cell) const
     {
         Validate();
-        auto read = _data->cell.Read();
-        return read.View<R::FixedRows<8>, true>()(iCell, 0);
+        DNDS_check_throw_info(cell >= 0 && cell < NumCellProc(), "FV cell index outside local space");
+        if (_data->IsUnstructured())
+        {
+            const auto read = _data->Unstructured().cellVolume.Read();
+            return read.View<R::FixedRows<1>, true>()(cell, 0);
+        }
+        return AcquireRead().VisitTyped([&](const auto &view)
+                                        { return view.GetCellVol(cell); });
+    }
+    tPoint FiniteVolumePlan::GetCellCent(index cell) const
+    {
+        Validate();
+        DNDS_check_throw_info(cell >= 0 && cell < NumCellProc(), "FV cell index outside local space");
+        if (_data->IsUnstructured())
+        {
+            const auto read = _data->Unstructured().cellCent.Read();
+            const auto view = read.View<R::FixedRows<3>, true>();
+            return {view(cell, 0), view(cell, 1), view(cell, 2)};
+        }
+        return AcquireRead().VisitTyped([&](const auto &view)
+                                        { return view.GetCellCent(cell); });
+    }
+    tPoint FiniteVolumePlan::GetCellBary(index cell) const
+    {
+        Validate();
+        DNDS_check_throw_info(cell >= 0 && cell < NumCellProc(), "FV cell index outside local space");
+        if (_data->IsUnstructured())
+        {
+            const auto read = _data->Unstructured().cellBary.Read();
+            const auto view = read.View<R::FixedRows<3>, true>();
+            return {view(cell, 0), view(cell, 1), view(cell, 2)};
+        }
+        return AcquireRead().VisitTyped([&](const auto &view)
+                                        { return view.GetCellBary(cell); });
+    }
+    real FiniteVolumePlan::GetCellScale(index cell) const
+    {
+        Validate();
+        DNDS_check_throw_info(cell >= 0 && cell < NumCellProc(), "FV cell index outside local space");
+        if (_data->IsUnstructured())
+        {
+            const auto read = _data->Unstructured().cellScale.Read();
+            return read.View<R::FixedRows<1>, true>()(cell, 0);
+        }
+        return AcquireRead().VisitTyped([&](const auto &view)
+                                        { return view.GetCellScale(cell); });
+    }
+    real FiniteVolumePlan::GetCellMaxLenScale(index cell) const
+    {
+        Validate();
+        DNDS_check_throw_info(cell >= 0 && cell < NumCellProc(), "FV cell index outside local space");
+        if (_data->IsUnstructured())
+        {
+            const auto read = _data->Unstructured().cellMaxLenScale.Read();
+            return read.View<R::FixedRows<1>, true>()(cell, 0);
+        }
+        return AcquireRead().VisitTyped([&](const auto &view)
+                                        { return view.GetCellMaxLenScale(cell); });
     }
     Runtime::Array<real> FiniteVolumePlan::BuildCellMaxLenScale() const
     {
-        const auto geometry = AcquireRead();
-        const auto metric = geometry.HostView();
-        const auto access = _data->mesh->AcquireRead(MeshReadRequirements::Primary());
-        const auto mesh = access.HostView();
-        Runtime::Array<real> result(Runtime::RowLayout::Dense(NumCellProc(), 1));
-        auto write = result.Write();
-        const auto length = write.View<Runtime::FixedRows<1>>();
-        OMP::ForSetupRows(0, NumCellProc(), [&](index iCell)
-                          {
-            tSmallCoords coordinates;
-            mesh.GetCoordsOnCell(iCell, coordinates);
-            const auto element = mesh.GetCellElement(iCell);
-            const Quadrature quadrature(element, INT_ORDER_MAX);
-            const tPoint bary = metric.GetCellBary(iCell);
-            tJacobi inertia = tJacobi::Zero();
-            for (int iQ = 0; iQ < quadrature.GetNumPoints(); ++iQ)
-            {
-                const auto &shape = Geom::Elem::GetCachedShapeAtQuadrature(element.type, INT_ORDER_MAX, iQ);
-                const tPoint centered = PPhysicsCoordD01Nj(coordinates, shape) - bary;
-                // Legacy inertia uses the geometric Jacobian even in radial
-                // integration, with its metric volume and barycentre.
-                inertia += (centered * centered.transpose()) * CellJacobianDet(Dimension(), coordinates, shape) * quadrature.GetWeight(iQ);
-            }
-            inertia /= metric.GetCellVol(iCell);
-            tJacobi frame = tJacobi::Identity();
-            if (Dimension() == 3)
-                frame = HardEigen::Eigen3x3RealSymPrincipalFrame(inertia);
-            else
-                frame({0, 1}, {0, 1}) = HardEigen::Eigen2x2RealSymPrincipalFrame(inertia({0, 1}, {0, 1}));
-            const tSmallCoords centered = frame.transpose() * (coordinates.colwise() - bary);
-            const tPoint halfBox = centered.array().abs().rowwise().maxCoeff();
-            const real value = 2 * halfBox.head(Dimension()).maxCoeff();
-            DNDS_check_throw_info(std::isfinite(value) && value > 0, "invalid principal-axis cell length");
-            length(iCell, 0) = value; });
-        return result;
-    }
-    tPoint FiniteVolumePlan::GetCellCent(index iCell) const
-    {
         Validate();
-        auto read = _data->cell.Read();
-        const auto view = read.View<R::FixedRows<8>, true>();
-        return {view(iCell, 1), view(iCell, 2), view(iCell, 3)};
+        DNDS_check_throw_info(Device() == R::Device::Host(), "BuildCellMaxLenScale requires host FV metrics");
+        (void)_data->Unstructured();
+        Runtime::Array<real> result(Runtime::RowLayout::Dense(NumCellProc(), 1));
+        result.SetName("CFV/metrics/cellMaxLengthScale", DNDS_ALLOCATION_SITE());
+        const auto read = _data->Unstructured().cellMaxLenScale.Read();
+        auto write = result.Write();
+        const auto src = read.View<R::FixedRows<1>>();
+        const auto dst = write.View<R::FixedRows<1>>();
+        OMP::ForRows(0, NumCellProc(), [&](index iCell)
+                     { dst(iCell, 0) = src(iCell, 0); });
+        return result;
     }
 }

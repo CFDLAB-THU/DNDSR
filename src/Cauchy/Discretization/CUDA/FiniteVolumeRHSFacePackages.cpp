@@ -1,3 +1,4 @@
+#include "DNDS/Core/IndexBounds.hpp"
 #include "Cauchy/Discretization/CUDA/FiniteVolumeRHSFacePackages.hpp"
 #include "Cauchy/Discretization/CUDA/FiniteVolumeRHSKernels.hpp"
 #include <algorithm>
@@ -18,7 +19,8 @@ namespace DNDS::Cauchy::CUDA
         result.reconstruction = reconstruct ? controls.components * (controls.direct ? controls.dimension : controls.modes) : 0;
         result.viscous = controls.primitiveGradient ? 5 * controls.dimension : controls.viscous && controls.distinctViscous ? result.reconstruction
                                                                                                                             : 0;
-        result.width = controls.components + result.reconstruction + result.viscous + 4;
+        result.width = controls.components + result.reconstruction + result.viscous +
+                       (controls.fluxPolicy.NeedsPressureBounds(controls.useStencil) ? 5 : 4);
         return result;
     }
     size_t RHSFacePackages::LaneScratchBytes(const RHSKernelControls &controls)
@@ -28,14 +30,14 @@ namespace DNDS::Cauchy::CUDA
     }
     struct RHSFacePackages::Data
     {
-        std::optional<R::Array<index>::ReadLease> selection;
+        std::optional<R::Array<LocalIndex>::ReadLease> selection;
         R::Array<RHSFacePackage> packages;
         R::Array<RHSFaceSegment> segments;
         std::optional<R::Array<RHSFacePackage>::ReadLease> packageRead;
         std::optional<R::Array<RHSFaceSegment>::ReadLease> segmentRead;
         RHSFacePackageView view;
     };
-    RHSFacePackages RHSFacePackages::Prepare(const R::Array<index> &selection, SpanView<const index> counts,
+    RHSFacePackages RHSFacePackages::Prepare(const R::Array<LocalIndex> &selection, SpanView<const index> counts,
                                              const RHSKernelControls &controls, R::ExecutionContext context, R::RowSelectionShape shape)
     {
         controls.Validate();
@@ -63,8 +65,8 @@ namespace DNDS::Cauchy::CUDA
         DNDS_check_throw_info(scratch < budget && stagePerFace <= budget - scratch,
                               "RHS segment shape/block size exceeds portable 48 KiB shared-memory budget");
         const int capacity = stagePerFace ? int((budget - scratch) / stagePerFace) : controls.blockSize;
-        std::optional<R::Array<index>::ReadLease> hostRead;
-        R::RowSelection hostRows{shape};
+        std::optional<R::Array<LocalIndex>::ReadLease> hostRead;
+        LocalRowSelection hostRows{shape};
         if (shape.form == R::RowSelectionForm::IndexList)
         {
             hostRead.emplace(selection.To(R::Device::Host(), context).Read());
@@ -81,7 +83,7 @@ namespace DNDS::Cauchy::CUDA
             view.maximumFaces = std::max(view.maximumFaces, current.faces);
             view.warpContainedPackages += current.warpContained;
             packages.push_back(current);
-            current = {index(segments.size()), 0, 0};
+            current = {IndexBounds::Cast<LocalIndex>(segments.size(), "Cauchy face package segments"), 0, 0};
             cursor = 0;
         };
         hostRows.Visit([&](auto rowAt)
@@ -101,7 +103,7 @@ namespace DNDS::Cauchy::CUDA
             }
             DNDS_check_throw_info(points / lanes + (points % lanes != 0) <= std::numeric_limits<int>::max(),
                                   "RHS face rule requires too many bounded point tiles");
-            segments.push_back({iAux, points, start, lanes});
+            segments.push_back({IndexBounds::Cast<LocalIndex>(iAux, "Cauchy face package row"), IndexBounds::Cast<LocalIndex>(points, "Cauchy face segment points"), start, lanes});
             ++current.faces;
             current.tiles = std::max(current.tiles, int(points / lanes + (points % lanes != 0)));
             current.maximumLanes = std::max(current.maximumLanes, lanes);

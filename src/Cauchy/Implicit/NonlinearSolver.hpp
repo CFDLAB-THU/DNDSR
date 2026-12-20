@@ -1,14 +1,17 @@
 #pragma once
 
+#include "Cauchy/Discretization/BoundaryFluxIntegral.hpp"
 #include "Cauchy/Discretization/FiniteVolume.hpp"
 #include "Cauchy/Implicit/LinearSolver.hpp"
 #include "DNDS/Runtime/Execution/SessionAccess.hpp"
+#include <array>
 
 namespace DNDS::Cauchy
 {
     class DomainExecutionContext;
     class NonlinearSolveSetup;
     class NonlinearSession;
+    struct DomainLinearRows;
     /// Live nonlinear setup state. This object contains only small,
     /// JSON-serializable values; field payloads and runtime resources belong to
     /// the checkpoint bundle and execution context respectively.
@@ -16,9 +19,12 @@ namespace DNDS::Cauchy
     {
         int schemaVersion = 1;
         index attempt = 0, iteration = 0;
+        index consecutiveReady = 0;
         int stage = 0, coupledStage = -1;
         bool converged = false, terminal = false, capped = false, rejected = false;
         std::vector<real> residual, initialResidual, referenceResidual;
+        /// DITR uses both slots. A single-stage solve uses slot zero.
+        std::array<real, 2> algebraicRateRMS{}, algebraicRateMaxima{};
         std::vector<std::string> convergenceComponents;
         real residualTargetRatio = 0, pseudoCFL = 0;
         index linearIterations = 0, multigridCycles = 0, rhsLimited = 0, incrementLimited = 0;
@@ -57,6 +63,11 @@ namespace DNDS::Cauchy
         /// State index of the measured residual, used by the history writer.
         index observedIteration = -1;
         std::vector<real> stateBounds;
+        /// Global number of cells limited by reconstruction PP and minimum beta.
+        std::pair<index, real> reconstructionPositivity{0, 1};
+        /// Per-boundary integrated flux and tangential force at history cadence.
+        std::vector<BoundaryFluxIntegral> boundaryFluxes;
+        std::array<real, 2> algebraicRateRMS{}, algebraicRateMaxima{};
     };
     /// Optional CPU profile. Values are local wall seconds, not
     /// reduced across ranks. Total encloses the disjoint named sections;
@@ -99,6 +110,8 @@ namespace DNDS::Cauchy
         /// Measure bounds on the observed state at configured history points.
         /// All ranks of the domain must install the same cadence.
         std::function<std::vector<real>(index, bool)> measureStateBounds;
+        /// Measure integrated fluxes for opted-in boundaries at configured history points.
+        std::function<std::vector<BoundaryFluxIntegral>(index, bool)> measureBoundaryFluxes;
         /// Optional live setup publication. Iterate updates it before the
         /// progress observer, so checkpoint/console/CSV see one state source.
         /// Shared ownership also covers externally phased prepared sessions;
@@ -111,6 +124,13 @@ namespace DNDS::Cauchy
         /// Continue from the live/restored `state` rather than initializing a
         /// new residual reference and iteration cursor.
         bool resume = false;
+        /// Internal correction followed by an RHS consumer on the same bound stream.
+        bool queuedPublication = false;
+        index iterationOrdinal = 0;
+        /// Optional diagnostic of the reconstruction used by the observed residual.
+        std::function<std::pair<index, real>()> measureReconstructionPositivity;
+        /// Component-wise maxima observed in earlier stages of this step attempt.
+        std::vector<real> precedingStageResidualMax;
     };
     template <class Norms>
     struct BasicNonlinearIterationReport
@@ -131,6 +151,8 @@ namespace DNDS::Cauchy
         bool reconstructionUpdateMeasured = false;
         Linear::LinearIterationReport lastLinear;
         std::vector<real> stateBounds;
+        std::vector<BoundaryFluxIntegral> boundaryFluxes;
+        std::array<real, 2> algebraicRateRMS{}, algebraicRateMaxima{};
     };
     using NonlinearIterationReport = BasicNonlinearIterationReport<std::vector<real>>;
     /// CPU whole-equation stage adapter over the shared nonlinear iteration
@@ -155,7 +177,12 @@ namespace DNDS::Cauchy
         std::shared_ptr<Data> _data;
         std::weak_ptr<const Runtime::SessionAccess::Ticket> _nestedSession;
         explicit NonlinearSolver(std::shared_ptr<Data> data) : _data(std::move(data)) {}
-        std::pair<index, real> ApplyCorrectionImpl(EquationDofs &state, const EquationDofs &increment, real scale, const std::vector<index> &components);
+        DomainLinearRows PrepareCorrectionRows(EquationDofs &state, const EquationDofs &source,
+                                               real mass, real rhsScale, real time, int stage,
+                                               NonlinearSolveControl control, OptionalRef<const EquationDofs> cachedRate,
+                                               OptionalRef<const Runtime::Array<real>> sourceDerivative,
+                                               NonlinearIterationReport &work);
+        std::pair<index, real> ApplyCorrectionImpl(EquationDofs &state, const EquationDofs &increment, real scale, const std::vector<index> &components, real time, bool queuedPublication = false);
         NonlinearSession Start(EquationDofs &state, const EquationDofs &source,
                                real mass, real rhsScale, real time, int stage,
                                NonlinearSolveControl control,
@@ -186,6 +213,8 @@ namespace DNDS::Cauchy
                         const Algebra::ComponentSelection &residualSelection,
                         std::shared_ptr<const real> pressureGauge = {});
         /// Finest domain's fixed pressure target, reusable on same-volume pMG levels.
+        /// Controller stop boundary for pending fixed-work stage updates.
+        void ObservePendingChecks() const;
         std::shared_ptr<const real> PressureGauge() const;
         NonlinearIterationReport Solve(EquationDofs &state, const EquationDofs &source, real mass, real rhsScale, real time,
                                        int stage = 0, NonlinearSolveControl control = {});
@@ -207,10 +236,24 @@ namespace DNDS::Cauchy
                                              int stage = 0, NonlinearSolveControl control = {},
                                              OptionalRef<const EquationDofs> cachedRate = {},
                                              OptionalRef<const Runtime::Array<real>> sourceDerivative = {});
+        /// Borrow one method-owned stage through a rank-wide correction. Held
+        /// rows still supply interface means but receive a zero increment.
+        DomainLinearRows PrepareRankCorrection(EquationDofs &state, const EquationDofs &source,
+                                               real mass, real rhsScale, real time, int stage,
+                                               NonlinearSolveControl control, const EquationDofs &rate,
+                                               OptionalRef<const Runtime::Array<real>> sourceDerivative,
+                                               NonlinearIterationReport &total, bool correcting);
         /// Evaluate dU/dt with aux preparation before reconstruction/RHS and
         /// retain that publication for a subsequent cached CorrectOnce.
         /// Pointwise volume normalization writes owned values only. State/rate
         /// must be distinct; caller coordinates state/time/cache usage on ranks.
+        /// Normalize an already evaluated integrated residual into a method-owned stage rate.
+        void StoreSpatialRate(const EquationDofs &residual, EquationDofs &rate) const;
+        /// Submit the spatial rate and retain its workspace until the controller observes it.
+        std::function<void()> SubmitRate(EquationDofs &state, EquationDofs &rate, real time, OptionalRef<Runtime::Array<real>> derivative = {});
+        /// DITR supplies its stage and update ordinal. The callback retires shared
+        /// scratch. The domain calls ObservePendingChecks at the group stop.
+        std::function<void()> SubmitCoupledRate(EquationDofs &state, EquationDofs &rate, real time, OptionalRef<Runtime::Array<real>> derivative, int stage, index iteration);
         void EvaluateRate(EquationDofs &state, EquationDofs &rate, real time, OptionalRef<Runtime::Array<real>> derivative = {});
         /// Allocate a caller-owned integrated quadrature source derivative for one retained rate.
         std::optional<Runtime::Array<real>> BuildSourceDerivative(const EquationDofs &state) const;
@@ -220,6 +263,10 @@ namespace DNDS::Cauchy
         /// backend operator; domain MPI reduction remains with the controller.
         std::vector<real> MeasureRateNorm(const EquationDofs &rate, int normOrder,
                                           OptionalRef<const EquationDofs> reference = {}, OptionalRef<const EquationDofs> rawACMRate = {}) const;
+        /// Queue the domain sum along with its local producer. Distinct slots
+        /// allow DITR to submit both stage constraints before host observation.
+        std::function<std::vector<real>()> SubmitGlobalRateNorm(const EquationDofs &, int normOrder, int slot = 0,
+                                                                OptionalRef<const EquationDofs> reference = {}, OptionalRef<const EquationDofs> rawACMRate = {}) const;
         /// Frozen auxiliary publication from the last rate/operator evaluation.
         /// A subsequent cached correction preserves it; after a mean update it
         /// describes the previous linearization, not the updated state. Read-only
@@ -239,8 +286,10 @@ namespace DNDS::Cauchy
         /// model bounds after the optional common compression. Old RANS means
         /// must be admissible, and nonfinite corrections are never repaired.
         std::pair<index, real> ApplyCorrection(EquationDofs &state, const EquationDofs &correction, real scale = 1,
-                                               const std::vector<index> &updateComponents = {});
+                                               const std::vector<index> &updateComponents = {}, real time = 0);
         std::pair<int, real> ReconstructionStats() const;
+        void UpdateImplicitSettings(const ImplicitSettings &settings);
+        LinearWork Work() const;
         const NonlinearSolveState &State() const;
         void RestoreState(const NonlinearSolveState &state);
         /// Bind the shared live setup to an outer nonlinear policy such as

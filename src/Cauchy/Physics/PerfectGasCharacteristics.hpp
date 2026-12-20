@@ -12,15 +12,17 @@ namespace DNDS::Cauchy
      * Acoustic coefficients are \f$(dp/c^2 \pm (dm_n-u_n d\rho)/c)/2\f$;
      * contact and shear coefficients follow by subtracting those waves.
      * Shared by the CPU and CUDA perfect-gas leaves, with no numerical matrix
-     * inversion. Both products are checked at the existing fallback
-     * tolerance; ill-conditioned valid states return identity maps. Invalid
+     * inversion. Inverse-identity products and their historical fallback are
+     * evaluated only when checkInverse is true. Non-finite coefficients always
+     * fall back to componentwise maps. Invalid
      * physical inputs return status and must not be published as valid states.
      * No allocation, exception, lease or synchronization occurs here.
      * Thermodynamics is evaluated inline from the two means; no auxiliary
      * cache, gamma-equivalent substitution or reconstructed state is used.
      */
     DNDS_DEVICE_CALLABLE inline NumericalResult<FlowCharacteristics> TryPerfectGasCharacteristics(
-        const PerfectGas &gas, const FlowState &left, const FlowState &right, const Vector3 &faceNormal) noexcept
+        const PerfectGas &gas, const FlowState &left, const FlowState &right, const Vector3 &faceNormal,
+        bool checkInverse = false) noexcept
     {
         if (!gas.Admissible(left) || !gas.Admissible(right))
             return NumericalStatus{NumericalError::InvalidState, 1};
@@ -32,6 +34,6 @@ namespace DNDS::Cauchy
         const real kinetic = .5 * velocity.squaredNorm();
         const real c2 = (gas.gamma - 1) * (enthalpy - kinetic);
         return TryFrozenFlowCharacteristics({velocity[0], velocity[1], velocity[2]},
-                                            enthalpy, c2, gas.gamma - 1, kinetic, faceNormal);
+                                            enthalpy, c2, gas.gamma - 1, kinetic, faceNormal, checkInverse);
     }
 }

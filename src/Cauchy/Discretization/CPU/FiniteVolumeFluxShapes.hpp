@@ -14,7 +14,8 @@ namespace DNDS::Cauchy::CPU
     /// The fixed catalog requires the actual parent pitch for every projected
     /// operand. A segmented or independently laid out coefficient field uses
     /// the same numerical body with its original dynamic descriptors.
-    inline bool CompactFluxOperands(const EquationRHSRequest &r, ReconstructionForm form)
+    template <class Stencil>
+    inline bool CompactFluxOperands(const EquationRHSRequestT<Stencil> &r, ReconstructionForm form)
     {
         if (!CompactFluxTable(r.faceValues, r.width) || (r.produceLow && !CompactFluxTable(r.lowFaceValues, r.width)))
             return false;
@@ -62,9 +63,10 @@ namespace DNDS::Cauchy::CPU
 
     /// One worker's face or cell range. All view descriptors borrow the
     /// enclosing operator's host leases, including through the face/gather join.
-    struct FluxRowsRequest
+    template <class Stencil>
+    struct FluxRowsRequestT
     {
-        const EquationRHSRequest &request;
+        const EquationRHSRequestT<Stencil> &request;
         const EquationSystem &equation;
         const BoundaryPointOperator &boundary;
         const Riemann::RiemannFlux &flux;
@@ -76,5 +78,8 @@ namespace DNDS::Cauchy::CPU
         index first, last;
         bool faces;
     };
+    using FluxRowsRequest = FluxRowsRequestT<FiniteVolumeStencilView>;
+    template <class Stencil>
+    using FluxRowsKernelT = NumericalResult<index> (*)(const FluxRowsRequestT<Stencil> &) noexcept;
     using FluxRowsKernel = NumericalResult<index> (*)(const FluxRowsRequest &) noexcept;
 }

@@ -87,6 +87,22 @@ Full-state mode has no snapshot allocation or additional validation collective.
 The outer controller still measures its original complete finest residual;
 update selection and convergence selection are independent decisions.
 
+Cauchy's Cartesian polynomial hierarchy binds its operations adapter to the
+existing immutable numerical activity. Each p-level must be admitted with the
+same cell order, placement and solid publication; independently constructed
+field spaces are not accepted merely because their sizes match. Ordinary
+algebra still requires compatible fields, and cross-space identity transfer is
+limited to the explicitly checked level edge. The legacy unbound operations
+constructor retains its all-active behavior.
+
+Within this adapter, state/reference copies preserve inactive bytes, while
+residual restriction, correction prolongation and linear combinations zero
+holes before reading operands. State additions hold inactive destinations.
+Correction projection handles holes even for all-component selection, and
+physical frozen-component checks exclude inactive rows before reading values.
+These are operator semantics below the same FAS controller; the generic cycle
+does not discover holes or introduce a separate Cartesian recursion.
+
 Tests use independent two- and three-level numeric forcing/correction oracles,
 a nonlinear fixed point, differing state/residual restrictions and mixed native
 layouts. Negative tests exercise aliases, callback mutation, output rebinding

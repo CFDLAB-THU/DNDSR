@@ -12,13 +12,16 @@ namespace DNDS::Cauchy::CPU
     /// state is explicitly in-out; flow is read-only and used only for RANS.
     /// The controller updates flow first, then passes that updated stage
     /// density to the RANS block under the same enclosing write reservation.
+    template <class Cells>
     NumericalStatus UpdateExplicitBlock(EquationBlockArrayView<const real> base, EquationBlockArrayView<const real> rhs,
                                         EquationBlockArrayView<real> state, EquationBlockArrayView<const real> flow,
-                                        CFV::FiniteVolumeHostView metric, RANSStateView ransState, bool rans,
+                                        Cells metric, RANSStateView ransState, bool rans,
                                         real dt, real historyWeight, real stageWeight) noexcept;
+    template <class Cells>
     NumericalResult<ExplicitBlendStatistics> MeasureExplicitBlend(RHSScalarView initial, RHSScalarView state, RHSScalarView high,
-                                                                  RHSScalarView low, CFV::FiniteVolumeHostView metrics, ThermalBounds bounds,
+                                                                  RHSScalarView low, Cells metrics, ThermalBounds bounds,
                                                                   real dt, real historyWeight, real stageWeight) noexcept;
+    template <class Cells>
     void UpdateExplicitFlow(RHSScalarView initial, RHSScalarView rhs, RHSScalarView low, RHSOutputView stage,
-                            CFV::FiniteVolumeHostView metrics, real dt, real historyWeight, real stageWeight, real alpha);
+                            Cells metrics, real dt, real historyWeight, real stageWeight, real alpha);
 }

@@ -165,14 +165,14 @@ namespace DNDS::Cauchy
             directLimiterScratch.RowCount() == 6 * cpuGradientWorkers && directLimiterScratch.Layout().Width() == size_t(components),
             "direct-P1 limiter scratch extent differs");
         const auto stencilRead = owner->stencil.Read();
-        const auto metricRead = owner->metrics.AcquireRead();
         auto scratchWrite = directLimiterScratch.Write();
         const R::MetadataBuffer<ReadView> sourceMetadata(source);
         const R::MetadataBuffer<WriteView> destinationMetadata(destination);
-        CPU::LimitPhysicalGradients({stencilRead.View(), metricRead.HostView(), means,
-                                     sourceMetadata.HostView(), destinationMetadata.HostView(), logicalField.HostView(),
-                                     logicalComponent.HostView(), vectorStarts.HostView(), scratchWrite.View<R::TableRows>(),
-                                     components, dim, barth});
+        stencilRead.VisitTyped([&](const auto &stencil)
+                               { CPU::LimitPhysicalGradients(CPU::GradientLimiterRequestT<std::decay_t<decltype(stencil)>>{stencil, stencil.metric, means,
+                                                                                                                           sourceMetadata.HostView(), destinationMetadata.HostView(), logicalField.HostView(),
+                                                                                                                           logicalComponent.HostView(), vectorStarts.HostView(), scratchWrite.View<R::TableRows>(),
+                                                                                                                           components, dim, barth}); });
     }
 
     /// Equation-aware P1 positivity stage. One beta scales the flow5 and
@@ -210,13 +210,15 @@ namespace DNDS::Cauchy
         const auto clippedPolicy = owner->settings.numerics.positivityClippedReferencePolicy == "backtracking"
                                        ? ReconstructionClippedReferencePolicy::Backtracking
                                        : ReconstructionClippedReferencePolicy::FallbackToBase;
-        const auto result = RequireNumericalSuccess(CPU::LimitPositivePhysicalGradients({stencilRead.View(), means, gradientMetadata.HostView(),
+        stencilRead.VisitTyped([&](const auto &stencil)
+                               {
+        const auto result = RequireNumericalSuccess(CPU::LimitPositivePhysicalGradients(CPU::GradientPositivityRequestT<std::decay_t<decltype(stencil)>>{stencil, means, gradientMetadata.HostView(),
                                                                                          logicalField.HostView(), logicalComponent.HostView(), sampleWrite.View<R::TableRows>(),
                                                                                          bounds, rans, components, ransFirst, dim,
                                                                                          real(owner->settings.numerics.positivityBetaPower), owner->settings.numerics.positivityBetaCutoff, clippedPolicy}),
                                                     "LimitPositivePhysicalGradients");
         directPPLimited = result.limited;
-        directPPMinimum = result.minimum;
+        directPPMinimum = result.minimum; });
     }
 
     void FiniteVolume::Workspace::PreparePrimitiveGradient(const EquationDofs &state, CFV::ReconstructionRegion region)
@@ -225,19 +227,27 @@ namespace DNDS::Cauchy
             return;
         DNDS_assert_info(primitive && primitiveBoundary && state.PhysicalFieldNumber() == 1,
                          "primitive-gradient workspace is incomplete");
-        const auto fill = [&](const R::Array<real> &source, R::Array<real> &destination)
+        const auto geometry = owner->metrics.AcquireRead();
+        const auto fill = [&](const R::Array<real> &source, R::Array<real> &destination, index firstCell)
         {
             const auto read = source.Read();
             auto write = destination.Write();
             const auto from = read.View<R::UniformTableRows>();
             const auto to = write.View<R::UniformTableRows>();
-            CPU::FillPrimitiveMeans(from, to, owner->equation.Gas());
+            geometry.VisitCells([&](const auto &cells)
+                                { CPU::FillPrimitiveMeans(cells, firstCell, from, to, owner->equation.Gas()); });
         };
         if (region != CFV::ReconstructionRegion::HaloDependent)
-            fill(state.PhysicalField(0).Owned(), primitive->Owned());
+            fill(state.PhysicalField(0).Owned(), primitive->Owned(), 0);
         if (region != CFV::ReconstructionRegion::Core)
-            fill(state.PhysicalField(0).Ghost(), primitive->Ghost());
+            fill(state.PhysicalField(0).Ghost(), primitive->Ghost(), owner->metrics.NumCell());
         owner->gradient.Evaluate(*primitive, *primitiveBoundary, *primitiveGradient, {1}, region);
+        if (owner->metrics.IsCartesian())
+        {
+            auto write = primitiveGradient->Owned().Write();
+            geometry.VisitCells([&](const auto &cells)
+                                { CPU::ZeroInactiveGradientRows(cells, 0, write.View<R::UniformTableRows>()); });
+        }
     }
 
 }

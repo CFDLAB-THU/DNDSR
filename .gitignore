@@ -1,5 +1,6 @@
 # running
 running
+/.env
 # building
 build*
 !scripts/build_amgx.py
@@ -13,6 +14,8 @@ build*
 !/external 
 external/*
 !external/cfd_externals
+!external/cpp-httplib
+!external/cpp-httplib/**
 # matlab
 *.asv
 # packages

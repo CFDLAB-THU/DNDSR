@@ -83,10 +83,31 @@ TEST_CASE("LVR variants expand defaults per input layer with explicit overrides 
     CHECK(v3.Domains()[0].settings.numerics.limitedVR.alphaMax == 1);
     CHECK(v3.Domains()[0].settings.numerics.limitedVR.contactAlphaMax == 1);
     CHECK(v3.Domains()[0].settings.numerics.limitedVR.neighborLayers == 2);
+    CHECK(v3.Domains()[0].settings.numerics.P1Limiter() == "Barth");
+    auto &overrides = input["domains"][0]["overrides"]["numerics"];
+    overrides["p1Limiter"] = "none";
+    CHECK_THROWS_AS(C::SimulationConfig::Resolve(input, mpi.size), std::exception);
+    overrides["p1Limiter"] = "WBAP";
+    CHECK(C::SimulationConfig::Resolve(input, mpi.size).Domains()[0].settings.numerics.P1Limiter() == "WBAP");
+    overrides["p1Limiter"] = "WBAP_Barth";
+    CHECK(C::SimulationConfig::Resolve(input, mpi.size).Domains()[0].settings.numerics.P1Limiter() == "WBAP_Barth");
+    input["defaults"]["numerics"].erase("p1Limiter");
+    overrides.erase("p1Limiter");
+    overrides["limitedVR"]["o2ReferenceLimiter"] = "WBAP_Barth";
+    CHECK(C::SimulationConfig::Resolve(input, mpi.size).Domains()[0].settings.numerics.P1Limiter() == "WBAP_Barth");
     input["domains"][0]["overrides"]["numerics"]["limitedVR"]["variant"] = "v4";
     CHECK_THROWS_AS(C::SimulationConfig::Resolve(input, mpi.size), std::exception);
     input["domains"][0]["overrides"]["numerics"]["limitedVR"] = {{"pressureJump", {.1, .1}}};
     CHECK_THROWS_AS(C::SimulationConfig::Resolve(input, mpi.size), std::exception);
+
+    C::Json direct = {{"defaults", {{"numerics", {{"limiter", "none"}}}}}};
+    CHECK(C::SimulationConfig::Resolve(direct, mpi.size).Domains()[0].settings.numerics.P1Limiter() == "none");
+    direct["defaults"]["numerics"]["p1Limiter"] = "WBAP";
+    CHECK(C::SimulationConfig::Resolve(direct, mpi.size).Domains()[0].settings.numerics.P1Limiter() == "WBAP");
+    direct["defaults"]["numerics"]["limiter"] = "WBAP_Barth";
+    CHECK_THROWS_AS(C::SimulationConfig::Resolve(direct, mpi.size), std::exception);
+    direct["defaults"]["numerics"].erase("p1Limiter");
+    CHECK(C::SimulationConfig::Resolve(direct, mpi.size).Domains()[0].settings.numerics.P1Limiter() == "WBAP_Barth");
 }
 TEST_CASE("Native Cauchy LVR prepares active v2/v3 targets identically across layouts and CPU schedules")
 {
@@ -94,53 +115,57 @@ TEST_CASE("Native Cauchy LVR prepares active v2/v3 targets identically across la
     for (const std::string variant : {"v2", "v3"})
         for (int layout = 0; layout < 3; ++layout)
             for (bool sor : {false, true})
-            {
-                std::vector<double> expected;
-                for (bool overlap : {false, true})
-                    for (int workers : {0, 2})
-                    {
-                        auto settings = Settings(variant, layout);
-                        settings.execution.overlap = overlap;
-                        settings.numerics.cfv.SORInstead = sor;
-                        const auto equation = C::EquationSystem::Resolve(settings.equation);
-                        C::FiniteVolume fv(mesh, settings, equation);
-                        const auto shape = layout == 0 ? R::RowLayout::Dense(0, 5, 7) : layout == 1 ? R::RowLayout::ColMajor(0, 5, {16, 1})
-                                                                                                    : R::RowLayout::TiledColMajor(0, 5, 32);
-                        auto mean = fv.Metrics().BuildField(shape), residual = fv.Metrics().BuildField(shape);
-                        Initialize(fv, mean, equation.Gas());
-                        auto state = C::EquationDofs::Coupled(equation.Schema(), mean);
-                        auto output = C::EquationDofs::Coupled(equation.Schema(), residual);
-                        const auto version = mean.Owned().Version();
-                        auto reconstruction = fv.BuildReconstructionState(state);
-                        auto work = fv.BuildWorkspace(state);
-                        R::EagerEngine engine(workers, std::make_shared<R::AccessTrackingContext>());
-                        const auto stream = engine.CreateCPUStream();
-                        for (int iteration = 0; iteration < 2; ++iteration)
-                            fv.Evaluate(state, output, *reconstruction, *work, engine, stream);
-                        CHECK(mean.Owned().Version() == version);
-                        CHECK(fv.LastFaceFallbacks(*work) == 0);
-                        REQUIRE(fv.LimitedVRAlpha(*work));
-                        REQUIRE(fv.LimitedVRHistory(*reconstruction));
-                        double maximum = 0;
+                for (int neighborLayers : {0, 1})
+                {
+                    std::vector<double> expected;
+                    for (bool overlap : {false, true})
+                        for (int workers : {0, 2})
                         {
-                            auto read = fv.LimitedVRAlpha(*work)->Read();
-                            for (I iCell = 0; iCell < read.View().RowCount(); ++iCell)
-                                maximum = std::max(maximum, read.View()(iCell, 0));
+                            auto settings = Settings(variant, layout);
+                            settings.numerics.limitedVR.neighborLayers = neighborLayers;
+                            if (variant == "v3")
+                                settings.numerics.p1Limiter = "WBAP_Barth";
+                            settings.execution.overlap = overlap;
+                            settings.numerics.cfv.SORInstead = sor;
+                            const auto equation = C::EquationSystem::Resolve(settings.equation);
+                            C::FiniteVolume fv(mesh, settings, equation);
+                            const auto shape = layout == 0 ? R::RowLayout::Dense(0, 5, 7) : layout == 1 ? R::RowLayout::ColMajor(0, 5, {16, 1})
+                                                                                                        : R::RowLayout::TiledColMajor(0, 5, 32);
+                            auto mean = fv.Metrics().BuildField(shape), residual = fv.Metrics().BuildField(shape);
+                            Initialize(fv, mean, equation.Gas());
+                            auto state = C::EquationDofs::Coupled(equation.Schema(), mean);
+                            auto output = C::EquationDofs::Coupled(equation.Schema(), residual);
+                            const auto version = mean.Owned().Version();
+                            auto reconstruction = fv.BuildReconstructionState(state);
+                            auto work = fv.BuildWorkspace(state);
+                            R::EagerEngine engine(workers, std::make_shared<R::AccessTrackingContext>());
+                            const auto stream = engine.CreateCPUStream();
+                            for (int iteration = 0; iteration < 2; ++iteration)
+                                fv.Evaluate(state, output, *reconstruction, *work, engine, stream);
+                            CHECK(mean.Owned().Version() == version);
+                            CHECK(fv.LastFaceFallbacks(*work) == 0);
+                            REQUIRE(fv.LimitedVRAlpha(*work));
+                            REQUIRE(fv.LimitedVRHistory(*reconstruction));
+                            double maximum = 0;
+                            {
+                                auto read = fv.LimitedVRAlpha(*work)->Read();
+                                for (I iCell = 0; iCell < read.View().RowCount(); ++iCell)
+                                    maximum = std::max(maximum, read.View()(iCell, 0));
+                            }
+                            MPI_Allreduce(MPI_IN_PLACE, &maximum, 1, MPI_DOUBLE, MPI_MAX, mpi.comm);
+                            CHECK(maximum == doctest::Approx(std::max(settings.numerics.limitedVR.alphaMax, settings.numerics.limitedVR.contactAlphaMax)));
+                            std::vector<double> values;
+                            Append(values, residual.Owned());
+                            Append(values, fv.ReconstructionGuess(*reconstruction).CoupledField().Owned());
+                            Append(values, fv.FluxReconstruction(*reconstruction, *work).CoupledField().Owned());
+                            Append(values, *fv.LimitedVRAlpha(*work));
+                            Append(values, *fv.LimitedVRHistory(*reconstruction));
+                            if (!overlap && workers == 0)
+                                expected = std::move(values);
+                            else
+                                CHECK(values == expected);
                         }
-                        MPI_Allreduce(MPI_IN_PLACE, &maximum, 1, MPI_DOUBLE, MPI_MAX, mpi.comm);
-                        CHECK(maximum == doctest::Approx(std::max(settings.numerics.limitedVR.alphaMax, settings.numerics.limitedVR.contactAlphaMax)));
-                        std::vector<double> values;
-                        Append(values, residual.Owned());
-                        Append(values, fv.ReconstructionGuess(*reconstruction).CoupledField().Owned());
-                        Append(values, fv.FluxReconstruction(*reconstruction, *work).CoupledField().Owned());
-                        Append(values, *fv.LimitedVRAlpha(*work));
-                        Append(values, *fv.LimitedVRHistory(*reconstruction));
-                        if (!overlap && workers == 0)
-                            expected = std::move(values);
-                        else
-                            CHECK(values == expected);
-                    }
-            }
+                }
 }
 TEST_CASE("Native Cauchy LVR expansion admission changes the shock gate while constant fields stay unlimited")
 {

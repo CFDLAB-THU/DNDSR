@@ -1,11 +1,12 @@
 #pragma once
 
 #include "DNDS/Core/Errors.hpp"
-#include "DNDS/Core/Defines.hpp"
+#include "DNDS/Core/Types.hpp"
 #include "DNDS/Core/CheckedSize.hpp"
 #include "DNDS/Runtime/Execution/Device.hpp"
 #include "DNDS/Runtime/Execution/StreamResource.hpp"
 #include "DNDS/Runtime/Storage/AllocationDiagnostics.hpp"
+#include "DNDS/Runtime/Storage/NullableOwner.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -20,7 +21,7 @@ namespace DNDS::Runtime
     struct ExecutionContext
     {
         Device device;
-        std::shared_ptr<StreamResource> stream;
+        NullableOwner<StreamResource> stream;
         static ExecutionContext Host() { return {}; }
         static ExecutionContext CUDA(int ordinal, std::shared_ptr<StreamResource> stream = {}) { return {Device::CUDA(ordinal), std::move(stream)}; }
         void Validate() const
@@ -42,7 +43,7 @@ namespace DNDS::Runtime
     class Completion
     {
         struct State;
-        std::shared_ptr<State> _state;
+        NullableOwner<State> _state;
         explicit Completion(std::shared_ptr<State> state) : _state(std::move(state)) {}
 
     public:
@@ -107,7 +108,7 @@ namespace DNDS::Runtime
     class ScheduledAccess
     {
         friend class Buffer;
-        std::shared_ptr<BufferState> _state;
+        NullableOwner<BufferState> _state;
         std::weak_ptr<BufferState> _issued;
         size_t _offset = 0, _bytes = 0;
         bool _write = false;
@@ -138,7 +139,7 @@ namespace DNDS::Runtime
     class Allocation
     {
         friend class Buffer;
-        std::shared_ptr<BufferState> _state;
+        NullableOwner<BufferState> _state;
         explicit Allocation(std::shared_ptr<BufferState> state) : _state(std::move(state)) {}
 
     public:
@@ -163,6 +164,8 @@ namespace DNDS::Runtime
     /// Implementations return zero-initialized storage before publication.
     class Allocator
     {
+        static bool AddressAligned(const std::shared_ptr<void> &owner, size_t alignment) noexcept;
+
     public:
         virtual ~Allocator() = default;
         virtual bool StreamOrderedMemory(Device) const noexcept { return false; }
@@ -174,7 +177,7 @@ namespace DNDS::Runtime
             auto owner = Allocate(bytes, device);
             const auto alignment = options.alignmentBytes;
             DNDS_check_throw_info(!alignment || (!(alignment & (alignment - 1)) &&
-                                                 reinterpret_cast<uintptr_t>(owner.get()) % alignment == 0),
+                                                 AddressAligned(owner, alignment)),
                                   "allocator cannot satisfy requested alignment");
             return owner;
         }
@@ -187,7 +190,7 @@ namespace DNDS::Runtime
     {
         friend class Buffer;
         friend CopyOperation Copy(const Buffer &, Buffer &, ExecutionContext);
-        std::shared_ptr<BufferState> _state;
+        NullableOwner<BufferState> _state;
         ExecutionContext _context;
         Completion _completion;
         bool _hasCompletion = false;
@@ -227,12 +230,15 @@ namespace DNDS::Runtime
     public:
         ReadAccess() = default;
         template <class T>
-        Span<const T> View() const
+        Span<const T> View() const DNDS_LIFETIME_BOUND
         {
             static_assert(std::is_trivially_copyable_v<T>);
             auto *p = static_cast<const T *>(Pointer(alignof(T), sizeof(T)));
             return {p, Bytes() / sizeof(T), GetDevice().space};
         }
+        /// Borrow the pointer with the same type and alignment checks as View<T>().
+        template <class T>
+        DNDS_FORCEINLINE const T *BorrowData() const DNDS_LIFETIME_BOUND { return View<T>().data; }
     };
 
     class WriteAccess : public Access
@@ -243,12 +249,15 @@ namespace DNDS::Runtime
     public:
         WriteAccess() = default;
         template <class T>
-        Span<T> View() const
+        Span<T> View() const DNDS_LIFETIME_BOUND
         {
             static_assert(std::is_trivially_copyable_v<T>);
             auto *p = static_cast<T *>(Pointer(alignof(T), sizeof(T)));
             return {p, Bytes() / sizeof(T), GetDevice().space};
         }
+        /// Borrow the pointer with the same type and alignment checks as View<T>().
+        template <class T>
+        DNDS_FORCEINLINE T *BorrowData() const DNDS_LIFETIME_BOUND { return View<T>().data; }
     };
 
     /// A shallow, shared handle to exactly one allocation and access controller.
@@ -257,7 +266,7 @@ namespace DNDS::Runtime
     class Buffer
     {
         friend class CUDALauncher;
-        std::shared_ptr<BufferState> _state;
+        NullableOwner<BufferState> _state;
         size_t _offset = 0, _bytes = 0;
         uintptr_t Address() const;
         explicit Buffer(std::shared_ptr<BufferState> state);
@@ -291,7 +300,7 @@ namespace DNDS::Runtime
         bool IsAligned(size_t alignment) const;
         uint64_t Identity() const;
         /// Add an allocation alias label without retaining storage in diagnostics.
-        void SetDiagnosticName(const std::string &name, AllocationSite site = {}) const;
+        void SetDiagnosticName(const std::string &name, const AllocationSite &site = AllocationSite::Empty()) const;
         /// Weak identity pin for host tracking registries; never retains payload
         /// storage or exposes its pointer. Buffer ranges share this identity.
         std::weak_ptr<void> AccessLifetime() const { return _state; }

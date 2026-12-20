@@ -10,24 +10,24 @@ namespace DNDS::Geom::detail
 {
     NativePartitionGraph BuildOwnedPrimaryCellGraph(const NativeOwnedMeshData &source, const MPIInfo &mpi)
     {
-        const auto found = source.relations[size_t(MeshRelation::CellCells)];
-        const auto cones = source.relations[size_t(MeshRelation::CellNodes)];
-        DNDS_check_throw_info(found && cones && source.cellInfo, "primary owned partition requires cell nodes, types and Cell2Cell rows");
-        const auto cells = source.spaces.at(EntityKind::Cell);
-        DNDS_check_throw_info(cells.Valid() && cells.NumGhost() == 0, "primary owned partition requires owned cells");
-        auto neighborRows = found->Read();
-        auto nodeRows = cones->Read();
-        auto metadata = source.cellInfo->Read();
-        std::optional<Runtime::Array<NodePeriodicBits>::ReadLease> nodeBits;
-        if (source.periodic)
-        {
-            DNDS_check_throw_info(source.cellNodesPbi, "periodic primary partition requires cell-node frame bits");
-            nodeBits.emplace(source.cellNodesPbi->Read());
-        }
         NativePartitionGraph graph;
         source.LocalStage(mpi, [&]
                           {
-            graph.offsets.push_back(0);
+            const auto found = source.relations[size_t(MeshRelation::CellCells)];
+            const auto cones = source.relations[size_t(MeshRelation::CellNodes)];
+            DNDS_check_throw_info(found && cones && source.cellInfo, "primary owned partition requires cell nodes, types and Cell2Cell rows");
+            const auto cells = source.spaces.at(EntityKind::Cell);
+            DNDS_check_throw_info(cells.Valid() && cells.NumGhost() == 0, "primary owned partition requires owned cells");
+            auto neighborRows = found->Read();
+            auto nodeRows = cones->Read();
+            auto metadata = source.cellInfo->Read();
+            const auto numbering = cells.ReadNumbering();
+            std::optional<Runtime::Array<NodePeriodicBits>::ReadLease> nodeBits;
+            if (source.periodic)
+            {
+                DNDS_check_throw_info(source.cellNodesPbi, "periodic primary partition requires cell-node frame bits");
+                nodeBits.emplace(source.cellNodesPbi->Read());
+            }
             const size_t cellCount = size_t(cells.NumOwned());
             constexpr size_t maxVertices = size_t(Elem::CellNumNodeMax);
             DNDS_check_throw_info(cellCount == 0 || maxVertices <= SIZE_MAX / cellCount,
@@ -36,19 +36,15 @@ namespace DNDS::Geom::detail
             std::vector<uint8_t> frames;
             if (nodeBits) frames.resize(cellCount * maxVertices);
             std::vector<uint8_t> vertexCounts(cellCount);
-            int invalid = 0;
-#pragma omp parallel for if (cellCount >= 4096) schedule(static) reduction(| : invalid)
-            for (size_t cell = 0; cell < cellCount; ++cell)
-            {
+            OMP::ForSetupRows(0, cells.NumOwned(), [&](index cellIdx)
+                              {
+                const size_t cell = size_t(cellIdx);
                 const auto element = Elem::Element{metadata.View()(cell, 0).getElemType()};
                 const auto nodeCount = nodeRows.View().RowSize(cell);
-                if (!(element.GetNumVertices() > 0 &&
-                      size_t(element.GetNumVertices()) <= maxVertices &&
-                      nodeCount == size_t(element.GetNumNodes())))
-                {
-                    invalid = 1;
-                    continue;
-                }
+                DNDS_check_throw_info(element.GetNumVertices() > 0 &&
+                                          size_t(element.GetNumVertices()) <= maxVertices &&
+                                          nodeCount == size_t(element.GetNumNodes()),
+                                      "primary partition cell has an invalid element cone");
                 vertexCounts[cell] = uint8_t(element.GetNumVertices());
                 auto *sorted = vertices.data() + cell * maxVertices;
                 std::copy_n(nodeRows.View().Row(cell), element.GetNumVertices(), sorted);
@@ -73,87 +69,57 @@ namespace DNDS::Geom::detail
                     std::copy_n(frameCopy.begin(), element.GetNumVertices(), frame);
                 }
                 else
-                    std::sort(sorted, sorted + element.GetNumVertices());
-            }
-            DNDS_check_throw_info(!invalid, "primary partition cell has an invalid element cone");
-            std::vector<std::vector<index>> neighbors(cellCount);
-#pragma omp parallel for if (cellCount >= 4096) schedule(static) reduction(| : invalid)
-            for (index cell = 0; cell < cells.NumOwned(); ++cell)
+                    std::sort(sorted, sorted + element.GetNumVertices()); });
+            const auto fillNeighbors = [&](index cell, std::vector<index> &cellNeighbors)
             {
                 const auto *current = vertices.data() + size_t(cell) * maxVertices;
                 const size_t currentSize = vertexCounts[size_t(cell)];
-                auto &cellNeighbors = neighbors[size_t(cell)];
-                for (auto neighborGlobal : neighborRows.View()[size_t(cell)])
+                for (auto neighborGlobal : neighborRows.BorrowRow(size_t(cell)))
                 {
                     if (neighborGlobal == UnInitIndex) continue;
-                    if (neighborGlobal < 0 || neighborGlobal >= cells.NumGlobal())
-                    {
-                        invalid = 1;
-                        continue;
-                    }
-                    const auto neighbor = cells.GlobalToLocal(neighborGlobal);
+                    DNDS_check_throw_info(neighborGlobal >= 0 && neighborGlobal < cells.NumGlobal(),
+                                          "primary partition cell neighbor is outside the mesh domain");
+                    const auto neighbor = numbering.GlobalToLocal(neighborGlobal);
                     if (!neighbor || *neighbor >= cells.NumOwned() || *neighbor == cell) continue;
                     const auto *other = vertices.data() + size_t(*neighbor) * maxVertices;
                     const size_t otherSize = vertexCounts[size_t(*neighbor)];
-                    bool facial = false;
-                    if (!nodeBits)
-                    {
-                        size_t left = 0, right = 0, shared = 0;
-                        while (left < currentSize && right < otherSize)
-                        {
-                            if (current[left] < other[right]) ++left;
-                            else if (other[right] < current[left]) ++right;
-                            else { ++shared; ++left; ++right; }
-                        }
-                        facial = shared >= size_t(source.dimension);
-                    }
-                    else
-                    {
-                        size_t rawLeft = 0, rawRight = 0, rawShared = 0;
-                        while (rawLeft < currentSize && rawRight < otherSize)
-                        {
-                            if (current[rawLeft] < other[rawRight]) ++rawLeft;
-                            else if (other[rawRight] < current[rawLeft]) ++rawRight;
-                            else { ++rawShared; ++rawLeft; ++rawRight; }
-                        }
-                        if (rawShared < size_t(source.dimension)) continue;
-                        const auto *currentFrames = frames.data() + size_t(cell) * maxVertices;
-                        const auto *otherFrames = frames.data() + size_t(*neighbor) * maxVertices;
-                        uint8_t tried = 0;
-                        for (size_t currentVertex = 0; currentVertex < currentSize && !facial; ++currentVertex)
-                        {
-                            for (size_t otherVertex = 0; otherVertex < otherSize; ++otherVertex)
-                            {
-                                if (current[currentVertex] != other[otherVertex]) continue;
-                                const uint8_t mask = currentFrames[currentVertex] ^ otherFrames[otherVertex];
-                                if (tried & (uint8_t(1) << mask)) continue;
-                                tried |= uint8_t(1) << mask;
-                                size_t left = 0, right = 0, shared = 0;
-                                while (left < currentSize && right < otherSize)
-                                {
-                                    const auto currentKey = std::pair(current[left], currentFrames[left]);
-                                    const auto otherKey = std::pair(other[right], uint8_t(otherFrames[right] ^ mask));
-                                    if (currentKey < otherKey) ++left;
-                                    else if (otherKey < currentKey) ++right;
-                                    else { ++shared; ++left; ++right; }
-                                }
-                                if (shared >= size_t(source.dimension)) { facial = true; break; }
-                            }
-                        }
-                    }
-                    if (facial) cellNeighbors.push_back(neighborGlobal);
+                    const uint8_t *currentFrames = nodeBits ? frames.data() + size_t(cell) * maxVertices : nullptr;
+                    const uint8_t *otherFrames = nodeBits ? frames.data() + size_t(*neighbor) * maxVertices : nullptr;
+                    if (NativePeriodicFacialMatch(current, currentFrames, currentSize, other, otherFrames, otherSize, size_t(source.dimension)))
+                        cellNeighbors.push_back(neighborGlobal);
                 }
-            }
-            DNDS_check_throw_info(!invalid, "primary partition cell neighbor is outside the mesh domain");
-            for (auto &cellNeighbors : neighbors)
+            };
+            const int workers = cellCount >= 4096 ? OMP::DistributedThreads() : 1;
+            const auto cellBegin = [&](index worker) { return cells.NumOwned() * worker / workers; };
+            graph.offsets.resize(cellCount + 1);
+            std::vector<std::vector<idx_t>> adjacencyByWorker(static_cast<size_t>(workers));
+            OMP::ForSetupRowsWithThreads(0, workers, workers, [&](index worker)
             {
-                CompactAdjacencyRow(cellNeighbors);
-                for (auto neighbor : cellNeighbors)
+                auto &adjacency = adjacencyByWorker[size_t(worker)];
+                std::vector<index> cellNeighbors;
+                for (index cell = cellBegin(worker); cell < cellBegin(worker + 1); ++cell)
                 {
-                    graph.adjacency.push_back(METIS::indexToIdx(neighbor));
+                    graph.offsets[size_t(cell)] = METIS::indexToIdx(adjacency.size());
+                    cellNeighbors.clear();
+                    fillNeighbors(cell, cellNeighbors);
+                    CompactAdjacencyRow(cellNeighbors);
+                    for (auto neighbor : cellNeighbors)
+                        adjacency.push_back(METIS::indexToIdx(neighbor));
                 }
-                graph.offsets.push_back(METIS::indexToIdx(graph.adjacency.size()));
-            } });
+            });
+            std::vector<size_t> starts(size_t(workers) + 1, 0);
+            for (int worker = 0; worker < workers; ++worker)
+                starts[size_t(worker) + 1] = CheckedSize::Add(starts[size_t(worker)], adjacencyByWorker[size_t(worker)].size());
+            graph.offsets.back() = METIS::indexToIdx(starts.back());
+            graph.adjacency.resize(starts.back());
+            OMP::ForSetupRowsWithThreads(0, workers, workers, [&](index worker)
+            {
+                const auto first = starts[size_t(worker)];
+                auto &adjacency = adjacencyByWorker[size_t(worker)];
+                std::copy(adjacency.begin(), adjacency.end(), graph.adjacency.begin() + first);
+                for (index cell = cellBegin(worker); cell < cellBegin(worker + 1); ++cell)
+                    graph.offsets[size_t(cell)] += METIS::indexToIdx(first);
+            }); });
         return graph;
     }
 
@@ -167,6 +133,7 @@ namespace DNDS::Geom::detail
                                                   "owned partition requires matching weight method 0/1 and dimension two/three"); });
         auto closure = BuildNativeCellClosure(source, mpi);
         auto cone = closure.cellNodes.Read();
+        const auto cells = cone.Source().ReadNumbering();
         auto metadata = closure.cellInfo.ReadCombined();
         std::optional<RelationPeriodicBits> periodic;
         if (closure.cellNodesPbi)
@@ -213,7 +180,7 @@ namespace DNDS::Geom::detail
                     std::vector<tPoint> facePoints;
                     for (size_t slot = 0; slot < nodes.size(); ++slot)
                     {
-                        auto row = points->View()[size_t(nodes[slot])];
+                        auto row = points->BorrowRow(size_t(nodes[slot]));
                         DNDS_check_throw_info(row.size() == 3, "owned partition coordinate width differs");
                         tPoint point{row[0], row[1], row[2]};
                         if (periodic) point = source.periodicInfo.GetCoordByBits(point, bits[slot]);
@@ -226,7 +193,7 @@ namespace DNDS::Geom::detail
                 for (size_t side = 0; side < 2; ++side)
                     if (parents[side] < cone.NumOwned())
                     {
-                        const auto target = cone.Source().LocalToGlobal(parents[1 - side]);
+                        const auto target = cells.LocalToGlobal(parents[1 - side]);
                         neighbors[size_t(parents[side])].emplace_back(target, diameter);
                     }
             }

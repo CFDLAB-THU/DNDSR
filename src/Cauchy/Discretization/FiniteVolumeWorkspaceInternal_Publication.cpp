@@ -35,6 +35,18 @@ namespace DNDS::Cauchy
         return true;
     }
 
+    void Workspace::PublishSpatialObservation(const EquationDofs &residual)
+    {
+        if (!observeSpatialResidual)
+            return;
+        // Only the finest reporting workspace retains an alias. Refresh the row
+        // versions even when the same integrator-owned allocation is reused.
+        lastSpatialResidual.emplace(residual.NumericAlias());
+        lastSpatialRows.clear();
+        for (index f = 0; f < residual.PhysicalFieldNumber(); ++f)
+            lastSpatialRows.emplace_back(residual.PhysicalField(f).Owned());
+    }
+
     Workspace::DofPublication::DofPublication(const EquationDofs &values)
     {
         fields.reserve(values.PhysicalFieldNumber());
@@ -100,7 +112,8 @@ namespace DNDS::Cauchy
         mean.emplace(meanValues);
         input.emplace(inputValues);
         output.emplace(outputValues);
-        geometry = plan.boundaryLayout->stamp;
+        geometry = plan.geometry;
+        numericalDomain = plan.metrics;
         boundary.reset();
         if (plan.hasInterfaces)
         {
@@ -121,7 +134,8 @@ namespace DNDS::Cauchy
         const auto meanRead = meanValues.Read({meanValues.GetDevice(), nullptr});
         const auto inputRead = inputValues.Read({inputValues.GetDevice(), nullptr});
         const auto outputRead = outputValues.Read({outputValues.GetDevice(), nullptr});
-        if (time != stageTime || !geometry.Valid() || reconstruction != plan.settings.numerics.reconstruction ||
+        if (time != stageTime || !geometry || !geometry->IsCurrent() || !numericalDomain ||
+            !numericalDomain->SameNumericalDomain(plan.metrics) || reconstruction != plan.settings.numerics.reconstruction ||
             gradient != plan.settings.numerics.gradient || limiter != plan.settings.numerics.limiter ||
             !mean || !mean->Current(meanValues) || !input->Current(inputValues) || !output->Current(outputValues))
             return false;

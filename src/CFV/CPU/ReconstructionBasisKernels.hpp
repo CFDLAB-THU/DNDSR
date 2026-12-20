@@ -10,4 +10,8 @@ namespace DNDS::CFV::CPU
         const ReconstructionBasisEvaluationView &input,
         index face, int side, index point, int derivativeOrder,
         Math::SmallMatrix &scratch);
+    template <int dim>
+    Math::ReconstructionBasisView EvaluateFaceBasis(
+        const CartesianPointBasisView<dim> &basis, const CartesianFiniteVolumeView<dim> &geometry,
+        index face, int side, index point, int derivativeOrder, Math::SmallMatrix &scratch);
 }

@@ -4,6 +4,7 @@
 #include "Cauchy/Physics/PointWorkerContexts.hpp"
 #include "Cauchy/Physics/EquationSystem.hpp"
 #include "Cauchy/Physics/PointProperties.hpp"
+#include "CFV/Plans/FiniteVolumePlan.hpp"
 #include "DNDS/Runtime/Execution/EagerArrayBatch.hpp"
 #include <algorithm>
 #include <mutex>
@@ -45,6 +46,7 @@ namespace DNDS::Cauchy
             uint64_t outputVersion, outputShape;
         };
         Algebra::DofSpace space;
+        std::optional<CFV::FiniteVolumePlan> metrics;
         DerivedRequest request;
         bool ghost;
         std::array<int, DerivedQuantityNumber> columns;
@@ -64,6 +66,8 @@ namespace DNDS::Cauchy
         }
         void Validate(const EquationDofs &state, const EquationSystem &equation) const
         {
+            if (metrics)
+                metrics->Validate();
             state.RequireSchema(equation.Schema());
             const auto profile = equation.ResolveKernelProfile(state.Device());
             DNDS_check_throw_info(profile == EquationKernelProfile::CompressiblePerfectGasCPU ||
@@ -97,6 +101,26 @@ namespace DNDS::Cauchy
     };
     DerivedFields::DerivedFields(Algebra::DofSpace space, DerivedRequest request, bool ghost)
         : _data(std::make_shared<Data>(std::move(space), request, ghost)) {}
+    DerivedFields::DerivedFields(CFV::FiniteVolumePlan metrics, DerivedRequest request, bool ghost)
+    {
+        metrics.Validate();
+        DNDS_check_throw_info(metrics.Device() == R::Device::Host(), "optional derived cache requires CPU metrics; CUDA uses direct thermodynamic packets");
+        _data = std::make_shared<Data>(metrics.Space(), request, ghost);
+        _data->metrics.emplace(std::move(metrics));
+    }
+    void DerivedFields::ValidateFor(const CFV::FiniteVolumePlan &metrics) const
+    {
+        metrics.Validate();
+        DNDS_check_throw_info(_data && _data->space.Same(metrics.Space()) && metrics.Device() == R::Device::Host(),
+                              "derived cache space or CPU placement differs from metrics");
+        if (_data->metrics)
+        {
+            _data->metrics->Validate();
+            DNDS_check_throw_info(_data->metrics->SameNumericalDomain(metrics), "derived cache geometry/activity publication differs");
+        }
+        else
+            DNDS_check_throw_info(!metrics.IsCartesian(), "Cartesian derived cache requires explicit geometry/activity binding");
+    }
     bool DerivedFields::Enabled() const { return _data->request.ComponentNumber() != 0; }
     bool DerivedFields::GhostPart() const { return _data->ghost; }
     index DerivedFields::RowNumber() const { return index(_data->ghost ? _data->space.GhostRows() : _data->space.OwnedRows()); }
@@ -121,7 +145,8 @@ namespace DNDS::Cauchy
         return Enabled() && _data->Current(state, equation);
     }
     DerivedFields::ReadScope::ReadScope(std::shared_ptr<const Data> data, bool guessOnly)
-        : _data(std::move(data)), _read(_data->values.Read()), _guessOnly(guessOnly) {}
+        : _data(std::move(data)), _read(_data->values.Read()),
+          _geometry(_data->metrics ? std::make_shared<CFV::FiniteVolumeRead>(_data->metrics->AcquireRead()) : nullptr), _guessOnly(guessOnly) {}
     EquationBlockArrayView<const real> DerivedFields::ReadScope::Field(DerivedQuantity quantity) const
     {
         return {_read.View<R::UniformTableRows>(), Column(quantity), 1};
@@ -196,6 +221,8 @@ namespace DNDS::Cauchy
             return;
         DNDS_check_throw_info(equation.HasMixture() == bool(workers), "queued derived refresh requires the matching chemistry pool");
         const auto source = state.NumericAlias();
+        const auto geometry = data->metrics ? std::make_shared<CFV::FiniteVolumeRead>(data->metrics->AcquireRead(stream.Context())) : nullptr;
+        const index firstCell = data->ghost ? index(data->space.OwnedRows()) : 0;
         const auto flow = source.LocateBlock("flow");
         const auto species = equation.HasMixture() ? std::optional<EquationBlockLocation>(source.LocateBlock("species"))
                                                    : std::optional<EquationBlockLocation>{};
@@ -212,7 +239,7 @@ namespace DNDS::Cauchy
             std::optional<DerivedFields::Data::Origin> origin;
         };
         const auto publication = std::make_shared<Publication>();
-        R::SubmitArrayBatch(engine, stream, [data, source, equation, workers, onlyIfStale, flow, species, publication](R::ExecutionContext, auto inputs, auto outputs)
+        R::SubmitArrayBatch(engine, stream, [data, source, equation, workers, onlyIfStale, flow, species, publication, geometry, firstCell](R::ExecutionContext, auto inputs, auto outputs)
                             {
                 const bool current = onlyIfStale && data->Current(source, equation);
                 if (!current)
@@ -229,9 +256,11 @@ namespace DNDS::Cauchy
                     const EquationBlockArrayView<const real> flowView{inputs[flow.physicalField], flow.firstComponent, flow.componentNumber};
                     EquationBlockArrayView<const real> speciesView;
                     if (species) speciesView = {inputs[species->physicalField], species->firstComponent, species->componentNumber};
-                    RequireNumericalSuccess(CPU::RefreshDerivedRows(flowView, speciesView, outputs[0], data->columns, guess,
-                                                                    {contexts.data(), index(contexts.size())}),
-                                            "queued RefreshDerivedRows");
+                    const SpanView<CPU::StatePropertiesWorker> slots{contexts.data(), index(contexts.size())};
+                    const auto status = geometry ? geometry->VisitCells([&](auto cells)
+                    { return CPU::RefreshDerivedRows(flowView, speciesView, outputs[0], data->columns, guess, slots, cells, firstCell); })
+                    : CPU::RefreshDerivedRows(flowView, speciesView, outputs[0], data->columns, guess, slots);
+                    RequireNumericalSuccess(status, "queued RefreshDerivedRows");
                 }
                 DerivedFields::Data::Origin origin{{}, equation.PropertyKey(), 0, data->values.ShapeVersion()};
                 for (index iField = 0; iField < source.PhysicalFieldNumber(); ++iField)
@@ -286,7 +315,12 @@ namespace DNDS::Cauchy
         const auto input = source.Block("flow");
         const auto rows = data.ghost ? input.ghost : input.owned;
         const auto values = writer->View<R::UniformTableRows>();
-        RequireNumericalSuccess(CPU::RefreshDerivedRows(rows, species, values, data.columns, useTemperatureGuess, evaluator), "RefreshDerivedRows");
+        const auto geometry = data.metrics ? std::make_shared<CFV::FiniteVolumeRead>(data.metrics->AcquireRead()) : nullptr;
+        const index firstCell = data.ghost ? index(data.space.OwnedRows()) : 0;
+        const auto status = geometry ? geometry->VisitCells([&](auto cells)
+                                                            { return CPU::RefreshDerivedRows(rows, species, values, data.columns, useTemperatureGuess, evaluator, cells, firstCell); })
+                                     : CPU::RefreshDerivedRows(rows, species, values, data.columns, useTemperatureGuess, evaluator);
+        RequireNumericalSuccess(status, "RefreshDerivedRows");
         writer.reset();
         DerivedFields::Data::Origin origin{{}, equation.PropertyKey(), data.values.Version(), data.values.ShapeVersion()};
         for (index iField = 0; iField < state.PhysicalFieldNumber(); ++iField)

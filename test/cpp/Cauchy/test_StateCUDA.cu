@@ -1,5 +1,5 @@
-#define DOCTEST_CONFIG_IMPLEMENT
 #include "doctest.h"
+#include "CUDATestStream.hpp"
 #include "Cauchy/Discretization/CUDA/FiniteVolumeStateKernels.hpp"
 #include "Cauchy/Discretization/CPU/FiniteVolumeStateKernels.hpp"
 #include "Cauchy/Config/SimulationConfig.hpp"
@@ -18,10 +18,10 @@ namespace K = C::CUDA;
 namespace R = DNDS::Runtime;
 using I = DNDS::index;
 using DNDS::real;
-static DNDS::MPIInfo mpi;
 
 TEST_CASE("Queued limiter statistics keep integer counts and deterministic minima")
 {
+    const auto mpi = CauchyTest::WorldMPI();
     const auto device = R::Device::CUDA(0);
     for (const I rows : {I(0), I(1025)})
     {
@@ -49,6 +49,7 @@ TEST_CASE("Queued limiter statistics keep integer counts and deterministic minim
 
 TEST_CASE("Queued status reduction preserves earlier failures across reused producer buffers")
 {
+    const auto mpi = CauchyTest::WorldMPI();
     const auto device = R::Device::CUDA(0);
     R::EagerEngine engine;
     const auto stream = engine.CreateStream(std::make_shared<R::CUDALauncher>(0));
@@ -99,9 +100,11 @@ TEST_CASE("Queued status reduction preserves earlier failures across reused prod
 
 TEST_CASE("Spatial placement retains metric identity and allocates VR boundary values without host staging")
 {
+    const auto mpi = CauchyTest::WorldMPI();
     const auto mesh = CFVTest::CartesianHexes(mpi, 3);
     const auto device = R::Device::CUDA(0);
-    const auto context = R::ExecutionContext::CUDA(0);
+    CauchyTest::NonDefaultCUDAStream nonDefaultStream;
+    const auto context = nonDefaultStream.Context();
     for (const std::string family : {"constant", "gradient", "variational"})
     {
         C::DomainSettings settings;
@@ -138,9 +141,11 @@ TEST_CASE("Spatial placement retains metric identity and allocates VR boundary v
 
 TEST_CASE("Queued boundary operator retains P3 basis and matches CPU physical and mirrored targets")
 {
+    const auto mpi = CauchyTest::WorldMPI();
     const auto mesh = CFVTest::CartesianHexes(mpi, 3);
     const auto device = R::Device::CUDA(0);
-    const auto context = R::ExecutionContext::CUDA(0);
+    CauchyTest::NonDefaultCUDAStream nonDefaultStream;
+    const auto context = nonDefaultStream.Context();
     for (const bool cached : {true, false})
     {
         C::DomainSettings settings;
@@ -227,11 +232,13 @@ TEST_CASE("Queued boundary operator retains P3 basis and matches CPU physical an
 
 TEST_CASE("Managed CUDA volume sources retain distributed geometry and match CPU sampling")
 {
+    const auto mpi = CauchyTest::WorldMPI();
     auto mesh = CFVTest::CartesianHexes(mpi, 3);
     mesh->BuildNodeWallDist([](auto zone)
                             { return zone == 7; });
     const auto device = R::Device::CUDA(0);
-    const auto context = R::ExecutionContext::CUDA(0);
+    CauchyTest::NonDefaultCUDAStream nonDefaultStream;
+    const auto context = nonDefaultStream.Context();
     for (const bool polynomial : {false, true})
     {
         C::DomainSettings settings;
@@ -345,6 +352,7 @@ TEST_CASE("Managed CUDA volume sources retain distributed geometry and match CPU
 
 TEST_CASE("SST mean-gradient auxiliary schedule is shared by inline worker and CUDA execution")
 {
+    const auto mpi = CauchyTest::WorldMPI();
     auto mesh = CFVTest::CartesianHexes(mpi, 3);
     mesh->BuildNodeWallDist([](auto zone)
                             { return zone == 7; });
@@ -365,7 +373,8 @@ TEST_CASE("SST mean-gradient auxiliary schedule is shared by inline worker and C
         const auto equation = C::EquationSystem::Resolve(settings.equation);
         C::FiniteVolume cpu(mesh, settings, equation);
         const auto device = R::Device::CUDA(0);
-        const auto context = R::ExecutionContext::CUDA(0);
+        CauchyTest::NonDefaultCUDAStream nonDefaultStream;
+        const auto context = nonDefaultStream.Context();
         auto gpu = cpu.Placed(device, context);
         auto means = C::EquationDofs::Coupled(equation.Schema(), cpu.Metrics().BuildField(7));
         {
@@ -421,6 +430,7 @@ TEST_CASE("SST mean-gradient auxiliary schedule is shared by inline worker and C
 
 TEST_CASE("Queued auxiliary operator matches CPU on a distributed periodic mesh with optional outputs")
 {
+    const auto mpi = CauchyTest::WorldMPI();
     const auto mesh = CauchyTest::PeriodicQuads(mpi, 8);
     C::DomainSettings settings;
     settings.numerics.reconstruction = "constant";
@@ -432,7 +442,8 @@ TEST_CASE("Queued auxiliary operator matches CPU on a distributed periodic mesh 
     const auto equation = C::EquationSystem::Resolve(settings.equation);
     C::FiniteVolume cpu(mesh, settings, equation);
     const auto device = R::Device::CUDA(0);
-    const auto context = R::ExecutionContext::CUDA(0);
+    CauchyTest::NonDefaultCUDAStream nonDefaultStream;
+    const auto context = nonDefaultStream.Context();
     auto gpu = cpu.Placed(device, context);
     auto means = C::EquationDofs::Coupled(equation.Schema(), cpu.Metrics().BuildField(5));
     {
@@ -505,9 +516,11 @@ TEST_CASE("Queued auxiliary operator matches CPU on a distributed periodic mesh 
 
 TEST_CASE("Managed CUDA flux matches generic CPU for P0 P1 and P3 with distributed inputs")
 {
+    const auto mpi = CauchyTest::WorldMPI();
     const auto mesh = CauchyTest::PeriodicQuads(mpi, 8);
     const auto device = R::Device::CUDA(0);
-    const auto context = R::ExecutionContext::CUDA(0);
+    CauchyTest::NonDefaultCUDAStream nonDefaultStream;
+    const auto context = nonDefaultStream.Context();
     for (const int degree : {0, 1, 3})
     {
         C::DomainSettings settings;
@@ -709,6 +722,7 @@ TEST_CASE("Managed CUDA flux matches generic CPU for P0 P1 and P3 with distribut
 
 TEST_CASE("Queued CUDA owned-mean and CFL reductions match CPU including empty partitions and first failure")
 {
+    const auto mpi = CauchyTest::WorldMPI();
     const auto device = R::Device::CUDA(0);
     for (const std::string model : {"none", "SA", "KOmegaWilcox", "KOmegaSST"})
     {
@@ -723,7 +737,7 @@ TEST_CASE("Queued CUDA owned-mean and CFL reductions match CPU including empty p
         const auto bounds = policy.View();
         for (const I rows : {I(0), I(1), I(1025), I(32769)})
         {
-            R::Array<real> mean(R::RowLayout::Dense(rows, width)), sums(R::RowLayout::Dense(rows, 1)), cells(R::RowLayout::Dense(rows + 3, 8));
+            R::Array<real> mean(R::RowLayout::Dense(rows, width)), sums(R::RowLayout::Dense(rows, 1)), cells(R::RowLayout::Dense(rows + 3, 1));
             {
                 auto u = mean.Write(), s = sums.Write(), m = cells.Write();
                 for (I iCell = 0; iCell < rows; ++iCell)
@@ -754,14 +768,14 @@ TEST_CASE("Queued CUDA owned-mean and CFL reductions match CPU including empty p
                     const DNDS::Algebra::DofComponentLayout<const real> components(std::move(columns), rows, 0);
                     expectedValid = C::CPU::AdmissibleMeans(components.View(), bounds);
                     DNDS::CFV::FiniteVolumeHostView metric;
-                    metric.cells = m.View<R::FixedRows<8>, false>();
+                    metric.cellVolume = m.View<R::FixedRows<1>, false>();
                     expectedStep = C::CPU::MinimumStableStep(s.View<R::UniformTableRows>(), metric, 3.5);
                 }
                 R::SubmitArrays(engine, stream, [bounds](R::ExecutionContext c, auto u, auto result)
                                 { K::AdmissibleMeans(c, u, bounds, result); }, R::ReadAs<R::TableRows>(dm), R::WriteAs<R::FixedRows<1>>(valid));
                 // Independent CFL atomic reduction on the same stream, no host wait.
                 R::SubmitArrays(engine, stream, [](R::ExecutionContext c, auto s, auto m, auto seed, auto result)
-                                { K::MinimumStableStep(c, s, m, 3.5, seed, result); }, R::ReadAs<R::TableRows>(ds), R::ReadAs<R::FixedRows<8>>(dc), R::ReadAs<R::FixedRows<1>>(identity), R::WriteAs<R::FixedRows<1>>(step));
+                                { K::MinimumStableStep(c, s, m, 3.5, seed, result); }, R::ReadAs<R::TableRows>(ds), R::ReadAs<R::FixedRows<1>>(dc), R::ReadAs<R::FixedRows<1>>(identity), R::WriteAs<R::FixedRows<1>>(step));
                 engine.Synchronize();
                 const auto hv = valid.To(R::Device::Host()), hs = step.To(R::Device::Host());
                 const auto v = hv.Read(), s = hs.Read();
@@ -796,6 +810,7 @@ TEST_CASE("Queued CUDA owned-mean and CFL reductions match CPU including empty p
 
 TEST_CASE("CUDA analytic error uses the CPU oracle quadrature and fixed-tree rank-local reductions")
 {
+    const auto mpi = CauchyTest::WorldMPI();
     for (const int dimension : {2, 3})
     {
         const auto mesh = dimension == 2 ? CauchyTest::PeriodicQuads(mpi, 17) : CFVTest::CartesianHexes(mpi, 3);
@@ -810,17 +825,16 @@ TEST_CASE("CUDA analytic error uses the CPU oracle quadrature and fixed-tree ran
             starts[size_t(iCell + 1)] = starts[size_t(iCell)] + DNDS::Geom::Elem::Quadrature(
                                                                     view.GetCellElement(iCell), DNDS::Geom::Elem::INT_ORDER_MAX)
                                                                     .GetNumPoints();
-        R::Array<I> offsets(R::RowLayout::Dense(rows + 1, 1));
-        R::Array<real> points(R::RowLayout::Dense(starts.back(), 4)), cells(R::RowLayout::Dense(rows, 8));
+        R::Array<DNDS::CFV::LocalIndex> offsets(R::RowLayout::Dense(rows + 1, 1));
+        R::Array<real> points(R::RowLayout::Dense(starts.back(), 3)), weights(R::RowLayout::Dense(starts.back(), 1)), cells(R::RowLayout::Dense(rows, 1));
         {
             auto o = offsets.Write();
-            auto p = points.Write(), c = cells.Write();
+            auto p = points.Write(), w = weights.Write(), c = cells.Write();
             for (I iRow = 0; iRow <= rows; ++iRow)
                 o.View()(iRow, 0) = starts[size_t(iRow)];
             for (I iCell = 0; iCell < rows; ++iCell)
             {
-                for (int j = 0; j < 8; ++j)
-                    c.View()(iCell, j) = metric.cells(iCell, j);
+                c.View()(iCell, 0) = metric.GetCellVol(iCell);
                 DNDS::Geom::tSmallCoords coords;
                 view.GetCoordsOnCell(iCell, coords);
                 const auto element = view.GetCellElement(iCell);
@@ -831,13 +845,13 @@ TEST_CASE("CUDA analytic error uses the CPU oracle quadrature and fixed-tree ran
                     const DNDS::Geom::tPoint point = DNDS::Geom::Elem::PPhysicsCoordD01Nj(coords, shape);
                     for (int d = 0; d < 3; ++d)
                         p.View()(starts[size_t(iCell)] + iQ, d) = point[d];
-                    p.View()(starts[size_t(iCell)] + iQ, 3) = DNDS::Geom::Elem::CellJacobianDet(dimension, coords, shape) * quadrature.GetWeight(iQ);
+                    w.View()(starts[size_t(iCell)] + iQ, 0) = DNDS::Geom::Elem::CellJacobianDet(dimension, coords, shape) * quadrature.GetWeight(iQ);
                 }
             }
         }
         const auto device = R::Device::CUDA(0);
         auto doffsets = offsets.To(device);
-        auto dpoints = points.To(device), dcells = cells.To(device);
+        auto dpoints = points.To(device), dweights = weights.To(device), dcells = cells.To(device);
         C::PerfectGas gas;
         C::RigidMotionSettings motion;
         motion.angularVelocity = {0, 0, .2};
@@ -886,8 +900,8 @@ TEST_CASE("CUDA analytic error uses the CPU oracle quadrature and fixed-tree ran
             const auto stream = engine.CreateStream(std::make_shared<R::CUDALauncher>(0));
             const auto submit = [&](R::Array<K::FlowErrorReduction> &result)
             {
-                R::SubmitArrays(engine, stream, [parameters = C::PrepareFlowProfile(profile), primitive, gas, frame = frame.KernelParameters(), time](R::ExecutionContext context, auto offsets, auto points, auto cells, auto means, auto scratch, auto output, auto counter)
-                                { K::MeasureFlowError(context, {offsets, points, cells}, means, parameters, primitive, gas, frame, time, scratch, output, counter); }, R::ReadAs<R::FixedRows<1>>(doffsets), R::ReadAs<R::FixedRows<4>>(dpoints), R::ReadAs<R::FixedRows<8>>(dcells), R::ReadAs<R::TableRows>(dmeans), R::WriteAs<R::FixedRows<1>>(scratch), R::WriteAs<R::FixedRows<1>>(result), R::WriteAs<R::FixedRows<1>>(completed));
+                R::SubmitArrays(engine, stream, [parameters = C::PrepareFlowProfile(profile), primitive, gas, frame = frame.KernelParameters(), time](R::ExecutionContext context, auto offsets, auto points, auto weights, auto cells, auto means, auto scratch, auto output, auto counter)
+                                { K::MeasureFlowError(context, {offsets, points, weights, cells}, means, parameters, primitive, gas, frame, time, scratch, output, counter); }, R::ReadAs<R::FixedRows<1>>(doffsets), R::ReadAs<R::FixedRows<3>>(dpoints), R::ReadAs<R::FixedRows<1>>(dweights), R::ReadAs<R::FixedRows<1>>(dcells), R::ReadAs<R::TableRows>(dmeans), R::WriteAs<R::FixedRows<1>>(scratch), R::WriteAs<R::FixedRows<1>>(result), R::WriteAs<R::FixedRows<1>>(completed));
             };
             submit(output);
             submit(repeat); // no host visibility or scratch reallocation between submissions
@@ -908,8 +922,214 @@ TEST_CASE("CUDA analytic error uses the CPU oracle quadrature and fixed-tree ran
     }
 }
 
+TEST_CASE("P1 WBAP and WBAP_Barth preserve staged slopes and diagnostics across the halo")
+{
+    for (const bool periodic2D : {false, true})
+        for (const int components : {5, 6, 7})
+            for (const auto characteristicMode : {C::GradientCharacteristics::Dense, C::GradientCharacteristics::MatrixFree, C::GradientCharacteristics::Auto})
+            {
+                if (periodic2D && components != 5)
+                    continue;
+                CAPTURE(periodic2D);
+                CAPTURE(components);
+                CAPTURE(int(characteristicMode));
+                const bool withSA = components > 5;
+                const auto mpi = CauchyTest::WorldMPI();
+                const bool mirroredWall = !periodic2D && components == 6;
+                const auto mesh = periodic2D ? CauchyTest::PeriodicQuads(mpi, 8) : CFVTest::CartesianHexes(mpi, 6, mirroredWall);
+                if (withSA)
+                    mesh->BuildNodeWallDist([](auto zone)
+                                            { return zone == 7; });
+                C::DomainSettings settings;
+                settings.numerics.gradientCharacteristics = characteristicMode;
+                settings.numerics.characteristicFallbackCheck = components == 7 || periodic2D;
+                if (withSA)
+                {
+                    settings.equation.transport = "NewtonianFourier";
+                    settings.equation.viscosity = .003;
+                    settings.equation.rans.model = components == 6 ? "SA" : "KOmegaSST";
+                    settings.equation.rans.viscosityReference = .01;
+                    settings.numerics.viscousGradient = "polynomial";
+                }
+                if (!periodic2D)
+                    settings.boundaries["7"].kind = "extrapolate";
+                if (mirroredWall)
+                {
+                    settings.boundaries["8"].kind = "slipWall";
+                    settings.numerics.wbapMirrorBoundaries.zones["8"] = true;
+                }
+                settings.numerics.cfv.maxOrder = 1;
+                settings.numerics.p1Limiter = "WBAP";
+                settings.numerics.positivity = false;
+                const auto equation = C::EquationSystem::Resolve(settings.equation);
+                const C::FiniteVolume wbap(mesh, settings, equation);
+                auto mean = C::EquationDofs::Coupled(equation.Schema(), wbap.Metrics().BuildField(components));
+                {
+                    auto write = mean.CoupledField().Owned().Write();
+                    for (I cell = 0; cell < write.View().RowCount(); ++cell)
+                    {
+                        const auto x = wbap.Metrics().GetCellCent(cell);
+                        const real peak = x[0] > .3 && x[0] < .5 ? 1. : 0.;
+                        // At np2 the partition crosses z=.5. Its neighboring raw slopes
+                        // and bounding means both vary in the normal direction.
+                        const auto u = equation.Gas().Conservative({1 + peak + .1 * x[1] + .4 * x[2] * x[2], .4 - .3 * peak,
+                                                                    .2 * x[2] * x[2], .02, 1 + .7 * peak + .1 * x[2]});
+                        for (int j = 0; j < 5; ++j)
+                            write.View()(cell, j) = u[j];
+                        if (withSA)
+                            write.View()(cell, 5) = u[0] * (.02 + 10 * x[2] * x[2]);
+                        if (components == 7)
+                            write.View()(cell, 6) = u[0] * (1 + x[1] * x[1]);
+                    }
+                }
+                auto wbapRec = wbap.BuildReconstructionState(mean);
+                auto wbapWork = wbap.BuildWorkspace(mean);
+                auto residual = C::EquationDofOperations::NewVector(mean);
+                R::EagerEngine hostEngine;
+                const auto host = hostEngine.CreateCPUStream();
+                wbap.Evaluate(mean, residual, *wbapRec, *wbapWork, hostEngine, host);
+                hostEngine.Synchronize();
+                const auto &wbapSlopes = wbapWork->directGradients.front().Owned();
+                settings.numerics.positivity = true;
+                const auto &unlimited = wbapWork->fields.front().gradient->Owned();
+                for (const std::string limiter : {"Barth", "WBAP", "WBAP_Barth"})
+                {
+                    CAPTURE(limiter);
+                    const bool useWBAP = limiter != "Barth";
+                    const bool useBarth = limiter != "WBAP";
+                    settings.numerics.p1Limiter = limiter;
+                    const C::FiniteVolume staged(mesh, settings, equation);
+                    auto referenceState = C::EquationDofs::Coupled(equation.Schema(), staged.Metrics().BuildField(components));
+                    referenceState.CoupledField().Owned().CopyFrom(mean.CoupledField().Owned()).Wait();
+                    staged.BindHalo(referenceState.CoupledField()).Begin().Wait();
+                    auto referenceWork = staged.BuildWorkspace(referenceState);
+                    const auto &incomingSlope = useWBAP ? wbapSlopes : unlimited;
+                    referenceWork->fields.front().gradient->Owned().CopyFrom(incomingSlope).Wait();
+                    referenceWork->PrepareDirectGradientLimiter(referenceState, useBarth);
+                    referenceWork->ApplyDirectGradientPositivity(referenceState);
+                    const auto reference = referenceWork->directGradients.front().Owned().Read();
+                    const auto original = incomingSlope.Read();
+                    int changed = 0;
+                    for (I cell = 0; cell < reference.View().RowCount(); ++cell)
+                        for (I j = 0; j < reference.View().Width(); ++j)
+                            changed += std::abs(reference.View()(cell, j) - original.View()(cell, j)) > 1e-10;
+                    MPI_Allreduce(MPI_IN_PLACE, &changed, 1, MPI_INT, MPI_SUM, mpi.comm);
+                    if (useBarth)
+                        CHECK(changed > 0);
+                    for (const bool overlap : {false, true})
+                    {
+                        settings.execution.overlap = overlap;
+                        const C::FiniteVolume cpu(mesh, settings, equation);
+                        for (const bool cuda : {false, true})
+                        {
+                            const auto device = cuda ? R::Device::CUDA(0) : R::Device::Host();
+                            std::optional<CauchyTest::NonDefaultCUDAStream> nonDefaultStream;
+                            if (cuda)
+                                nonDefaultStream.emplace();
+                            const auto context = cuda ? nonDefaultStream->Context() : R::ExecutionContext{};
+                            auto plan = cuda ? cpu.Placed(device, context) : cpu;
+                            auto state = C::EquationDofs::Coupled(equation.Schema(), plan.Metrics().BuildField(components));
+                            state.CoupledField().Owned().CopyFrom(mean.CoupledField().Owned(), context).Wait();
+                            auto rec = plan.BuildReconstructionState(state);
+                            auto work = plan.BuildWorkspace(state);
+                            if (useWBAP && characteristicMode != C::GradientCharacteristics::Dense)
+                            {
+                                CHECK(work->gradientFlowCompact.has_value() == !cuda);
+                                CHECK(work->inlineGradientCharacteristics == cuda);
+                                CHECK_FALSE(work->gradientFlowCharacteristic.has_value());
+                                CHECK_FALSE(work->flowCharacteristic.has_value());
+                            }
+                            auto output = C::EquationDofOperations::NewVector(state);
+                            R::EagerEngine engine(0, std::make_shared<R::AccessTrackingContext>());
+                            const auto stream = cuda ? engine.CreateStream(std::make_shared<R::CUDALauncher>(0)) : engine.CreateCPUStream();
+                            plan.Evaluate(state, output, *rec, *work, engine, stream);
+                            engine.Synchronize();
+                            CHECK(work->directPPLimited == referenceWork->directPPLimited);
+                            CHECK(work->directPPMinimum == doctest::Approx(referenceWork->directPPMinimum).epsilon(2e-12));
+                            const auto result = work->directGradients.front().Owned().To(R::Device::Host());
+                            const auto raw = work->fields.front().gradient->Owned().To(R::Device::Host());
+                            const auto computedRaw = raw.Read(), expectedRaw = unlimited.Read();
+                            const auto actual = result.Read();
+                            for (I cell = 0; cell < reference.View().RowCount(); ++cell)
+                                for (I j = 0; j < reference.View().Width(); ++j)
+                                {
+                                    CHECK(actual.View()(cell, j) == doctest::Approx(reference.View()(cell, j)).epsilon(2e-10).scale(1));
+                                    CHECK(computedRaw.View()(cell, j) == doctest::Approx(expectedRaw.View()(cell, j)).epsilon(2e-10).scale(1));
+                                }
+                        }
+                    }
+                }
+            }
+}
+
+TEST_CASE("Packed pressure stencil and shock-local flux blending agree on CPU and CUDA")
+{
+    const auto mpi = CauchyTest::WorldMPI();
+    const auto mesh = CFVTest::CartesianHexes(mpi, 4);
+    const auto device = R::Device::CUDA(0);
+    CauchyTest::NonDefaultCUDAStream nonDefaultTransferStream;
+    const auto transfer = nonDefaultTransferStream.Context();
+    for (const bool modal : {false, true})
+    {
+        CAPTURE(modal);
+        C::DomainSettings settings;
+        settings.boundaries["7"].kind = "extrapolate";
+        settings.numerics.reconstruction = modal ? "variational" : "gradient";
+        settings.numerics.cfv.maxOrder = modal ? 3 : 1;
+        settings.numerics.cfv.SORInstead = false;
+        settings.numerics.flux = modal ? "HLL" : "AUSMPWPlus";
+        settings.numerics.riemann.pressureBlendFlux = modal ? C::Riemann::PressureBlendFlux::HLLE : C::Riemann::PressureBlendFlux::LLF;
+        settings.numerics.riemann.useStencil = !modal;
+        settings.numerics.riemann.dissipationMode = C::Riemann::DissipationMode::Constant;
+        settings.numerics.riemann.dissipationCoefficient = .25;
+        settings.numerics.riemann.rotation = "velocityJump";
+        settings.numerics.riemann.secondaryFlux = modal ? "HLLE" : "Roe_M9";
+        settings.execution.kernels.rhsMapping = modal ? "ctaSegments" : "thread";
+        const auto equation = C::EquationSystem::Resolve(settings.equation);
+        const C::FiniteVolume cpu(mesh, settings, equation);
+        const auto gpu = cpu.Placed(device, transfer);
+        auto hostMean = C::EquationDofs::Coupled(equation.Schema(), cpu.Metrics().BuildField(5));
+        {
+            auto write = hostMean.CoupledField().Owned().Write();
+            for (I cell = 0; cell < write.View().RowCount(); ++cell)
+            {
+                const auto x = cpu.Metrics().GetCellCent(cell);
+                const bool high = int(x[0] * 4) % 2 == 0;
+                const auto u = equation.Gas().Conservative({1. + .1 * x[2], high ? .5 : .04, .05 + .15 * x[1], .02, high ? 1.525 : 1.});
+                for (int j = 0; j < 5; ++j)
+                    write.View()(cell, j) = u[j];
+            }
+        }
+        std::optional<R::Array<real>> expected;
+        for (const bool onGPU : {false, true})
+        {
+            const auto &plan = onGPU ? gpu : cpu;
+            auto state = C::EquationDofs::Coupled(equation.Schema(), plan.Metrics().BuildField(5));
+            state.CoupledField().Owned().CopyFrom(hostMean.CoupledField().Owned(), onGPU ? transfer : R::ExecutionContext{}).Wait();
+            auto rec = plan.BuildReconstructionState(state);
+            auto work = plan.BuildWorkspace(state);
+            auto residual = C::EquationDofOperations::NewVector(state);
+            R::EagerEngine engine(0, std::make_shared<R::AccessTrackingContext>());
+            const auto stream = onGPU ? engine.CreateStream(std::make_shared<R::CUDALauncher>(0)) : engine.CreateCPUStream();
+            plan.Evaluate(state, residual, *rec, *work, engine, stream);
+            engine.Synchronize();
+            auto result = residual.CoupledField().Owned().To(R::Device::Host());
+            if (!expected)
+                expected.emplace(std::move(result));
+            else
+            {
+                const auto a = expected->Read(), b = result.Read();
+                for (I cell = 0; cell < a.View().RowCount(); ++cell)
+                    for (int j = 0; j < 5; ++j)
+                        CHECK(b.View()(cell, j) == doctest::Approx(a.View()(cell, j)).epsilon(3e-10).scale(1));
+            }
+        }
+    }
+}
+
 TEST_CASE("Managed characteristics feed WBAP without a host observation between operators")
 {
+    const auto mpi = CauchyTest::WorldMPI();
     const auto mesh = CauchyTest::PeriodicQuads(mpi, 8);
     C::DomainSettings settings;
     settings.numerics.reconstruction = "variational";
@@ -937,7 +1157,10 @@ TEST_CASE("Managed characteristics feed WBAP without a host observation between 
     {
         CAPTURE(backend);
         const auto device = backend == 2 ? R::Device::CUDA(0) : R::Device::Host();
-        const R::ExecutionContext transfer{device, nullptr};
+        std::optional<CauchyTest::NonDefaultCUDAStream> nonDefaultTransferStream;
+        if (backend == 2)
+            nonDefaultTransferStream.emplace();
+        const auto transfer = backend == 2 ? nonDefaultTransferStream->Context() : R::ExecutionContext{};
         auto plan = backend == 2 ? cpu.Placed(device, transfer) : cpu;
         auto state = C::EquationDofs::Coupled(equation.Schema(), plan.Metrics().BuildField(5));
         state.CoupledField().Owned().CopyFrom(means.CoupledField().Owned(), transfer).Wait();
@@ -977,15 +1200,4 @@ TEST_CASE("Managed characteristics feed WBAP without a host observation between 
                         CHECK(b.View()(iRow, j) == doctest::Approx(a.View()(iRow, j)).epsilon(2e-10).scale(1));
             }
     }
-}
-
-int main(int argc, char **argv)
-{
-    DNDS::MPI::Init_thread(&argc, &argv);
-    mpi = DNDS::MPIInfo(MPI_COMM_WORLD);
-    doctest::Context context;
-    context.applyCommandLine(argc, argv);
-    const int result = context.run();
-    DNDS::MPI::Finalize();
-    return result;
 }

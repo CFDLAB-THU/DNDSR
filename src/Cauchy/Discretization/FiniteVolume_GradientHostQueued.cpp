@@ -3,6 +3,7 @@
 #include "Cauchy/Discretization/CUDA/FiniteVolumeStateKernels.hpp"
 #include "Cauchy/Discretization/CUDA/FiniteVolumeGradientKernels.hpp"
 #include "Cauchy/Core/NumericalFailure.hpp"
+#include "DNDS/Algebra/OperandChecks.hpp"
 #include "DNDS/Runtime/Execution/EagerArrayBatch.hpp"
 
 namespace DNDS::Cauchy
@@ -31,13 +32,7 @@ namespace DNDS::Cauchy
         }
         void CheckDisjoint(const std::vector<R::Array<real>> &inputs, const std::vector<R::Array<real>> &outputs)
         {
-            for (index i = 0; i < index(outputs.size()); ++i)
-            {
-                for (const auto &input : inputs)
-                    DNDS_check_throw_info(!outputs[i].Storage().Overlaps(input.Storage()), "gradient output aliases a read operand");
-                for (index j = 0; j < i; ++j)
-                    DNDS_check_throw_info(!outputs[i].Storage().Overlaps(outputs[j].Storage()), "gradient outputs overlap");
-            }
+            Algebra::Detail::RequirePairwiseDisjointArrays(outputs, inputs, "gradient output aliases an operand");
         }
         std::vector<Algebra::DofComponentColumn<const real>> MeanColumns(
             SpanView<const ReadRows> reads, const std::vector<std::array<index, 2>> &slots,
@@ -55,15 +50,15 @@ namespace DNDS::Cauchy
     }
 
     void FiniteVolume::Workspace::SubmitGradientLimiter(
-        R::EagerEngine &engine, const R::ExecutionStream &stream, const EquationDofs &state, bool barth)
+        R::EagerEngine &engine, const R::ExecutionStream &stream, const EquationDofs &state, bool barth, bool inPlace)
     {
         FiniteVolume(owner).ValidateWorkspace(state, *this);
         DNDS_check_throw_info(engine.Owns(stream) && stream.Context().device == owner->metrics.Device() &&
-                                  (nativeDirectGradient || (!meanOnly && owner->settings.numerics.UsesRANSGradientBarth())) && directGradients.size() == fields.size(),
+                                  prepareP1 && directGradients.size() == fields.size(),
                               "gradient limiter stream, placement or workspace differs");
         if (owner->metrics.Device() != R::Device::Host())
         {
-            SubmitDeviceGradientLimiter(engine, stream, state, barth, CFV::ReconstructionRegion::All);
+            SubmitDeviceGradientLimiter(engine, stream, state, barth, inPlace, CFV::ReconstructionRegion::All);
             return;
         }
         struct Inputs
@@ -101,23 +96,32 @@ namespace DNDS::Cauchy
             pin->means.push_back({addRead(state.PhysicalField(iField).Owned()), addRead(state.PhysicalField(iField).Ghost())});
         for (index iField = 0; iField < index(fields.size()); ++iField)
         {
-            DNDS_check_throw_info(fields[iField].gradient, "direct limiter has no unlimited gradients");
-            pin->gradients.push_back(addRead(fields[iField].gradient->Owned()));
+            if (!inPlace)
+            {
+                DNDS_check_throw_info(fields[iField].gradient, "direct limiter has no unlimited gradients");
+                pin->gradients.push_back(addRead(fields[iField].gradient->Owned()));
+            }
             outputArrays.push_back(directGradients[iField].Owned());
-            writes.push_back(R::WriteAs<R::UniformTableRows>(directGradients[iField].Owned()));
+            writes.push_back(inPlace ? R::ReadWriteAs<R::UniformTableRows>(directGradients[iField].Owned())
+                                     : R::WriteAs<R::UniformTableRows>(directGradients[iField].Owned()));
         }
         outputArrays.push_back(directLimiterScratch);
         writes.push_back(R::WriteAs<R::UniformTableRows>(directLimiterScratch));
         CheckDisjoint(inputArrays, outputArrays);
-        R::SubmitArrayBatch(engine, stream, [pin, barth, count = cpuGradientWorkers](R::ExecutionContext, auto reads, auto writes)
+        R::SubmitArrayBatch(engine, stream, [pin, barth, inPlace, count = cpuGradientWorkers](R::ExecutionContext, auto reads, auto writes)
                             {
             const auto columns = MeanColumns(reads, pin->means, pin->logicalField.HostView(), pin->logicalComponent.HostView());
             std::vector<ReadRows> source;
             std::vector<WriteRows> destination;
-            for (const index slot : pin->gradients) source.push_back(reads[slot]);
-            for (index iField = 0; iField < index(pin->gradients.size()); ++iField) destination.push_back(writes[iField]);
-            CPU::GradientLimiterRequest request;
-            request.stencil = pin->stencil.View();
+            for (index iField = 0; iField < index(pin->means.size()); ++iField)
+            {
+                destination.push_back(writes[iField]);
+                source.push_back(inPlace ? destination.back().ConstView() : reads[pin->gradients[iField]]);
+            }
+            pin->stencil.VisitTyped([&](const auto &stencil)
+            {
+            CPU::GradientLimiterRequestT<std::decay_t<decltype(stencil)>> request;
+            request.stencil = stencil;
             request.metric = request.stencil.metric;
             request.means = {{columns.data(), index(columns.size())}, pin->owned, pin->ghost, pin->components};
             request.source = {source.data(), index(source.size())}; request.destination = {destination.data(), index(destination.size())};
@@ -129,15 +133,33 @@ namespace DNDS::Cauchy
             workers.reserve(size_t(count));
             for (index iWorker = 0; iWorker < count; ++iWorker)
                 workers.push_back(ScratchWindow(writes[index(destination.size())], 6 * iWorker, 6));
-            CPU::LimitPhysicalGradients(request, {workers.data(), index(workers.size())}); }, std::move(reads), std::move(writes));
+            CPU::LimitPhysicalGradients(request, {workers.data(), index(workers.size())}); }); }, std::move(reads), std::move(writes));
+    }
+
+    void FiniteVolume::Workspace::PrepareGradientStatistics(index partials)
+    {
+        const auto device = owner->metrics.Device();
+        if (!gradientStatistics || gradientStatistics->partialStatus.RowCount() != partials)
+        {
+            gradientStatistics.emplace(LimiterStatisticsStorage{
+                R::Array<NumericalStatus>(R::RowLayout::Dense(partials, 1), device), R::Array<NumericalStatus>(R::RowLayout::Dense(1, 1), device),
+                R::Array<index>(R::RowLayout::Dense(partials, 1), device), R::Array<index>(R::RowLayout::Dense(1, 1), device),
+                R::Array<real>(R::RowLayout::Dense(partials, 1), device), R::Array<real>(R::RowLayout::Dense(1, 1), device)});
+            gradientStatistics->partialStatus.SetName("Cauchy/gradientPP/statusPartials", DNDS_ALLOCATION_SITE());
+            gradientStatistics->status.SetName("Cauchy/gradientPP/statusResult", DNDS_ALLOCATION_SITE());
+            gradientStatistics->partialCount.SetName("Cauchy/gradientPP/countPartials", DNDS_ALLOCATION_SITE());
+            gradientStatistics->count.SetName("Cauchy/gradientPP/count", DNDS_ALLOCATION_SITE());
+            gradientStatistics->partialMinimum.SetName("Cauchy/gradientPP/minimumPartials", DNDS_ALLOCATION_SITE());
+            gradientStatistics->minimum.SetName("Cauchy/gradientPP/minimum", DNDS_ALLOCATION_SITE());
+        }
     }
 
     std::shared_ptr<FiniteVolume::Workspace::GradientPositivitySubmission> FiniteVolume::Workspace::SubmitGradientPositivity(
-        R::EagerEngine &engine, const R::ExecutionStream &stream, const EquationDofs &state)
+        R::EagerEngine &engine, const R::ExecutionStream &stream, const EquationDofs &state, bool alreadyPrepared)
     {
         FiniteVolume(owner).ValidateWorkspace(state, *this);
-        DNDS_check_throw_info(engine.Owns(stream) && stream.Context().device == owner->metrics.Device() && nativeDirectGradient &&
-                                  owner->settings.GradientPositivity() && directGradients.size() == fields.size() &&
+        DNDS_check_throw_info(engine.Owns(stream) && stream.Context().device == owner->metrics.Device() && prepareP1 &&
+                                  owner->settings.PreparedP1Positivity() && directGradients.size() == fields.size() &&
                                   owner->maximumGradientPoints >= 0,
                               "gradient PP stream, placement or workspace differs");
         DNDS_check_throw_info(!pendingGradientStatistics || pendingGradientStatistics->published,
@@ -146,23 +168,13 @@ namespace DNDS::Cauchy
         if (owner->metrics.Device() != R::Device::Host())
         {
 #ifdef DNDS_USE_CUDA
-            const auto device = owner->metrics.Device();
-            if (!gradientStatistics)
+            if (!alreadyPrepared)
             {
-                const index partials = CUDA::GradientPositivitySummaryRows(owner->metrics.NumCell());
-                gradientStatistics.emplace(LimiterStatisticsStorage{
-                    R::Array<NumericalStatus>(R::RowLayout::Dense(partials, 1), device), R::Array<NumericalStatus>(R::RowLayout::Dense(1, 1), device),
-                    R::Array<index>(R::RowLayout::Dense(partials, 1), device), R::Array<index>(R::RowLayout::Dense(1, 1), device),
-                    R::Array<real>(R::RowLayout::Dense(partials, 1), device), R::Array<real>(R::RowLayout::Dense(1, 1), device)});
-                gradientStatistics->partialStatus.SetName("Cauchy/gradientPP/statusPartials", DNDS_ALLOCATION_SITE());
-                gradientStatistics->status.SetName("Cauchy/gradientPP/statusResult", DNDS_ALLOCATION_SITE());
-                gradientStatistics->partialCount.SetName("Cauchy/gradientPP/countPartials", DNDS_ALLOCATION_SITE());
-                gradientStatistics->count.SetName("Cauchy/gradientPP/count", DNDS_ALLOCATION_SITE());
-                gradientStatistics->partialMinimum.SetName("Cauchy/gradientPP/minimumPartials", DNDS_ALLOCATION_SITE());
-                gradientStatistics->minimum.SetName("Cauchy/gradientPP/minimum", DNDS_ALLOCATION_SITE());
+                PrepareGradientStatistics(CUDA::GradientPositivitySummaryRows(owner->metrics.NumCell()));
+                SubmitDeviceGradientPositivity(engine, stream, state);
             }
+            DNDS_check_throw_info(gradientStatistics, "gradient positivity summary was not prepared");
             auto &statistics = *gradientStatistics;
-            SubmitDeviceGradientPositivity(engine, stream, state);
             R::SubmitArrays(engine, stream, [](R::ExecutionContext context, auto status, auto counts, auto minima, auto outputStatus, auto count, auto minimum)
                             { CUDA::FinalizeModalPositivity(context, {status, counts, minima}, {outputStatus, count, minimum}); }, R::ReadWriteAs<R::FixedRows<1>>(statistics.partialStatus), R::ReadWriteAs<R::FixedRows<1>>(statistics.partialCount), R::ReadWriteAs<R::FixedRows<1>>(statistics.partialMinimum), R::WriteAs<R::FixedRows<1>>(statistics.status), R::WriteAs<R::FixedRows<1>>(statistics.count), R::WriteAs<R::FixedRows<1>>(statistics.minimum));
             // Merge one compact status at the reporting boundary; never scan
@@ -219,8 +231,10 @@ namespace DNDS::Cauchy
             const auto columns = MeanColumns(reads, pin->means, pin->logicalField.HostView(), pin->logicalComponent.HostView());
             std::vector<WriteRows> gradients;
             for (index iField = 0; iField < index(pin->means.size()); ++iField) gradients.push_back(writes[iField]);
-            CPU::GradientPositivityRequest request;
-            request.stencil = pin->stencil.View();
+            pin->stencil.VisitTyped([&](const auto &stencil)
+            {
+            CPU::GradientPositivityRequestT<std::decay_t<decltype(stencil)>> request;
+            request.stencil = stencil;
             request.means = {{columns.data(), index(columns.size())}, pin->owner->metrics.NumCell(), 0, pin->components};
             request.gradients = {gradients.data(), index(gradients.size())};
             request.logicalField = pin->logicalField.HostView(); request.logicalComponent = pin->logicalComponent.HostView();
@@ -236,7 +250,7 @@ namespace DNDS::Cauchy
                 workers[iWorker].samples = ScratchWindow(writes[index(gradients.size())], points * iWorker, points);
             const auto value = RequireNumericalSuccess(CPU::LimitPositivePhysicalGradients(request,
                 SpanView<CPU::GradientPositivityWorkerScratch>{workers.data(), index(workers.size())}), "queued gradient positivity");
-            result->limited = value.limited; result->minimum = value.minimum;
+            result->limited = value.limited; result->minimum = value.minimum; });
             result->completed.store(true, std::memory_order_release); }, std::move(reads), std::move(writes));
         pendingGradientStatistics = result;
         return result;

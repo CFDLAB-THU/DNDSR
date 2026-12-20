@@ -393,7 +393,7 @@ TEST_CASE("Logical nonlinear flow5 retains native finite-sweep stage mathematics
 TEST_CASE("Equation wall values preserve internal energy and support empty owners on a physical 3D mesh")
 {
     const auto mesh = CFVTest::CartesianHexes(mpi, 1);
-    for (int scenario = 0; scenario < 5; ++scenario)
+    for (int scenario = 0; scenario < 6; ++scenario)
     {
         C::DomainSettings settings;
         settings.mesh.dimension = 3;
@@ -401,7 +401,7 @@ TEST_CASE("Equation wall values preserve internal energy and support empty owner
         settings.equation.viscosity = .002;
         settings.numerics.viscousGradient = "polynomial";
         settings.numerics.faceFallback = false;
-        settings.boundaries["7"].kind = scenario < 2 || scenario == 4 ? "noSlipWall" : scenario == 2 ? "farfield"
+        settings.boundaries["7"].kind = scenario < 2 || scenario >= 4 ? "noSlipWall" : scenario == 2 ? "farfield"
                                                                                                      : "analytic";
         settings.boundaries["7"].primitive = {.9, -.3, .1, .2, 1.2};
         if (scenario == 2 || scenario == 3)
@@ -409,12 +409,21 @@ TEST_CASE("Equation wall values preserve internal energy and support empty owner
             settings.numerics.reconstruction = "variational";
             settings.numerics.cfv.maxOrder = 3;
         }
-        if (scenario == 1 || scenario == 4)
+        if (scenario == 1 || scenario >= 4)
         {
             settings.boundaries["7"].thermal = "isothermal";
             settings.boundaries["7"].temperature = .7;
         }
         settings.numerics.noRsOnWall = scenario == 4;
+        if (scenario == 5)
+        {
+            settings.equation.transport = "inviscid";
+            settings.equation.viscosity = 0;
+            settings.numerics.flux = "Roe_M9";
+            settings.numerics.riemann.rotation = "velocityJump";
+            settings.numerics.riemann.secondaryFlux = "Roe_M2";
+            settings.numerics.isothermalWallInviscidMirror = true;
+        }
         const auto equation = C::EquationSystem::Resolve(settings.equation);
         C::FiniteVolume fv(mesh, settings, equation);
         auto raw = fv.Metrics().BuildField(5);
@@ -441,6 +450,16 @@ TEST_CASE("Equation wall values preserve internal energy and support empty owner
         fv.Evaluate(generic, expected, *genericReconstruction, *genericWork, engine, stream);
         fv.Evaluate(state, result, *reconstruction, *work, engine, stream);
         Compare(result, expected, 2e-12);
+        if (scenario == 5)
+        {
+            const auto owned = result.ReadOwned();
+            const auto flow = owned.Block("flow");
+            for (I cell = 0; cell < flow.RowCount(); ++cell)
+            {
+                CHECK(std::abs(flow(cell, 0)) < 1e-12);
+                CHECK(std::abs(flow(cell, 4)) < 1e-12);
+            }
+        }
         C::AuxiliaryRequest request;
         request.meanThermodynamics = request.faceSpectralRadius = request.cellSpectralSum = true;
         auto originalAux = fv.BuildAuxiliaryValues(request), equationAux = fv.BuildAuxiliaryValues(request);
@@ -863,7 +882,7 @@ TEST_CASE("Direct P1 mixture PP shares one thermal factor across split flow and 
     C::DomainSettings settings;
     settings.numerics.reconstruction = "gradient";
     settings.numerics.gradient = "leastSquares";
-    settings.numerics.limiter = "none";
+    settings.numerics.p1Limiter = "none";
     settings.numerics.positivity = true;
     settings.numerics.positivityBetaCutoff = 0;
     settings.numerics.faceFallback = false;
@@ -1089,7 +1108,8 @@ TEST_CASE("Mixture isothermal wall conducts the independent Fourier flux without
     std::map<std::string, double> composition;
     for (int k = 0; k < mixture.species; ++k)
         composition[mixture.material.SpeciesNames()[k]] = Y[k];
-    fv.InitializeConstant(state, {.8, 0, 0, 0, 1}, composition, 1400 / mixture.scales.T0, mixture.workers);
+    const double speed = .2;
+    fv.InitializeConstant(state, {.8, speed, 0, 0, 1}, composition, 1400 / mixture.scales.T0, mixture.workers);
     auto reconstruction = fv.BuildReconstructionState(state);
     auto work = fv.BuildWorkspace(state, mixture.workers);
     R::EagerEngine engine(2);
@@ -1100,15 +1120,14 @@ TEST_CASE("Mixture isothermal wall conducts the independent Fourier flux without
     const double p = r1 * mixture.scales.rho0 * mixture.prototype.mixtureR(fractions) * 1400;
     const double e1 = mixture.prototype.mixtureIntEnergy(1400, fractions, p) / mixture.scales.SpecificEnergy();
     const double e2 = mixture.prototype.mixtureIntEnergy(600, fractions, p) / mixture.scales.SpecificEnergy();
-    // Euler noRsOnWall uses the wall state for the flux's thermodynamics,
-    // retaining the previously formed conservative exterior jump gradient.
+    // noRsOnWall evaluates the transport properties at the physical wall state.
     const double rho = r2, energy = e2, temperature = 600;
     P::Thermodynamics::Properties thermo;
     P::Transport::Properties transport;
     mixture.prototype.EvaluateProperties(temperature, rho * mixture.scales.rho0 * mixture.prototype.mixtureR(fractions) * temperature, fractions, thermo, &transport);
-    // The unit cube's reflected cell-centroid separation is one; composition
-    // is constant, so the independent full-energy chain rule has no dY term.
-    const double gradient = (r2 * e2 - r1 * e1 - energy * (r2 - r1)) / (rho * thermo.cv / mixture.scales.HeatCapacity());
+    // Each wall is half a unit from the cell center. Composition is constant,
+    // so the independent full-energy chain rule has no dY term.
+    const double gradient = (r2 * e2 - r1 * (e1 + .5 * speed * speed) - energy * (r2 - r1)) / (.5 * rho * thermo.cv / mixture.scales.HeatCapacity());
     const double expected = 6 * transport.conductivity / mixture.scales.Conductivity() * gradient;
     CHECK(expected < -1e-8);
     double actual = 0;
@@ -1315,7 +1334,13 @@ TEST_CASE("Explicit mixture rejects inadmissible raw flow or species and retries
                                                                                 (values(iCell, j) + dt * rate(iCell, j) / fv.Metrics().GetCellVol(iCell));
         }
     }
+    // Unsafe math can reassociate the production stage update differently from
+    // this independent SSPRK expansion. The retry vs fresh solve stays exact.
+#    ifdef DNDS_TEST_UNSAFE_MATH_OPT
+    Compare(domain.Dofs(), oracle, 8 * std::numeric_limits<double>::epsilon());
+#    else
     Compare(domain.Dofs(), oracle, 0);
+#    endif
 }
 
 TEST_CASE("Configured mixture Domains advance every block through production time and publication paths")
@@ -1834,18 +1859,18 @@ TEST_CASE("Shared quadrature keeps chemical source and P3 positivity caches uniq
                 continue;
             const auto named = [&](const char *name)
             { return std::find(record.names.begin(), record.names.end(), name) != record.names.end(); };
-            if (named("Cauchy/quadrature/volume/basis"))
+            if (named("CFV/sampling/volumeQ5/basis"))
             {
                 ++sourceBanks;
                 CHECK(record.bytes == size_t(fv.Metrics().NumCell() * 9 * modes) * sizeof(double));
             }
             bool hotBasis = false;
             for (const auto &name : record.names)
-                hotBasis |= (name.find("CFV/quadrature/") == 0 || name.find("Cauchy/quadrature/") == 0) &&
+                hotBasis |= (name.find("CFV/quadrature/") == 0 || name.find("CFV/sampling/") == 0) &&
                             name.size() >= 6 && name.compare(name.size() - 6, 6, "/basis") == 0;
             hotBanks += hotBasis;
             if (cache)
-                CHECK_FALSE(named("Cauchy/quadrature/volume/points"));
+                CHECK_FALSE(named("CFV/metrics/volumeQ5/points"));
         }
         CHECK(sourceBanks == I(cache && fv.Metrics().NumCell() > 0));
         CHECK(hotBanks == (cache && fv.Metrics().NumCell() > 0 ? 2 : 0));

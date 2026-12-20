@@ -30,11 +30,17 @@ namespace DNDS::Cauchy::CUDA
             if (summary.status)
                 summary.status = {NumericalError::InvalidState, detail, row};
         }
-        __global__ void SpectralPseudoTime(NonlinearCells cells, LinearReadRows spectral, LinearReadRows smoothScale, LinearWriteRows inverse, real cfl)
+        template <class Cells>
+        __global__ void SpectralPseudoTime(Cells cells, LinearReadRows spectral, LinearReadRows smoothScale, LinearWriteRows inverse, real cfl)
         {
             for (index row = index(blockIdx.x) * blockDim.x + threadIdx.x; row < inverse.RowCount(); row += index(gridDim.x) * blockDim.x)
             {
-                const real volume = cells(row, 0);
+                if (!cells.IsActive(row))
+                {
+                    inverse(row, 0) = 0;
+                    continue;
+                }
+                const real volume = cells.GetCellVol(row);
                 const real factor = smoothScale.RowCount() ? smoothScale(row, 0) : 1;
                 const real value = spectral(row, 0) / (volume * cfl * factor);
                 inverse(row, 0) = volume > 0 && value > 0 && std::isfinite(value)
@@ -42,14 +48,24 @@ namespace DNDS::Cauchy::CUDA
                                       : std::numeric_limits<real>::quiet_NaN();
             }
         }
-        __global__ void PseudoTime(NonlinearCells cells, LinearReadRows mean, LinearWriteRows defect,
+        template <class Cells>
+        __global__ void PseudoTime(Cells cells, LinearReadRows mean, LinearWriteRows defect,
                                    LinearReadRows spectral, LinearReadRows smoothScale, LinearWriteRows inverseTau, LinearWriteRows alpha,
                                    PseudoTimeParameters parameters, NonlinearSummaryOutput scratch)
         {
             NonlinearSummary local;
             for (index iCell = index(blockIdx.x) * blockDim.x + threadIdx.x; iCell < mean.RowCount(); iCell += index(gridDim.x) * blockDim.x)
             {
-                const real volume = cells(iCell, 0);
+                if (!cells.IsActive(iCell))
+                {
+                    inverseTau(iCell, 0) = 0;
+                    if (parameters.deferAlpha)
+                        alpha(iCell, 0) = 1;
+                    for (index j = 0; j < mean.Width(); ++j)
+                        defect(iCell, j) = 0;
+                    continue;
+                }
+                const real volume = cells.GetCellVol(iCell);
                 const real factor = smoothScale.RowCount() ? smoothScale(iCell, 0) : 1;
                 real inverse = spectral(iCell, 0) / (parameters.pseudoCFL * volume * factor);
                 if (!(std::isfinite(inverse) && inverse > 0 && volume > 0))
@@ -98,11 +114,19 @@ namespace DNDS::Cauchy::CUDA
             }
             D::PublishBlock(local, scratch);
         }
-        __global__ void AgreedAlpha(LinearReadRows alpha, LinearWriteRows inverseTau, LinearWriteRows defect,
+        template <class Cells>
+        __global__ void AgreedAlpha(Cells cells, LinearReadRows alpha, LinearWriteRows inverseTau, LinearWriteRows defect,
                                     real minimum, AlphaReduction reduction, bool compressRHS)
         {
             for (index iCell = index(blockIdx.x) * blockDim.x + threadIdx.x; iCell < alpha.RowCount(); iCell += index(gridDim.x) * blockDim.x)
             {
+                if (!cells.IsActive(iCell))
+                {
+                    inverseTau(iCell, 0) = 0;
+                    for (index j = 0; j < defect.Width(); ++j)
+                        defect(iCell, j) = 0;
+                    continue;
+                }
                 const real fraction = SelectAlpha(alpha(iCell, 0), minimum, reduction);
                 if (compressRHS)
                     for (index j = 0; j < defect.Width(); ++j)
@@ -111,12 +135,19 @@ namespace DNDS::Cauchy::CUDA
                     inverseTau(iCell, 0) /= std::max(fraction, smallReal);
             }
         }
-        __global__ void Correction(LinearReadRows mean, LinearReadRows increment, LinearWriteRows candidate,
+        template <class Cells>
+        __global__ void Correction(Cells cells, LinearReadRows mean, LinearReadRows increment, LinearWriteRows candidate,
                                    CorrectionParameters parameters, NonlinearSummaryOutput scratch)
         {
             NonlinearSummary local;
             for (index iCell = index(blockIdx.x) * blockDim.x + threadIdx.x; iCell < mean.RowCount(); iCell += index(gridDim.x) * blockDim.x)
             {
+                if (!cells.IsActive(iCell))
+                {
+                    for (index j = 0; j < mean.Width(); ++j)
+                        candidate(iCell, j) = mean(iCell, j);
+                    continue;
+                }
                 const ThermalAdmissibilityDetail::PointRow<LinearReadRows> old{mean, iCell};
                 const SelectedIncrement change{increment, iCell, parameters.scale, parameters.selection};
                 real alpha = 1, fix = 1;
@@ -183,6 +214,8 @@ namespace DNDS::Cauchy::CUDA
                         }
                     }
                 }
+                if (parameters.requireFrozen && !local.frozen && local.status)
+                    local.status = NumericalStatus{NumericalError::InvalidState, 2, iCell};
                 if (!valid)
                     for (index j = 0; j < mean.Width(); ++j)
                         candidate(iCell, j) = std::numeric_limits<real>::quiet_NaN();
@@ -190,7 +223,8 @@ namespace DNDS::Cauchy::CUDA
             D::PublishBlock(local, scratch);
         }
     }
-    void PrepareSpectralPseudoTime(R::ExecutionContext context, NonlinearCells cells, LinearReadRows spectral, LinearReadRows smoothScale,
+    template <class Cells>
+    void PrepareSpectralPseudoTime(R::ExecutionContext context, Cells cells, LinearReadRows spectral, LinearReadRows smoothScale,
                                    LinearWriteRows inverse, real cfl)
     {
         const index rows = spectral.RowCount();
@@ -199,13 +233,16 @@ namespace DNDS::Cauchy::CUDA
         if (smoothScale.RowCount())
             D::CheckRows(context, smoothScale, rows, 1);
         D::CheckRows(context, inverse, rows, 1);
+        DNDS_check_throw_info(!inverse.data || (!CellKernelDetail::Aliases(cells, inverse.data) && inverse.data != spectral.data && inverse.data != smoothScale.data), "pseudo-time output aliases input");
+        R::CheckKernelArgumentBudget<Cells, LinearReadRows, LinearReadRows, LinearWriteRows, real>();
         if (rows)
         {
             SpectralPseudoTime<<<unsigned(NonlinearScratchRows(rows)), D::Threads, 0, R::CUDAStream(context)>>>(cells, spectral, smoothScale, inverse, cfl);
             D::CheckLaunch();
         }
     }
-    void PreparePseudoTime(R::ExecutionContext context, NonlinearCells cells, LinearReadRows mean,
+    template <class Cells>
+    void PreparePseudoTime(R::ExecutionContext context, Cells cells, LinearReadRows mean,
                            LinearWriteRows defect, LinearReadRows spectral, LinearReadRows smoothScale, LinearWriteRows inverseTau,
                            LinearWriteRows alpha, PseudoTimeParameters parameters,
                            NonlinearSummaryOutput scratch, NonlinearSummaryOutput result)
@@ -227,32 +264,34 @@ namespace DNDS::Cauchy::CUDA
                                   std::isfinite(parameters.relax) && parameters.relax >= 0 && parameters.relax <= 1 && parameters.compressionPower > 0,
                               "invalid nonlinear CUDA pseudo-time policy");
         for (const auto target : {defect, inverseTau, parameters.deferAlpha ? alpha : LinearWriteRows{}})
-            DNDS_check_throw_info(!target.data || (target.data != mean.data && target.data != cells.data && target.data != spectral.data && target.data != smoothScale.data),
+            DNDS_check_throw_info(!target.data || (target.data != mean.data && !CellKernelDetail::Aliases(cells, target.data) && target.data != spectral.data && target.data != smoothScale.data),
                                   "CUDA pseudo-time output aliases input");
         DNDS_check_throw_info(!defect.data || (defect.data != inverseTau.data && (!parameters.deferAlpha ||
                                                                                   (alpha.data != inverseTau.data && alpha.data != defect.data))),
                               "CUDA pseudo-time outputs alias");
-        R::CheckKernelArgumentBudget<NonlinearCells, LinearReadRows, LinearWriteRows, LinearReadRows, LinearReadRows,
+        R::CheckKernelArgumentBudget<Cells, LinearReadRows, LinearWriteRows, LinearReadRows, LinearReadRows,
                                      LinearWriteRows, LinearWriteRows, PseudoTimeParameters, NonlinearSummaryOutput>();
         PseudoTime<<<unsigned(scratch.RowCount()), D::Threads, 0, ::DNDS::Runtime::CUDAStream(context)>>>(
             cells, mean, defect, spectral, smoothScale, inverseTau, alpha, parameters, scratch);
         D::Finish(context, scratch, result);
     }
-    void ApplyAgreedRHSAlpha(R::ExecutionContext context, LinearReadRows alpha, LinearWriteRows inverseTau,
+    template <class Cells>
+    void ApplyAgreedRHSAlpha(R::ExecutionContext context, Cells cells, LinearReadRows alpha, LinearWriteRows inverseTau,
                              LinearWriteRows defect, real minimum, AlphaReduction reduction, bool compressRHS)
     {
+        D::CheckCells(context, cells, defect.RowCount());
         D::CheckInput(context, defect.ConstView());
         D::CheckRows(context, alpha, defect.RowCount(), 1);
         D::CheckRows(context, inverseTau, defect.RowCount(), 1);
         DNDS_check_throw_info(std::isfinite(minimum) && minimum >= 0 && minimum <= 1 && int(reduction) >= 0 && int(reduction) <= 2,
                               "invalid CUDA agreed positivity policy");
-        DNDS_check_throw_info(!defect.data || (defect.data != inverseTau.data && defect.data != alpha.data && inverseTau.data != alpha.data),
+        DNDS_check_throw_info(!defect.data || (!CellKernelDetail::Aliases(cells, defect.data) && !CellKernelDetail::Aliases(cells, inverseTau.data) && defect.data != inverseTau.data && defect.data != alpha.data && inverseTau.data != alpha.data),
                               "CUDA agreed alpha fields alias");
-        R::CheckKernelArgumentBudget<LinearReadRows, LinearWriteRows, LinearWriteRows, real, AlphaReduction, bool>();
+        R::CheckKernelArgumentBudget<Cells, LinearReadRows, LinearWriteRows, LinearWriteRows, real, AlphaReduction, bool>();
         if (!defect.RowCount())
             return;
         AgreedAlpha<<<unsigned(NonlinearScratchRows(defect.RowCount())), D::Threads, 0, ::DNDS::Runtime::CUDAStream(context)>>>(
-            alpha, inverseTau, defect, minimum, reduction, compressRHS);
+            cells, alpha, inverseTau, defect, minimum, reduction, compressRHS);
         D::CheckLaunch();
     }
     namespace
@@ -266,6 +305,14 @@ namespace DNDS::Cauchy::CUDA
                 state(cell.cell, column) = coefficient / sqr(cell.distance);
             }
         }
+        __global__ void ProjectWallFunction(RANSWallTargetRows selected, RANSWallInputRows flow,
+                                            RANSWallOutputRows rans,
+                                            FiniteVolumeDetail::RANSWallProjectionParameters parameters)
+        {
+            const index i = index(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (i < selected.RowCount())
+                FiniteVolumeDetail::ProjectRANSWallTarget(selected(i, 0), parameters, flow, rans);
+        }
     }
     void SetResolvedCellOmega(R::ExecutionContext context, WallCellRows selected, OmegaStateRows state, index column, real coefficient)
     {
@@ -273,10 +320,26 @@ namespace DNDS::Cauchy::CUDA
         SetWallOmega<<<unsigned((selected.RowCount() + 127) / 128), 128, 0, R::CUDAStream(context)>>>(selected, state, column, coefficient);
         D::CheckLaunch();
     }
-    void ApplyCorrection(R::ExecutionContext context, LinearReadRows mean, LinearReadRows increment,
+    void ApplyRANSWallFunction(R::ExecutionContext context, RANSWallTargetRows selected, RANSWallInputRows flow,
+                               RANSWallOutputRows rans, FiniteVolumeDetail::RANSWallProjectionParameters parameters)
+    {
+        R::ValidateViewDevices(context.device, selected, flow, rans);
+        DNDS_check_throw_info(selected.RowCount() == 0 ||
+                                  (flow.Width() >= parameters.flowFirst + (parameters.acm ? 4 : 5) &&
+                                   rans.Width() >= parameters.ransFirst + (parameters.sst ? 2 : 1)),
+                              "wall-function projection row width mismatch");
+        if (!selected.RowCount())
+            return;
+        ProjectWallFunction<<<unsigned((selected.RowCount() + 127) / 128), 128, 0, R::CUDAStream(context)>>>(
+            selected, flow, rans, parameters);
+        D::CheckLaunch();
+    }
+    template <class Cells>
+    void ApplyCorrection(R::ExecutionContext context, Cells cells, LinearReadRows mean, LinearReadRows increment,
                          LinearWriteRows candidate, CorrectionParameters parameters,
                          NonlinearSummaryOutput scratch, NonlinearSummaryOutput result)
     {
+        D::CheckCells(context, cells, mean.RowCount());
         D::CheckInput(context, mean);
         D::CheckRows(context, increment, mean.RowCount(), mean.Width());
         D::CheckRows(context, candidate, mean.RowCount(), mean.Width());
@@ -295,11 +358,72 @@ namespace DNDS::Cauchy::CUDA
         DNDS_check_throw_info(ransValid && std::isfinite(parameters.scale) && parameters.scale > 0 &&
                                   std::isfinite(parameters.incrementRelax) && parameters.incrementRelax >= 0 && parameters.incrementRelax <= 1 && parameters.compressionPower > 0,
                               "invalid CUDA correction policy");
-        DNDS_check_throw_info(!candidate.data || (candidate.data != mean.data && candidate.data != increment.data),
+        DNDS_check_throw_info(!candidate.data || (!CellKernelDetail::Aliases(cells, candidate.data) && candidate.data != mean.data && candidate.data != increment.data),
                               "CUDA correction candidate aliases input");
-        R::CheckKernelArgumentBudget<LinearReadRows, LinearReadRows, LinearWriteRows, CorrectionParameters, NonlinearSummaryOutput>();
+        R::CheckKernelArgumentBudget<Cells, LinearReadRows, LinearReadRows, LinearWriteRows, CorrectionParameters, NonlinearSummaryOutput>();
         Correction<<<unsigned(scratch.RowCount()), D::Threads, 0, ::DNDS::Runtime::CUDAStream(context)>>>(
-            mean, increment, candidate, parameters, scratch);
+            cells, mean, increment, candidate, parameters, scratch);
         D::Finish(context, scratch, result);
     }
+    void PrepareSpectralPseudoTime(R::ExecutionContext context, NonlinearCells cells, LinearReadRows spectral, LinearReadRows smoothScale,
+                                   LinearWriteRows inverse, real cfl)
+    {
+        PrepareSpectralPseudoTime(context, CFV::StoredFiniteVolumeCellView{cells, cells.RowCount()}, spectral, smoothScale, inverse, cfl);
+    }
+    void PreparePseudoTime(R::ExecutionContext context, NonlinearCells cells, LinearReadRows mean,
+                           LinearWriteRows defect, LinearReadRows spectral, LinearReadRows smoothScale, LinearWriteRows inverseTau,
+                           LinearWriteRows alpha, PseudoTimeParameters parameters,
+                           NonlinearSummaryOutput scratch, NonlinearSummaryOutput result)
+    {
+        PreparePseudoTime(context, CFV::StoredFiniteVolumeCellView{cells, cells.RowCount()}, mean, defect, spectral, smoothScale, inverseTau, alpha, parameters, scratch, result);
+    }
+    void ApplyAgreedRHSAlpha(R::ExecutionContext context, LinearReadRows alpha, LinearWriteRows inverseTau,
+                             LinearWriteRows defect, real minimum, AlphaReduction reduction, bool compressRHS)
+    {
+        ApplyAgreedRHSAlpha(context, CellKernelDetail::SelectedRows{{}, alpha.RowCount()}, alpha, inverseTau, defect, minimum, reduction, compressRHS);
+    }
+    void ApplyCorrection(R::ExecutionContext context, LinearReadRows mean, LinearReadRows increment,
+                         LinearWriteRows candidate, CorrectionParameters parameters,
+                         NonlinearSummaryOutput scratch, NonlinearSummaryOutput result)
+    {
+        ApplyCorrection(context, CellKernelDetail::SelectedRows{{}, mean.RowCount()}, mean, increment, candidate, parameters, scratch, result);
+    }
+    template void PrepareSpectralPseudoTime(R::ExecutionContext context, CFV::StoredFiniteVolumeCellView cells, LinearReadRows spectral, LinearReadRows smoothScale,
+                                            LinearWriteRows inverse, real cfl);
+    template void PrepareSpectralPseudoTime(R::ExecutionContext context, CFV::CartesianFiniteVolumeCellView<2> cells, LinearReadRows spectral, LinearReadRows smoothScale,
+                                            LinearWriteRows inverse, real cfl);
+    template void PrepareSpectralPseudoTime(R::ExecutionContext context, CFV::CartesianFiniteVolumeCellView<3> cells, LinearReadRows spectral, LinearReadRows smoothScale,
+                                            LinearWriteRows inverse, real cfl);
+    template void PreparePseudoTime(R::ExecutionContext context, CFV::StoredFiniteVolumeCellView cells, LinearReadRows mean,
+                                    LinearWriteRows defect, LinearReadRows spectral, LinearReadRows smoothScale, LinearWriteRows inverseTau,
+                                    LinearWriteRows alpha, PseudoTimeParameters parameters,
+                                    NonlinearSummaryOutput scratch, NonlinearSummaryOutput result);
+    template void PreparePseudoTime(R::ExecutionContext context, CFV::CartesianFiniteVolumeCellView<2> cells, LinearReadRows mean,
+                                    LinearWriteRows defect, LinearReadRows spectral, LinearReadRows smoothScale, LinearWriteRows inverseTau,
+                                    LinearWriteRows alpha, PseudoTimeParameters parameters,
+                                    NonlinearSummaryOutput scratch, NonlinearSummaryOutput result);
+    template void PreparePseudoTime(R::ExecutionContext context, CFV::CartesianFiniteVolumeCellView<3> cells, LinearReadRows mean,
+                                    LinearWriteRows defect, LinearReadRows spectral, LinearReadRows smoothScale, LinearWriteRows inverseTau,
+                                    LinearWriteRows alpha, PseudoTimeParameters parameters,
+                                    NonlinearSummaryOutput scratch, NonlinearSummaryOutput result);
+    template void ApplyAgreedRHSAlpha(R::ExecutionContext context, CFV::StoredFiniteVolumeCellView cells, LinearReadRows alpha, LinearWriteRows inverseTau,
+                                      LinearWriteRows defect, real minimum, AlphaReduction reduction, bool compressRHS);
+    template void ApplyAgreedRHSAlpha(R::ExecutionContext context, CFV::CartesianFiniteVolumeCellView<2> cells, LinearReadRows alpha, LinearWriteRows inverseTau,
+                                      LinearWriteRows defect, real minimum, AlphaReduction reduction, bool compressRHS);
+    template void ApplyAgreedRHSAlpha(R::ExecutionContext context, CFV::CartesianFiniteVolumeCellView<3> cells, LinearReadRows alpha, LinearWriteRows inverseTau,
+                                      LinearWriteRows defect, real minimum, AlphaReduction reduction, bool compressRHS);
+    template void ApplyAgreedRHSAlpha(R::ExecutionContext context, CellKernelDetail::SelectedRows cells, LinearReadRows alpha, LinearWriteRows inverseTau,
+                                      LinearWriteRows defect, real minimum, AlphaReduction reduction, bool compressRHS);
+    template void ApplyCorrection(R::ExecutionContext context, CFV::StoredFiniteVolumeCellView cells, LinearReadRows mean, LinearReadRows increment,
+                                  LinearWriteRows candidate, CorrectionParameters parameters,
+                                  NonlinearSummaryOutput scratch, NonlinearSummaryOutput result);
+    template void ApplyCorrection(R::ExecutionContext context, CFV::CartesianFiniteVolumeCellView<2> cells, LinearReadRows mean, LinearReadRows increment,
+                                  LinearWriteRows candidate, CorrectionParameters parameters,
+                                  NonlinearSummaryOutput scratch, NonlinearSummaryOutput result);
+    template void ApplyCorrection(R::ExecutionContext context, CFV::CartesianFiniteVolumeCellView<3> cells, LinearReadRows mean, LinearReadRows increment,
+                                  LinearWriteRows candidate, CorrectionParameters parameters,
+                                  NonlinearSummaryOutput scratch, NonlinearSummaryOutput result);
+    template void ApplyCorrection(R::ExecutionContext context, CellKernelDetail::SelectedRows cells, LinearReadRows mean, LinearReadRows increment,
+                                  LinearWriteRows candidate, CorrectionParameters parameters,
+                                  NonlinearSummaryOutput scratch, NonlinearSummaryOutput result);
 }

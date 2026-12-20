@@ -34,8 +34,22 @@ namespace DNDS::Cauchy
                                   "equation initialization row space/worker profile differs");
             auto fractions = _data->equation.IndependentMassFractions(massFractions);
             for (auto &value : fractions) value *= primitive[0];
-            auto evaluator = _data->equation.MakePointEvaluator(workers ? workers->Acquire() : Physics::Chemistry::ChemicalWorkerPool::Lease{}, {});
-            const auto value = _data->motion.At(0).LocalState(evaluator.FromPrimitive(primitive, {fractions.data(), int(fractions.size())}, temperature));
+            const auto value = [&]
+            {
+                auto evaluator = _data->equation.MakePointEvaluator(workers ? workers->Acquire() : Physics::Chemistry::ChemicalWorkerPool::Lease{}, {});
+                return _data->motion.At(0).LocalState(evaluator.FromPrimitive(primitive, {fractions.data(), int(fractions.size())}, temperature));
+            }();
+            if (Metrics().IsCartesian())
+            {
+                // Release the EOS worker before preparing bounds. The policy
+                // reads all logical components, including turbulence and Ns-1.
+                std::vector<real> row(value.begin(), value.end());
+                if (_data->equation.HasRANS())
+                    row.insert(row.end(), rans.begin(), rans.begin() + _data->equation.RANS().ComponentNumber());
+                row.insert(row.end(), fractions.begin(), fractions.end());
+                DNDS_check_throw_info(index(row.size()) == state.ComponentNumber() && PrepareAdmissibility(workers).View().Admissible(row),
+                                      "Cartesian initialization baseline is inadmissible");
+            }
             // Resolve/validate EOS input before obtaining any state writer.
             auto output = state.WriteOwned();
             const auto flow = output.Block("flow");
@@ -119,7 +133,7 @@ namespace DNDS::Cauchy
                                   "AMG reconstruction requires an explicit CUDA placement and available single-device provider");
             DNDS_check_throw_info(!_data->equation.HasMixture() || _data->fluxPolicy.rusanov,
                 "extended EOS or stencil flux needs an explicit preparation provider");
-            DNDS_check_throw_info(n.limiter == "none" || n.limiter == "Barth" || n.limiter == "LVR" || n.limiter == "WBAP",
+            DNDS_check_throw_info(NumericsSettings::IsP1Limiter(n.limiter) || n.limiter == "LVR",
                 "requested extended FV flux/PP/limiter profile is not connected yet");
             DNDS_check_throw_info(!n.positivity || n.positivityReconstruction != "Segment" || flow5Profile,
                                   "Segment reconstruction PP is available only for one perfect-gas flow5 field");
@@ -135,7 +149,7 @@ namespace DNDS::Cauchy
             }
             else DNDS_check_throw_info(!workers, "perfect-gas FV does not require chemistry workers");
             operationControls = Json{{"meanOnly", meanOnly}, {"rhsKernel", int(options.rhsKernel)}, {"boundaryFlux", options.captureBoundaryFlux},
-                {"numerics", _data->settings.numerics}, {"equation", _data->settings.equation},
+                {"numerics", _data->settings.numerics}, {"equation", _data->settings.equation}, {"bodyForcing", _data->settings.bodyForcing},
                 {"motion", _data->settings.motion}, {"boundaries", _data->settings.boundaries}, {"overlap", _data->settings.execution.overlap},
                 {"collectiveChecks", _data->settings.implicit.collectiveChecks}, {"properties", _data->equation.PropertyKey().parameters},
                 {"rans", _data->equation.HasRANS() ? Json(_data->equation.RANS().Settings()) : Json()}}.dump(); });
@@ -143,10 +157,18 @@ namespace DNDS::Cauchy
         std::shared_ptr<Workspace> result;
         Metrics().Communication()->LocalStage([&]
                                               { result = std::make_shared<Workspace>(_data, state, std::move(workers), meanOnly, options.captureBoundaryFlux); });
+        if (state.Device() == R::Device::Host() && !meanOnly && _data->wallTables)
+            result->PrepareHostWallColumns();
+        result->observeSpatialResidual = options.observeSpatialResidual;
+        if (!meanOnly && _data->reconstruction && n.reconstructionTolerance > 0)
+            result->PrepareReconstructionNorm();
         result->BindHalos(state);
         result->genericFluxOracle = options.rhsKernel == RHSKernelPolicy::Generic;
+        const bool needsFixedFlow5 = (n.positivity && n.positivityReconstruction == "Segment") ||
+                                     (_data->equation.Viscous() && n.viscousGradient != "polynomial");
         if (flow5Profile && state.Device() == R::Device::Host() &&
-            (options.rhsKernel == RHSKernelPolicy::FixedFlow5 || options.rhsKernel == RHSKernelPolicy::Auto))
+            (options.rhsKernel == RHSKernelPolicy::FixedFlow5 ||
+             (options.rhsKernel == RHSKernelPolicy::Auto && needsFixedFlow5)))
             result->fixedFlowRHS.emplace(AcquireRHSOperator());
         auto request = CompleteRHSAuxiliaryRequest({});
         request.meanThermodynamics = request.meanThermodynamics || request.cellWaveJump || request.cellPressureMinimum;

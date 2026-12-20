@@ -1,6 +1,8 @@
 #include "Cauchy/Discretization/BoundaryFluxInput.hpp"
 #include "Cauchy/Discretization/ViscousReconstruction.hpp"
 #include "Cauchy/Discretization/FiniteVolume.hpp"
+#include "Cauchy/Discretization/SpatialPublication.hpp"
+#include "Cauchy/Implicit/IterationChecks.hpp"
 #include "DNDS/Diagnostics/Timeline.hpp"
 #include "Cauchy/State/CPU/FieldKernels.hpp"
 #include "Cauchy/Discretization/FiniteVolumeWorkspaceInternal.hpp"
@@ -18,6 +20,7 @@
 #include "Cauchy/State/EquationDofAlgebra.hpp"
 #include "Cauchy/State/EquationDofCommunication.hpp"
 #include "DNDS/MPI/CollectiveStage.hpp"
+#include "ImmersedWall.hpp"
 
 namespace DNDS::Cauchy
 {
@@ -52,8 +55,8 @@ namespace DNDS::Cauchy
             };
             std::optional<AuxiliaryPreparation> preparation;
             std::optional<BoundaryInputs> boundary;
-            const bool gradientAuxiliary = _data->equation.HasRANS() &&
-                                           _data->equation.RANS().ComponentNumber() == 2;
+            const bool gradientAuxiliary = _data->fluxPolicy.UsesDESDissipation() ||
+                                           (_data->equation.HasRANS() && _data->equation.RANS().ComponentNumber() == 2);
             local([&]
                   {
             ValidateWorkspace(state, work);
@@ -94,10 +97,10 @@ namespace DNDS::Cauchy
             }
             if (dependency)
             {
-                schedule.PublishAfter(dependency->completion, [&]
+                schedule.PublishAfter(dependency->completion, [plan = *this, publish = dependency->publish, boundary, time]
                                       {
-                dependency->publish();
-                ValidateBoundaryPublication(*boundary, time); });
+                publish();
+                plan.ValidateBoundaryPublication(*boundary, time); });
                 if (preparation)
                 {
                     preparation->BindBoundary(*boundary);
@@ -160,6 +163,13 @@ namespace DNDS::Cauchy
             if (_data->settings.CheckHaloFreshness())
                 for (index field = 0; field < state.PhysicalFieldNumber(); ++field)
                     reconstruction.meanHalo[field].RequireCurrent(state.PhysicalField(field), reconstruction.meanEpoch); });
+        if (_data->geometry.Immersed())
+        {
+            compute.Record().WaitHost();
+            if (!work.immersed)
+                work.immersed = std::make_shared<ImmersedTrace>();
+            incoming.Emplace(work.immersed->Evaluate(*this, state.CoupledField().Owned(), time));
+        }
         EnsureMeanGradientWorkspace(state, work);
         auto &gradients = *work.meanGradients;
         OperatorSchedule schedule(engine, compute, communication, false);
@@ -233,6 +243,12 @@ namespace DNDS::Cauchy
                                DomainExecutionContext &context,
                                FiniteVolumeEvaluation evaluation) const
     {
+        ExecuteImpl(state, reconstruction, work, context, std::move(evaluation), {});
+    }
+    void FiniteVolume::ExecuteImpl(EquationDofs &state, ReconstructionState &reconstruction, Workspace &work,
+                                   DomainExecutionContext &context, FiniteVolumeEvaluation evaluation,
+                                   OptionalRef<SpatialPublication> publication) const
+    {
         auto &engine = context.Engine();
         const auto &stream = context.ComputeStream();
         const auto &communication = context.CommunicationStream();
@@ -250,21 +266,21 @@ namespace DNDS::Cauchy
                                  OptionalRef<AuxiliaryValues>(*evaluation.auxiliary),
                                  dependency ? OptionalRef<const QueuedEvaluationDependency>(*dependency)
                                             : OptionalRef<const QueuedEvaluationDependency>{},
-                                 evaluation.sourceDerivative);
+                                 evaluation.sourceDerivative, evaluation.submitResidualConsumer, publication);
                 else
                     EvaluateImpl(state, OptionalRef<EquationDofs>(*evaluation.residual),
                                  reconstruction, work, engine, stream, communication,
                                  evaluation.time, {},
                                  dependency ? OptionalRef<const QueuedEvaluationDependency>(*dependency)
                                             : OptionalRef<const QueuedEvaluationDependency>{},
-                                 evaluation.sourceDerivative);
+                                 evaluation.sourceDerivative, evaluation.submitResidualConsumer, publication);
                 return;
             }
         case FiniteVolumeEvaluationMode::ReconstructionOnly:
             DNDS_check_throw_info(!evaluation.residual && !evaluation.auxiliary && !evaluation.sourceDerivative,
                                   "reconstruction-only FV evaluation accepts no spatial outputs");
             EvaluateImpl(state, {}, reconstruction, work, engine, stream,
-                         communication, evaluation.time);
+                         communication, evaluation.time, {}, {}, {}, {}, {}, evaluation.seedSweep);
             return;
         case FiniteVolumeEvaluationMode::SamplingInputs:
             DNDS_check_throw_info(!evaluation.residual && !evaluation.auxiliary && !evaluation.sourceDerivative,
@@ -288,13 +304,15 @@ namespace DNDS::Cauchy
                                     const Runtime::ExecutionStream &stream,
                                     const Runtime::ExecutionStream &communication, real time,
                                     OptionalRef<AuxiliaryValues> auxiliary,
-                                    OptionalRef<const QueuedEvaluationDependency> dependency, OptionalRef<R::Array<real>> sourceDerivative) const
+                                    OptionalRef<const QueuedEvaluationDependency> dependency, OptionalRef<R::Array<real>> sourceDerivative,
+                                    const std::function<void()> &submitResidualConsumer, OptionalRef<SpatialPublication> publication,
+                                    bool seedSweep) const
     {
         const TimelineScope timeline("Cauchy/FV/Evaluate");
         if (!auxiliary && work.rhsAuxiliary)
             auxiliary.Emplace(*work.rhsAuxiliary);
-        const bool gradientAuxiliary = auxiliary && _data->equation.HasRANS() &&
-                                       _data->equation.RANS().ComponentNumber() == 2;
+        const bool gradientAuxiliary = auxiliary && (_data->fluxPolicy.UsesDESDissipation() ||
+                                                     (_data->equation.HasRANS() && _data->equation.RANS().ComponentNumber() == 2));
         const bool centerSourceGradient = auxiliary && _data->equation.HasRANS() &&
                                           _data->settings.implicit.sourceJacobianMode == "center";
         const bool ransP1Overlay = !work.meanOnly && _data->settings.numerics.ransP1Overlay;
@@ -310,7 +328,6 @@ namespace DNDS::Cauchy
         work.faceFallbacks = {};
         work.diagnostics.Reset();
         work.characteristicFallbacks = 0;
-        const MPIInfo mpi(Metrics().Communicator());
         // Repeated entry/CPU-join agreement follows the same checked/eager
         // policy as later local kernels. Unchecked execution still validates
         // locally and propagates failures to the fail-fast frontend. Payload
@@ -327,18 +344,8 @@ namespace DNDS::Cauchy
         OptionalRef<const R::Array<real>> incoming, incomingCenters;
         std::vector<std::shared_ptr<Workspace::RHSSubmission>> rhsSubmissions;
         std::shared_ptr<Workspace::CharacteristicSubmission> characteristicSubmission;
+        std::shared_ptr<Workspace::CharacteristicSubmission> inlineCharacteristicSubmission;
         std::shared_ptr<Workspace::GradientPositivitySubmission> gradientPositivitySubmission;
-        const auto finishAuxiliary = [&]
-        {
-            if (auxiliaryPreparation)
-            {
-                if (gradientAuxiliary)
-                    FinishMeanGradientAuxValues(state, *auxiliary, *work.meanGradients, *auxiliaryPreparation);
-                else
-                    auxiliaryPreparation->Finish(*auxiliary);
-                auxiliaryPreparation.reset();
-            }
-        };
         local([&]
               {
             DNDS_check_throw_info(work.owner == _data && reconstruction.owner == _data &&
@@ -351,9 +358,9 @@ namespace DNDS::Cauchy
             reconstruction.binding.Check(state);
             if (residual)
             {
-                DNDS_check_throw_info(work.meanOnly || !_data->settings.numerics.ransCellCenterViscosity ||
+                DNDS_check_throw_info((!_data->fluxPolicy.UsesDESDissipation() && (work.meanOnly || !_data->settings.numerics.ransCellCenterViscosity)) ||
                                           (auxiliary && auxiliary->cellTurbulentViscosity),
-                                      "RANS face viscosity requires the prepared cell turbulent viscosity Array");
+                                      "RANS face viscosity or DES dissipation requires prepared cell turbulence");
                 auto &output = *residual;
                 output.RequireSchema(_data->equation.Schema());
                 state.RequireCompatible(output);
@@ -398,8 +405,27 @@ namespace DNDS::Cauchy
             }
             _data->partition.Validate();
             work.boundaryMomentumCurrent = work.boundaryFacialFluxCurrent = false; });
+        if (_data->geometry.Immersed())
+        {
+            // Join the producing stream before the matching host donor pull.
+            // Direct P1 shares the face-center packet between GG and the flux.
+            stream.Record().WaitHost();
+            if (!work.immersed)
+                work.immersed = std::make_shared<ImmersedTrace>();
+            const auto &traces = work.immersed->Evaluate(*this, state.CoupledField().Owned(), time);
+            incomingCenters.Emplace(traces);
+            incoming.Emplace(traces);
+        }
         if (gradientAuxiliary || centerSourceGradient || ransP1Overlay)
             EnsureMeanGradientWorkspace(state, work);
+        // Mean-only Barth bounds require no raw-gradient halo. Publish both
+        // outputs at the existing producer, leaving SST's raw halo and the
+        // limited-gradient consumer halo in their original schedule positions.
+        OptionalRef<CFV::FVField> producerBarth;
+        if (Device().space == R::MemorySpace::CUDA && _data->equation.IsACM() && work.prepareP1 &&
+            _data->settings.numerics.P1Limiter() == "Barth" && state.PhysicalFieldNumber() == 1 &&
+            state.ComponentNumber() >= 4 && state.ComponentNumber() <= 6)
+            producerBarth.Emplace(work.directGradients.front());
         const bool needsAuxiliaryPreparation = auxiliary && !gradientAuxiliary;
         if (needsAuxiliaryPreparation)
             local([&]
@@ -430,28 +456,21 @@ namespace DNDS::Cauchy
                 work.EndQueuedPhase(engine, stream, timing);
                 return;
             }
-            if (work.limitedVR)
-            {
-                auto &field = work.fields.front();
-                DNDS_check_throw_info(_data->reconstruction && field.reconstruction &&
-                                          field.reconstructionBoundary,
-                                      "limited VR schedule lacks polynomial workspace");
-                _data->reconstruction->SubmitReconstructionIterLimitedTo(
-                    engine, stream, state.CoupledField(), reconstruction.WarmValues().CoupledField(),
-                    *field.reconstruction, *field.reconstructionBoundary, work.limitedVR->targetCoefficients,
-                    work.limitedVR->alpha, region, _data->reconstructionKernel);
-                work.EndQueuedPhase(engine, stream, timing);
-                return;
-            }
             for (index iField = 0; iField < state.PhysicalFieldNumber(); ++iField)
             {
                 auto &field = work.fields[iField];
                 DNDS_check_throw_info(_data->reconstruction && field.reconstruction &&
                                           field.reconstructionBoundary,
                                       "VR schedule lacks polynomial workspace");
-                _data->reconstruction->SubmitReconstructionIterTo(
-                    engine, stream, state.PhysicalField(iField), reconstruction.WarmValues().PhysicalField(iField),
-                    *field.reconstruction, *field.reconstructionBoundary, region, _data->reconstructionKernel);
+                if (work.limitedVR)
+                    _data->reconstruction->SubmitReconstructionIterLimitedTo(
+                        engine, stream, state.PhysicalField(iField), reconstruction.WarmValues().PhysicalField(iField),
+                        *field.reconstruction, *field.reconstructionBoundary, work.limitedVR->targetCoefficients[iField],
+                        work.limitedVR->alpha, region, _data->reconstructionKernel);
+                else
+                    _data->reconstruction->SubmitReconstructionIterTo(
+                        engine, stream, state.PhysicalField(iField), reconstruction.WarmValues().PhysicalField(iField),
+                        *field.reconstruction, *field.reconstructionBoundary, region, _data->reconstructionKernel);
             }
             work.EndQueuedPhase(engine, stream, timing);
         };
@@ -459,7 +478,7 @@ namespace DNDS::Cauchy
         {
             const auto timing = work.BeginQueuedPhase(engine, stream, Workspace::GradientPhase);
             if (work.meanGradients && !gradientAuxiliary)
-                SubmitMeanGradientRows(engine, stream, state, *work.meanGradients, region);
+                SubmitMeanGradientRows(engine, stream, state, *work.meanGradients, region, producerBarth);
             work.SubmitPrimitiveGradients(engine, stream, state, region);
             work.EndQueuedPhase(engine, stream, timing);
         };
@@ -478,7 +497,10 @@ namespace DNDS::Cauchy
         std::vector<R::TransferOperation> firstCoefficients;
         const auto &numerics = _data->settings.numerics;
         const bool variational = !work.meanOnly && numerics.reconstruction == "variational";
-        const bool firstSweep = overlap && variational && !_data->reconstructionAMG && !work.limitedVR && numerics.reconstructionIterations > 0;
+        DNDS_check_throw_info(!seedSweep || (variational && !_data->reconstructionAMG && !residual),
+                              "a local VR seed requires the Jacobi reconstruction operator");
+        const int sweeps = seedSweep ? 1 : numerics.reconstructionIterations;
+        const bool firstSweep = overlap && variational && !_data->reconstructionAMG && !work.limitedVR && sweeps > 0;
         if (firstSweep)
             firstCoefficients = schedule.BeginAfterCompute(reconstruction.coefficientHalo);
         // Post both transfers before queueing core work. A CPU-visible MPI
@@ -517,10 +539,10 @@ namespace DNDS::Cauchy
             sweep(CFV::ReconstructionRegion::Core);
         if (dependency)
         {
-            schedule.PublishAfter(dependency->completion, [&]
+            schedule.PublishAfter(dependency->completion, [plan = *this, publish = dependency->publish, boundary, time]
                                   {
-                dependency->publish();
-                ValidateBoundaryPublication(*boundary, time); });
+                publish();
+                plan.ValidateBoundaryPublication(*boundary, time); });
             if (needsAuxiliaryPreparation)
             {
                 // Binding declares known allocations now; the one-round slot
@@ -555,7 +577,7 @@ namespace DNDS::Cauchy
                 inputs.boundary.Emplace(*boundary);
             inputs.deferBoundary = bool(dependency);
             auxiliaryPreparation.emplace(QueueMeanGradientAuxValues(state, *auxiliary, *work.meanGradients,
-                                                                    engine, stream, communication, time, work.workers, inputs, false));
+                                                                    engine, stream, communication, time, work.workers, inputs, false, producerBarth));
         }
         if (gradientWork)
             gradient(rest);
@@ -576,19 +598,74 @@ namespace DNDS::Cauchy
         std::optional<R::TransferOperation> primitiveGradientOperation;
         if (work.primitiveGradientHalo)
             primitiveGradientOperation.emplace(schedule.BeginAfterCompute(*work.primitiveGradientHalo));
+        const bool refreshWeak = work.limitedVR && numerics.limitedVR.weakAlphaMax > 0 &&
+                                 (!numerics.limitedVR.weakFreezeWithinImplicitStage || reconstruction.newLimitedVRStage);
+        std::vector<R::TransferOperation> rawGradientOperations;
+        if (work.prepareP1)
+        {
+            const auto &limiter = numerics.P1Limiter();
+            const bool wbap = numerics.P1UsesWBAP();
+            const bool fusedGradient = work.SupportsFusedGradient(state);
+            if (fusedGradient)
+                work.PrepareFusedGradientStatistics();
+            if (!gradientAuxiliary && (wbap || refreshWeak))
+                rawGradientOperations = schedule.BeginAfterCompute(work.directGradientInputHalo);
+            if (wbap)
+            {
+                if (work.gradientFlowCharacteristic || work.gradientFlowCompact)
+                    characteristicSubmission = work.SubmitCharacteristics(engine, stream, state, OptionalRef<const AuxiliaryValues>(auxiliary));
+                const auto limit = [&](CFV::ReconstructionRegion region)
+                {
+                    if (fusedGradient)
+                    {
+                        work.SubmitFusedGradient(engine, stream, state, region);
+                        return;
+                    }
+                    if (work.gradientFlowCompact || work.inlineGradientCharacteristics)
+                    {
+                        work.SubmitMatrixFreeGradient(engine, stream, state, region);
+                        return;
+                    }
+                    for (index field = 0; field < index(work.fields.size()); ++field)
+                        _data->gradient.LimitWBAP3(
+                            engine, stream, *work.fields[field].gradient, work.directGradients[field],
+                            *work.fields[field].gradientExecution,
+                            field == work.flowCharacteristicField && work.gradientFlowCharacteristic
+                                ? CFV::GradientFaceCharacteristicTransformRef(std::cref(*work.gradientFlowCharacteristic))
+                                : std::nullopt,
+                            region, std::nullopt, 0, numerics.cfv.WBAP_nStd);
+                };
+                if (overlap)
+                    limit(CFV::ReconstructionRegion::Core);
+                schedule.Await(rawGradientOperations);
+                limit(rest);
+                if (work.inlineGradientCharacteristics)
+                    inlineCharacteristicSubmission = work.FinalizeInlineCharacteristics(engine, stream);
+                if (!fusedGradient && limiter == "WBAP_Barth")
+                    work.SubmitGradientLimiter(engine, stream, state, true, true);
+            }
+            else if (!producerBarth && (limiter == "Barth" || _data->settings.PreparedP1Positivity()))
+                work.SubmitGradientLimiter(engine, stream, state, limiter == "Barth");
+            if (_data->settings.PreparedP1Positivity())
+            {
+                const auto timing = work.BeginQueuedPhase(engine, stream, Workspace::PPPhase);
+                gradientPositivitySubmission = work.SubmitGradientPositivity(engine, stream, state, fusedGradient);
+                work.EndQueuedPhase(engine, stream, timing);
+            }
+        }
         if (work.limitedVR)
         {
-            if (work.flowCharacteristic)
-                characteristicSubmission = work.SubmitCharacteristics(engine, stream, state, OptionalRef<const AuxiliaryValues>(auxiliary));
             DNDS_check_throw_info(reconstruction.limitedVRHistory, "LVR reconstruction state has no history");
-            work.limitedVR->Build(*_data, state.CoupledField(), *work.fields.front().gradient, *reconstruction.limitedVRHistory,
-                                  work.flowCharacteristic ? CFV::FaceCharacteristicTransformRef(std::cref(*work.flowCharacteristic))
-                                                          : std::nullopt,
-                                  engine, stream, communication);
+            schedule.Await(rawGradientOperations);
+            const auto flow = state.LocateBlock("flow");
+            work.limitedVR->Build(*_data, state, work.directGradients, *work.fields[flow.physicalField].gradient,
+                                  reconstruction.newLimitedVRStage, *reconstruction.limitedVRHistory,
+                                  work.directGradientHalo, engine, stream, communication);
+            reconstruction.newLimitedVRStage = false;
         }
         if (variational)
         {
-            for (int iteration = 0; iteration < numerics.reconstructionIterations; ++iteration)
+            for (int iteration = 0; iteration < sweeps; ++iteration)
             {
                 std::vector<R::TransferOperation> operations;
                 if (iteration == 0 && firstSweep)
@@ -614,17 +691,14 @@ namespace DNDS::Cauchy
                 // mutation is future work, not hidden inside this segment.
                 if (numerics.reconstructionTolerance > 0 &&
                     ((iteration + 1) % numerics.reconstructionResidualCheckInterval == 0 ||
-                     iteration + 1 == numerics.reconstructionIterations))
+                     iteration + 1 == sweeps))
                 {
-                    std::array<real, 2> localNorms{};
+                    std::array<real, 2> norms{};
                     local([&]
                           {
                         work.SubmitReconstructionNorm(engine, stream, reconstruction.WarmValues());
                         schedule.Join();
-                        localNorms = work.ReadReconstructionNorm(); });
-                    real norms[2]{localNorms[0], localNorms[1]};
-                    MPI::AllreduceInPlace<MPI::Reduction::Sum>(
-                        MPI::ContiguousView<real>{norms, 2}, mpi.comm);
+                        norms = work.ReadReconstructionNorm(); });
                     work.relativeUpdate = std::sqrt(norms[0] / std::max(norms[1], real(1e-300)));
                     converged = work.relativeUpdate <= numerics.reconstructionTolerance;
                 }
@@ -646,75 +720,49 @@ namespace DNDS::Cauchy
                 for (index iField = 0; iField < index(work.fields.size()); ++iField)
                     Algebra::Fill(engine, stream, reconstruction.WarmValues().PhysicalField(iField), 0.); });
         const bool useFluxScratch = reconstruction.distinctFinalized;
-        if (useFluxScratch)
+        // The first modal PP pass can initialize this owned buffer per cell.
+        // A preceding conventional WBAP needs its own warm copy before PP.
+        const bool ppRefreshFromWarm = useFluxScratch && work.positivity &&
+                                       !(variational && numerics.limiter == "WBAP");
+        if (useFluxScratch && !ppRefreshFromWarm)
             for (index iField = 0; iField < state.PhysicalFieldNumber(); ++iField)
                 Algebra::Copy(engine, stream, reconstruction.MutableFinalized().PhysicalField(iField),
                               reconstruction.WarmValues().PhysicalField(iField));
-        if (work.nativeDirectGradient && numerics.limiter != "WBAP" &&
-            (numerics.limiter == "Barth" || _data->settings.GradientPositivity()))
-            work.SubmitGradientLimiter(engine, stream, state, numerics.limiter == "Barth");
-        // Mean-only forecasts do not publish a reconstructed face field, even
-        // when the regular operator is configured with gradient/modal WBAP.
-        if (!work.meanOnly && numerics.limiter == "WBAP")
+        // Direct P1 is prepared before any VR sweep. The conventional
+        // modal WBAP acts on the reconstructed polynomial here.
+        if (variational && numerics.limiter == "WBAP")
         {
-            if (work.nativeDirectGradient)
+            if (work.flowCharacteristic && !characteristicSubmission)
+                characteristicSubmission = work.SubmitCharacteristics(engine, stream, state, OptionalRef<const AuxiliaryValues>(auxiliary));
+            for (int order = numerics.cfv.maxOrder; order >= 1; --order)
             {
-                if (work.gradientFlowCharacteristic)
-                    characteristicSubmission = work.SubmitCharacteristics(engine, stream, state, OptionalRef<const AuxiliaryValues>(auxiliary));
-                auto gradientOperations = gradientAuxiliary ? std::vector<R::TransferOperation>{} : schedule.BeginAfterCompute(work.directGradientInputHalo);
-                const auto limit = [&](CFV::ReconstructionRegion region)
+                auto limiterOperations = schedule.BeginAfterCompute(reconstruction.FinalizedHalo());
+                const auto limit = [&, order](CFV::ReconstructionRegion region)
                 {
                     for (index iField = 0; iField < index(work.fields.size()); ++iField)
-                        _data->gradient.LimitWBAP3(
-                            engine, stream, *work.fields[iField].gradient, work.directGradients[iField],
-                            *work.fields[iField].gradientExecution,
-                            iField == work.flowCharacteristicField && work.gradientFlowCharacteristic
-                                ? CFV::GradientFaceCharacteristicTransformRef(
-                                      std::cref(*work.gradientFlowCharacteristic))
+                        _data->reconstruction->SubmitLimiterWBAP_3OrderTo(
+                            engine, stream, reconstruction.MutableFinalized().PhysicalField(iField),
+                            *work.fields[iField].reconstruction, order,
+                            iField == work.flowCharacteristicField && work.flowCharacteristic
+                                ? CFV::FaceCharacteristicTransformRef(std::cref(*work.flowCharacteristic))
                                 : std::nullopt,
-                            region, std::nullopt, 0, numerics.cfv.WBAP_nStd);
+                            region);
                 };
                 if (overlap)
                     limit(CFV::ReconstructionRegion::Core);
-                schedule.Await(gradientOperations);
+                schedule.Await(limiterOperations);
                 limit(rest);
-            }
-            else
-            {
-                if (work.flowCharacteristic && !work.limitedVR)
-                    characteristicSubmission = work.SubmitCharacteristics(engine, stream, state, OptionalRef<const AuxiliaryValues>(auxiliary));
-                for (int order = numerics.cfv.maxOrder; order >= 1; --order)
-                {
-                    auto limiterOperations = schedule.BeginAfterCompute(reconstruction.FinalizedHalo());
-                    const auto limit = [&, order](CFV::ReconstructionRegion region)
-                    {
-                        for (index iField = 0; iField < index(work.fields.size()); ++iField)
-                            _data->reconstruction->SubmitLimiterWBAP_3OrderTo(
-                                engine, stream, reconstruction.MutableFinalized().PhysicalField(iField),
-                                *work.fields[iField].reconstruction, order,
-                                iField == work.flowCharacteristicField && work.flowCharacteristic
-                                    ? CFV::FaceCharacteristicTransformRef(std::cref(*work.flowCharacteristic))
-                                    : std::nullopt,
-                                region);
-                    };
-                    if (overlap)
-                        limit(CFV::ReconstructionRegion::Core);
-                    schedule.Await(limiterOperations);
-                    limit(rest);
-                    for (index iField = 0; iField < index(work.fields.size()); ++iField)
-                        _data->reconstruction->SubmitCommitReconstruction(
-                            engine, stream, reconstruction.MutableFinalized().PhysicalField(iField),
-                            *work.fields[iField].reconstruction);
-                    // Commit precedes the next order's producer-prefix
-                    // exchange; no host observation is needed between orders.
-                }
+                for (index iField = 0; iField < index(work.fields.size()); ++iField)
+                    _data->reconstruction->SubmitCommitReconstruction(
+                        engine, stream, reconstruction.MutableFinalized().PhysicalField(iField),
+                        *work.fields[iField].reconstruction);
+                // Commit precedes the next order's producer-prefix
+                // exchange; no host observation is needed between orders.
             }
         }
-        const auto positivityTiming = (work.nativeDirectGradient && _data->settings.GradientPositivity()) || work.positivity
+        const auto positivityTiming = work.positivity
                                           ? work.BeginQueuedPhase(engine, stream, Workspace::PPPhase)
                                           : nullptr;
-        if (work.nativeDirectGradient && _data->settings.GradientPositivity())
-            gradientPositivitySubmission = work.SubmitGradientPositivity(engine, stream, state);
         if (work.positivity)
             local([&]
                   {
@@ -722,7 +770,8 @@ namespace DNDS::Cauchy
                 // PP performs point-local recovery inside its queued producer.
                 // Only the enclosing reporting drain observes its compact
                 // summary; no host decision interrupts local backtracking.
-                work.positivity->Apply(engine, stream, state, reconstruction.WarmValues(), reconstruction.MutableFinalized(), false); });
+                work.positivity->Apply(engine, stream, state, reconstruction.WarmValues(),
+                                       reconstruction.MutableFinalized(), ppRefreshFromWarm); });
         work.EndQueuedPhase(engine, stream, positivityTiming);
         // Freeze the RANS polynomial before publishing either flux coefficient halo.
         // The unlimited viscous route can read warm coefficients independently.
@@ -731,11 +780,8 @@ namespace DNDS::Cauchy
         if (ransP1Overlay)
         {
             const auto block = state.LocateBlock("rans");
-            const bool barth = numerics.UsesRANSGradientBarth();
-            if (barth)
-                work.SubmitGradientLimiter(engine, stream, state, true);
             const auto &meanGradient = work.meanGradients->fields[block.physicalField];
-            const auto &fluxGradient = barth ? work.directGradients[block.physicalField] : meanGradient;
+            const auto &fluxGradient = work.directGradients[block.physicalField];
             const auto force = [&](EquationDofs &coefficients, const CFV::FVField &gradient)
             {
                 _data->gradient.SetLinearCoefficients(engine, stream, gradient, *_data->reconstruction,
@@ -748,24 +794,44 @@ namespace DNDS::Cauchy
         std::vector<R::TransferOperation> operations;
         if (!work.nativeDirectGradient)
             operations = schedule.BeginAfterCompute(reconstruction.FinalizedHalo());
-        else if (!gradientAuxiliary || numerics.limiter != "none" || _data->settings.GradientPositivity())
+        else if (!gradientAuxiliary || numerics.P1Limiter() != "none" || _data->settings.PreparedP1Positivity())
             operations = schedule.BeginAfterCompute(work.directGradientHalo);
         std::vector<R::TransferOperation> unlimitedViscousOperations;
         if (separateViscous)
-            unlimitedViscousOperations = ransP1Overlay ? schedule.BeginAfterCompute(reconstruction.coefficientHalo)
-                                                       : schedule.Begin(reconstruction.coefficientHalo);
-        auto directViscousOperations = gradientAuxiliary && work.nativeDirectGradient ? std::vector<R::TransferOperation>{} : schedule.Begin(work.directViscousGradientHalo);
+            unlimitedViscousOperations = schedule.BeginAfterCompute(reconstruction.coefficientHalo);
+        auto directViscousOperations = gradientAuxiliary && work.nativeDirectGradient
+                                           ? std::vector<R::TransferOperation>{}
+                                           : schedule.BeginAfterCompute(work.directViscousGradientHalo);
         // Publish the direct physical gradients after limiter/PP, once per row.
         // The physical-gradient RHS itself never interprets coefficient data.
         work.SubmitDirectGradients(engine, stream, state, false);
+        const auto checks = publication ? publication->checks : nullptr;
         const auto submitSpatialRows = [&](CFV::ReconstructionRegion region)
         {
             rhsSubmissions.push_back(work.SubmitRHS(engine, stream, state, *residual,
-                                                    region, time, {}, OptionalRef<const AuxiliaryValues>(auxiliary), {}, incoming));
+                                                    region, time, {}, OptionalRef<const AuxiliaryValues>(auxiliary), {}, incoming,
+                                                    boundary ? boundary->InterfaceShield(_data->stencil.quadratureBoundaryValues) : nullptr));
+            const auto record = rhsSubmissions.back();
+            if (checks)
+            {
+                if (record)
+                    checks->CaptureHost(IterationPhase::Flux, [record]
+                                        { return record->fluxStatus; });
+                else
+                    work.CaptureDeviceRHSStatus(*checks, false);
+            }
             // Flux initializes these residual rows; the volume term accumulates
             // into them before handing execution to a different region.
             work.SubmitVolumeSource(engine, stream, state, *residual, time, region, {},
-                                    work.lowOrderResidual ? OptionalRef<EquationDofs>(*work.lowOrderResidual) : OptionalRef<EquationDofs>{}, sourceDerivative);
+                                    work.lowOrderResidual ? OptionalRef<EquationDofs>(*work.lowOrderResidual) : OptionalRef<EquationDofs>{}, sourceDerivative, record);
+            if (checks)
+            {
+                if (record)
+                    checks->CaptureHost(IterationPhase::Source, [record]
+                                        { return record->sourceStatus; });
+                else
+                    work.CaptureDeviceRHSStatus(*checks, true);
+            }
         };
         if (overlap && residual)
             submitSpatialRows(CFV::ReconstructionRegion::Core);
@@ -777,10 +843,14 @@ namespace DNDS::Cauchy
         work.SubmitDirectGradients(engine, stream, state, true);
         if (residual)
             submitSpatialRows(rest);
-        local([&]
-              {
-            schedule.Join();
-            work.CheckNumericalStatus(bool(residual));
+        if (submitResidualConsumer)
+            local(submitResidualConsumer);
+        auto publish = [this, &work, &state, &reconstruction, residual, auxiliary, time, boundary, checks,
+                        separateMeanGradient, gradientAuxiliary, rhsSubmissions = std::move(rhsSubmissions),
+                        characteristicSubmission, inlineCharacteristicSubmission, gradientPositivitySubmission, preparation = std::move(auxiliaryPreparation),
+                        binding = std::move(activeReconstruction), session, reconstructionSession]() mutable
+        {
+            work.CheckNumericalStatus(bool(residual), residual && checks);
             if (separateMeanGradient)
                 CheckMeanGradientBoundary(*work.meanGradients);
             if (work.positivity)
@@ -789,24 +859,45 @@ namespace DNDS::Cauchy
             if (_data->settings.CheckHaloFreshness())
                 for (index iField = 0; iField < state.PhysicalFieldNumber(); ++iField)
                     reconstruction.meanHalo[iField].RequireCurrent(state.PhysicalField(iField), reconstruction.meanEpoch);
-            finishAuxiliary();
-            if (characteristicSubmission) work.PublishCharacteristics(characteristicSubmission);
-            if (gradientPositivitySubmission) work.PublishGradientPositivity(gradientPositivitySubmission);
+            if (preparation)
+            {
+                if (gradientAuxiliary)
+                    FinishMeanGradientAuxValues(state, *auxiliary, *work.meanGradients, *preparation);
+                else
+                    preparation->Finish(*auxiliary);
+            }
+            if (inlineCharacteristicSubmission)
+                work.PublishCharacteristics(inlineCharacteristicSubmission);
+            if (characteristicSubmission)
+                work.PublishCharacteristics(characteristicSubmission);
+            if (gradientPositivitySubmission)
+                work.PublishGradientPositivity(gradientPositivitySubmission);
             work.PublishDirectGradients(state, false, time);
             work.PublishDirectGradients(state, true, time);
-            for (const auto &record : rhsSubmissions) work.PublishRHS(record);
-            work.PublishQueuedPhases(); });
-        work.boundaryMomentumCurrent = bool(residual);
-        work.boundaryFacialFluxCurrent = bool(residual) && work.captureBoundaryFlux;
-        work.rhsState.emplace(state, boundary, time);
-        if (reconstruction.coefficients)
-        {
-            work.rhsCoefficients.emplace(reconstruction.FinalizedValues());
-            if (reconstruction.distinctFinalized && _data->equation.Viscous() && FiniteVolumeDetail::UsesUnlimitedViscousReconstruction(_data->settings))
-                work.rhsUnlimitedViscousCoefficients.emplace(reconstruction.WarmValues());
-        }
-        if (separateMeanGradient || gradientAuxiliary)
-            work.centerGradientInput.emplace(state, boundary, time);
+            for (const auto &record : rhsSubmissions)
+                work.PublishRHS(record, bool(checks));
+            work.PublishQueuedPhases();
+            if (residual)
+                work.PublishSpatialObservation(*residual);
+            work.boundaryMomentumCurrent = bool(residual);
+            work.boundaryFacialFluxCurrent = bool(residual) && work.captureBoundaryFlux;
+            if (_data->fluxPolicy.UsesDESDissipation() && HasInterfaces())
+                work.rhsTurbulence = auxiliary->cellTurbulentViscosity;
+            work.rhsState.emplace(state, boundary, time);
+            if (reconstruction.coefficients)
+            {
+                work.rhsCoefficients.emplace(reconstruction.FinalizedValues());
+                if (reconstruction.distinctFinalized && _data->equation.Viscous() && FiniteVolumeDetail::UsesUnlimitedViscousReconstruction(_data->settings))
+                    work.rhsUnlimitedViscousCoefficients.emplace(reconstruction.WarmValues());
+            }
+            if (separateMeanGradient || gradientAuxiliary)
+                work.centerGradientInput.emplace(state, boundary, time);
+        };
+        if (publication)
+            publication->Set(schedule.RecordCompute(), std::move(publish));
+        else
+            local([&]
+                  { schedule.Join(); publish(); });
     }
 
 }

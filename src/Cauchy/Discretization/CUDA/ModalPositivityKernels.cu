@@ -79,10 +79,10 @@ namespace DNDS::Cauchy::CUDA
                 changed = value.changed;
             }
         };
-        template <bool Block, int Threads>
+        template <bool Block, int Threads, class Geometry>
         // Advertise the actual block size so the 512-thread variants are not
         // compiled with a register footprint that makes them unlaunchable.
-        __global__ __launch_bounds__(Threads) void LimitCells(ModalPositivityRequest request, ModalPositivitySummary partials)
+        __global__ __launch_bounds__(Threads) void LimitCells(ModalPositivityRequestT<Geometry> request, ModalPositivitySummary partials)
         {
             using namespace ModalPositivityDetail;
             extern __shared__ real scratch[];
@@ -110,6 +110,17 @@ namespace DNDS::Cauchy::CUDA
             for (index iCell = index(blockIdx.x) * groups + group; iCell < request.means.RowCount();
                  iCell += index(gridDim.x) * groups)
             {
+                if (!request.geometry.IsActive(iCell))
+                {
+                    if (lane == 0)
+                    {
+                        if (request.beta.RowCount())
+                            request.beta(iCell, 0) = 1;
+                        if (request.degree.RowCount())
+                            request.degree(iCell, 0) = p.maxOrder;
+                    }
+                    continue; // The entire group skips all hole coefficient/state reads.
+                }
                 for (index j = lane; j < p.components; j += width)
                     mean[j] = request.means(iCell, j);
                 for (index k = lane; k < coefficientSize; k += width)
@@ -165,7 +176,7 @@ namespace DNDS::Cauchy::CUDA
                     GroupSync<Block>();
                     if (lane == 0)
                     {
-                        const Sampler sample{request.geometry, iCell, points, mean, p.modes};
+                        const Sampler<Geometry> sample{request.geometry, iCell, points, mean, p.modes};
                         const auto result = SelectAndCompress(p, mean, coefficients, reference, higher, lower, points, sample);
                         decisions[group].Store(result);
                         done[group] = !result.status || (!request.refresh && !result.changed);
@@ -216,8 +227,10 @@ namespace DNDS::Cauchy::CUDA
                 if (lane == 0)
                 {
                     const auto result = decisions[group].Load();
-                    request.degree(iCell, 0) = result.degree;
-                    request.beta(iCell, 0) = result.beta;
+                    if (request.degree.RowCount())
+                        request.degree(iCell, 0) = result.degree;
+                    if (request.beta.RowCount())
+                        request.beta(iCell, 0) = result.beta;
                     if (!result.status)
                         failure = PositivityReductionDetail::FirstFailure{}(failure, result.status.At(iCell, result.status.point));
                     else if (result.beta < 1)
@@ -256,31 +269,43 @@ namespace DNDS::Cauchy::CUDA
                                   "modal PP shared-memory extent overflows native launch sizing");
             return size_t(groups) * size_t(p.components + index(p.components) * p.modes + points * p.components + (p.meanBase ? 0 : index(p.components) * p.modes + points * p.components)) * sizeof(real);
         }
+        template <class Geometry>
+        constexpr int GeometrySelection()
+        {
+            if constexpr (std::is_same_v<Geometry, ModalPositivityGeometry>)
+                return 0;
+            else if constexpr (std::is_same_v<Geometry, ModalPositivityGeometryReference<ModalPositivityGeometryT<FiniteVolumeStencilView>>>)
+                return 1;
+            else if constexpr (std::is_same_v<Geometry, ModalPositivityGeometryReference<ModalPositivityGeometryT<CartesianFiniteVolumeStencilView<2>>>>)
+                return 2;
+            else
+                return 3;
+        }
         int Selection(ModalPositivityLaunch launch)
         {
             return (launch.mapping == ModalPositivityMapping::BlockPerCell ? 1024 : 0) + launch.threads;
         }
-        template <bool Block, int Threads>
+        template <bool Block, int Threads, class Geometry>
         void Prepare(R::Device device, size_t bytes)
         {
             cudaDeviceProp properties{};
             DNDS_check_throw_info(cudaGetDeviceProperties(&properties, device.ordinal) == cudaSuccess,
                                   "cannot query modal PP shared-memory capability");
             cudaFuncAttributes attributes{};
-            DNDS_check_throw_info(cudaFuncGetAttributes(&attributes, LimitCells<Block, Threads>) == cudaSuccess &&
+            DNDS_check_throw_info(cudaFuncGetAttributes(&attributes, LimitCells<Block, Threads, Geometry>) == cudaSuccess &&
                                       bytes + attributes.sharedSizeBytes <= size_t(properties.sharedMemPerBlockOptin),
                                   "modal PP candidate exceeds the device shared-memory limit");
             if (bytes + attributes.sharedSizeBytes > size_t(properties.sharedMemPerBlock))
-                DNDS_check_throw_info(cudaFuncSetAttribute(LimitCells<Block, Threads>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                DNDS_check_throw_info(cudaFuncSetAttribute(LimitCells<Block, Threads, Geometry>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                            int(bytes)) == cudaSuccess,
                                       "cannot enable modal PP candidate dynamic shared memory");
         }
-        template <bool Block, int Threads>
-        void Launch(R::ExecutionContext context, const ModalPositivityRequest &request,
+        template <bool Block, int Threads, class Geometry>
+        void Launch(R::ExecutionContext context, const ModalPositivityRequestT<Geometry> &request,
                     ModalPositivitySummary partials, ModalPositivityLaunch launch)
         {
-            LimitCells<Block, Threads><<<unsigned(partials.status.RowCount()), unsigned(Threads), launch.sharedBytes,
-                                         ::DNDS::Runtime::CUDAStream(context)>>>(request, partials);
+            LimitCells<Block, Threads, Geometry><<<unsigned(partials.status.RowCount()), unsigned(Threads), launch.sharedBytes,
+                                                   ::DNDS::Runtime::CUDAStream(context)>>>(request, partials);
         }
     }
     index ModalPositivitySummaryRows(index cells, ModalPositivityLaunch launch)
@@ -291,6 +316,7 @@ namespace DNDS::Cauchy::CUDA
         const index groups = launch.mapping == ModalPositivityMapping::WarpPerCell ? launch.threads / 32 : 1;
         return std::min((cells + groups - 1) / groups, launch.blocks ? launch.blocks : index(1024));
     }
+    template <class Geometry>
     void PrepareModalPositivityLaunch(R::Device device, const ModalPositivityPolicy &policy,
                                       index maximumCellPoints, ModalPositivityLaunch &launch)
     {
@@ -317,30 +343,36 @@ namespace DNDS::Cauchy::CUDA
         if (launch.mapping == ModalPositivityMapping::BlockPerCell)
         {
             if (launch.threads == 128)
-                Prepare<true, 128>(device, bytes);
+                Prepare<true, 128, Geometry>(device, bytes);
             else if (launch.threads == 256)
-                Prepare<true, 256>(device, bytes);
+                Prepare<true, 256, Geometry>(device, bytes);
             else
-                Prepare<true, 512>(device, bytes);
+                Prepare<true, 512, Geometry>(device, bytes);
         }
         else
         {
             if (launch.threads == 128)
-                Prepare<false, 128>(device, bytes);
+                Prepare<false, 128, Geometry>(device, bytes);
             else if (launch.threads == 256)
-                Prepare<false, 256>(device, bytes);
+                Prepare<false, 256, Geometry>(device, bytes);
             else
-                Prepare<false, 512>(device, bytes);
+                Prepare<false, 512, Geometry>(device, bytes);
         }
         launch.sharedBytes = bytes;
         launch.preparedDevice = device.ordinal;
         launch.preparedSelection = Selection(launch);
+        launch.preparedGeometry = GeometrySelection<Geometry>();
     }
-    void LimitPositiveModalCoefficients(R::ExecutionContext context, const ModalPositivityRequest &request,
+    template <class Geometry>
+    void LimitPositiveModalCoefficients(R::ExecutionContext context, const ModalPositivityRequestT<Geometry> &request,
                                         ModalPositivitySummary partials, ModalPositivityLaunch launch)
     {
         DNDS_check_throw_info(context.device.space == R::MemorySpace::CUDA, "modal PP requires a CUDA context");
-        R::ValidateViewDevices(context.device, request.geometry, request.means, request.coefficients, request.beta, request.degree);
+        R::ValidateViewDevices(context.device, request.geometry, request.means, request.coefficients);
+        if (request.beta.RowCount())
+            request.beta.ValidateDevice(context.device);
+        if (request.degree.RowCount())
+            request.degree.ValidateDevice(context.device);
         const auto &p = request.policy;
         DNDS_check_throw_info(p.components >= 5 && p.components <= 7 && p.bounds.components == p.components &&
                                   p.bounds.flowFirst == 0 && p.bounds.independent == 0 && p.bounds.speciesEnergies[0].empty() &&
@@ -349,13 +381,14 @@ namespace DNDS::Cauchy::CUDA
                                   p.betaPower >= 0 && p.betaCutoff >= 0 && p.betaCutoff <= 1 &&
                                   (p.clippedPolicy == ReconstructionClippedReferencePolicy::FallbackToBase ||
                                    p.clippedPolicy == ReconstructionClippedReferencePolicy::Backtracking) &&
-                                  request.geometry.basis.polynomial.size == p.modes + 1 && p.modeEnd[p.maxOrder] == p.modes &&
+                                  request.geometry.ModeCount() == p.modes && p.modeEnd[p.maxOrder] == p.modes &&
                                   request.means.kind == R::RowLayoutKind::Table && request.coefficients.kind == R::RowLayoutKind::Table &&
-                                  request.geometry.stencil.RowCount() == 1 &&
+                                  request.geometry.StencilCount() == 1 &&
                                   request.means.Width() == p.components && request.coefficients.Width() == p.components * p.modes &&
                                   request.coefficients.RowCount() == request.means.RowCount() &&
-                                  request.beta.RowCount() == request.means.RowCount() && request.degree.RowCount() == request.means.RowCount() &&
-                                  request.geometry.volumeOffsets.RowCount() == request.means.RowCount() + 1 && request.geometry.maximumCellPoints >= 0,
+                                  (!request.beta.RowCount() || request.beta.RowCount() == request.means.RowCount()) &&
+                                  (!request.degree.RowCount() || request.degree.RowCount() == request.means.RowCount()) &&
+                                  request.geometry.VolumeParentCount() >= request.means.RowCount() && request.geometry.maximumCellPoints >= 0,
                               "modal PP perfect-gas shape/physics mismatch");
         if (request.refresh)
         {
@@ -367,9 +400,10 @@ namespace DNDS::Cauchy::CUDA
         const index rows = ModalPositivitySummaryRows(request.means.RowCount(), launch);
         CheckSummary(partials, context.device, rows);
         if (launch.preparedDevice != context.device.ordinal || launch.preparedSelection != Selection(launch) ||
+            launch.preparedGeometry != GeometrySelection<Geometry>() ||
             launch.sharedBytes != SharedBytes(p, request.geometry.maximumCellPoints, launch))
-            PrepareModalPositivityLaunch(context.device, p, request.geometry.maximumCellPoints, launch);
-        R::CheckKernelArgumentBudget<ModalPositivityRequest, ModalPositivitySummary>();
+            PrepareModalPositivityLaunch<Geometry>(context.device, p, request.geometry.maximumCellPoints, launch);
+        R::CheckKernelArgumentBudget<ModalPositivityRequestT<Geometry>, ModalPositivitySummary>();
         if (!rows)
             return;
         if (launch.mapping == ModalPositivityMapping::BlockPerCell)
@@ -399,4 +433,16 @@ namespace DNDS::Cauchy::CUDA
         Finalize<<<1, 128, 0, ::DNDS::Runtime::CUDAStream(context)>>>(partials, result);
         DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "modal PP summary finalization failed");
     }
+    void PrepareModalPositivityLaunch(R::Device d, const ModalPositivityPolicy &p, index n, ModalPositivityLaunch &l)
+    {
+        PrepareModalPositivityLaunch<ModalPositivityGeometry>(d, p, n, l);
+    }
+#define DNDS_INSTANTIATE_PP(Geometry)                                                                                               \
+    template void PrepareModalPositivityLaunch<Geometry>(R::Device, const ModalPositivityPolicy &, index, ModalPositivityLaunch &); \
+    template void LimitPositiveModalCoefficients(R::ExecutionContext, const ModalPositivityRequestT<Geometry> &, ModalPositivitySummary, ModalPositivityLaunch);
+    DNDS_INSTANTIATE_PP(ModalPositivityGeometry)
+    DNDS_INSTANTIATE_PP(ModalPositivityGeometryReference<ModalPositivityGeometryT<FiniteVolumeStencilView>>)
+    DNDS_INSTANTIATE_PP(ModalPositivityGeometryReference<ModalPositivityGeometryT<CartesianFiniteVolumeStencilView<2>>>)
+    DNDS_INSTANTIATE_PP(ModalPositivityGeometryReference<ModalPositivityGeometryT<CartesianFiniteVolumeStencilView<3>>>)
+#undef DNDS_INSTANTIATE_PP
 }

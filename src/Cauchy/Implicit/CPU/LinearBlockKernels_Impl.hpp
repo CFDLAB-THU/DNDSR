@@ -1,4 +1,5 @@
 #pragma once
+#include "Cauchy/Config/LocalRows.hpp"
 
 #include "DNDS/Algebra/EigenView.hpp"
 #include "Cauchy/Implicit/LinearPattern.hpp"
@@ -26,7 +27,7 @@ namespace DNDS::Cauchy::CPU
     /// per row. Static zero-start removes all off-diagonal/input accesses.
     template <bool Zero, class RHS, class Owned, class Ghost, class Output, class Inverse, class Blocks>
     void JacobiRows(RHS rhs, Owned owned, Ghost ghost, Output output, Inverse inverse,
-                    const Blocks &blocks, LinearPatternView pattern, Runtime::RowSelection rows,
+                    const Blocks &blocks, LinearPatternView pattern, LocalRowSelection rows,
                     index components, bool fullDiagonal)
     {
         constexpr bool segmented = std::is_same_v<Output, Algebra::DofComponentView<real>>;
@@ -77,7 +78,7 @@ namespace DNDS::Cauchy::CPU
     /// read output. No ownership/communication or per-row allocation here.
     template <bool Upper, int Size, bool ZeroInput = false, class RHS, class Old, class Forward, class Output, class Ghost, class Inverse, class Blocks>
     void ScanSGSRows(RHS rhs, Old old, Forward forward, Output output, Ghost ghost, Inverse inverse, const Blocks &blocks,
-                     LinearPatternView pattern, Runtime::RowSelection rows, index components, bool fullDiagonal,
+                     LinearPatternView pattern, LocalRowSelection rows, index components, bool fullDiagonal,
                      SpanView<const WorkerRowRanges> partitions = {}, std::optional<WorkerRowRanges> worker = {})
     {
         constexpr bool scratch = std::is_same_v<Output, Algebra::DofComponentView<real>>;
@@ -209,7 +210,7 @@ namespace DNDS::Cauchy::CPU
     /// only separate logical fields need one-row scratch, allocated before loops.
     template <int Size = Eigen::Dynamic, class Owned, class Ghost, class Output, class Diagonal, class Blocks>
     void ApplyBlockRows(Owned owned, Ghost ghost, Output output, Diagonal diagonal, const Blocks &blocks,
-                        LinearPatternView pattern, Runtime::RowSelection rows, index components, bool fullDiagonal)
+                        LinearPatternView pattern, LocalRowSelection rows, index components, bool fullDiagonal)
     {
         constexpr bool scratch = std::is_same_v<Output, Algebra::DofComponentView<real>>;
         if constexpr (scratch && std::is_same_v<Owned, Algebra::DofComponentView<const real>> &&
@@ -310,7 +311,7 @@ namespace DNDS::Cauchy::CPU
     /// factorization facade; the generic LU implementation owns elimination.
     template <class Diagonal, class Blocks, class Factor>
     void FillILUBlocks(const Diagonal &diagonal, const Blocks &blocks, const Factor &factor,
-                       LinearColumnsView sourceBlocks,
+                       Runtime::ArrayView<const LocalIndex, Runtime::AccessBoundsChecks, Runtime::CSRRows> sourceBlocks,
                        bool fullDiagonal)
     {
         OMP::ForRows(0, sourceBlocks.RowCount(), [&](index iCell)
@@ -323,7 +324,7 @@ namespace DNDS::Cauchy::CPU
             for (index j = 0; j < slots.size(); ++j)
             {
                 auto block = factor(iCell, 1 + j);
-                if (slots[j] == UnInitIndex)
+                if (slots[j] < 0)
                     block.setZero();
                 else
                     block = blocks(iCell, slots[j]);

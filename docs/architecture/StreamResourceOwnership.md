@@ -7,6 +7,12 @@ terminal retirement. The engine owns scheduling/shutdown; retaining a context
 does not keep an engine alive or grant submission rights. `ExecutionStream`
 remains a checked weak submission handle.
 
+`NullableOwner<T>` preserves the C++17 `std::shared_ptr<T>` representation.
+It declares intentional absence for the optional Safe C++ checker. An empty
+stream selects immediate host execution or the CUDA default stream, according
+to placement. A retired resource still has identity and can carry a failure.
+Keep that distinction when testing for ordered release.
+
 ```mermaid
 graph TD
   Engine[EagerEngine] --> Launcher[StreamLauncher]
@@ -57,3 +63,21 @@ without an owner. Their explicitly named backend loan adapter encapsulates
 that handle, but cannot manufacture native ownership. Those existing foreign
 contracts require the external caller to retain the actual stream through use.
 They are not used by native solver/orchestration paths.
+
+### SYCL eager execution
+
+With `DNDS_USE_SYCL`, pass `CreateSYCLLauncher(device)` to
+`EagerEngine::CreateStream`. Each lane owns an in-order queue in Runtime's
+one context per selected device. Recording a prefix batches the launch
+captures and access retirements. Importing that prefix into another lane on
+the same device submits a native event dependency. CPU observation releases
+the captures after the prefix completes. A pending portable MPI event still
+requires an explicit controller wait before submission to a device lane.
+
+The SYCL DOF algebra implements fill, copy, scale, AXPY, linear combination
+and local component or dot reductions for float and double fields. Reductions
+sum in row order. USM allocation and zero initialization take place during
+setup. Select the device images at configure time with
+`DNDS_SYCL_KERNEL_FLAGS` and set `DNDS_SYCL_TEST_FLAGS` to the same target
+and backend flags for the migration probe. A CUDA image in just the probe
+cannot supply missing images for the linked Runtime arithmetic kernels.

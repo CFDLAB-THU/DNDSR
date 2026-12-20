@@ -13,9 +13,24 @@ namespace DNDS::Cauchy::CUDA::Detail
         // from a previous auxiliary calculation.
         point.Load(iCell, fields.mean, fields.mean, 0, false);
     }
+    template <int Components, class Fields>
+    DNDS_DEVICE_CALLABLE void MeanValuesOnly(const Fields &fields, index iCell, PerfectGasKernelPoint<Components> &point) noexcept
+    {
+        const auto row = fields.mean[iCell];
+        for (int j = 0; j < Components; ++j)
+            point.values[j] = row[j];
+    }
+    template <int Components>
+    DNDS_DEVICE_CALLABLE void RotateValuesOnly(std::array<real, Components> &values, const std::array<real, 9> &rotation, int vectorFirst) noexcept
+    {
+        const real v0 = values[vectorFirst], v1 = values[vectorFirst + 1], v2 = values[vectorFirst + 2];
+        for (int j = 0; j < 3; ++j)
+            values[vectorFirst + j] = rotation[j + 0] * v0 + rotation[j + 3] * v1 + rotation[j + 6] * v2;
+    }
     /// The sample's other center is already a periodic coordinate image in
     /// the anchor frame. Undo only the vector map, then add the native center.
-    DNDS_DEVICE_CALLABLE inline Vector3 ParentPoint(const RHSGeometry &geometry, const FiniteVolumeDetail::SampleRecord &sample, bool other) noexcept
+    template <class Geometry>
+    DNDS_DEVICE_CALLABLE inline Vector3 ParentPoint(const Geometry &geometry, const FiniteVolumeDetail::SampleRecord &sample, bool other) noexcept
     {
         if (!other)
             return sample.ownPoint;
@@ -29,27 +44,35 @@ namespace DNDS::Cauchy::CUDA::Detail
                     result[d] += sample.rotation[k + 3 * d] * delta[k];
             else
                 result[d] = delta[d];
-            result[d] += geometry.cells(sample.other, 1 + d);
+            result[d] += geometry.CellCenter(sample.other)[d];
         }
         return result;
     }
-    template <int Components, class PolynomialScalar = real, class Fields, class Params, class Point>
-    DNDS_DEVICE_CALLABLE void ReconstructPoint(const RHSGeometry &geometry, const Params &parameters,
+    template <int Components, class PolynomialScalar = real, class Fields, class Params, class Point, class Geometry>
+    DNDS_DEVICE_CALLABLE void ReconstructPoint(const Geometry &geometry, const Params &parameters,
                                                const RHSKernelControls &controls, const Fields &fields,
                                                const FiniteVolumeDetail::SampleRecord &sample, bool other,
-                                               Point &point, index &fallbacks) noexcept
+                                               Point &point, index &fallbacks,
+                                               std::array<real, Components> *viscousValues = nullptr) noexcept
     {
         const index iCell = other ? sample.other : sample.cell;
         point.Load(iCell, fields.mean, fields.mean, 0, false);
+        const bool separateViscousValues = viscousValues && controls.viscous && controls.distinctViscous && !controls.primitiveGradient;
+        if (separateViscousValues)
+            *viscousValues = point.values;
         const int dimension = Fields::static_dimension ? Fields::static_dimension : controls.dimension;
         if (!controls.firstOrder && (!controls.direct || controls.linear))
         {
             using S = PolynomialScalar;
             std::array<S, Components> values{};
+            std::array<S, Components> visValues{};
             std::array<std::array<S, 3>, Components> gradients{};
             for (int j = 0; j < Components; ++j)
+            {
                 values[j] = DNDS::Math::ScalarCast<S>(point.values[j]);
-            const auto position = ParentPoint(geometry, sample, other);
+                if (separateViscousValues)
+                    visValues[j] = values[j];
+            }
             const int modes = Fields::separate_roles || Fields::static_modes ? Fields::static_modes : controls.modes;
             const bool direct = Fields::separate_roles ? Fields::static_modes == 0 : controls.direct;
             // These operands can have different static extents (primitive
@@ -81,21 +104,35 @@ namespace DNDS::Cauchy::CUDA::Detail
             };
             if (direct)
             {
+                const auto position = ParentPoint(geometry, sample, other);
                 for (int j = 0; j < Components; ++j)
                     for (int d = 0; d < dimension; ++d)
                     {
-                        values[j] += DNDS::Math::ScalarCast<S>(coefficient(j * dimension + d)) *
-                                     (DNDS::Math::ScalarCast<S>(position[d]) - DNDS::Math::ScalarCast<S>(geometry.cells(iCell, 4 + d)));
+                        const S dx = DNDS::Math::ScalarCast<S>(position[d]) - DNDS::Math::ScalarCast<S>(geometry.CellBarycenter(iCell)[d]);
+                        const S sharedCoefficient = DNDS::Math::ScalarCast<S>(coefficient(j * dimension + d));
+                        values[j] += sharedCoefficient * dx;
+                        if (separateViscousValues)
+                            visValues[j] += DNDS::Math::ScalarCast<S>(viscous(j * dimension + d)) * dx;
                         if (controls.viscous && !controls.primitiveGradient)
-                            gradients[j][d] = DNDS::Math::ScalarCast<S>(viscous(j * dimension + d));
+                            gradients[j][d] = controls.distinctViscous ? DNDS::Math::ScalarCast<S>(viscous(j * dimension + d)) : sharedCoefficient;
                     }
             }
             else
             {
                 const int derivatives = controls.viscous && !controls.primitiveGradient ? dimension + 1 : 1;
-                CFV::Math::TaylorPointEvaluationT<S> prepared;
-                if (derivatives > geometry.basis.cachedDerivatives)
-                    prepared = geometry.basis.PreparePoint<S>(iCell, position);
+                const int side = other ? 1 - sample.side : sample.side;
+                constexpr bool stored = std::is_same_v<std::decay_t<decltype(geometry.basis)>, CFV::ReconstructionPointBasisView>;
+                const auto prepared = [&]()
+                {
+                    if constexpr (stored)
+                    {
+                        if (derivatives > geometry.basis.cachedDerivatives)
+                            return geometry.basis.template PreparePoint<S>(iCell, ParentPoint(geometry, sample, other));
+                        return CFV::Math::TaylorPointEvaluationT<S>{};
+                    }
+                    else
+                        return geometry.basis.PrepareFaceRow(iCell, sample.point, side, derivatives);
+                }();
                 // Consume one modal basis across all equations before advancing.
                 // This keeps the original per-equation summation order while
                 // avoiding a 4x19 thread-local table in the hot face kernel.
@@ -103,18 +140,30 @@ namespace DNDS::Cauchy::CUDA::Detail
                 {
                     S basis[4];
                     for (int d = 0; d < derivatives; ++d)
-                        basis[d] = geometry.basis.Evaluate(iCell, sample.point, other ? 1 - sample.side : sample.side, prepared, d, mode);
+                        if constexpr (stored)
+                            basis[d] = geometry.basis.Evaluate(iCell, sample.point, side, prepared, d, mode);
+                        else
+                            basis[d] = DNDS::Math::ScalarCast<S>(geometry.basis.EvaluateFaceRow(iCell, prepared, d, mode));
                     for (int j = 0; j < Components; ++j)
                     {
-                        values[j] += DNDS::Math::ScalarCast<S>(coefficient(j * modes + mode)) * basis[0];
-                        for (int d = 1; d < derivatives; ++d)
-                            gradients[j][d - 1] += DNDS::Math::ScalarCast<S>(viscous(j * modes + mode)) * basis[d];
+                        const S value = DNDS::Math::ScalarCast<S>(coefficient(j * modes + mode));
+                        values[j] += value * basis[0];
+                        if (derivatives > 1)
+                        {
+                            const S viscousValue = controls.distinctViscous ? DNDS::Math::ScalarCast<S>(viscous(j * modes + mode)) : value;
+                            if (separateViscousValues)
+                                visValues[j] += viscousValue * basis[0];
+                            for (int d = 1; d < derivatives; ++d)
+                                gradients[j][d - 1] += viscousValue * basis[d];
+                        }
                     }
                 }
             }
             for (int j = 0; j < Components; ++j)
             {
                 point.values[j] = DNDS::Math::ScalarCast<real>(values[j]);
+                if (separateViscousValues)
+                    (*viscousValues)[j] = DNDS::Math::ScalarCast<real>(visValues[j]);
                 for (int d = 0; d < dimension; ++d)
                     point.gradients[j][d] = DNDS::Math::ScalarCast<real>(gradients[j][d]);
             }
@@ -151,11 +200,15 @@ namespace DNDS::Cauchy::CUDA::Detail
                 !(controls.positivity ? parameters.thermal.ClippedReferenceAdmissible(point.values) : parameters.thermal.Admissible(point.values)))
             {
                 ++fallbacks;
-                MeanPoint(fields, iCell, point);
+                MeanValuesOnly(fields, iCell, point);
             }
         }
         if (other && sample.changesFrame)
+        {
             point.Rotate(sample.rotation);
+            if (separateViscousValues)
+                RotateValuesOnly<Components>(*viscousValues, sample.rotation, std::is_same_v<Point, ACM::KernelPoint<Components>> ? 0 : 1);
+        }
     }
     DNDS_DEVICE_CALLABLE inline NumericalResult<Riemann::AcousticState> Acoustic(const PerfectGas &gas, const FlowState &flow) noexcept
     {
@@ -174,23 +227,23 @@ namespace DNDS::Cauchy::CUDA::Detail
         if (!result && (controls.positivity || controls.faceFallback) && Physics::AllowsMeanFallback(result.status))
         {
             ++fallbacks;
-            MeanPoint(fields, other ? sample.other : sample.cell, point);
+            MeanValuesOnly(fields, other ? sample.other : sample.cell, point);
             // The fallback mean lives in its own cell axes; restore the same
             // anchor frame as the successful reconstructed point, even for a
             // periodic self-neighbor with an identical local cell index.
             if (other && sample.changesFrame)
-                point.Rotate(sample.rotation);
+                RotateValuesOnly<Components>(point.values, sample.rotation, 1);
             result = Acoustic(parameters.physics.gas, point.Flow());
         }
         return result;
     }
-    template <class Fields>
-    DNDS_DEVICE_CALLABLE inline NumericalResult<FlowState> BoundaryFlow(const RHSGeometry &geometry, const RHSKernelParameters &parameters,
+    template <class Fields, class Geometry>
+    DNDS_DEVICE_CALLABLE inline NumericalResult<FlowState> BoundaryFlow(const Geometry &geometry, const RHSKernelParameters &parameters,
                                                                         const RHSKernelControls &controls,
                                                                         const Fields &fields, const FiniteVolumeDetail::SampleRecord &sample,
                                                                         const FlowState &inside, bool exterior) noexcept
     {
-        const auto &condition = geometry.conditions(sample.condition, 0);
+        const auto &condition = geometry.conditions(sample.zoneSlot, 0);
         if (condition.kind == BoundaryKind::Interface)
         {
             if (!fields.hasIncoming || sample.boundaryPoint < 0 || sample.boundaryPoint >= fields.incoming.RowCount())
@@ -203,25 +256,25 @@ namespace DNDS::Cauchy::CUDA::Detail
         return TryPerfectGasBoundaryValue(condition, parameters.physics.gas, inside, sample.normal, sample.ownPoint,
                                           controls.time, controls.frame, exterior);
     }
-    template <int Components, class Fields>
-    DNDS_DEVICE_CALLABLE NumericalStatus ExteriorPoint(const RHSGeometry &geometry, const RHSKernelParameters &parameters,
-                                                       const RHSKernelControls &controls,
-                                                       const Fields &fields, const FiniteVolumeDetail::SampleRecord &sample,
-                                                       PerfectGasKernelPoint<Components> &point) noexcept
+    template <int Components, class Fields, class Geometry>
+    DNDS_DEVICE_CALLABLE NumericalStatus BoundaryPointValues(const Geometry &geometry, const RHSKernelParameters &parameters,
+                                                             const RHSKernelControls &controls,
+                                                             const Fields &fields, const FiniteVolumeDetail::SampleRecord &sample,
+                                                             std::array<real, Components> &values, bool exterior) noexcept
     {
-        const auto &condition = geometry.conditions(sample.condition, 0);
+        const auto &condition = geometry.conditions(sample.zoneSlot, 0);
         if (condition.kind == BoundaryKind::Interface)
         {
             if (!fields.hasIncoming || sample.boundaryPoint < 0 || sample.boundaryPoint >= fields.incoming.RowCount())
                 return {NumericalError::InvalidInput, 2};
             for (int j = 0; j < Components; ++j)
-                point.values[j] = fields.incoming(sample.boundaryPoint, j);
+                values[j] = exterior ? fields.incoming(sample.boundaryPoint, j) : .5 * (values[j] + fields.incoming(sample.boundaryPoint, j));
             return {};
         }
         std::array<real, Components> mean;
         for (int j = 0; j < Components; ++j)
             mean[j] = fields.mean(sample.cell, j);
-        return TryPerfectGasBoundaryState<Components>(condition, parameters.physics.gas, parameters.physics.rans.kind, point.values, mean,
-                                                      geometry.hasWall ? geometry.wallMean(sample.cell, 0) : 0, sample.normal, sample.ownPoint, controls.time, controls.frame, true);
+        return TryPerfectGasBoundaryState<Components>(condition, parameters.physics.gas, parameters.physics.rans.kind, values, mean,
+                                                      geometry.hasWall ? geometry.wallMean(sample.cell, 0) : 0, sample.normal, sample.ownPoint, controls.time, controls.frame, exterior);
     }
 }

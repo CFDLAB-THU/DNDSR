@@ -12,6 +12,7 @@ namespace DNDS::CFV
     DistributedInterfaceSamplingPlan DistributedInterfaceSamplingPlan::Placed(R::Device device, R::ExecutionContext context) const
     {
         Validate();
+        DNDS_check_throw_info(!_data->map.HostOnly() || device == R::Device::Host(), "volume overset sampling is CPU-only");
         DNDS_check_throw_info(context.device == (device == R::Device::Host() ? Device() : device), "sampling placement context differs");
         if (device == Device())
             return *this;
@@ -106,8 +107,20 @@ namespace DNDS::CFV
             validateInput(*input->reconstructed);
             R::SubmitArrays(engine, stream, [launch, geometry, dimension](R::ExecutionContext context, auto cells, auto mean, auto points, auto gradient, auto output)
                             {
-                Detail::DirectDonorSamplingView request{cells, mean, points, gradient, geometry->View().cells, output, dimension, true};
-                launch(context, request); }, R::ReadAs<R::FixedRows<1>>(_data->cells), R::ReadAs<R::UniformTableRows>(input->mean.Owned()), R::ReadAs<R::UniformTableRows>(_data->points), R::ReadAs<R::UniformTableRows>(input->reconstructed->Owned()), R::WriteAs<R::UniformTableRows>(workspace.donorValues));
+                Detail::DirectDonorSamplingView request{cells, mean, points, gradient, {}, output, dimension, true};
+                geometry->VisitTyped([&](const auto &metric)
+                {
+                    if constexpr (std::is_same_v<std::decay_t<decltype(metric)>, FiniteVolumeHostView>)
+                    {
+                        request.cellBary = metric.cellBary;
+                        launch(context, request);
+                    }
+                    else
+                    {
+                        DNDS_check_throw_info(context.device == R::Device::Host(), "Cartesian interface sampling requires CPU execution");
+                        CPU::EvaluateDirectDonors(request, metric);
+                    }
+                }); }, R::ReadAs<R::FixedRows<1>>(_data->cells), R::ReadAs<R::UniformTableRows>(input->mean.Owned()), R::ReadAs<R::UniformTableRows>(_data->points), R::ReadAs<R::UniformTableRows>(input->reconstructed->Owned()), R::WriteAs<R::UniformTableRows>(workspace.donorValues));
         }
         else
         {

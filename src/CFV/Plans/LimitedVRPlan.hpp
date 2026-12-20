@@ -9,20 +9,27 @@ namespace DNDS::CFV
     /// Immutable face-incidence stencil for scalar LVR gates. No EOS, target
     /// construction, communication or retained iteration history is hidden here.
     /// Copies share immutable metadata buffers and the metric/mesh publication.
+    /// Stored unstructured incidence and direct Cartesian split-face topology
+    /// feed the same scalar arithmetic; Cartesian has no extra per-cell table.
     class LimitedVRPlan
     {
         FiniteVolumePlan _metrics;
         Geom::EntityWorkPartition _partition;
-        Runtime::Array<index> _offsets, _neighbors, _boundary;
+        Runtime::Array<index> _neighbors;
+        Runtime::Array<std::uint8_t> _boundary;
         Detail::ReconstructionRegionRows _regionRows;
         Runtime::Array<real> _empty;
         explicit LimitedVRPlan(FiniteVolumePlan metrics)
             : _metrics(std::move(metrics)), _partition(_metrics.CellWorkPartition()),
-              _regionRows(_partition, _metrics.NumCell()), _empty(Runtime::RowLayout::Dense(0, 0), _metrics.Device()) {}
+              _regionRows(_partition, _metrics.NumCell(), _metrics.OversetRows()), _empty(Runtime::RowLayout::Dense(0, 0), _metrics.Device()) {}
         void ValidateRegion(ReconstructionRegion region) const;
         void ValidateSeeds(const FVField &, const FVField &, const Runtime::Array<real> &,
                            const FVField &, ReconstructionRegion) const;
-        void ValidateMaximum(const FVField &, const FVField &, std::array<real, 3>, ReconstructionRegion) const;
+        void ValidateMaximumInput(const FVField &, std::array<real, 4>, ReconstructionRegion) const;
+        void ValidateMaximumOutput(const FVField &input, const FVField &output) const;
+        template <class Kernel, class... Writes>
+        void QueueMaximum(Runtime::EagerEngine &, const Runtime::ExecutionStream &, const FVField &,
+                          ReconstructionRegion, const Runtime::Array<real> *, unsigned, Kernel, Writes &&...) const;
 
     public:
         static LimitedVRPlan Prepare(FiniteVolumePlan metrics);
@@ -51,12 +58,21 @@ namespace DNDS::CFV
         /// local unsaturated value. Input halos must be current for dependent/
         /// All; Core reads owned only. Caller finishes both phases before copy
         /// or the next exchange. Distinct output; no allocation in cell loops.
-        void NeighborMaximum(const FVField &input, FVField &output, std::array<bool, 3> active,
-                             bool excludeBoundary, bool saturatedOnly = false, std::array<real, 3> caps = {1, 1, 1},
+        void NeighborMaximum(const FVField &input, FVField &output, std::array<bool, 4> active,
+                             bool excludeBoundary, bool saturatedOnly = false, std::array<real, 4> caps = {1, 1, 1, 1},
                              ReconstructionRegion region = ReconstructionRegion::All) const;
         void NeighborMaximum(Runtime::EagerEngine &, const Runtime::ExecutionStream &,
-                             const FVField &input, FVField &output, std::array<bool, 3> active,
-                             bool excludeBoundary, bool saturatedOnly = false, std::array<real, 3> caps = {1, 1, 1},
-                             ReconstructionRegion region = ReconstructionRegion::All) const;
+                             const FVField &input, FVField &output, std::array<bool, 4> active,
+                             bool excludeBoundary, bool saturatedOnly = false, std::array<real, 4> caps = {1, 1, 1, 1},
+                             ReconstructionRegion region = ReconstructionRegion::All,
+                             const Runtime::Array<real> *base = nullptr, unsigned mergeMask = 0) const;
+        /// Finish the last maximum directly into owned history and penalty.
+        /// Input halo and work regions have the same contract as NeighborMaximum.
+        void PublishNeighborMaximum(Runtime::EagerEngine &, const Runtime::ExecutionStream &,
+                                    const FVField &input, std::array<bool, 4> active,
+                                    bool excludeBoundary, bool saturatedOnly, std::array<real, 4> caps,
+                                    ReconstructionRegion region, const Runtime::Array<real> *base,
+                                    unsigned mergeMask, Runtime::Array<real> &history,
+                                    Runtime::Array<real> &penalty, LimitedVRTemporalUpdate update) const;
     };
 }

@@ -33,8 +33,11 @@ namespace DNDS::Cauchy
         DNDS_check_throw_info(_partition && _geometry && _device.space == R::MemorySpace::CUDA && parameters.components >= 5 && parameters.components <= 7,
                               "frozen Jacobian requires a CUDA 5/6/7 profile");
         const index rows = index(_partition->owned), all = rows + index(_partition->ghost);
-        _geometry->_residentRead.View().ValidateDevice(_device);
-        DNDS_check_throw_info(RowNumber() == rows && _geometry->_residentRead.View().columns.RowCount() == rows &&
+        _geometry->_residentRead.VisitTyped([&](const auto &geometry)
+                                            {
+            geometry.ValidateDevice(_device);
+            DNDS_check_throw_info(geometry.columns.RowCount() == rows, "frozen Jacobian geometry row count differs"); });
+        DNDS_check_throw_info(RowNumber() == rows &&
                                   _values.means.RowCount() == all && _values.pressure.RowCount() == all && _values.pressureDerivative.RowCount() == all &&
                                   _values.means.Layout().Width() == size_t(parameters.components) && _values.pressureDerivative.Layout().Width() == size_t(parameters.components) &&
                                   _values.pressure.Layout().Width() == 1 && _values.radius.Layout().Width() == 2 &&
@@ -46,11 +49,9 @@ namespace DNDS::Cauchy
         for (const auto *array : {&_values.pressure, &_values.pressureDerivative, &_values.radius, &_values.magnitudes})
             DNDS_check_throw_info(array->Layout().Kind() == R::RowLayoutKind::Table, "frozen Jacobian publication requires AoS tables");
     }
-    SpanView<const index> FrozenJacobianOperator::ColumnRow(index iRow) const
+    LinearColumnsView::Row FrozenJacobianOperator::ColumnRow(index iRow) const
     {
-        const auto row = _geometry->_columnRead.View().columns[iRow];
-        DNDS_check_throw_info(!row.narrow, "evaluated Jacobian column span requires its native wide geometry");
-        return {row.wide, row.size()};
+        return _geometry->_columnRead.View().columns[iRow];
     }
     void FrozenJacobianOperator::EvaluateBlock(index, index, Eigen::Ref<Eigen::MatrixXd>) const
     {
@@ -81,8 +82,11 @@ namespace DNDS::Cauchy
         R::SubmitArrays(engine, stream, [retained, jacobi, full, rowMajorBlocks, selection = action.selection](R::ExecutionContext context, auto means, auto pressure, auto derivative, auto radius, auto magnitudes, auto diagonal, auto rhs, auto owned, auto ghost, auto rows, auto output, auto status)
                         {
 #ifdef DNDS_USE_CUDA
-                            const CUDA::FrozenJacobianInput snapshot{retained->_geometry->_residentRead.View(), means, pressure, derivative, radius, magnitudes, retained->_parameters};
-                            CUDA::ApplyFrozenJacobian(context, snapshot, {selection, rows}, diagonal, full, rhs, owned, ghost, output, status, jacobi, rowMajorBlocks);
+                            retained->_geometry->_residentRead.VisitTyped([&](auto geometry)
+                                                                          {
+                                using Stencil = typename decltype(geometry)::StencilType;
+                                const CUDA::FrozenJacobianInputT<Stencil> snapshot{geometry, means, pressure, derivative, radius, magnitudes, retained->_parameters};
+                                CUDA::ApplyFrozenJacobian(context, snapshot, {selection, rows}, diagonal, full, rhs, owned, ghost, output, status, jacobi, rowMajorBlocks); });
 #else
                             DNDS_check_throw_info(false, "frozen CUDA Jacobian provider is not compiled");
 #endif

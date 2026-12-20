@@ -112,15 +112,14 @@ physical point and normal. Fill the values before a sweep, refreshing them when
 the BC depends on the current nonlinear/reconstruction stage. The numerical
 operator reads these arrays and invokes no boundary callback.
 
-The default `boundaryDerivativeWeights={1,1,1,1}` matches legacy's all-order
+The standalone CFV default `boundaryDerivativeWeights={1,1,1,1}` matches legacy's all-order
 penalty. Nonzero higher derivative weights impose **homogeneous derivative
 targets**; only order zero has nonhomogeneous target values in this API.
 `boundaryZoneWeights[zone]` replaces the unsquared per-order multipliers for
 one BC zone. `bcWeight` multiplies them before squaring in the functional.
-Choose `{1,0,0,0}` when a manufactured polynomial supplies physical values
-without homogeneous derivative targets. Tests and benchmarks state that choice
-explicitly; the all-order/zone-weight tests compare with the matched legacy
-callback. Separate nonhomogeneous-derivative quadrature controls remain deferred.
+Use `{1,0,0,0}` when a boundary supplies values alone. Cauchy uses this
+setting by default for ACM and compressible VR. The all-order/zone-weight
+tests compare with the matched legacy callback.
 
 ### Characteristic WBAP protocol
 
@@ -173,7 +172,8 @@ does not import the old inertia-oriented/asymmetric parent-slot formula.
 TEST_OPT reuses the geometry-only face-span helper. No anisotropic basis or LVR
 penalty is implied by these options.
 
-`cacheDiffBase` enables optional face-quadrature basis storage for owned
+Cartesian quadrature uses [fixed shared tables](QuadratureBasis.md#cartesian-reference-tables).
+On unstructured meshes `cacheDiffBase` enables optional face-quadrature basis storage for owned
 stencils. `cacheDiffBaseOrder=1` retains values and first derivatives by default;
 orders 0..3 select other coverage, capped by polynomial degree. Setup uses
 higher derivatives transiently without retaining them. `cacheDiffBase=false`
@@ -183,6 +183,11 @@ unprepared exterior or ghost-only face stencils fail explicitly. The cache is
 in Runtime buffers, with basis/config/metric identity retained by the immutable
 plan. `AcquireBasisRead().HostView()` exposes borrowed pointer/shape views for
 hot loops; retain the scope and use only real parents in owned-cell stencils.
+`AcquireBasisRead(context).VisitTyped` is the common stored/arithmetic point
+basis interface, including placed Cartesian reads. Its Cartesian alternative
+uses tree keys and one shared root adapter instead of per-cell arrays; see
+[Cartesian finite volume](CartesianFiniteVolume.md). Attach the command's
+completion to a read retained by queued work.
 Its `derivatives` count is the matrix leading dimension. The read scope's
 `FaceBasis(face,side,globalPoint,order,scratch)` borrows covered cached rows or
 evaluates missing rows in caller-owned bounded scratch; it works with caching
@@ -501,6 +506,11 @@ cannot independently discover an unannounced update on another rank.
 `DistributedInterfaceSamplingPlan` routes selected query points to the actual
 donor-cell owners once, then evaluates their reference-frame polynomials and
 returns values to the receivers through the reversed canonical row route.
+It consumes the common [distributed donor-point route](DonorPointRoute.md).
+Existing surface constructors adapt their maps; volume producers can supply
+actual active-cell matches with explicit reference/world frames and
+domain/epoch/time/layout identity. CPU volume routes require coordinate-error
+descriptors and actual donor-cell ID validation, without inventing boundary rows.
 Allocate a `DistributedSamplingWorkspace` with `BuildWorkspace(components)`.
 `Evaluate` provides synchronous collective evaluation/return; alternatively
 `EvaluateDonors` and `BindResult` separate compute from a reusable persistent
@@ -556,10 +566,3 @@ different geometry/cell owners and agreement with replicated-boundary matching.
 owner-dependent values, moving poses, query ordering and persistent result
 transfer updates at np=1/2/4/8. Python tests exercise shared ownership,
 DNDS algebra reuse, two domain identities and the sampling chain.
-
-`cfv_benchmark_fv_facility` takes `mesh dim degree sweeps trials periodicLength`.
-Both methods run on the **same mesh instance** with the same five-component
-means, BC functional and halo schedule. It reports max-rank metric setup,
-coefficient setup, per-sweep time including halos, one WBAP application, and
-checks coefficient agreement. Alternate order per trial; use OMP=1 and a single
-exclusive node for comparisons. The evidence ledger records the actual runs.

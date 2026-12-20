@@ -66,17 +66,40 @@ namespace DNDS::Cauchy
     bool FiniteVolume::AddEquationSourceJacobian(const EquationDofs &state,
                                                  const JacobianContext &context,
                                                  const R::Array<real>::WriteLease &diagonal, DiagonalStorage storage, real scale, PointEvaluator &evaluator,
-                                                 OptionalRef<const EquationFVDetail::MeanLinearizationOutput> linearization, bool rowMajorBlocks) const
+                                                 OptionalRef<const EquationFVDetail::MeanLinearizationOutput> linearization, bool rowMajorBlocks, JacobianAssemblyMap mapping) const
     {
+        if (mapping)
+        {
+            // Source providers operate on material rows. Stage just the source
+            // diagonal when the configured physics has a volume contribution.
+            const auto dst = diagonal.View<R::UniformTableRows>();
+            R::Array<real> source(R::RowLayout::Dense(Metrics().NumCell(), dst.Width()));
+            auto write = source.Write();
+            const auto values = write.View<R::UniformTableRows>();
+            OMP::ForRows(0, values.RowCount(), [&](index i)
+                         {
+                for (index j = 0; j < values.Width(); ++j)
+                    values(i, j) = 0; });
+            const bool prepared = AddEquationSourceJacobian(state, context, write, storage, scale, evaluator, linearization, rowMajorBlocks);
+            OMP::ForRows(0, values.RowCount(), [&](index i)
+                         {
+                const index row = mapping.Row(i);
+                if (row >= 0)
+                    for (index j = 0; j < values.Width(); ++j)
+                        dst(row, j) += values(i, j); });
+            return prepared;
+        }
         if (_data->settings.implicit.sourceJacobianMode == "rhsQuadrature")
         {
             const auto read = context.sourceDerivative->Read();
-            CPU::ApplyVolumeSourceDerivative(read.View<R::TableRows>(), diagonal.View<R::UniformTableRows>(),
-                                             state.ComponentNumber(), storage == DiagonalStorage::Block, rowMajorBlocks, scale);
+            const auto geometry = _data->metrics.AcquireRead();
+            geometry.VisitCells([&](auto cells)
+                                { CPU::ApplyVolumeSourceDerivative(cells, read.View<R::TableRows>(), diagonal.View<R::UniformTableRows>(),
+                                                                   state.ComponentNumber(), storage == DiagonalStorage::Block, rowMajorBlocks, scale); });
             return false; // The flux assembler prepares its own mean pressure and derivatives.
         }
         auto &work = context.workspace.get();
         auto workspaceSession = work.session.Acquire();
-        return work.AddMeanSourceJacobian(state, diagonal, storage, scale, evaluator, linearization, rowMajorBlocks);
+        return work.AddMeanSourceJacobian(state, diagonal, storage, scale, evaluator, linearization, rowMajorBlocks, context.checks);
     }
 }

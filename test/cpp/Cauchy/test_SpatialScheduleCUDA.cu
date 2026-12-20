@@ -339,6 +339,7 @@ TEST_CASE("Spatial residual uses one managed schedule for inline worker and CUDA
             settings.equation.viscosity = .003;
             settings.equation.rans.model = scenario == 2 ? "SA" : "KOmegaSST";
             settings.equation.rans.viscosityReference = .01;
+            settings.implicit.sourceJacobianMode = "rhsQuadrature";
         }
         const auto equation = C::EquationSystem::Resolve(settings.equation);
         C::FiniteVolume cpu(mesh, settings, equation);
@@ -374,7 +375,7 @@ TEST_CASE("Spatial residual uses one managed schedule for inline worker and CUDA
             for (I iCell = 0; iCell < seed.Space().OwnedRows(); ++iCell)
                 REQUIRE(metric.GetCellVol(iCell) == doctest::Approx(cellVolume));
         }
-        std::vector<R::Array<real>> expectedResidual, expectedCoefficients, expectedState;
+        std::vector<R::Array<real>> expectedResidual, expectedSourceDerivative, expectedCoefficients, expectedState;
         std::vector<R::Array<real>> expectedDiagonal, expectedBlocks, expectedAction;
         std::vector<std::array<C::FlowState, 3>> expectedErrors;
         R::Array<real> hostTau(R::RowLayout::Dense(cpu.Metrics().NumCell(), 1));
@@ -394,6 +395,9 @@ TEST_CASE("Spatial residual uses one managed schedule for inline worker and CUDA
             auto residual = C::EquationDofOperations::NewVector(state);
             auto reconstruction = plan.BuildReconstructionState(state);
             auto workspace = plan.BuildWorkspace(state, {}, C::FiniteVolume::WorkspaceOptions(C::FiniteVolume::RHSKernelPolicy::Generic));
+            auto sourceDerivative = plan.BuildSourceDerivative(state);
+            if (scenario >= 2)
+                REQUIRE(sourceDerivative);
             auto execution = settings.execution;
             execution.device = backend == 2 ? "cuda" : "cpu";
             execution.hostThreads = backend == 1 ? 1 : 0;
@@ -409,7 +413,7 @@ TEST_CASE("Spatial residual uses one managed schedule for inline worker and CUDA
             auto evaluated = plan.BuildLinearProblem(state, C::DiagonalStorage::Block, C::OffDiagonalStorage::DirectEvaluated);
             std::shared_ptr<C::LinearProblemContext> nativeAMG, uploadedAMG;
             std::unique_ptr<C::LocalAMGPreconditioner> nativePreconditioner, uploadedPreconditioner;
-            if (backend == 2 && mpi.size == 1 && scenario != 1 && DNDS::Algebra::AmgXPreconditioner::Available())
+            if (backend == 2 && scenario != 1 && DNDS::Algebra::AmgXPreconditioner::Available())
             {
                 C::LinearMatrixOptions storage;
                 storage.indices = C::LinearIndexStorage::Int32;
@@ -426,12 +430,23 @@ TEST_CASE("Spatial residual uses one managed schedule for inline worker and CUDA
             for (int pass = 0; pass < 2; ++pass)
             {
                 CAPTURE(pass);
-                plan.Execute(state, *reconstruction, *workspace, context, C::FiniteVolumeEvaluation::Spatial(residual, 0, std::ref(auxiliary)));
+                const auto derivativeRef = sourceDerivative ? DNDS::OptionalRef<R::Array<real>>(*sourceDerivative)
+                                                            : DNDS::OptionalRef<R::Array<real>>{};
+                plan.Execute(state, *reconstruction, *workspace, context,
+                             C::FiniteVolumeEvaluation::Spatial(residual, 0, std::ref(auxiliary), derivativeRef));
                 const auto result = residual.CoupledField().Owned().To(R::Device::Host());
                 if (backend == 0)
                     expectedResidual.push_back(result.Clone());
                 else
                     Compare(expectedResidual[pass], result);
+                if (sourceDerivative)
+                {
+                    const auto derivative = sourceDerivative->To(R::Device::Host());
+                    if (backend == 0)
+                        expectedSourceDerivative.push_back(derivative.Clone());
+                    else
+                        Compare(expectedSourceDerivative[pass], derivative);
+                }
                 if (errorOperator)
                 {
                     C::FlowProfileSettings profile;
@@ -483,7 +498,9 @@ TEST_CASE("Spatial residual uses one managed schedule for inline worker and CUDA
                 // queued sparse action, with no host reconstruction of device
                 // numerical inputs. The second pass also exercises slot reuse
                 // while the preceding evaluated publication remains alive.
-                const C::FiniteVolume::JacobianContext jacobianContext{*reconstruction, *workspace, context.ComputeStream()};
+                C::FiniteVolume::JacobianContext jacobianContext{*reconstruction, *workspace, context.ComputeStream()};
+                if (sourceDerivative)
+                    jacobianContext.sourceDerivative.Emplace(*sourceDerivative);
                 const C::JacobianPreparation controls{3, .7, false};
                 plan.PrepareJacobian(state, auxiliary, tau, *matrix, controls, 0, {}, jacobianContext);
                 const auto diagonal = matrix->Diagonal().To(R::Device::Host());
@@ -882,9 +899,11 @@ TEST_CASE("Cauchy AMG reconstruction matches explicit CFV composition and omits 
         return;
     }
     auto mesh = CFVTest::CartesianHexes(mpi, 3);
-    for (const auto &[storage, overlap] : std::vector<std::pair<std::string, bool>>{
+    for (const auto &cfg : std::vector<std::pair<std::string, bool>>{
              {"native", false}, {"native", true}, {"upload", false}})
     {
+        const auto &storage = cfg.first;
+        const bool overlap = cfg.second;
         CAPTURE(storage);
         CAPTURE(overlap);
         C::DomainSettings settings;

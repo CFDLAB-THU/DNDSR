@@ -30,6 +30,9 @@ namespace DNDS::Cauchy
         std::array<real, 25> forward, inverse;
         Vector3 velocity{};
         real soundSpeed = 0;
+        /// Face-local basis inputs shared by dense and compact consumers.
+        /// These are not additional persistent face arrays.
+        real enthalpy = 0, normalVelocity = 0;
         bool componentwiseFallback = false;
     };
 }

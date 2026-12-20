@@ -5,9 +5,14 @@
 #include "DNDS/Runtime/Storage/Version.hpp"
 #include <functional>
 #include <memory>
+#include <optional>
 
 namespace DNDS::Geom
 {
+    namespace TreeOverset
+    {
+        class ActiveCellFaces;
+    }
     class CellFaceIncidenceStorage;
 
     /** @brief Read scope for canonical cell/face incidence on one backend.
@@ -20,22 +25,28 @@ namespace DNDS::Geom
     class CellFaceIncidenceRead
     {
         struct Data;
+        struct Scope;
         std::shared_ptr<const Data> _data;
         Runtime::VersionTracker::ReadLease _generation;
-        explicit CellFaceIncidenceRead(std::shared_ptr<const Data> data);
+        std::unique_ptr<Scope> _scope;
+        explicit CellFaceIncidenceRead(std::shared_ptr<const Data> data, Runtime::ExecutionContext context);
         friend class CellFaceIncidenceStorage;
 
     public:
         CellFaceIncidenceRead(const CellFaceIncidenceRead &) = delete;
         CellFaceIncidenceRead &operator=(const CellFaceIncidenceRead &) = delete;
-        CellFaceIncidenceRead(CellFaceIncidenceRead &&) noexcept = default;
+        CellFaceIncidenceRead(CellFaceIncidenceRead &&) noexcept;
         CellFaceIncidenceRead &operator=(CellFaceIncidenceRead &&) = delete;
-        CellFaceIncidenceView View() const;
+        ~CellFaceIncidenceRead();
+        CellFaceIncidenceView View() const DNDS_LIFETIME_BOUND;
     };
 
     /** @brief Minimal immutable placement of existing canonical mesh arrays.
-     * @details Owns only CellFaces, FaceCells, face ElemInfo and, for periodic
-     * meshes, CellFaces image bits. Host capture shares native storage; explicit
+     * @details Shares CellFaces, FaceCells, ordered CellFaceCells (when
+     * published), face ElemInfo and, for periodic meshes, CellFaces image bits.
+     * Cached neighbors avoid a second face-parent lookup without changing
+     * numbering or adding a communication pass. Uncached views use FaceCells.
+     * Host capture shares native storage; explicit
      * placement preserves its owned/ghost layouts and numbering. No coordinates,
      * node cones, primary metadata or inverse adjacency are copied to a device.
      * Copies share the same publication; rebuilding topology/order requires a
@@ -48,9 +59,18 @@ namespace DNDS::Geom
 
     public:
         static CellFaceIncidenceStorage Capture(std::shared_ptr<UnstructuredMesh> source);
+        /// Project the current active domain without mutating material connectivity.
+        CellFaceIncidenceStorage ActiveProjection(const TreeOverset::ActiveCellFaces &activity, int interfaceZone) const;
         CellFaceIncidenceStorage Placed(Runtime::Device device, Runtime::ExecutionContext context) const;
         CellFaceIncidenceRead AcquireRead() const;
+        CellFaceIncidenceRead AcquireRead(Runtime::ExecutionContext context) const;
         Runtime::Device GetDevice() const;
+        /// Flat owned incidence values alias the cached neighbor allocation.
+        /// No copy is made. Absent/non-packed layouts return no flat view.
+        std::optional<Runtime::Array<index>> SharedOwnedNeighbors() const;
+        /// Packed face-slot adjacency for operators requiring linear incidence order.
+        /// An absent or strided native neighbor table is materialized once per placement.
+        Runtime::Array<index> PackedOwnedNeighbors(index incidences) const;
         /// Allocation identities include shared row metadata. Deduplicate IDs
         /// when combining this view's attribution with another mesh owner.
         void VisitAllocations(const std::function<void(uint64_t, size_t, Runtime::Device)> &visitor) const;

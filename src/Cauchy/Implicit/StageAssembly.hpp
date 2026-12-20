@@ -5,6 +5,18 @@
 
 namespace DNDS::Cauchy
 {
+    /// Prescribed first-cell RANS values are algebraic wall data. Their
+    /// transport defect cannot be used to drive or assess a nonlinear update.
+    struct WallConstraintView
+    {
+        const uint8_t *cells = nullptr;
+        index first = -1;
+        DNDS_DEVICE_CALLABLE bool Prescribed(index cell, index component) const noexcept
+        {
+            const index j = component - first;
+            return cells && j >= 0 && j < 2 && (cells[cell] & (1u << j));
+        }
+    };
     /// Defect emits an integrated correction RHS. The equation operations emit
     /// the volume-normalized time operator; EquationAndRate also emits R_int/V.
     enum class StageAssembly

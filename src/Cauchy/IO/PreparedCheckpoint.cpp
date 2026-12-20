@@ -1,5 +1,8 @@
 #include "Cauchy/IO/OutputMeasurement.hpp"
+#include "Cauchy/Config/SimulationConfig.hpp"
 #include "Cauchy/IO/PreparedCheckpoint.hpp"
+#include "Cauchy/IO/HDFOutputCompression.hpp"
+#include "Cauchy/IO/DomainGeometryArchive.hpp"
 #include "Cauchy/IO/StateArchive.hpp"
 #include "Cauchy/IO/OutputStaging.hpp"
 #include "DNDS/Serializer/SerializerH5.hpp"
@@ -61,6 +64,12 @@ namespace DNDS::Cauchy
         if (!detached)
             _data->pin.emplace(std::move(snapshot));
     }
+    void PreparedCheckpoint::AttachStatistics(Json metadata, Runtime::Array<real> values)
+    {
+        _data->metadata["statistics"] = std::move(metadata);
+        _data->fields.emplace_back("statistics", std::move(values));
+    }
+
     bool PreparedCheckpoint::Detached() const { return !_data->pin; }
     void PreparedCheckpoint::Write(const std::string &path, const Json &resolved, const Json &outputController) const
     {
@@ -68,22 +77,33 @@ namespace DNDS::Cauchy
         const MPIInfo mpi(data.communication->Communicator());
         const OutputMeasurement file("checkpoint_file");
         auto serializer = std::make_shared<Serializer::SerializerH5>(mpi);
+        const auto output = resolved.contains("output") ? resolved.at("output").get<OutputSettings>() : OutputSettings{};
+        const auto selection = SelectHDFOutput(mpi.comm, output.checkpointHdfChunkSize, output.checkpointHdfDeflateLevel,
+                                               output.checkpointHdfBitshuffleLZ4, output.checkpointHdfCompression);
+        serializer->SetChunkAndCompression(selection.chunkSize,
+                                           {output.checkpointHdfDeflateLevel, output.checkpointHdfBitshuffleLZ4,
+                                            selection.filter, output.checkpointHdfCompressionLevel});
         serializer->OpenFile(path, false);
-        serializer->WriteInt("cauchy_format", 5);
+        serializer->WriteInt("cauchy_format", 6);
         if (data.internal)
             serializer->WriteInt("cauchy_internal_format", 1);
         serializer->WriteString("resolved_config", resolved.dump());
-        serializer->WriteString("metadata_json", data.metadata.dump());
-        if (!outputController.is_null())
+        auto metadata = data.metadata;
+        metadata["mesh_hashes"] = CheckpointMetadata::GlobalMeshHashes(data.mesh, mpi);
+        serializer->WriteString("metadata_json", metadata.dump());
+        if (!outputController.is_null() && metadata.at("restart_scope") != "latest_iterate")
             serializer->WriteString("output_controller_json", outputController.dump());
         serializer->WriteString("domain_name", data.name);
         serializer->WriteReal("accepted_time", data.time);
         serializer->WriteReal("last_accepted_dt", data.dt);
         serializer->WriteIndex("accepted_step", data.step);
         Runtime::WriteArray(data.ids, serializer, "cell_ids", mpi);
-        Runtime::WriteArray(data.mesh.topology, serializer, "mesh_topology", mpi);
-        Runtime::WriteArray(data.mesh.coordinates, serializer, "mesh_coordinates", mpi);
-        Runtime::WriteArray(data.mesh.periodicTransforms, serializer, "periodic_transforms", mpi);
+        if (data.mesh.activity)
+            Runtime::WriteArray(*data.mesh.activity, serializer, "overset_activity", mpi);
+        if (data.mesh.pressureComponents)
+            Runtime::WriteArray(*data.mesh.pressureComponents, serializer, "pressure_components", mpi);
+        if (data.mesh.archive)
+            data.mesh.archive->Write(data.communication, serializer);
         if (data.historyDt)
             serializer->WriteReal("history_dt", *data.historyDt);
         for (const auto &[key, values] : data.fields)

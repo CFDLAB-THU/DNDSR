@@ -136,6 +136,49 @@ namespace DNDS::Geom
         : _data(std::make_shared<const Data>(boxes, backend)) {}
     index BoundingBoxTree::Size() const { return _data->size; }
     BoundingBoxBackend BoundingBoxTree::Backend() const { return _data->backend; }
+    void BoundingBoxTree::QueryBoxImpl(const SpatialBox &box, void *context, Visitor visit) const
+    {
+        const auto data = _data;
+        DNDS_check_throw_info(data && box.lower.allFinite() && box.upper.allFinite() &&
+                                  (box.lower.array() <= box.upper.array()).all(),
+                              "invalid bounding-box range query or moved index");
+        if (!data->size)
+            return;
+        const auto intersects = [&](const SpatialBox &candidate)
+        {
+            return (candidate.lower.array() <= box.upper.array()).all() &&
+                   (box.lower.array() <= candidate.upper.array()).all();
+        };
+        if (data->backend == BoundingBoxBackend::Native)
+        {
+            std::array<index, 128> stack{};
+            int size = 1;
+            while (size)
+            {
+                const auto &node = data->nodes[stack[--size]];
+                if (!intersects(node.box))
+                    continue;
+                if (node.item >= 0)
+                    visit(context, node.item);
+                else
+                {
+                    DNDS_assert(size + 2 <= int(stack.size()));
+                    stack[size++] = node.left;
+                    stack[size++] = node.right;
+                }
+            }
+            return;
+        }
+        const auto &cgal = *data->cgal;
+        auto emit = [&](BoxIterator item)
+        {
+            if (intersects(*item))
+                visit(context, index(item - cgal.boxes.begin()));
+        };
+        const Kernel::Iso_cuboid_3 query({box.lower[0], box.lower[1], box.lower[2]},
+                                         {box.upper[0], box.upper[1], box.upper[2]});
+        cgal.tree.all_intersected_primitives(query, PrimitiveSink<decltype(emit)>{&emit});
+    }
     void BoundingBoxTree::QueryImpl(const tPoint &point, real gap, void *context, Visitor visit) const
     {
         // Pin the index for the complete synchronous visit, even if a callback

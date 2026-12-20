@@ -1,6 +1,8 @@
 #pragma once
 
+#include "Cauchy/Discretization/BoundaryFluxIntegral.hpp"
 #include "Cauchy/Config/SimulationConfig.hpp"
+#include "Cauchy/Core/NumericalReductions.hpp"
 #include "Cauchy/Discretization/FiniteVolumeViews.hpp"
 #include "Cauchy/Physics/EquationSystem.hpp"
 #include "Cauchy/State/EquationDofs.hpp"
@@ -12,6 +14,11 @@
 #include "Cauchy/Implicit/LinearProblem.hpp"
 #include "CFV/Plans/GradientPlan.hpp"
 #include "DNDS/Runtime/Execution/EagerEngine.hpp"
+
+namespace DNDS::CFV
+{
+    struct DonorInputs;
+}
 
 namespace DNDS::Geom
 {
@@ -28,6 +35,7 @@ namespace DNDS::Geom
 
 namespace DNDS::Cauchy
 {
+    class PreparedDomainGeometry;
     class DomainExecutionContext;
     class OutputStaging;
     struct QueuedEvaluationDependency;
@@ -78,10 +86,10 @@ namespace DNDS::Cauchy
         bool meanThermodynamics = false;
         bool faceSpectralRadius = false;
         bool faceWaveJump = false;
-        bool facePressureMinimum = false;
+        bool facePressureMinimum = false; ///< Request the packed face pressure [min,max].
         bool cellSpectralSum = false;
         bool cellWaveJump = false;
-        bool cellPressureMinimum = false;
+        bool cellPressureMinimum = false; ///< Request the packed cell pressure [min,max].
         DerivedRequest derived;
         bool cellTurbulentViscosity = false;
     };
@@ -95,15 +103,15 @@ namespace DNDS::Cauchy
         /// evaluated from the fresh means and (for two-equation RANS) gradient
         /// halos; this rank-local cache has no independent transfer plan.
         std::optional<Runtime::Array<real>> meanThermodynamics;
-        /// One dynamic eddy viscosity per owned and ghost cell, evaluated from
-        /// the mean-state closure (unit density gives kinematic viscosity in ACM).
+        /// Mean-state eddy viscosity for owned and ghost cells. DES dissipation
+        /// adds the RANS shielding fraction in column 1 of the same table.
         std::optional<Runtime::Array<real>> cellTurbulentViscosity;
         std::optional<Runtime::Array<real>> faceSpectralRadius; // convection, diffusion (speed)
         std::optional<Runtime::Array<real>> faceWaveJump;
-        std::optional<Runtime::Array<real>> facePressureMinimum;
-        std::optional<CFV::FVField> cellSpectralSum; // sum A*(lambda_c+lambda_v)
+        std::optional<Runtime::Array<real>> facePressureMinimum; ///< [min,max], with minimum in the original column.
+        std::optional<CFV::FVField> cellSpectralSum;             // sum A*(lambda_c+lambda_v)
         std::optional<CFV::FVField> cellWaveJump;
-        std::optional<CFV::FVField> cellPressureMinimum;
+        std::optional<CFV::FVField> cellPressureMinimum; ///< [min,max]; one halo binding for both.
         std::optional<DerivedFields> derivedOwned, derivedGhost;
 
     private:
@@ -145,6 +153,13 @@ namespace DNDS::Cauchy
         /// Optional owned-cell record paired with this spatial rate.
         OptionalRef<Runtime::Array<real>> sourceDerivative;
 
+        /// Caller-side submission after the last spatial row and before the FV join.
+        /// Queue consumers on the same compute stream. This callback is invoked inline.
+        std::function<void()> submitResidualConsumer;
+        /// Limit only the optional cold-start reconstruction to one frozen
+        /// Jacobi sweep. The ordinary solver iteration budget stays intact.
+        bool seedSweep = false;
+
         static FiniteVolumeEvaluation Spatial(EquationDofs &output, real time = 0,
                                               OptionalRef<AuxiliaryValues> auxiliary = {}, OptionalRef<Runtime::Array<real>> derivative = {})
         {
@@ -163,6 +178,8 @@ namespace DNDS::Cauchy
     /// Cell-centered discretization with explicit backend placement. Preparation retains immutable geometry,
     /// incidence, quadrature and polynomial data. Each simultaneous residual
     /// requires a distinct Workspace. No solver clock/history/IO policy here.
+    class IterationChecks;
+    class SpatialPublication;
     class FiniteVolume
     {
         friend class ConnectedPressureGauge;
@@ -174,11 +191,17 @@ namespace DNDS::Cauchy
         struct Data;
         struct LimitedVRGeometry;
         struct LimitedVRWorkspace;
+        template <class GeometryView>
         struct MatrixFreeJacobian;
+        template <class GeometryView>
         struct JacobianData;
         struct PositivityWorkspace;
         std::shared_ptr<const Data> _data;
         explicit FiniteVolume(std::shared_ptr<const Data> data) : _data(std::move(data)) {}
+        FiniteVolume(PreparedDomainGeometry, const DomainSettings &, const EquationSystem &,
+                     Diagnostics::SetupProgress, std::optional<CFV::FiniteVolumePlan>,
+                     std::optional<CFV::VariationalReconstructionPlan> = {}, const FiniteVolume *source = nullptr,
+                     CFV::DerivedDataTransfer *transfer = nullptr);
         void ValidateBoundaryLayout(const BoundaryInputs &input) const;
         enum class BoundaryTarget
         {
@@ -223,8 +246,9 @@ namespace DNDS::Cauchy
             /// perfect-gas flow5 field and never changes the outer schedule.
             RHSKernelPolicy rhsKernel;
             bool captureBoundaryFlux;
-            constexpr explicit WorkspaceOptions(RHSKernelPolicy policy = RHSKernelPolicy::Auto, bool capture = false)
-                : rhsKernel(policy), captureBoundaryFlux(capture) {}
+            bool observeSpatialResidual;
+            constexpr explicit WorkspaceOptions(RHSKernelPolicy policy = RHSKernelPolicy::Auto, bool capture = false, bool observe = false)
+                : rhsKernel(policy), captureBoundaryFlux(capture), observeSpatialResidual(observe) {}
         };
         struct Workspace;
         struct MeanWorkspace;
@@ -279,6 +303,7 @@ namespace DNDS::Cauchy
             std::optional<Runtime::ExecutionStream> stream;
             /// Unscaled integrated source contribution returned alongside the correction rate.
             OptionalRef<const Runtime::Array<real>> sourceDerivative;
+            OptionalRef<IterationChecks> checks;
             explicit JacobianContext(Workspace &scratch) : workspace(scratch) {}
             JacobianContext(const ReconstructionState &state, Workspace &scratch)
                 : workspace(scratch), reconstruction(state) {}
@@ -443,6 +468,7 @@ namespace DNDS::Cauchy
         /// finalized limiter/PP coefficients and LVR history. Used when a new
         /// DITR midpoint starts from the accepted endpoint publication while
         /// both stages continue to share scratch.
+        void BeginLimitedVRStage(ReconstructionState &state) const;
         void CopyReconstructionState(ReconstructionState &destination,
                                      const ReconstructionState &source,
                                      std::optional<Runtime::ExecutionStream> stream = {}) const;
@@ -598,7 +624,7 @@ namespace DNDS::Cauchy
             explicit RHSOperator(std::shared_ptr<const ReadData> read) : _read(std::move(read)) {}
             template <FailurePolicy policy>
             RHSKernelDiagnostics ApplyFluxImpl(const RHSReadViews &input, const RHSWriteViews &output,
-                                               CFV::ReconstructionRegion region, real time) const;
+                                               CFV::ReconstructionRegion region, real time, OptionalRef<NumericalStatus> status = {}) const;
             template <FailurePolicy policy>
             void AddSourceImpl(const RHSReadViews &input, const RHSWriteViews &output,
                                CFV::ReconstructionRegion region, real time) const;
@@ -620,7 +646,7 @@ namespace DNDS::Cauchy
             /// volume sources remain a separate equation operator. Kernel
             /// invariant and disabled-fallback failures abort directly.
             RHSKernelDiagnostics ApplyFluxBorrowedFatal(const RHSReadViews &input, const RHSWriteViews &output,
-                                                        CFV::ReconstructionRegion region = CFV::ReconstructionRegion::All, real time = 0) const;
+                                                        CFV::ReconstructionRegion region = CFV::ReconstructionRegion::All, real time = 0, OptionalRef<NumericalStatus> status = {}) const;
             /// Overwrite selected residual rows with integrated face flux only.
             /// Optional faceFlux follows the documented canonical face order.
             RHSKernelDiagnostics ApplyFlux(const RHSReadViews &input, const RHSWriteViews &output,
@@ -660,6 +686,8 @@ namespace DNDS::Cauchy
             OptionalRef<const AuxiliaryValues> auxiliary = {}, OptionalRef<Runtime::Array<real>> sourceDerivative = {}) const;
         void AddSource(const EquationDofs &state, EquationDofs &residual,
                        const ReconstructionState &reconstruction, Workspace &workspace, real time = 0) const;
+        /// Domain-local slots in the same order used by JacobianSample.
+        std::vector<std::vector<index>> JacobianColumns() const;
         /// Allocate a fixed cell-face-cell matrix stencil using the prototype's
         /// native row space. No payload is copied from the prototype. Evaluated
         /// mode omits off-diagonal storage; PrepareJacobian supplies its frozen
@@ -699,6 +727,21 @@ namespace DNDS::Cauchy
                              std::optional<JacobianContext> context = std::nullopt) const;
         FiniteVolume(ssp<Geom::UnstructuredMesh> mesh, const DomainSettings &settings, const EquationSystem &equation,
                      Diagnostics::SetupProgress progress = {});
+        /// Shared setup with explicit Cartesian physical-solid activity or the
+        /// existing unstructured no-hole geometry. Numerical dispatch remains
+        /// below this facade; a new geometry never selects another schedule.
+        FiniteVolume(PreparedDomainGeometry geometry, const DomainSettings &settings, const EquationSystem &equation,
+                     Diagnostics::SetupProgress progress = {});
+        /// Rebuild a stage's active-face operators on the current tree and
+        /// its exact algebraic ordering. Keep the same material motion laws.
+        FiniteVolume WithImmersedStage(PreparedDomainGeometry geometry) const;
+        /// Construct a detached destination with fresh routing and workspaces.
+        FiniteVolume Redistribute(CFV::DerivedDataTransfer &, CFV::DerivedDataPolicy,
+                                  Runtime::ExecutionContext, Diagnostics::SetupProgress = {}) const;
+        void TransferReconstruction(ReconstructionState &, const ReconstructionState &, CFV::DerivedDataTransfer &) const;
+        BoundaryInputs TransferBoundaryInputs(const FiniteVolume &source, const BoundaryInputs &,
+                                              CFV::DerivedDataTransfer &, BoundaryMigrationCache &,
+                                              std::optional<Physics::Chemistry::ChemicalWorkerPool> workers = {}) const;
         /// Explicit synchronous setup placement of immutable spatial inputs.
         /// The returned handle uses the same FV API/row spaces; numerical
         /// kernels are still selected by each operator. Does not move means,
@@ -709,6 +752,7 @@ namespace DNDS::Cauchy
         Runtime::Device Device() const { return Metrics().Device(); }
         bool SharesPlan(const FiniteVolume &other) const { return _data && _data == other._data; }
         const CFV::FiniteVolumePlan &Metrics() const;
+        const NumericalReductions &Reductions() const;
         /// Bind through the metric space with this domain's explicit MPI
         /// launch policy. Setup remains collective in either policy.
         Runtime::TransferBinding BindHalo(CFV::FVField &field) const;
@@ -719,9 +763,13 @@ namespace DNDS::Cauchy
         const DomainSettings &Settings() const;
         /// Whether an active boundary on any domain rank fixes ACM pressure.
         bool HasPressureBoundary() const;
+        /// Resolved BC semantics shared by domain component/gauge admission.
+        bool IsPressureAnchorZone(int zone) const;
         /// Variational-only polynomial publication. P0 and explicit P1 return
         /// an empty borrow and construct no hidden Taylor/VR plan.
         OptionalRef<const CFV::VariationalReconstructionPlan> PolynomialReconstruction() const;
+        const PreparedDomainGeometry &PreparedGeometry() const;
+        /// Checked access to the unstructured specialization.
         const Geom::UnstructuredMesh &Mesh() const;
         /// Managed host geometry access for setup/reporting operators. Retains
         /// the mesh generation and requested arrays; no unmanaged borrow escapes.
@@ -839,6 +887,13 @@ namespace DNDS::Cauchy
         /// Project the corrected first-layer ACM SST omega mean after a nonlinear update.
         /// The defect, assembled Jacobian and wall-face omega retain their own definitions.
         void ApplyResolvedCellOmega(Runtime::EagerEngine &, const Runtime::ExecutionStream &, EquationDofs &candidate) const;
+        /// Project first-cell turbulence targets during state preparation or
+        /// correction. Bits 0 and 1 select SA/k and omega respectively.
+        void ApplyRANSWallFunction(Runtime::EagerEngine &, const Runtime::ExecutionStream &, EquationDofs &state,
+                                   real time, uint8_t columns = 3) const;
+        void BuildRANSWallFunctionTargets();
+        const Runtime::MetadataBuffer<uint8_t> &WallFunctionConstraintMasks() const;
+        bool HasRANSWallFunctionTargets() const;
         /// Prepare the complete equation mean-state predicate. Mixtures require
         /// their retained worker pool exactly once here; subsequent row checks
         /// perform no EOS inversion or worker acquisition.
@@ -903,8 +958,14 @@ namespace DNDS::Cauchy
         /// no generic per-BC integration history files are implemented.
         Vector3 LastBoundaryForce(const Workspace &workspace, const std::vector<int> &zones,
                                   std::optional<Runtime::ExecutionStream> stream = {}) const;
+        /// Collective per-zone integral of conservative face flux, tangential
+        /// force, and area from the last completed RHS evaluation, preserving
+        /// Cauchy/Euler's negative outward flux sign.
+        std::vector<BoundaryFluxIntegral> LastBoundaryFluxIntegrals(
+            const Workspace &workspace, const std::vector<int> &zones,
+            std::optional<Runtime::ExecutionStream> stream = {}) const;
         /// All conservative blocks plus mean thermodynamic/species fields and
-        /// reconstructed boundary traces. Reads an observation workspace only;
+        /// reconstructed boundary traces. Reads the supplied spatial workspace;
         /// does not modify the production reconstruction or any state values.
         void WriteVisualization(const EquationDofs &state, const ReconstructionState &reconstruction, const Workspace &workspace,
                                 const std::string &prefix, real time, int hdfDeflateLevel,
@@ -912,11 +973,21 @@ namespace DNDS::Cauchy
 
     private:
         friend class Domain;
+        std::shared_ptr<const BoundaryOutputGeometry> StatisticsBoundary() const;
+        /// A null cell destination skips volume evaluation and transfer, including on CUDA.
+        void CaptureHostFields(const EquationDofs &, const Workspace &, bool capture,
+                               const std::optional<Physics::Chemistry::ChemicalWorkerPool> &,
+                               Runtime::EagerEngine &, const Runtime::ExecutionStream &, OutputStaging &,
+                               Runtime::Array<real> *, std::optional<Runtime::Array<real>> &) const;
+        OptionalRef<const EquationDofs> LastSpatialResidual(const Workspace &) const;
+        std::optional<real> LastBoundaryFluxTime(const Workspace &) const;
+        void InvalidateSpatialObservation(Workspace &) const;
         /// Pack the observation and stage immutable host fields on the supplied lane.
         PreparedVisualization PackVisualization(const EquationDofs &, const ReconstructionState &, const Workspace &,
                                                 real time, int hdfDeflateLevel,
                                                 const std::optional<Physics::Chemistry::ChemicalWorkerPool> &workers,
-                                                Runtime::EagerEngine &, const Runtime::ExecutionStream &, OutputStaging &) const;
+                                                Runtime::EagerEngine &, const Runtime::ExecutionStream &, OutputStaging &,
+                                                std::optional<BoundaryFluxOrigin> origin = {}) const;
 
     public:
         /// Complete numerical observation before returning immutable host file
@@ -939,8 +1010,13 @@ namespace DNDS::Cauchy
         /// numerical CPU/CUDA dispatch does not alter the enclosing schedule.
         MeanGradients BuildMeanGradientsImpl(EquationDofs &, OptionalRef<Workspace>) const;
         void EnsureMeanGradientWorkspace(EquationDofs &, Workspace &) const;
+        /// CFV preserves inactive outputs. Cauchy publishes neutral auxiliary
+        /// gradient rows without reading solid states; all-active plans skip it.
+        void SubmitInactiveGradientRows(Runtime::EagerEngine &, const Runtime::ExecutionStream &,
+                                        Runtime::Array<real> &) const;
         void SubmitMeanGradientRows(Runtime::EagerEngine &, const Runtime::ExecutionStream &,
-                                    const EquationDofs &, MeanGradients &, CFV::ReconstructionRegion) const;
+                                    const EquationDofs &, MeanGradients &, CFV::ReconstructionRegion,
+                                    OptionalRef<CFV::FVField> barthOutput = {}) const;
         void CheckMeanGradientBoundary(const MeanGradients &) const;
         void SubmitMeanGradientBoundary(Runtime::EagerEngine &, const Runtime::ExecutionStream &,
                                         const EquationDofs &, MeanGradients &, real time,
@@ -954,15 +1030,16 @@ namespace DNDS::Cauchy
                                                         Runtime::EagerEngine &, const Runtime::ExecutionStream &,
                                                         const Runtime::ExecutionStream &, real time,
                                                         std::optional<Physics::Chemistry::ChemicalWorkerPool>,
-                                                        AuxiliaryInputs, bool exchangeMeans) const;
+                                                        AuxiliaryInputs, bool exchangeMeans,
+                                                        OptionalRef<CFV::FVField> barthOutput = {}) const;
         /// Publish the queued gradient/auxiliary generations after completion.
         void FinishMeanGradientAuxValues(const EquationDofs &, AuxiliaryValues &, MeanGradients &,
                                          AuxiliaryPreparation &) const;
         /// Established fixed perfect-gas Roe leaf selected by the equation
         /// Jacobian resolver. It is not a second public state API.
-        void PrepareFlow5Jacobian(const CFV::FVField &state, const AuxiliaryValues &auxiliary,
+        void PrepareFlow5Jacobian(const EquationDofs &state, const AuxiliaryValues &auxiliary,
                                   const Runtime::Array<real> &inversePseudoTime, LinearProblemContext &output,
-                                  JacobianPreparation controls, real time) const;
+                                  JacobianPreparation controls, real time, const JacobianContext &context) const;
         /// @see docs/architecture/CauchyDispatch.md (CUDA flux Jacobian).
         void PrepareDeviceJacobian(const EquationDofs &, const AuxiliaryValues &, const Runtime::Array<real> &inversePseudoTime,
                                    LinearProblemContext &, JacobianPreparation, real time, const JacobianContext &) const;
@@ -974,19 +1051,24 @@ namespace DNDS::Cauchy
         std::shared_ptr<Workspace> BuildWorkspaceImpl(EquationDofs &state,
                                                       std::optional<Physics::Chemistry::ChemicalWorkerPool> workers,
                                                       bool meanOnly, WorkspaceOptions options = WorkspaceOptions()) const;
+        friend class NonlinearSolver;
+        void ExecuteImpl(EquationDofs &, ReconstructionState &, Workspace &, DomainExecutionContext &,
+                         FiniteVolumeEvaluation, OptionalRef<SpatialPublication>) const;
         void EvaluateImpl(EquationDofs &state, OptionalRef<EquationDofs> residual,
                           ReconstructionState &reconstruction, Workspace &workspace, Runtime::EagerEngine &engine,
                           const Runtime::ExecutionStream &compute,
                           const Runtime::ExecutionStream &communication, real time,
                           OptionalRef<AuxiliaryValues> auxiliary = {},
-                          OptionalRef<const QueuedEvaluationDependency> dependency = {}, OptionalRef<Runtime::Array<real>> sourceDerivative = {}) const;
+                          OptionalRef<const QueuedEvaluationDependency> dependency = {}, OptionalRef<Runtime::Array<real>> sourceDerivative = {},
+                          const std::function<void()> &submitResidualConsumer = {}, OptionalRef<SpatialPublication> publication = {},
+                          bool seedSweep = false) const;
         void ValidateEquationSourceJacobian(const EquationDofs &state,
                                             const JacobianContext &context, real time) const;
         bool AddEquationSourceJacobian(const EquationDofs &state,
                                        const JacobianContext &context,
                                        const Runtime::Array<real>::WriteLease &diagonal, DiagonalStorage storage,
                                        real scale, PointEvaluator &evaluator,
-                                       OptionalRef<const EquationFVDetail::MeanLinearizationOutput> linearization = {}, bool rowMajorBlocks = false) const;
+                                       OptionalRef<const EquationFVDetail::MeanLinearizationOutput> linearization = {}, bool rowMajorBlocks = false, JacobianAssemblyMap mapping = {}) const;
         index PrepareFaceCharacteristicMatrices(const EquationDofs &state,
                                                 Runtime::Array<real> &forward,
                                                 Runtime::Array<real> &inverse,
@@ -1018,6 +1100,8 @@ namespace DNDS::Cauchy
         std::optional<EquationDofs> _coefficients;
         std::vector<CFV::FVField> _gradients;
         std::vector<uint64_t> _meanVersions, _reconstructionVersions;
+        std::optional<Runtime::Array<real>> _turbulence;
+        uint64_t _turbulenceVersion = 0;
         Kind _kind = Kind::Constant;
         InterfaceDonorPublication(std::shared_ptr<const FiniteVolume::Data> owner,
                                   EquationDofs means)
@@ -1028,6 +1112,8 @@ namespace DNDS::Cauchy
         /// Historical packet provenance remains valid after these arrays advance.
         const std::vector<uint64_t> &MeanVersions() const { return _meanVersions; }
         const std::vector<uint64_t> &ReconstructionVersions() const { return _reconstructionVersions; }
+        /// The same finalized coefficients serve face and volume samples.
+        CFV::DonorInputs SamplingInputs(index field) const;
         /// Pre-sampling local validation; no leases, MPI, sampling or refresh.
         /// Do not revalidate against live arrays when consuming a frozen packet.
         void Validate() const;

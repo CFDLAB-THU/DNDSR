@@ -4,6 +4,40 @@
 
 namespace DNDS::ODE
 {
+    /// Semi-explicit DAEs with diagonal 0/1 mass may use only the
+    /// differential part of known rates in each implicit equation.
+    /// The algebraic equation then constrains the current stage itself.
+    /// Keep the raw rates intact for diagnostics and convergence checks.
+    enum class RateHistory
+    {
+        Full,
+        DifferentialOnly
+    };
+
+    namespace Detail
+    {
+        template <class Operations, class State>
+        void AddHistoryRate(RateHistory history, Operations &ops, State &out, real weight, const State &rate)
+        {
+            if (history == RateHistory::DifferentialOnly)
+                ops.PhysicalAxpy(out, weight, rate);
+            else
+                ops.Axpy(out, weight, rate);
+        }
+
+        // Field backends can name time integration storage. Plain vector backends only allocate.
+        template <class Operations, class State>
+        auto NewTimeStorage(const State &prototype, const char *name, int) -> decltype(Operations::NewVector(prototype, name))
+        {
+            return Operations::NewVector(prototype, name);
+        }
+        template <class Operations, class State>
+        State NewTimeStorage(const State &prototype, const char *, long)
+        {
+            return Operations::NewVector(prototype);
+        }
+    }
+
     /// Normalized equation r = resOther + rhsScale * F(U,t) - inverseDt * (M U).
     /// inverseDt is the reciprocal physical step (zero for steady or spatial-only
     /// evaluation). The equation adapter applies M to state operands only.

@@ -4,6 +4,7 @@
 #include "Cauchy/IO/ProgressOutput.hpp"
 #include "Cauchy/IO/OutputPlan.hpp"
 #include "Cauchy/IO/OutputQueue.hpp"
+#include "Cauchy/IO/OutputQueueState.hpp"
 
 #include <chrono>
 #include <filesystem>
@@ -48,6 +49,36 @@ TEST_CASE("Output queue snapshots precede later mutations and writes stay ordere
     CHECK_FALSE(wrongThread.load());
     CHECK(observed == std::vector<int>{1, 2, 3, 4, 5});
     queue.Close();
+}
+
+TEST_CASE("Output queue counts active writers and recovers from rejected preparation")
+{
+    using Queue = DNDS::Cauchy::OutputQueue;
+    DNDS::Cauchy::OutputQueueState state{2};
+    CHECK_FALSE(state.MustWait(1));
+    CHECK(state.MustWait(2));
+    state.running = true;
+    CHECK(state.MustWait(1));
+    CHECK_FALSE(state.Drained(0));
+    state.closing = true;
+    CHECK_FALSE(state.MustWait(1));
+
+    Queue queue([](std::exception_ptr) {}, 1);
+    CHECK_THROWS(queue.Enqueue([&]() -> Queue::Action
+                               { queue.Drain(); return {}; }));
+    CHECK_THROWS(queue.Enqueue([&]() -> Queue::Action
+                               { queue.Close(); return {}; }));
+    CHECK_THROWS(queue.Enqueue([]() -> Queue::Action
+                               { throw std::runtime_error("failed capture"); }));
+    bool written = false;
+    queue.Enqueue([&]() -> Queue::Action
+                  { return [&]
+                    { written = true; }; });
+    queue.Close();
+    CHECK(written);
+    queue.Close();
+    CHECK_THROWS(queue.Enqueue([]() -> Queue::Action
+                               { return [] {}; }));
 }
 
 TEST_CASE("Output queue records a terminal writer failure without running later work")
@@ -144,6 +175,10 @@ TEST_CASE("One progress controller constructs iteration stage and step CSV rows"
         C::AcceptedStepProgress step;
         step.diagnostics[0] = 11;
         step.diagnostics[4] = .125;
+        auto &motion = step.motion.emplace();
+        motion.oversetEpoch = 2;
+        motion.repartitioned = true;
+        motion.migratedForegroundCells = 17;
         output.StepEnd({3, 7, 6, 5, 1, .3, .01, 2.2}, step, true, false);
         output.Flush();
         resume = output.HistoryPosition();
@@ -176,7 +211,7 @@ TEST_CASE("One progress controller constructs iteration stage and step CSV rows"
     CHECK(std::stod(iteration.at("wall")) == doctest::Approx(2.02));
     CHECK(iteration.at("attempt") == "1");
     CHECK(iteration.at("status") == "0");
-    CHECK(iteration.at("res_rho") == "2.00000000e+00");
+    CHECK(std::stod(iteration.at("res_rho")) == doctest::Approx(2.0));
     CHECK(stage.at("stage") == "1");
     CHECK(stage.at("iteration") == "-1");
     CHECK(stage.at("status") == "1");
@@ -191,10 +226,15 @@ TEST_CASE("One progress controller constructs iteration stage and step CSV rows"
     CHECK(accepted.at("coupled_stage") == "-1");
     CHECK(accepted.at("iteration") == "-1");
     CHECK(accepted.at("status") == "2");
-    CHECK(accepted.at("mass") == "1.10000000e+01");
+    CHECK(accepted.at("overset_epoch") == "2");
+    CHECK(accepted.at("overset_repartitioned") == "1");
+    CHECK(accepted.at("overset_migrated_fg_cells") == "17");
+    CHECK(std::stod(accepted.at("mass")) == doctest::Approx(11.0));
     const auto resumed = ReadRow(second, header);
+    CHECK(resumed.at("overset_repartitioned").empty());
+    CHECK(resumed.at("overset_migrated_fg_cells").empty());
     CHECK(resumed.at("step") == "4");
-    CHECK(resumed.at("mass") == "1.20000000e+01");
+    CHECK(std::stod(resumed.at("mass")) == doctest::Approx(12.0));
     CHECK_FALSE(std::getline(second, line));
     CHECK_FALSE(std::filesystem::exists(bare + "_2.csv"));
     std::filesystem::remove_all(directory);
@@ -223,6 +263,7 @@ TEST_CASE("Steady ACM SST progress groups console residuals and displays an infi
         iteration.iteration = 1;
         iteration.residual = {1, 2, 3, 4, 5, 6};
         iteration.pseudoCFL = 7;
+        iteration.reconstructionPositivity = {3, .125};
         output.CaptureIteration(iteration, 0);
         output.FlushIterations();
         C::AcceptedStepProgress step;
@@ -239,6 +280,8 @@ TEST_CASE("Steady ACM SST progress groups console residuals and displays an infi
         REQUIRE(std::getline(events, line));
         CHECK(line.find("res flow4 [1.000e+00 2.000e+00 3.000e+00 4.000e+00] kOmega [5.000e+00 6.000e+00]") != std::string::npos);
         CHECK(line.find("t,dt,CFL [0.000e+00,inf,7.000e+00]") != std::string::npos);
+        if (i == 0)
+            CHECK(line.find("PP [rec(3,0.125),rhs(0,1.000),inc(0,1.000)]") != std::string::npos);
     }
     std::ifstream history(bare + ".csv");
     REQUIRE(std::getline(history, line));
@@ -277,6 +320,14 @@ TEST_CASE("Resolved output plan centralizes names cadence inheritance and exact 
     CHECK(restored.nextVisualizationTime == 3);
     CHECK(restored.history[1].block == 4);
     CHECK(restored.history[1].line == 5);
+    auto rescheduled = settings;
+    rescheduled.checkpointInterval = 11;
+    rescheduled.checkpointTimeInterval = .1;
+    const auto rescheduledState = C::OutputPlan(rescheduled, 2).RestoreState(state.ToJson(), .5);
+    CHECK(rescheduledState.checkpointInterval == 11);
+    CHECK(rescheduledState.nextCheckpointTime == 6);
+    CHECK(rescheduledState.history[1].block == 4);
+    CHECK(rescheduledState.history[1].line == 5);
     auto changed = settings;
     changed.prefix += "-new";
     const C::OutputPlan changedPlan(changed, 2);

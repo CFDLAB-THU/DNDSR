@@ -2,9 +2,10 @@
 
 #include "CFV/Plans/FiniteVolumePlan.hpp"
 #include "CFV/Plans/PolynomialSamplingPlan.hpp"
-#include "Geom/Interface/BoundaryInterface.hpp"
+#include "Geom/Interface/DistributedDonorPointRoute.hpp"
 #include "DNDS/Runtime/Communication/SparseBatchExchange.hpp"
 #include "DNDS/Runtime/Execution/EagerEngine.hpp"
+#include "DNDS/Core/IndexBounds.hpp"
 
 namespace DNDS::CFV
 {
@@ -55,15 +56,15 @@ namespace DNDS::CFV
         struct Data
         {
             std::optional<FiniteVolumePlan> metrics;
-            Geom::DistributedInterfacePointMap map;
-            Runtime::Array<index> cells;
+            Geom::DistributedDonorPointRoute map;
+            Runtime::Array<LocalIndex> cells;
             Runtime::Array<real> points;
             Runtime::RowTransferPlan returnRoute;
             std::optional<PolynomialSamplingPlan> sampling;
             Data(std::optional<FiniteVolumePlan> finiteVolume,
                  std::optional<VariationalReconstructionPlan> rec,
-                 Geom::DistributedInterfacePointMap correspondence,
-                 Runtime::Array<index> rows, Runtime::Array<real> locations, Runtime::RowTransferPlan route,
+                 Geom::DistributedDonorPointRoute correspondence,
+                 Runtime::Array<LocalIndex> rows, Runtime::Array<real> locations, Runtime::RowTransferPlan route,
                  Runtime::ExecutionContext execution)
                 : metrics(std::move(finiteVolume)),
                   map(std::move(correspondence)), cells(std::move(rows)),
@@ -98,6 +99,10 @@ namespace DNDS::CFV
             : DistributedInterfaceSamplingPlan(std::nullopt,
                                                std::move(reconstruction),
                                                std::move(map)) {}
+        DistributedInterfaceSamplingPlan(VariationalReconstructionPlan reconstruction, Geom::DistributedDonorPointRoute map)
+            : DistributedInterfaceSamplingPlan(std::nullopt, std::make_optional(std::move(reconstruction)), std::move(map)) {}
+        DistributedInterfaceSamplingPlan(std::optional<VariationalReconstructionPlan> reconstruction, Geom::DistributedDonorPointRoute map)
+            : DistributedInterfaceSamplingPlan(std::nullopt, std::move(reconstruction), std::move(map)) {}
         /// Metrics-only construction supports P0 and physical-gradient P1.
         /// A local donor rank supplies metrics even when it has no VR plan;
         /// nonmembers supply neither while retaining the collective route.
@@ -106,21 +111,29 @@ namespace DNDS::CFV
             std::optional<VariationalReconstructionPlan> reconstruction,
             Geom::DistributedInterfacePointMap map,
             Runtime::ExecutionContext execution = Runtime::ExecutionContext::Host())
+            : DistributedInterfaceSamplingPlan(std::move(metrics), std::move(reconstruction),
+                                               Geom::DistributedDonorPointRoute::FromSurface(std::move(map)), execution) {}
+        /// Common geometry route: volume queries need no fabricated boundary
+        /// patch. Coordinate frames and time identity belong to the retained
+        /// route; reconstruction still evaluates in its reference mesh frame.
+        DistributedInterfaceSamplingPlan(
+            std::optional<FiniteVolumePlan> metrics,
+            std::optional<VariationalReconstructionPlan> reconstruction,
+            Geom::DistributedDonorPointRoute map,
+            Runtime::ExecutionContext execution = Runtime::ExecutionContext::Host())
         {
             const auto context = map.Context();
-            const MPIInfo mpi(context->Communicator());
             // Do not derive Metrics() in the delegating-constructor argument
             // list: C++17 may move `reconstruction` before evaluating another
             // argument. Resolve it here while the optional still owns its plan.
-            if (!metrics && reconstruction)
-                metrics.emplace(reconstruction->Metrics());
-            std::vector<std::vector<index>> destinations;
-            Runtime::Array<index> cells;
-            Runtime::Array<real> points;
             std::optional<FiniteVolumeRead> geometryPin;
             context->LocalStage([&]
                                 {
+                if (!metrics && reconstruction)
+                    metrics.emplace(reconstruction->Metrics());
                 map.Validate();
+                DNDS_check_throw_info(!map.HostOnly() || execution.device == Runtime::Device::Host(),
+                                      "volume overset sampling is CPU-only");
                 DNDS_check_throw_info(bool(metrics) == map.HasLocalDonor(),
                                       "sampling donor-domain participation differs from the geometric map");
                 if (metrics)
@@ -128,7 +141,7 @@ namespace DNDS::CFV
                     metrics->Validate();
                     geometryPin.emplace(metrics->AcquireRead(metrics->Device() == Runtime::Device::Host() ? Runtime::ExecutionContext::Host() : execution));
                     DNDS_check_throw_info(
-                        map.Donor().Cells().SameOrder(metrics->Cells()),
+                        map.DonorCells().SameOrder(metrics->Cells()),
                         "distributed interface and reconstruction mesh/order differ");
                     if (reconstruction)
                     {
@@ -138,36 +151,36 @@ namespace DNDS::CFV
                             "interface VR and finite-volume metrics differ");
                     }
                 }
-                destinations.resize(size_t(mpi.size));
-                cells = Runtime::Array<index>(Runtime::RowLayout::Dense(map.Size(), 1));
-                points = Runtime::Array<real>(Runtime::RowLayout::Dense(map.Size(), 3));
-                auto c = cells.Write();
-                auto p = points.Write();
-                for (index iQuery = 0; iQuery < map.Size(); ++iQuery)
+                // Extract shared immutable buffers before moving map: C++17
+                // does not order arguments to the Data constructor.
+#if DNDS_CFV_LOCAL_IDX_WIDTH == 64
+                auto cells = map.DonorQueryCells();
+#else
+                // Geometry owns the wide donor identities and the route.
+                // Narrow only the already routed local sampling addresses.
+                const auto &sourceCells = map.DonorQueryCells();
+                Runtime::Array<LocalIndex> cells(Runtime::RowLayout::Dense(sourceCells.RowCount(), 1));
                 {
-                    const auto match = map.Get(iQuery);
-                    DNDS_check_throw_info(match.donorRank >= 0 && match.donorRank < mpi.size, "invalid donor rank");
-                    destinations[match.donorRank].push_back(iQuery);
-                    c.View()(iQuery, 0) = match.donorOwnedCell;
-                    for (int d = 0; d < 3; ++d)
-                        p.View()(iQuery, d) = match.geometry.donorPoint[d];
-                } });
-            const auto route = Runtime::SparseBatchExchange::Build(context, map.Size(), std::move(destinations));
-            cells = route.Exchange(cells);
-            points = route.Exchange(points);
-            context->LocalStage([&]
-                                {
-                auto read = cells.Read();
-                for (index iQuery = 0; iQuery < cells.RowCount(); ++iQuery)
-                    DNDS_check_throw_info(
-                        metrics && read.View()(iQuery, 0) >= 0 &&
-                            read.View()(iQuery, 0) < metrics->NumCell(),
-                        "selected donor row is not owned by its destination");
+                    const auto source = sourceCells.Read();
+                    auto destination = cells.Write();
+                    for (index row = 0; row < cells.RowCount(); ++row)
+                        destination.View()(row, 0) = IndexBounds::Cast<LocalIndex>(
+                            source.View()(row, 0), "CFV interface donor cell");
+                }
+#endif
+                auto points = map.DonorQueryPoints();
+                auto returnRoute = map.ReturnRoute();
                 _data = std::make_shared<Data>(
                     std::move(metrics), std::move(reconstruction), std::move(map),
-                    std::move(cells), std::move(points), route.Route().Reverse(), execution); });
+                    std::move(cells), std::move(points), std::move(returnRoute), execution); });
         }
         index Size() const { return _data->map.Size(); }
+        Geom::DonorRouteIdentity GeometryIdentity() const { return _data->map.Identity(); }
+        void ValidateGeometryFor(const std::shared_ptr<const void> &publication, Geom::DonorRouteIdentity identity) const
+        {
+            _data->map.ValidateFor(publication, identity);
+            Validate();
+        }
         Runtime::Device Device() const { return _data->cells.GetDevice(); }
         /// Explicit immutable setup placement; routing and identity are shared.
         /// Retains only the sampling cache, not a VR matrix/workspace owner.

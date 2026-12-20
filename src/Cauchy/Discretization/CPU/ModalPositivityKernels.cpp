@@ -5,7 +5,8 @@ namespace DNDS::Cauchy::CPU
 {
     namespace
     {
-        NumericalResult<ModalPositivityStatistics> CellRange(const ModalPositivityRequest &request,
+        template <class Geometry>
+        NumericalResult<ModalPositivityStatistics> CellRange(const ModalPositivityRequestT<Geometry> &request,
                                                              ModalPositivityWorkerScratch &scratch, index begin, index end) noexcept
         {
             using namespace ModalPositivityDetail;
@@ -18,13 +19,21 @@ namespace DNDS::Cauchy::CPU
             const PointRows lower{{scratch.lower.data(), index(scratch.lower.size())}, p.components};
             for (index iCell = begin; iCell < end; ++iCell)
             {
+                if (!request.geometry.IsActive(iCell))
+                {
+                    if (request.beta.RowCount())
+                        request.beta(iCell, 0) = 1;
+                    if (request.degree.RowCount())
+                        request.degree(iCell, 0) = p.maxOrder;
+                    continue; // Preserve supplied coefficient bytes, including refresh.
+                }
                 for (int j = 0; j < p.components; ++j)
                     mean[j] = request.means(iCell, j);
                 for (index k = 0; k < coefficients.size(); ++k)
                     coefficients[k] = request.refresh ? request.initial(iCell, k) : request.coefficients(iCell, k);
                 const index points = request.geometry.PointNumber(iCell);
                 DNDS_assert(points <= request.geometry.maximumCellPoints);
-                const Sampler sample{request.geometry, iCell, points, mean, p.modes};
+                const Sampler<Geometry> sample{request.geometry, iCell, points, mean, p.modes};
                 sample(coefficients, higher);
                 auto result = SelectAndCompress(p, mean, coefficients, reference, higher, lower, points, sample);
                 if (!result.status)
@@ -49,8 +58,10 @@ namespace DNDS::Cauchy::CPU
                             return status.At(iCell);
                     }
                 }
-                request.degree(iCell, 0) = result.degree;
-                request.beta(iCell, 0) = result.beta;
+                if (request.degree.RowCount())
+                    request.degree(iCell, 0) = result.degree;
+                if (request.beta.RowCount())
+                    request.beta(iCell, 0) = result.beta;
                 if (result.beta < 1)
                 {
                     ++statistics.limited;
@@ -60,10 +71,12 @@ namespace DNDS::Cauchy::CPU
             return statistics;
         }
     }
+    template <class Geometry>
     NumericalResult<ModalPositivityStatistics> LimitPositiveModalCoefficients(
-        const ModalPositivityRequest &request, SpanView<ModalPositivityWorkerScratch> workers) noexcept
+        const ModalPositivityRequestT<Geometry> &request, SpanView<ModalPositivityWorkerScratch> workers) noexcept
     {
-        if (workers.empty())
+        if (workers.empty() || (request.beta.RowCount() && request.beta.RowCount() != request.means.ownedRows) ||
+            (request.degree.RowCount() && request.degree.RowCount() != request.means.ownedRows))
             return NumericalStatus{NumericalError::InvalidInput};
         OMP::ForRows(0, workers.size(), [&](index iWorker)
                      {
@@ -82,4 +95,11 @@ namespace DNDS::Cauchy::CPU
         }
         return result;
     }
+#define DNDS_INSTANTIATE_PP(Geometry) \
+    template NumericalResult<ModalPositivityStatistics> LimitPositiveModalCoefficients(const ModalPositivityRequestT<Geometry> &, SpanView<ModalPositivityWorkerScratch>) noexcept;
+    DNDS_INSTANTIATE_PP(ModalPositivityGeometry)
+    DNDS_INSTANTIATE_PP(ModalPositivityGeometryT<FiniteVolumeStencilView>)
+    DNDS_INSTANTIATE_PP(ModalPositivityGeometryT<CartesianFiniteVolumeStencilView<2>>)
+    DNDS_INSTANTIATE_PP(ModalPositivityGeometryT<CartesianFiniteVolumeStencilView<3>>)
+#undef DNDS_INSTANTIATE_PP
 }

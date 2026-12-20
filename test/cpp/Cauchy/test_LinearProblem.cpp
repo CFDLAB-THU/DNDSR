@@ -19,6 +19,24 @@ using Field = A::DofField<DNDS::real>;
 using Matrix = Eigen::Matrix<double, 5, 5>;
 using Vector = Eigen::Matrix<double, 5, 1>;
 
+TEST_CASE("Linear CSR width and rank-local traversal width are independent")
+{
+    CHECK(C::ResolveLinearIndices("auto") == C::DefaultLinearStorage);
+    CHECK(C::ResolveLinearIndices("int32") == C::LinearIndexStorage::Int32);
+    CHECK(C::ResolveLinearIndices("int64") == C::LinearIndexStorage::Int64);
+    const std::vector<DNDS::index> row{0}, empty;
+    const C::LinearPatternStorage normal({{1}}, row, row, row, empty);
+    CHECK(normal.UsesInt32() == (DNDS_CAUCHY_LINEAR_IDX_WIDTH == 32));
+    const DNDS::index big = DNDS::index(std::numeric_limits<std::int32_t>::max()) + 1;
+    const C::LinearPatternStorage wide({{big}}, row, row, row, empty, C::LinearIndexStorage::Int64);
+    const auto access = wide.Read();
+    CHECK(access.View().columns[0][0] == big);
+    CHECK(access.View().order(0, 0) == 0);
+    static_assert(sizeof(C::LocalIndex) * CHAR_BIT == DNDS_CAUCHY_LOCAL_IDX_WIDTH);
+    static_assert(sizeof(DNDS::CFV::LocalIndex) * CHAR_BIT == DNDS_CFV_LOCAL_IDX_WIDTH);
+    static_assert(sizeof(C::DefaultLinearIndex) * CHAR_BIT == DNDS_CAUCHY_LINEAR_IDX_WIDTH);
+}
+
 TEST_CASE("Optional inverse refinement repairs the SST action and preserves truncated subspaces")
 {
     const auto a = CauchyTest::InverseRefinementBlock();
@@ -761,6 +779,52 @@ TEST_CASE("Queued linear actions retain expired owners and reject a submitted st
         CHECK(read.View()(0, 0) == 3);
         CHECK(read.View()(0, 1) == -2);
     }
+}
+
+TEST_CASE("LinearProblemContext rejects unsorted columns and ILU supports all 5 ordering modes")
+{
+    auto comm = std::make_shared<R::CommunicationContext>(MPI_COMM_WORLD);
+    const A::DofSpace space(comm, 4, 0, "ilu-ordering-test");
+    // Unsorted off-diagonal columns must be rejected (Plan 63-1 K6).
+    CHECK_THROWS(C::LinearProblemContext(space, 5, {{1}, {2, 0}, {1, 3}, {2}}, {}, C::DiagonalStorage::Block));
+    CHECK_THROWS(C::LinearProblemContext(space, 5, {{1, 1}, {0, 2}, {1, 3}, {2}}, {}, C::DiagonalStorage::Block));
+
+    const std::vector<std::vector<DNDS::index>> columns{{1}, {0, 2}, {1, 3}, {2}};
+    C::LinearProblemContext problem(space, 5, columns, {}, C::DiagonalStorage::Block);
+    FillMatrix(problem);
+    problem.InvertDiagonal();
+
+    Field rhs(space, 5), baseline(space, 5);
+    {
+        auto b = rhs.Owned().Write();
+        for (DNDS::index i = 0; i < 4; ++i)
+            for (int j = 0; j < 5; ++j)
+                b.View()(i, j) = RightHandSide(0, i)[j];
+    }
+
+    // All 5 exposed orderings (natural, rcm, boostRcm, boostMmd, metis) must factor and solve
+    // the system exactly with complete LU (fill = -1) and precondition cleanly with ILU(0).
+    for (const std::string ordering : {"natural", "rcm", "boostRcm", "boostMmd", "metis"})
+    {
+        CAPTURE(ordering);
+        for (int fill : {-1, 0})
+        {
+            CAPTURE(fill);
+            problem.PrepareILUStructure(fill, false, {}, ordering);
+            problem.FactorizeILU();
+            Field forward(space, 5), sol(space, 5), residual(space, 5);
+            problem.ApplyILU(rhs, forward, sol);
+            problem.Apply(sol, residual);
+            const auto res = residual.Owned().Read(), b = rhs.Owned().Read();
+            const double tol = (fill == -1) ? 1e-12 : 1e-2;
+            for (DNDS::index i = 0; i < 4; ++i)
+                for (int j = 0; j < 5; ++j)
+                    CHECK(res.View()(i, j) == doctest::Approx(b.View()(i, j)).epsilon(tol));
+        }
+    }
+
+    // Unknown ordering must throw.
+    CHECK_THROWS(problem.PrepareILUStructure(0, false, {}, "bogus"));
 }
 
 int main(int argc, char **argv)

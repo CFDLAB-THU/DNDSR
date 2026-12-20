@@ -1,7 +1,8 @@
 #pragma once
 
 #include "Physics/ReferenceScales.hpp"
-#include "nlohmann/json.hpp"
+#include "nlohmann/json_fwd.hpp"
+#include <string>
 #include <vector>
 
 namespace DNDS::Physics
@@ -23,8 +24,8 @@ namespace DNDS::Physics
             /// Constant-density [u,v,w,relative pressure,primitive RANS...].
             VelocityPressure
         };
-        Form form;
-        bool physical;
+        Form form{};
+        bool physical{};
         std::vector<real> values;
         static StateInput Parse(const nlohmann::ordered_json &input);
         static nlohmann::ordered_json Schema();
@@ -35,5 +36,8 @@ namespace DNDS::Physics
         /// Inverse unit conversion for expression seeds/output adapters. A
         /// state already in physical units is unchanged. No EOS conversion.
         void ToPhysicalUnits(const ReferenceScales &scales, const std::vector<real> &scalarScales);
+
+    private:
+        static StateInput FromTag(std::string type, std::vector<real> fields);
     };
 }

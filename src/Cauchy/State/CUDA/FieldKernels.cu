@@ -25,8 +25,8 @@ namespace DNDS::Cauchy::CUDA
                 return !b && (a || b.row < a.row) ? b : a;
             }
         };
-        template <bool Partial>
-        __global__ void Check(EquationBlockArrayView<const real> values, bool capped, std::array<real, 2> caps,
+        template <bool Partial, class Cells>
+        __global__ void Check(Cells cells, EquationBlockArrayView<const real> values, bool capped, std::array<real, 2> caps,
                               FieldCheckOutput partial, FieldCheckOutput result)
         {
             NumericalStatus status;
@@ -34,6 +34,8 @@ namespace DNDS::Cauchy::CUDA
             for (index iRow = index(blockIdx.x) * Threads + threadIdx.x; iRow < rows; iRow += index(gridDim.x) * Threads)
                 if constexpr (Partial)
                 {
+                    if (!cells.IsActive(iRow))
+                        continue;
                     for (index j = 0; j < values.ComponentNumber(); ++j)
                     {
                         const real value = values(iRow, j);
@@ -76,22 +78,36 @@ namespace DNDS::Cauchy::CUDA
                                                                     <<<unsigned(FieldCheckScratchRows(out.RowCount())), Threads, 0, stream>>>(width, out, x, y, z, a, b); }); });
         DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "CUDA accumulation launch failed");
     }
-    void CheckFieldRows(R::ExecutionContext context, EquationBlockArrayView<const real> values,
+    template <class Cells>
+    void CheckFieldRows(R::ExecutionContext context, Cells cells, EquationBlockArrayView<const real> values,
                         bool capped, std::array<real, 2> caps, FieldCheckOutput partial, FieldCheckOutput result)
     {
-        R::ValidateViewDevices(context.device, values, partial, result);
+        R::ValidateViewDevices(context.device, cells, values, partial, result);
+        DNDS_check_throw_info(cells.NumCell() == values.RowCount(), "field-check activity extent differs");
         DNDS_check_throw_info(context.device.space == R::MemorySpace::CUDA && values.first >= 0 &&
                                   values.ComponentNumber() > 0 && values.first + values.ComponentNumber() <= values.parent.Width() &&
-                                  (!capped || values.ComponentNumber() == 2) && partial.RowCount() == FieldCheckScratchRows(values.RowCount()) &&
+                                  (!capped || values.ComponentNumber() <= index(caps.size())) && partial.RowCount() == FieldCheckScratchRows(values.RowCount()) &&
                                   result.RowCount() == 1 && partial.data != result.data,
                               "invalid CUDA field-check shape or backend");
         if (capped)
-            for (real cap : caps)
-                DNDS_check_throw_info(std::isfinite(cap) && cap >= 0, "invalid field-check cap");
-        R::CheckKernelArgumentBudget<EquationBlockArrayView<const real>, bool, std::array<real, 2>, FieldCheckOutput, FieldCheckOutput>();
+            for (index j = 0; j < values.ComponentNumber(); ++j)
+                DNDS_check_throw_info(std::isfinite(caps[j]) && caps[j] >= 0, "invalid field-check cap");
+        R::CheckKernelArgumentBudget<Cells, EquationBlockArrayView<const real>, bool, std::array<real, 2>, FieldCheckOutput, FieldCheckOutput>();
         const auto stream = ::DNDS::Runtime::CUDAStream(context);
-        Check<true><<<unsigned(partial.RowCount()), Threads, 0, stream>>>(values, capped, caps, partial, result);
-        Check<false><<<1, Threads, 0, stream>>>(values, capped, caps, partial, result);
+        Check<true><<<unsigned(partial.RowCount()), Threads, 0, stream>>>(cells, values, capped, caps, partial, result);
+        Check<false><<<1, Threads, 0, stream>>>(cells, values, capped, caps, partial, result);
         DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "CUDA field-check launch failed");
     }
+    void CheckFieldRows(R::ExecutionContext c, EquationBlockArrayView<const real> v, bool capped, std::array<real, 2> caps,
+                        FieldCheckOutput p, FieldCheckOutput r)
+    {
+        CheckFieldRows(c, CellKernelDetail::SelectedRows{{}, v.RowCount()}, v, capped, caps, p, r);
+    }
+#define DNDS_INSTANTIATE_CHECK(Cells) \
+    template void CheckFieldRows(R::ExecutionContext, Cells, EquationBlockArrayView<const real>, bool, std::array<real, 2>, FieldCheckOutput, FieldCheckOutput);
+    DNDS_INSTANTIATE_CHECK(CellKernelDetail::SelectedRows)
+    DNDS_INSTANTIATE_CHECK(CFV::StoredFiniteVolumeCellView)
+    DNDS_INSTANTIATE_CHECK(CFV::CartesianFiniteVolumeCellView<2>)
+    DNDS_INSTANTIATE_CHECK(CFV::CartesianFiniteVolumeCellView<3>)
+#undef DNDS_INSTANTIATE_CHECK
 }

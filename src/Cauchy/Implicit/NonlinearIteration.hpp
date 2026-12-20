@@ -27,8 +27,8 @@ namespace DNDS::Cauchy::NonlinearDetail
         for (index level = 0; level < index(step.levelCorrections.size()); ++level)
             total.levelCorrections[level] += step.levelCorrections[level];
     }
-    /// Resolve storage before allocating the canonical matrix. Selecting a
-    /// AmgX borrows primary storage; CPU AMG extracts its local principal matrix.
+    /// Resolve storage before allocating the canonical matrix. The
+    /// native AMG layout shares the local principal matrix with its provider.
     inline LinearMatrixOptions ResolveMatrixStorage(const ImplicitLinearSettings &settings)
     {
         const auto table = [](const ImplicitMatrixTableSettings &input)
@@ -41,23 +41,20 @@ namespace DNDS::Cauchy::NonlinearDetail
         DNDS_check_throw_info(settings.matrixStorage.indices == "auto" || settings.matrixStorage.indices == "int32" ||
                                   settings.matrixStorage.indices == "int64",
                               "invalid matrix index storage");
-        const bool amg = EffectiveLinearProvider(settings) == "amgx";
+        const auto provider = EffectiveLinearProvider(settings);
         LinearMatrixOptions result;
         result.diagonal = table(settings.matrixStorage.diagonal);
         result.inverse = table(settings.matrixStorage.inverse);
         result.offDiagonal = table(settings.matrixStorage.offDiagonal);
-        result.indices = settings.matrixStorage.indices == "int32" || (settings.matrixStorage.indices == "auto" && amg)
-                             ? LinearIndexStorage::Int32
-                             : LinearIndexStorage::Int64;
-        result.rowMajorBlocks = amg;
-        result.cpuAMG = EffectiveLinearProvider(settings) == "amg";
-        DNDS_check_throw_info(settings.matrixStorage.amgxStorage == "upload" ||
-                                  (amg && settings.matrixStorage.amgxStorage == "native"),
-                              "invalid AmgX numeric storage mode");
-        result.amgxNativeStorage = settings.matrixStorage.amgxStorage == "native";
+        result.indices = ResolveLinearIndices(settings.matrixStorage.indices);
+        result.cpuAMG = provider == "amg";
+        DNDS_check_throw_info(settings.matrixStorage.amgxStorage == "upload" || settings.matrixStorage.amgxStorage == "native",
+                              "unknown AMG fine-matrix storage mode");
+        result.amgxNativeStorage = (result.cpuAMG || provider == "amgx") && settings.matrixStorage.amgxStorage == "native";
+        result.rowMajorBlocks = provider == "amgx" || result.amgxNativeStorage;
         return result;
     }
-    inline LinearSolveSettings ResolveLinear(const ImplicitSettings &settings, int dimension, bool acm = false)
+    inline LinearSolveSettings ResolveLinear(const ImplicitSettings &settings)
     {
         LinearSolveSettings result;
         result.method = settings.linear.method;
@@ -69,8 +66,9 @@ namespace DNDS::Cauchy::NonlinearDetail
         result.relativeTolerance = settings.linear.relativeTolerance;
         result.absoluteTolerance = settings.linear.absoluteTolerance;
         result.sgsSweeps = settings.sgs.sweeps;
-        result.robustACMInverse = acm;
-        result.amgxAggregateSize = settings.linear.amgxAggregateSize ? settings.linear.amgxAggregateSize : (dimension == 3 ? 8 : 4);
+        if (settings.linear.amgxAggregateSize != 0)
+            result.amgxAggregateSize = settings.linear.amgxAggregateSize;
+        result.amgMaxLevels = settings.linear.amgMaxLevels;
         result.jacobiLocalSweeps = settings.linear.jacobiLocalSweeps;
         result.diagonalInverseRefinement = settings.linear.diagonalInverseRefinement;
         result.cudaDiagonalInverse = settings.linear.cudaDiagonalInverse;

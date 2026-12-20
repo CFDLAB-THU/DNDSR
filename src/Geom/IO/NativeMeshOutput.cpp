@@ -1,5 +1,6 @@
 #include "Geom/IO/NativeMeshOutput.hpp"
 #include "Geom/Transition/FieldTransfer.hpp"
+#include "DNDS/Core/OMP.hpp"
 #include <iomanip>
 #include <sstream>
 
@@ -58,9 +59,8 @@ namespace DNDS::Geom
             auto owned = ownedMask.Write(), ghost = ghostMask.Write();
             for (size_t row = 0; row < ownedMask.RowCount(); ++row) owned.View()(row, 0) = 1;
             for (size_t row = 0; row < ghostMask.RowCount(); ++row) ghost.View()(row, 0) = 0;
-            if (view.IsPeriodic())
-                for (index cell = 0; cell < cells->NumOwned(); ++cell)
-                {
+            for (index cell = 0; cell < cells->NumOwned(); ++cell)
+            {
                     const auto cone = view.CellNodes(cell);
                     const auto bits = view.CellNodePeriodicBits(cell);
                     for (size_t slot = 0; slot < cone.size(); ++slot)
@@ -68,7 +68,7 @@ namespace DNDS::Geom
                         const auto node = cone[slot];
                         DNDS_check_throw_info(node >= 0 && node < nodes->NumLocal() && uint8_t(bits[slot]) < 8,
                                               "native output has unavailable node or invalid periodic image");
-                        auto &mask = node < nodes->NumOwned() ? owned.View()(size_t(node), 0) : ghost.View()(size_t(node - nodes->NumOwned()), 0);
+                        auto &mask = node < nodes->NumOwned() ? owned.BorrowElement(size_t(node), 0) : ghost.BorrowElement(size_t(node - nodes->NumOwned()), 0);
                         mask |= uint8_t(1u << uint8_t(bits[slot]));
                     }
                 } });
@@ -121,12 +121,13 @@ namespace DNDS::Geom
             if (!view.IsPeriodic())
             {
                 auto coordinates = output.coordinates.Write();
-                for (index row = 0; row < nodes->NumOwned(); ++row)
+                const auto values = coordinates.View();
+                OMP::ForSetupRows(0, nodes->NumOwned(), [&](index row)
                 {
                     output.pointSourceRows[size_t(row)] = row;
                     for (size_t component = 0; component < 3; ++component)
-                        coordinates.View()(size_t(row), component) = view.Coord(row)[component];
-                }
+                        values(size_t(row), component) = view.Coord(row)[component];
+                });
                 return;
             }
             labels = Runtime::Array<index>(Runtime::RowLayout::Dense(size_t(nodes->NumOwned()), 8));
@@ -138,7 +139,7 @@ namespace DNDS::Geom
             for (index row = 0; row < nodes->NumOwned(); ++row)
                 for (uint8_t image = 0; image < 8; ++image)
                 {
-                    auto &label = write.View()(size_t(row), image);
+                    auto &label = write.BorrowElement(size_t(row), image);
                     label = UnInitIndex;
                     if (!(mask.View()(size_t(row), 0) & (1u << image))) continue;
                     const auto destination = image == 0 ? row : nextImage++;
@@ -158,28 +159,45 @@ namespace DNDS::Geom
         FieldTransferDetail::LocalStage(mpi, context, [&]
                                         {
             auto owned = labels.Read(), ghost = ghostLabels.Read();
-            output.offsets.reserve(size_t(localCells) + 1);
-            output.offsets.push_back(0);
+            const auto ownedLabels = owned.View(), ghostImageLabels = ghost.View();
+            const auto numbering = nodes->ReadNumbering();
+            // Freeze each cell's output extent before filling disjoint spans.
+            // This avoids two temporary vectors and a growing insert per cell.
+            output.offsets.resize(size_t(localCells) + 1);
+            output.types.resize(size_t(localCells));
+            output.offsets[0] = 0;
             for (index cell = 0; cell < localCells; ++cell)
             {
-                auto cone = view.CellNodes(cell);
-                std::vector<index> globals(cone.size());
-                for (size_t slot = 0; slot < cone.size(); ++slot)
+                Elem::DispatchElementType(view.GetCellElement(cell).type, [&](auto traits)
                 {
-                    const auto node = cone[slot];
-                    if (!view.IsPeriodic()) globals[slot] = nodes->LocalToGlobal(node);
-                    else
+                    using T = decltype(traits);
+                    output.types[size_t(cell)] = T::vtkCellType;
+                    output.offsets[size_t(cell) + 1] = CheckedSize::Add(output.offsets[size_t(cell)], index(T::vtkNodeOrder.size()));
+                });
+            }
+            output.connectivity.resize(size_t(output.offsets.back()));
+            OMP::ForSetupRows(0, localCells, [&](index cell)
+            {
+                const auto cone = view.CellNodes(cell);
+                Elem::DispatchElementType(view.GetCellElement(cell).type, [&](auto traits)
+                {
+                    using T = decltype(traits);
+                    for (size_t i = 0; i < T::vtkNodeOrder.size(); ++i)
                     {
-                        const auto image = uint8_t(view.CellNodePeriodicBits(cell)[slot]);
-                        globals[slot] = node < nodes->NumOwned() ? owned.View()(size_t(node), image) : ghost.View()(size_t(node - nodes->NumOwned()), image);
-                        DNDS_check_throw_info(globals[slot] >= 0 && globals[slot] < output.globalNodes, "native output image label unavailable");
+                        const auto slot = T::vtkNodeOrder[i];
+                        const auto node = cone[slot];
+                        index global;
+                        if (!view.IsPeriodic()) global = numbering.LocalToGlobal(node);
+                        else
+                        {
+                            const auto image = uint8_t(view.CellNodePeriodicBits(cell)[slot]);
+                            global = node < nodes->NumOwned() ? ownedLabels(size_t(node), image) : ghostImageLabels(size_t(node - nodes->NumOwned()), image);
+                            DNDS_check_throw_info(global >= 0 && global < output.globalNodes, "native output image label unavailable");
+                        }
+                        output.connectivity[size_t(output.offsets[size_t(cell)]) + i] = global;
                     }
-                }
-                const auto [type, vertices] = Elem::ToVTKVertsAndData(view.GetCellElement(cell), globals);
-                output.types.push_back(type);
-                output.connectivity.insert(output.connectivity.end(), vertices.begin(), vertices.end());
-                output.offsets.push_back(index(output.connectivity.size()));
-            } });
+                });
+            }); });
         index count = index(output.connectivity.size()), prefix = 0;
         MPI_Exscan(&count, &prefix, 1, DNDS_MPI_INDEX, MPI_SUM, mpi.comm);
         if (mpi.rank == 0)

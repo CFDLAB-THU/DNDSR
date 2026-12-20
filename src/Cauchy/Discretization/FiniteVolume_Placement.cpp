@@ -1,10 +1,43 @@
 #include "Cauchy/Discretization/FiniteVolumeInternal.hpp"
+#include "Cauchy/Boundary/WallRaySearch.hpp"
+#include <set>
 #include "Cauchy/Discretization/LimitedVRInternal.hpp"
 #include "Cauchy/Discretization/PerfectGasKernelPoint.hpp"
 #include "Cauchy/Config/CUDAKernelDefaults.hpp"
+#include "DNDS/Runtime/Communication/NCCLTransfer.hpp"
 
 namespace DNDS::Cauchy
 {
+    void FiniteVolume::Data::PrepareWallColumns(Runtime::ExecutionContext context)
+    {
+        const auto &wall = settings.numerics.wallModel;
+        if (wall.search.enabled || !wall.archive.empty())
+        {
+            DNDS_check_throw_info(!motion.At(0).moving && !geometry.IsCartesian() && !geometry.Activity(),
+                                  "wall-model columns require a stationary body-fitted unstructured domain");
+            auto &mesh = *geometry.UnstructuredOwner();
+            if (wall.search.enabled)
+                wallTables = std::make_shared<WallModel::WallTables>(
+                    WallModel::BuildWallRayTables(mesh, metrics, boundary, wall.search, wall.referenceLength, context));
+            else
+            {
+                const auto original = mesh.CurrentNativeState()->ReadOriginalEntityIds(Geom::EntityKind::Cell);
+                const auto ids = original->View();
+                std::set<std::pair<int, int>> keys;
+                const auto validate = [&](WallModel::RayRow ray, WallModel::WallReference ref)
+                {
+                    const auto &bc = boundary.At(ray.zone);
+                    DNDS_check_throw_info(bc.kind == BoundaryKind::NoSlipWall && bc.isothermal && bc.velocity == Vector3{} &&
+                                              std::abs(bc.temperature - ref.temperature) < 1e-8 && keys.emplace(ray.parent, ray.zone).second,
+                                          "invalid or duplicate isothermal wall-model ray");
+                };
+                wallTables = std::make_shared<WallModel::WallTables>(WallModel::WallTables::Read(
+                    wall.archive, mesh.getMPI(), metrics.Communication(), mesh.NumCell(), [&](index i)
+                    { return ids(i, 0); }, validate, context));
+            }
+        }
+    }
+
     FiniteVolume FiniteVolume::Placed(Runtime::Device device, Runtime::ExecutionContext context) const
     {
         namespace R = Runtime;
@@ -22,17 +55,24 @@ namespace DNDS::Cauchy
 #ifndef DNDS_USE_CUDA
         DNDS_check_throw_info(false, "CUDA spatial placement is unavailable in this build");
 #endif
-        // Resolve physics and every physical boundary before allocating any
-        // resident publication. This is not a permissive capability fallback.
+        DNDS_check_throw_info(!_data->equation.HasRANS() || _data->equation.RANS().KernelParameters().Supported(),
+                              "the RANS closure has no CUDA point kernel");
         // Copy the semantic facade, then replace numerical owners. No second
         // backend-specific public plan/workspace class is introduced. This
         // source plan stays usable. Runtime topology/control metadata remain
         // host-owned; replaced numerical payloads do not retain CPU duplicates.
         auto placed = std::make_shared<Data>(*_data);
-        ResolveAutomaticCUDAKernels(placed->settings, IsA100Device(device), !_data->equation.HasRANS());
+        ResolveAutomaticCUDAKernels(placed->settings, GetCUDAKernelDeviceProfile(device), !_data->equation.HasRANS());
+        placed->PrepareWallColumns(context);
         placed->metrics = _data->metrics.Placed(device, context);
+        placed->preparedRANSWallTargets = _data->preparedRANSWallTargets.To(device, context);
+        if (!_data->wallFunctionConstraintMasks.empty())
+            placed->wallFunctionConstraintMasks = _data->wallFunctionConstraintMasks.CopyTo(device, context);
+        if (placed->settings.execution.nonlinearReduction == "nccl")
+            placed->reductions = NumericalReductions(placed->metrics.Communication(), device);
+        if (placed->settings.execution.communication == "nccl")
+            placed->haloProvider = R::NCCLTransferProvider::Create(placed->metrics.Communication(), device);
         placed->gradient = _data->gradient.Placed(placed->metrics, context);
-        CFV::SamplingPlacementMemo samplingPlacement(device, context);
         if (_data->reconstruction)
         {
             CFV::ReconstructionResidencyOptions options;
@@ -40,15 +80,9 @@ namespace DNDS::Cauchy
             if (solver.UsesAMG())
             {
                 solver.Validate();
-                Algebra::AmgXSettings settings;
-                settings.cycles = solver.amgxCycles;
-                placed->reconstructionAMG = CFV::ReconstructionAMGPlan::Prepare(
-                    *_data->reconstruction, context,
-                    solver.amgxStorage == "native" ? CFV::ReconstructionAMGStorage::NativeStorage
-                                                   : CFV::ReconstructionAMGStorage::PublicUpload,
-                    settings);
-                // AMG owns the projected matrix. Keep only polynomial sampling
-                // and optional WBAP data in the ordinary resident publication.
+                // AMG owns the projected matrix. The ordinary publication
+                // omits U sweep tables and shares the bounded Cartesian bank
+                // needed by arithmetic defect evaluation and other consumers.
                 options.sweeps = false;
             }
             options.retainHostPayloads = false;
@@ -67,21 +101,22 @@ namespace DNDS::Cauchy
                 placed->reconstructionKernel == CFV::ReconstructionDeviceKernel::TF32TensorCore)
                 options.matrixPrecision = CFV::ReconstructionMatrixPrecision::FP32;
             DNDS_check_throw_info(_data->settings.numerics.limiter != "LVR" ||
-                                      (placed->reconstructionKernel == CFV::ReconstructionDeviceKernel::FP64 ||
+                                      (IsV2Sweep(placed->reconstructionKernel) || placed->reconstructionKernel == CFV::ReconstructionDeviceKernel::FP64 ||
                                        placed->reconstructionKernel == CFV::ReconstructionDeviceKernel::FP64Pipelined),
                                   "LVR requires general fp64 or production fp64Pipelined reconstruction");
-            placed->reconstruction = _data->reconstruction->Place(device, context, options);
-            placed->quadrature.faceBasis = placed->reconstruction->SamplingFaceBasis();
-            samplingPlacement.Seed(_data->quadrature.faceBasis, placed->quadrature.faceBasis);
-            const auto &cache = _data->reconstruction->Settings();
-            const bool directBasis = !cache.cacheDiffBase || cache.cacheDiffBaseOrder < options.basisDerivativeOrder;
-            if (directBasis || options.arbitraryPointSampling)
+            placed->reconstruction = _data->reconstruction->Place(device, context, options, &placed->metrics);
+            if (solver.UsesAMG())
             {
-                samplingPlacement.Seed(_data->reconstruction->SamplingMoments(), placed->reconstruction->SamplingMoments());
-                samplingPlacement.Seed(_data->reconstruction->SamplingCellGeometry(), placed->reconstruction->SamplingCellGeometry());
+                Algebra::AmgXSettings settings;
+                settings.cycles = solver.amgxCycles;
+                placed->reconstructionAMG = CFV::ReconstructionAMGPlan::Prepare(
+                    *_data->reconstruction, context,
+                    solver.amgxStorage == "native" ? CFV::ReconstructionAMGStorage::NativeStorage
+                                                   : CFV::ReconstructionAMGStorage::PublicUpload,
+                    settings, &placed->metrics, &*placed->reconstruction);
             }
             DNDS_check_throw_info(solver.UsesAMG() || placed->reconstruction->SupportsKernel(placed->reconstructionKernel),
-                                  "requested CFV reconstruction kernel is unsupported on this CUDA device");
+                                  "requested CFV reconstruction kernel is unsupported on this device/build (legacy selectors require DNDS_CFV_CUDA_ENABLE_V1_KERNELS)");
         }
         placed->stencil = _data->stencil.Placed(placed->metrics, context);
         const auto moveField = [&](const auto &source, const char *name)
@@ -90,15 +125,15 @@ namespace DNDS::Cauchy
             target.SetName(std::string("Cauchy/") + name, DNDS_ALLOCATION_SITE());
             return target;
         };
-        placed->boundaryFaces = moveField(_data->boundaryFaces, "boundary/faces");
-        placed->ransCellLength = moveField(_data->ransCellLength, "ransCellLength");
+        placed->boundaryLayout = std::make_shared<Detail::BoundaryPointLayout>(*_data->boundaryLayout);
+        placed->boundaryLayout->deviceFaces.emplace(moveField(_data->boundaryLayout->faces, "boundary/faces"));
         if (_data->equation.IsACM())
         {
             placed->deviceACMBoundaryConditions = R::MetadataBuffer<ACM::BoundaryParameters>::Generate(
                                                       _data->boundaryConditions.size(), [&](index i)
                                                       {
                     const auto &bc = _data->boundaryConditions[i];
-                    return ACM::BoundaryParameters{bc.kind, bc.acmState, bc.velocity, bc.wallMovesWithMesh}; })
+                    return ACM::BoundaryParameters{bc.kind, bc.acmState, bc.velocity, bc.wallMovesWithMesh, bc.wallFunction}; })
                                                       .CopyTo(device, context);
             placed->deviceACMBoundaryConditions.SetDiagnosticName("Cauchy/ACM/boundaryConditions", DNDS_ALLOCATION_SITE());
             ACM::SpatialParameters parameters{_data->equation.ACMParameters(), {}};
@@ -151,22 +186,8 @@ namespace DNDS::Cauchy
                                           .CopyTo(device, context);
         placed->deviceBoundaryKinds.SetDiagnosticName("Cauchy/boundaryKinds", DNDS_ALLOCATION_SITE());
         placed->deviceEmpty = R::Array<real>(R::RowLayout::Dense(0, 0), device);
-        if (_data->wallDistance)
-            placed->wallDistance = _data->wallDistance->Placed(device, context);
-        if (_data->quadrature.positivity)
-            placed->quadrature.positivity = _data->quadrature.positivity->Placed(samplingPlacement);
-        if (_data->quadrature.source)
-        {
-            auto source = std::make_shared<Detail::SourceQuadrature>(*_data->quadrature.source);
-            // PP and source must share row boundaries on the placed backend,
-            // just as their volume point/basis storage does.
-            source->offsets = samplingPlacement.Place(source->offsets);
-            source->weights = moveField(source->weights, "sourceWeights");
-            if (source->sampling)
-                source->sampling = source->sampling->Placed(samplingPlacement);
-
-            placed->quadrature.source = std::move(source);
-        }
+        if (_data->quadrature.volumeSampling)
+            placed->quadrature.volumeSampling = _data->quadrature.volumeSampling->Placed(placed->metrics, *placed->reconstruction, context);
         if (_data->limitedVRGeometry)
         {
             auto limited = std::make_shared<LimitedVRGeometry>(*_data->limitedVRGeometry);

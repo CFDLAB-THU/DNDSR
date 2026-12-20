@@ -3,7 +3,7 @@
 #include "Cauchy/Implicit/CUDA/FiniteVolumeJacobianKernels.hpp"
 #include "Cauchy/Implicit/CUDA/FrozenJacobianKernels_Point.hpp"
 #include "Cauchy/Boundary/BoundaryJacobian.hpp"
-#include "Cauchy/Physics/RiemannPreparation.hpp"
+#include "Cauchy/Physics/PerfectGasCompute.hpp"
 #include "Cauchy/Physics/PerfectGasPoint.hpp"
 #include "Cauchy/Riemann/RiemannFluxMath.hpp"
 #include "DNDS/Runtime/Execution/KernelArguments.hpp"
@@ -14,10 +14,13 @@ namespace DNDS::Cauchy::CUDA
     namespace R = Runtime;
     namespace
     {
-        template <int N, bool FullBlock, bool Roe>
-        __device__ NumericalStatus FaceRow(const JacobianFaceInput &q, index iCell,
+        template <int N, bool FullBlock, bool Roe, class Stencil>
+        __device__ NumericalStatus FaceRow(const JacobianFaceInputT<Stencil> &q, index iCell,
                                            MatrixWriteRows diagonal, LinearWriteRows magnitudes)
         {
+            const auto &stencil = q.stencil(0, 0);
+            if (!stencil.IsActive(iCell))
+                return {};
             const auto &p = q.parameters;
             std::array<real, N * N> own{};
             for (int j = 0; j < N; ++j)
@@ -27,7 +30,6 @@ namespace DNDS::Cauchy::CUDA
             for (int j = 0; j < N; ++j)
                 mean[j] = q.means(iCell, j);
             const FlowState left{mean[0], mean[1], mean[2], mean[3], mean[4]};
-            const auto &stencil = q.stencil(0, 0);
             for (index entry = stencil.jacobianOffsets(iCell, 0); entry < stencil.jacobianOffsets(iCell + 1, 0); ++entry)
             {
                 const auto sample = stencil.JacobianSample(iCell, entry);
@@ -54,7 +56,7 @@ namespace DNDS::Cauchy::CUDA
                 Vector3 wallVelocity{};
                 if (boundary)
                 {
-                    const auto &condition = q.conditions(sample.condition, 0);
+                    const auto &condition = q.conditions(sample.zoneSlot, 0);
                     kind = ResolveBoundaryKind(condition.kind, sample.ownPoint, p.frame);
                     right = mean;
                     if (kind == BoundaryKind::Interface)
@@ -108,7 +110,6 @@ namespace DNDS::Cauchy::CUDA
                         const real leftPressure = q.pressure(iCell, 0);
                         const Riemann::AcousticState leftData{{left, leftPressure}, std::sqrt(p.gas.gamma * leftPressure / left[0])};
                         const Riemann::AcousticState rightData{{flow, pressure}, std::sqrt(p.gas.gamma * pressure / flow[0])};
-                        const auto model = PreparePerfectGasRiemann(p.gas, q.solver, leftData, rightData, leftData, rightData, sample.normal, grid);
                         auto settings = q.fluxSettings;
                         if (q.waveJump.RowCount())
                         {
@@ -124,7 +125,8 @@ namespace DNDS::Cauchy::CUDA
                                 minimum = std::min(minimum, q.pressureMinimum(sample.other, 0));
                             settings.pressureStencilMin = std::min(settings.pressureStencilMin, minimum);
                         }
-                        const auto waves = Riemann::Math::Evaluate(q.solver, model.Input(leftData, rightData, sample.normal, grid), settings);
+                        const auto waves = EvaluatePerfectGasRiemann(p.gas, q.solver, leftData, rightData, leftData, rightData,
+                                                                     sample.normal, grid, sample.normal, settings);
                         signals = {waves.contact, waves.acousticPlus, waves.acousticMinus};
                         for (int j = 0; j < 3; ++j)
                         {
@@ -183,8 +185,8 @@ namespace DNDS::Cauchy::CUDA
                 diagonal(iCell, FullBlock ? Algebra::DenseBlockEntry<N>(j % N, j / N, N, q.rowMajorBlocks) : j) = FullBlock ? own[j] : own[j + N * j];
             return {};
         }
-        template <int N, bool FullBlock, bool Roe>
-        __global__ void AssemblePerfectGasFluxJacobianRows(JacobianFaceInput input, Runtime::RowSelection selected, MatrixWriteRows diagonal,
+        template <int N, bool FullBlock, bool Roe, class Stencil>
+        __global__ void AssemblePerfectGasFluxJacobianRows(JacobianFaceInputT<Stencil> input, LocalRowSelection selected, MatrixWriteRows diagonal,
                                                            LinearWriteRows magnitudes, JacobianStatus status)
         {
             for (index iRow = index(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -202,8 +204,9 @@ namespace DNDS::Cauchy::CUDA
                                   "CUDA Jacobian face table shape differs");
         }
     }
-    void AssemblePerfectGasFluxJacobian(R::ExecutionContext context, const JacobianFaceInput &input,
-                                        Runtime::RowSelection selected, MatrixWriteRows diagonal, bool fullBlock,
+    template <class Stencil>
+    void AssemblePerfectGasFluxJacobian(R::ExecutionContext context, const JacobianFaceInputT<Stencil> &input,
+                                        LocalRowSelection selected, MatrixWriteRows diagonal, bool fullBlock,
                                         LinearWriteRows magnitudes, JacobianStatus status)
     {
         const auto &p = input.parameters;
@@ -254,7 +257,7 @@ namespace DNDS::Cauchy::CUDA
             DNDS_check_throw_info(!field || (field != diagonal.data && (!p.roe || field != magnitudes.data)),
                                   "CUDA Jacobian face output aliases input");
         DNDS_check_throw_info(!diagonal.data || (!p.roe || diagonal.data != magnitudes.data), "CUDA Jacobian face outputs alias");
-        R::CheckKernelArgumentBudget<JacobianFaceInput, Runtime::RowSelection, LinearWriteRows, bool, LinearWriteRows, JacobianStatus>();
+        R::CheckKernelArgumentBudget<JacobianFaceInputT<Stencil>, LocalRowSelection, LinearWriteRows, bool, LinearWriteRows, JacobianStatus>();
         if (!selected.RowCount())
             return;
         const unsigned blocks = unsigned(std::min<index>(65535, (selected.RowCount() + 127) / 128));
@@ -281,4 +284,7 @@ namespace DNDS::Cauchy::CUDA
             launch(std::integral_constant<int, 7>{});
         DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "CUDA Jacobian face launch failed");
     }
+    template void AssemblePerfectGasFluxJacobian(R::ExecutionContext, const JacobianFaceInputT<FiniteVolumeStencilView> &, LocalRowSelection, MatrixWriteRows, bool, LinearWriteRows, JacobianStatus);
+    template void AssemblePerfectGasFluxJacobian(R::ExecutionContext, const JacobianFaceInputT<CartesianFiniteVolumeStencilView<2>> &, LocalRowSelection, MatrixWriteRows, bool, LinearWriteRows, JacobianStatus);
+    template void AssemblePerfectGasFluxJacobian(R::ExecutionContext, const JacobianFaceInputT<CartesianFiniteVolumeStencilView<3>> &, LocalRowSelection, MatrixWriteRows, bool, LinearWriteRows, JacobianStatus);
 }

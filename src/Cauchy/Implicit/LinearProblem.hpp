@@ -1,4 +1,5 @@
 #pragma once
+#include "Cauchy/Implicit/JacobianAssemblyMap.hpp"
 
 #include "DNDS/Core/RowRanges.hpp"
 
@@ -17,6 +18,7 @@
 namespace DNDS::Cauchy
 {
     class EquationDofs;
+    class IterationChecks;
     enum class LinearInputLayout
     {
         Native,
@@ -34,6 +36,7 @@ namespace DNDS::Cauchy
     struct LinearKernelOptions
     {
         bool componentGroups = false;
+        bool pendingInverse = false;
     };
     enum class DiagonalStorage
     {
@@ -59,14 +62,14 @@ namespace DNDS::Cauchy
     struct LinearMatrixOptions
     {
         Algebra::MatrixTableOptions diagonal, inverse, offDiagonal;
-        LinearIndexStorage indices = LinearIndexStorage::Int64;
+        LinearIndexStorage indices = DefaultLinearStorage;
         /// Dense component order, independent of physical table layout. The
-        /// default remains column-major; AmgX chooses primary row-major blocks
+        /// default remains column-major; native AMG chooses primary row-major blocks
         /// for diagonal, inverse and off-diagonal together, without shadows.
         bool rowMajorBlocks = false;
         bool cpuAMG = false;
-        /// Allocate [off-diagonal][diagonal] in one native buffer, with disjoint
-        /// Array aliases. Only the compatible single-device AmgX route uses it.
+        /// Split ghost and owned off-diagonal blocks so rank-local AMG can borrow the owned range.
+        /// CUDA AmgX also needs the diagonal contiguous with that range.
         bool amgxNativeStorage = false;
     };
     /// Integrated residual convention: A=V Gamma/dTau+physicalMass V M-residualScale J_R.
@@ -89,6 +92,8 @@ namespace DNDS::Cauchy
         /// ACM applies it to the boundary part of its assembled Jacobian.
         /// Compressible Roe linearization and RHS BCs are independent of it.
         bool scalarBoundaryDerivative = true;
+        /// The combined CPU operator supplies both sides of interface fluxes.
+        JacobianAssemblyMap mapping{};
     };
 
     /// Frozen rank-owned block rows, including off-rank operator columns. The
@@ -130,7 +135,7 @@ namespace DNDS::Cauchy
         DiagonalStorage _diagonalStorage;
         bool _rowMajorBlocks;
         Runtime::Array<real> _diagonal, _inverse;
-        std::optional<Runtime::Array<real>> _nativeAMGXValues;
+        std::optional<Runtime::Array<real>> _nativeAMGXValues, _nativeCPUAMGOffDiagonal;
         std::optional<Runtime::Array<real>> _geometricWeights;
         OffDiagonalStorage _offDiagonalStorage;
         std::optional<Algebra::BlockMatrixStorage> _offDiagonal;
@@ -190,6 +195,8 @@ namespace DNDS::Cauchy
         index Components() const { return _components; }
         bool RowMajorBlocks() const { return _rowMajorBlocks; }
         bool HasNativeAMGXValues() const { return bool(_nativeAMGXValues); }
+        /// Borrowed host principal off-diagonal. The CPU provider takes Diagonal() separately.
+        const std::optional<Runtime::Array<real>> &NativeCPUAMGOffDiagonal() const { return _nativeCPUAMGOffDiagonal; }
         /// Publish one immutable strength per off-diagonal CSR slot at setup.
         /// Synthetic operators without an FV mesh must supply their graph weights explicitly.
         void SetGeometricWeights(Runtime::Array<real> weights);
@@ -198,6 +205,7 @@ namespace DNDS::Cauchy
             DNDS_check_throw_info(_geometricWeights, "flow AMG requires geometric strengths matching its native CSR pattern");
             return *_geometricWeights;
         }
+        /// Local principal blocks followed by the owned diagonal, excluding off-rank couplings.
         const Runtime::Array<real> &NativeAMGXValues() const
         {
             DNDS_check_throw_info(_nativeAMGXValues, "linear matrix has no native AmgX packed allocation");
@@ -211,7 +219,7 @@ namespace DNDS::Cauchy
         /// Explicit host numerical decision boundary for queued evaluated
         /// actions. Reduces device status, drains, then reports the first error.
         /// CPU/assembled providers have no additional status workspace.
-        void CheckQueuedActions(Runtime::EagerEngine &, const Runtime::ExecutionStream &) const;
+        void CheckQueuedActions(Runtime::EagerEngine &, const Runtime::ExecutionStream &, OptionalRef<IterationChecks> checks = {}) const;
         /// Explicitly begin a fresh action segment after previous observation.
         /// Ordinary successful actions need no reset; errors remain sticky.
         void ResetQueuedActionStatus(Runtime::EagerEngine &, const Runtime::ExecutionStream &) const;
@@ -304,6 +312,8 @@ namespace DNDS::Cauchy
         /// preparation segment. Only compact status is copied from CUDA.
         /// Solver failures take the normal rank-local abort path.
         void ObserveDiagonalInverse();
+        void QueueInverseCheck(const Runtime::ExecutionStream &, IterationChecks &);
+        bool PendingInverseOn(const Runtime::ExecutionStream &) const;
         /// Stateless matrix action. Core acquires no input ghost lease. Every
         /// output allocation must be distinct from inputs and numeric storage.
         void Apply(const Field &input, Field &output, LinearRegion region = LinearRegion::All) const;
@@ -411,6 +421,7 @@ namespace DNDS::Cauchy
         /// then factor numerically. No inverse/SGS state or MPI halo is changed.
         void FactorizeILU();
         bool ILUFactorsCurrent() const;
+        size_t ILUValueBytes() const;
         /// Dependency-safe ready rows from the conservative input core through
         /// both symbolic scans. Complete LU provides no bounded-core promise.
         std::vector<index> ILUForwardCore() const;

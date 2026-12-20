@@ -12,17 +12,19 @@
 #include "Cauchy/Discretization/FiniteVolumeStencil.hpp"
 #include "Cauchy/Physics/ThermalAdmissibility.hpp"
 #include "Cauchy/Physics/PointProperties.hpp"
+#include "Cauchy/Discretization/StencilBasisTraits.hpp"
 
 namespace DNDS::Cauchy::CPU
 {
-    struct BoundaryTraceRequest
+    template <class Stencil>
+    struct BoundaryTraceRequestT
     {
-        FiniteVolumeStencilView stencil;
+        Stencil stencil;
         Runtime::ArrayView<const BoundaryFaceRange, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> faces;
         SpanView<const EquationBlockReadView> means, coefficients;
         SpanView<const EquationBlockArrayView<real>> output;
         SpanView<const index> logicalFirst;
-        CFV::ReconstructionBasisEvaluationView basis;
+        typename StencilBasisTraits<Stencil>::HostFaceBasis basis;
         index componentNumber = 0;
         bool polynomial = false, centers = false, repairRANS = true;
         /// Point-local repair of an unlimited VR iterate before physical BC
@@ -42,6 +44,8 @@ namespace DNDS::Cauchy::CPU
         real time = 0;
     };
 
+    using BoundaryTraceRequest = BoundaryTraceRequestT<FiniteVolumeStencilView>;
+
     struct BoundaryTraceScratch
     {
         CFV::Math::SmallMatrix basis;
@@ -59,11 +63,13 @@ namespace DNDS::Cauchy::CPU
         BoundaryTraceWorkerScratch(PointEvaluator value, index components)
             : evaluator(std::move(value)), scratch(components) {}
     };
-    NumericalStatus FillBoundaryTraces(const BoundaryTraceRequest &, SpanView<const BoundaryCondition>,
+    template <class Stencil>
+    NumericalStatus FillBoundaryTraces(const BoundaryTraceRequestT<Stencil> &, SpanView<const BoundaryCondition>,
                                        const BoundaryPointOperator &, SpanView<BoundaryTraceWorkerScratch>) noexcept;
     /// CPU physical producer context is explicit; it contains no array access
     /// or scheduling. All sampled field operands are frozen in request.
-    NumericalStatus FillBoundaryTraces(const BoundaryTraceRequest &request,
+    template <class Stencil>
+    NumericalStatus FillBoundaryTraces(const BoundaryTraceRequestT<Stencil> &request,
                                        SpanView<const BoundaryCondition> conditions,
                                        const BoundaryPointOperator &boundary,
                                        PointEvaluator &evaluator) noexcept;
@@ -79,9 +85,10 @@ namespace DNDS::Cauchy::CPU
                            Runtime::FixedRows<1>>
             sourceRows);
 
-    struct PrimitiveBoundaryRequest
+    template <class Stencil>
+    struct PrimitiveBoundaryRequestT
     {
-        FiniteVolumeStencilView stencil;
+        Stencil stencil;
         Runtime::ArrayView<const BoundaryFaceRange, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> faces;
         SpanView<const EquationBlockReadView> means;
         Runtime::ArrayView<real, Runtime::AccessBoundsChecks,
@@ -94,16 +101,24 @@ namespace DNDS::Cauchy::CPU
         index flowFirst = -1;
         real time = 0;
     };
+    using PrimitiveBoundaryRequest = PrimitiveBoundaryRequestT<FiniteVolumeStencilView>;
 
-    NumericalStatus FillPrimitiveBoundary(const PrimitiveBoundaryRequest &request,
+    template <class Stencil>
+    NumericalStatus FillPrimitiveBoundary(const PrimitiveBoundaryRequestT<Stencil> &request,
                                           SpanView<const BoundaryCondition> conditions) noexcept;
+    inline NumericalStatus FillPrimitiveBoundary(const PrimitiveBoundaryRequest &request,
+                                                 SpanView<const BoundaryCondition> conditions) noexcept
+    {
+        return FillPrimitiveBoundary<FiniteVolumeStencilView>(request, conditions);
+    }
 
     NumericalStatus ValidateInterfacePacketRanges(Algebra::DofComponentView<const real> rows,
                                                   Runtime::ArrayView<const BoundaryFaceRange, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> ranges,
                                                   bool centers, AdmissibilityView admissibility) noexcept;
     /// Optional caller-owned worker slots enable independent contiguous scans
     /// and an ordered FP sum. Empty slots retain the serial reference path.
-    Vector3 AccumulateBoundaryForce(FiniteVolumeStencilView stencil,
+    template <class Stencil>
+    Vector3 AccumulateBoundaryForce(Stencil stencil,
                                     Runtime::ArrayView<const BoundaryFaceRange, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> ranges,
                                     Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::FixedRows<3>> values,
                                     SpanView<const int> zones, SpanView<Vector3> workerSums = {});

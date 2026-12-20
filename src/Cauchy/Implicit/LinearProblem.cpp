@@ -1,4 +1,6 @@
 #include "Cauchy/Implicit/LinearProblem.hpp"
+#include "DNDS/Core/Permutation.hpp"
+#include "DNDS/Core/IndexBounds.hpp"
 #include "Cauchy/Core/NumericalFailure.hpp"
 #include "Cauchy/Implicit/CPU/LinearBlockKernels.hpp"
 #include "Cauchy/Implicit/CPU/LinearProblemKernels.hpp"
@@ -57,10 +59,10 @@ namespace DNDS::Cauchy
         }
         for (index iCell = 0; iCell < rows; ++iCell)
         {
-            auto sorted = columns[iCell];
-            std::sort(sorted.begin(), sorted.end());
-            DNDS_check_throw_info(std::adjacent_find(sorted.begin(), sorted.end()) == sorted.end(), "duplicate linear stencil column");
-            for (auto column : sorted)
+            const auto &row = columns[iCell];
+            DNDS_check_throw_info(std::is_sorted(row.begin(), row.end()), "linear stencil columns must be sorted in ascending order");
+            DNDS_check_throw_info(std::adjacent_find(row.begin(), row.end()) == row.end(), "duplicate linear stencil column");
+            for (auto column : row)
             {
                 DNDS_check_throw_info(column >= 0 && column < allRows && column != iCell && (!isCore[iCell] || column < rows),
                                       "invalid linear stencil column or core ghost dependency");
@@ -69,11 +71,7 @@ namespace DNDS::Cauchy
             if (!isCore[iCell])
                 dependent.push_back(iCell);
         }
-        order = core;
-        order.insert(order.end(), dependent.begin(), dependent.end());
-        position.resize(rows);
-        for (index i = 0; i < rows; ++i)
-            position[order[i]] = i;
+        std::tie(order, position) = DNDS::BuildPermutationFromRanges(rows, core, dependent, "linear core/dependent rows do not form a permutation");
         data->rows = LinearPatternStorage(columns, order, position, core, dependent, indices);
         return data;
     }
@@ -81,7 +79,7 @@ namespace DNDS::Cauchy
                                                std::vector<std::vector<index>> columns,
                                                std::vector<index> core, DiagonalStorage diagonal, OffDiagonalStorage offDiagonal, R::Device device, LinearSweepPartitions partitions, LinearMatrixOptions matrixOptions)
         : _space(std::move(space)), _pattern(BuildPattern(_space, std::move(columns), std::move(core), std::move(partitions), matrixOptions.indices)), _components(components), _diagonalStorage(diagonal), _rowMajorBlocks(matrixOptions.rowMajorBlocks),
-          _diagonal(matrixOptions.amgxNativeStorage ? R::RowLayout{} : matrixOptions.diagonal.MakeLayout(_pattern->partition->owned, DiagonalWidth(components, diagonal)), device, matrixOptions.diagonal.Allocation()),
+          _diagonal(matrixOptions.amgxNativeStorage && device.space == R::MemorySpace::CUDA ? R::RowLayout{} : matrixOptions.diagonal.MakeLayout(_pattern->partition->owned, DiagonalWidth(components, diagonal)), device, matrixOptions.diagonal.Allocation()),
           _inverse(matrixOptions.inverse.MakeLayout(_pattern->partition->owned, DiagonalWidth(components, diagonal)), device, matrixOptions.inverse.Allocation()), _offDiagonalStorage(offDiagonal)
     {
         _diagonal.SetName("Cauchy/linear/diagonal", DNDS_ALLOCATION_SITE());
@@ -90,32 +88,62 @@ namespace DNDS::Cauchy
                               "invalid off-diagonal storage mode");
         if (offDiagonal == OffDiagonalStorage::Assembled)
         {
-            const auto counts = Counts(Columns());
+            const auto rowColumns = Columns();
+            const auto counts = Counts(rowColumns);
+            std::vector<int> ownedOffsets;
             std::optional<R::Array<real>> nativeOffDiagonal;
             if (matrixOptions.amgxNativeStorage)
             {
-                DNDS_check_throw_info(device.space == R::MemorySpace::CUDA && diagonal == DiagonalStorage::Block &&
-                                          matrixOptions.rowMajorBlocks && matrixOptions.indices == LinearIndexStorage::Int32 &&
+                DNDS_check_throw_info(diagonal == DiagonalStorage::Block && matrixOptions.rowMajorBlocks &&
+                                          (device == R::Device::Host() || matrixOptions.indices == LinearIndexStorage::Int32) &&
                                           matrixOptions.diagonal.layout == Algebra::MatrixTableLayout::AoS &&
                                           matrixOptions.offDiagonal.layout == Algebra::MatrixTableLayout::AoS &&
                                           matrixOptions.diagonal.rowStridePaddingMultiple == 1 &&
                                           matrixOptions.offDiagonal.rowStridePaddingMultiple == 1,
-                                      "native AmgX matrix storage requires compact row-major int32 CUDA full blocks");
-                index entries = 0;
-                for (index count : counts)
-                    entries += count;
+                                      "native AMG storage requires compact row-major full blocks and int32 CUDA indices");
                 const index rows = _pattern->partition->owned, width = components * components;
+                index entries = 0;
+                if (_pattern->hasGhostColumns)
+                {
+                    ownedOffsets.reserve(counts.size() + 1);
+                    ownedOffsets.push_back(0);
+                }
+                for (const auto &row : rowColumns)
+                {
+                    entries = IndexBounds::Add<index>(entries, row.size(), "AMG matrix block count");
+                    if (_pattern->hasGhostColumns)
+                    {
+                        const auto owned = std::lower_bound(row.begin(), row.end(), rows) - row.begin();
+                        ownedOffsets.push_back(IndexBounds::Add<int>(ownedOffsets.back(), owned, "AMG principal row offset"));
+                    }
+                }
+                const index ownedEntries = ownedOffsets.empty() ? entries : ownedOffsets.back();
                 auto allocation = matrixOptions.offDiagonal.Allocation();
-                allocation.alignmentBytes = std::max(allocation.alignmentBytes, matrixOptions.diagonal.Allocation().alignmentBytes);
-                _nativeAMGXValues.emplace(R::RowLayout::Dense(entries + rows, width), device, allocation);
-                nativeOffDiagonal.emplace(R::Array<real>::FromStorage(R::RowLayout::Dense(entries, width),
-                                                                      _nativeAMGXValues->Storage().Subspan(0, size_t(entries * width) * sizeof(real))));
-                const auto diagonalBuffer = _nativeAMGXValues->Storage().Subspan(size_t(entries * width) * sizeof(real), size_t(rows * width) * sizeof(real));
-                DNDS_check_throw_info(!matrixOptions.diagonal.allocationAlignmentBytes || diagonalBuffer.IsAligned(matrixOptions.diagonal.allocationAlignmentBytes),
-                                      "native contiguous AmgX diagonal cannot satisfy its requested alignment");
-                _diagonal = R::Array<real>::FromStorage(R::RowLayout::Dense(rows, width), diagonalBuffer);
+                const bool packDiagonal = device.space == R::MemorySpace::CUDA;
+                if (packDiagonal)
+                    allocation.alignmentBytes = std::max(allocation.alignmentBytes, matrixOptions.diagonal.Allocation().alignmentBytes);
+                // CUDA attaches [owned edges][diagonal] in one call. Host assembly writes
+                // both tables concurrently and its provider accepts a separate diagonal.
+                const index total = IndexBounds::Add<index>(entries, packDiagonal ? rows : 0, "AMG matrix rows");
+                R::Array<real> backing(R::RowLayout::Dense(total, width), device, allocation);
+                const size_t blockBytes = CheckedSize::Multiply(size_t(width), sizeof(real));
+                const auto slice = [&](index first, index count)
+                {
+                    return R::Array<real>::FromStorage(R::RowLayout::Dense(count, width),
+                                                       backing.Storage().Subspan(size_t(first) * blockBytes, size_t(count) * blockBytes));
+                };
+                nativeOffDiagonal = slice(0, entries);
+                if (packDiagonal)
+                {
+                    _nativeAMGXValues = slice(entries - ownedEntries, ownedEntries + rows);
+                    _diagonal = slice(entries, rows);
+                    DNDS_check_throw_info(!matrixOptions.diagonal.allocationAlignmentBytes || _diagonal.Storage().IsAligned(matrixOptions.diagonal.allocationAlignmentBytes),
+                                          "native contiguous AMG diagonal cannot satisfy its requested alignment");
+                }
+                else
+                    _nativeCPUAMGOffDiagonal = slice(entries - ownedEntries, ownedEntries);
             }
-            _offDiagonal.emplace(counts, components, device, matrixOptions.offDiagonal, matrixOptions.rowMajorBlocks, std::move(nativeOffDiagonal));
+            _offDiagonal.emplace(counts, components, device, matrixOptions.offDiagonal, matrixOptions.rowMajorBlocks, std::move(nativeOffDiagonal), ownedOffsets);
             _offDiagonal->Values().SetName("Cauchy/linear/offDiagonal/values", DNDS_ALLOCATION_SITE());
             _offDiagonal->OffsetArray().SetName("Cauchy/linear/offDiagonal/blockOffsets", DNDS_ALLOCATION_SITE());
         }
@@ -128,8 +156,8 @@ namespace DNDS::Cauchy
             placed->sweepPartitions = _pattern->sweepPartitions;
             _pattern = std::move(placed);
         }
-        DNDS_check_throw_info(!matrixOptions.amgxNativeStorage || _nativeAMGXValues,
-                              "native AmgX storage needs an assembled operator");
+        DNDS_check_throw_info(!matrixOptions.amgxNativeStorage || _nativeAMGXValues || _nativeCPUAMGOffDiagonal,
+                              "native AMG storage needs an assembled operator");
         if (_nativeAMGXValues)
         {
             // Buffer subranges deliberately share one allocation diagnostic

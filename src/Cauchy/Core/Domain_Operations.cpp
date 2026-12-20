@@ -21,6 +21,7 @@ namespace DNDS::Cauchy
     {
         std::reference_wrapper<Domain> domain;
         std::unique_ptr<IO::DomainCheckpointRead> candidate;
+        std::shared_ptr<FiniteVolume::ReconstructionState> traces;
         Data(Domain &owner, std::unique_ptr<IO::DomainCheckpointRead> value)
             : domain(owner), candidate(std::move(value)) {}
     };
@@ -51,6 +52,12 @@ namespace DNDS::Cauchy
                               "empty checkpoint candidate");
         return _data->candidate->time;
     }
+    Runtime::Array<index> &Domain::CheckpointCandidate::PressureComponents()
+    {
+        DNDS_check_throw_info(_data && _data->candidate && _data->candidate->pressureComponents,
+                              "checkpoint lacks pressure component membership");
+        return *_data->candidate->pressureComponents;
+    }
     StateEpoch Domain::CheckpointCandidate::Epoch() const
     {
         DNDS_check_throw_info(_data && _data->candidate,
@@ -79,13 +86,7 @@ namespace DNDS::Cauchy
     }
     std::shared_ptr<Runtime::CommunicationContext> Domain::PrepareReductionContext()
     {
-        if (!_execution.reductionContext)
-        {
-            const auto parent = _problem.finiteVolume.Metrics().Communication();
-            _execution.reductionContext = std::make_shared<Runtime::CommunicationContext>(
-                parent->Communicator(), parent->ChecksCollectivePreflight());
-        }
-        return _execution.reductionContext;
+        return _execution.Context().ReductionContext(_problem.finiteVolume.Metrics().Communication());
     }
     void Domain::RequireAcceptedClock(real time, uint64_t acceptedStep) const
     {
@@ -140,7 +141,6 @@ namespace DNDS::Cauchy
                           : std::function<void(const BoundaryInputs &)>{};
         return [discrete = _problem.finiteVolume,
                 packets = _execution.interfaces, work = _execution.workspace,
-                observation = _execution.observationWorkspace,
                 mean = _execution.timePPWorkspace, coarse = std::move(coarse),
                 middle = std::move(middle), coupled, coupledStage](const BoundaryInputs &input)
         {
@@ -149,8 +149,6 @@ namespace DNDS::Cauchy
             if (coupled)
                 packets->coupled[size_t(coupledStage)] = published;
             discrete.SetBoundaryInputs(*work, published);
-            if (observation)
-                discrete.SetBoundaryInputs(*observation, published);
             if (mean)
                 discrete.SetBoundaryInputs(*mean, published);
             packets->active = published;
@@ -191,7 +189,7 @@ namespace DNDS::Cauchy
     void Domain::CommitCandidate(CandidateReservation &reservation)
     {
         DNDS_check_throw_info(
-            reservation._data &&
+            _stepClaim && _state.trialReady && reservation._data &&
                 &reservation._data->domain.get() == this &&
                 !reservation._data->committed && reservation._data->destination &&
                 reservation._data->source,
@@ -221,14 +219,37 @@ namespace DNDS::Cauchy
     }
     InterfaceDonorPublication
     Domain::PrepareCheckpointInterfaceDonor(
-        CheckpointCandidate &candidate)
+        CheckpointCandidate &candidate, bool reconstructed)
     {
         DNDS_check_throw_info(
             candidate._data &&
                 &candidate._data->domain.get() == this &&
-                candidate._data->candidate,
-            "interface checkpoint candidate belongs to another domain");
+                candidate._data->candidate && candidate._data->candidate->trialClaim &&
+                !candidate._data->candidate->source,
+            "interface donor requires this domain's unreserved checkpoint candidate");
         auto &guess = candidate._data->candidate->equationGuess;
+        if (reconstructed)
+        {
+            // DITR consumes accepted traces before the first implicit group.
+            // Work on a separate candidate so a failed restore cannot warm
+            // the live reconstruction or replace the archived guess.
+            auto &traces = candidate._data->traces;
+            const auto &fv = _problem.finiteVolume;
+            if (!traces)
+            {
+                traces = fv.BuildReconstructionState(_state.trial);
+                if (guess)
+                {
+                    const auto &history = candidate._data->candidate->limitedVRHistory;
+                    fv.RestoreReconstructionGuess(*traces, *guess,
+                                                  history ? OptionalRef<const Runtime::Array<real>>(*history) : OptionalRef<const Runtime::Array<real>>{});
+                }
+            }
+            fv.Execute(_state.trial, *traces, *_execution.workspace, _execution.Context(),
+                       FiniteVolumeEvaluation::Reconstruction(candidate.Time()));
+            _execution.Synchronize();
+            return fv.PublishInterfaceDonor(_state.trial, *traces, *_execution.workspace, true);
+        }
         const auto restored = _execution.ComputeStream().Record();
         const auto exchange = [&](CFV::FVField &field)
         {

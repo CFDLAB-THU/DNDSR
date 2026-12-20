@@ -42,8 +42,9 @@ namespace DNDS::Cauchy
         {
             retained->workerSums.resize(OMP::DistributedThreads());
             R::SubmitArrays(engine, stream, [retained, publication](auto, auto ranges, auto values)
-                            { retained->hostResult = CPU::AccumulateBoundaryForce(publication->View(), ranges, values, retained->zones.HostView(),
-                                                                                  {retained->workerSums.data(), index(retained->workerSums.size())}); }, R::ReadAs<R::FixedRows<1>>(faces), R::ReadAs<R::FixedRows<3>>(momentum));
+                            { publication->VisitTyped([&](const auto &stencil)
+                                                      { retained->hostResult = CPU::AccumulateBoundaryForce(stencil, ranges, values, retained->zones.HostView(),
+                                                                                                            {retained->workerSums.data(), index(retained->workerSums.size())}); }); }, R::ReadAs<R::FixedRows<1>>(faces), R::ReadAs<R::FixedRows<3>>(momentum));
             engine.Synchronize();
             return retained->hostResult;
         }
@@ -61,8 +62,10 @@ namespace DNDS::Cauchy
         }
         DNDS_check_throw_info(retained->zones.GetDevice() == retained->context.device, "boundary zone metadata residency differs");
         R::SubmitArrays(engine, stream, [retained, publication](auto context, auto ranges, auto values, auto partial, auto result, auto completed)
-                        { CUDA::AccumulateBoundaryForce(context, {publication->KernelDescriptor(), ranges}, values,
-                                                        retained->zones.View(context.device), partial, result, completed); }, R::ReadAs<R::FixedRows<1>>(faces), R::ReadAs<R::FixedRows<3>>(momentum), R::WriteAs<R::FixedRows<3>>(retained->partial), R::WriteAs<R::FixedRows<3>>(retained->result), R::WriteAs<R::FixedRows<1>>(retained->completed));
+                        { publication->VisitKernelDescriptor([&](const auto &descriptor)
+                                                             { using Stencil = std::remove_cv_t<std::remove_reference_t<decltype(descriptor(0, 0))>>;
+                            CUDA::AccumulateBoundaryForce(context, CUDA::ForceGeometryT<Stencil>{descriptor, ranges}, values,
+                                retained->zones.View(context.device), partial, result, completed); }); }, R::ReadAs<R::FixedRows<1>>(faces), R::ReadAs<R::FixedRows<3>>(momentum), R::WriteAs<R::FixedRows<3>>(retained->partial), R::WriteAs<R::FixedRows<3>>(retained->result), R::WriteAs<R::FixedRows<1>>(retained->completed));
         engine.Synchronize();
         const auto host = retained->result.To(R::Device::Host(), stream.Context());
         const auto read = host.Read();

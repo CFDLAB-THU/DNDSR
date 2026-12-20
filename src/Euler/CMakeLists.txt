@@ -10,12 +10,10 @@ ${DNDS_EXTERNAL_LIBS}
 )
 
 # Chemical source library (model-independent, shared by all variants)
-dnds_add_lib(euler_library_chemical "Chemistry/ChemicalSource.cpp" "physics" "${DNDS_PCH_TARGETS_FAST}"
+dnds_add_lib(euler_library_chemical "Chemistry/ChemicalSource.cpp;Physics/ConstVolTrajectory.cpp" "physics" "${DNDS_PCH_TARGETS_FAST}"
     OFF ON ON) # SHARED,FAST,EXCLUDE
 target_compile_definitions(euler_library_chemical PUBLIC CT_USE_SYSTEM_FMT=1)
 list(APPEND LINKS euler_library_chemical)
-
-message(STATUS "here!!!! ${DNDS_Euler_Models_List}")
 
 foreach(item IN LISTS DNDS_Euler_Models_List)
     string(REPLACE "=" ";" keyval ${item})

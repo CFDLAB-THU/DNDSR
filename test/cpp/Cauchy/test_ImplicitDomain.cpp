@@ -50,7 +50,20 @@ TEST_CASE("Periodic ACM physical step transports velocity and preserves the pres
     settings.numerics.flux = "rusanov";
     settings.implicit.jacobianAction = "assembled";
     settings.implicit.diagonal = "block";
-    SUBCASE("single grid") {}
+    SUBCASE("worker-backed single grid with queued fixed-work checks")
+    {
+        settings.execution.hostThreads = 2;
+        settings.implicit.linear.method = "jacobi";
+        settings.implicit.linear.stopping = "fixedCount";
+        settings.implicit.linear.iterations = 4;
+    }
+    SUBCASE("single grid with immediate diagnostic checks")
+    {
+        settings.implicit.linear.method = "jacobi";
+        settings.implicit.linear.stopping = "fixedCount";
+        settings.implicit.linear.iterations = 4;
+        settings.implicit.immediateNumericalChecks = true;
+    }
     SUBCASE("same-cell FAS with a gradient coarse level")
     {
         settings.numerics.reconstruction = "variational";
@@ -207,6 +220,55 @@ TEST_CASE("Native physical implicit methods preserve uniform periodic flow and t
             CHECK(final[j] == doctest::Approx(initial[j]).epsilon(5e-14));
     }
 }
+TEST_CASE("ESDIRK residual maxima follow the configured scope and reset for each step")
+{
+    const auto mesh = CauchyTest::PeriodicQuads(mpi, 4);
+    for (const std::string reference : {"stepRunningMaximum", "runningMaximum"})
+    {
+        CAPTURE(reference);
+        C::DomainSettings settings;
+        settings.numerics.reconstruction = "constant";
+        settings.implicit.iterations = 3;
+        settings.implicit.minIterations = 2;
+        settings.implicit.residualReference = reference;
+        C::TimeSettings time;
+        time.method = "esdirk3";
+        C::Domain domain("wave", mesh, settings, time);
+        DensityWave(domain);
+        std::vector<C::NonlinearProgress> history;
+        domain.SetProgressObserver([&](const auto &sample)
+                                   { history.push_back(sample); });
+        for (const double dt : {.025, .005})
+        {
+            history.clear();
+            REQUIRE(domain.Advance(dt).accepted);
+            REQUIRE(domain.LastImplicitStages().size() == 3);
+            std::vector<double> stageMax(5, 0), stepMax(5, 0);
+            int stage = -1, observedStages = 0;
+            bool inherited = false;
+            for (const auto &sample : history)
+            {
+                if (sample.stage != stage)
+                {
+                    stage = sample.stage;
+                    ++observedStages;
+                    std::fill(stageMax.begin(), stageMax.end(), 0);
+                    CHECK(sample.initialResidual == sample.residual);
+                }
+                REQUIRE(sample.residual.size() == stageMax.size());
+                for (size_t j = 0; j < stageMax.size(); ++j)
+                {
+                    stageMax[j] = std::max(stageMax[j], sample.residual[j]);
+                    stepMax[j] = std::max(stepMax[j], sample.residual[j]);
+                    inherited |= observedStages > 1 && stepMax[j] > stageMax[j];
+                }
+                CHECK(sample.referenceResidual == (reference == "stepRunningMaximum" ? stepMax : stageMax));
+            }
+            CHECK(observedStages == 3);
+            CHECK(inherited);
+        }
+    }
+}
 TEST_CASE("P3 implicit periodic transport conserves flow and discard restores the VR warm guess")
 {
     const auto mesh = CauchyTest::PeriodicQuads(mpi, 6);
@@ -226,6 +288,7 @@ TEST_CASE("P3 implicit periodic transport conserves flow and discard restores th
             settings.implicit.minIterations = 0;
             C::TimeSettings time;
             time.method = method;
+            time.exactReconstructionRollback = true;
             C::Domain retried("retry", mesh, settings, time), direct("direct", mesh, settings, time);
             DensityWave(retried);
             DensityWave(direct);
@@ -268,6 +331,42 @@ TEST_CASE("P3 implicit periodic transport conserves flow and discard restores th
             CHECK(retried.Discretization().Admissible(retried.Dofs()));
         }
 }
+TEST_CASE("Default trial borrows the reconstruction and a discarded step cold-starts it")
+{
+    C::DomainSettings settings;
+    settings.numerics.reconstruction = "variational";
+    settings.numerics.cfv.maxOrder = 2;
+    settings.numerics.reconstructionIterations = 1;
+    C::Domain domain("cold", CauchyTest::PeriodicQuads(mpi, 4), settings);
+    DensityWave(domain);
+    domain.Residual();
+    const auto maxCoefficient = [&]
+    {
+        const auto snapshot = domain.CaptureStateSnapshot(true);
+        const auto read = snapshot.Reconstruction()->CoupledField().Owned().Read();
+        const auto view = read.View();
+        DNDS::real maximum = 0;
+        for (size_t i = 0; i < view.RowCount(); ++i)
+            for (size_t j = 0; j < view.RowSize(i); ++j)
+                maximum = std::max(maximum, std::abs(view(i, j)));
+        return DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Max>(maximum, mpi.comm);
+    };
+    REQUIRE(maxCoefficient() > 0);
+    REQUIRE(domain.PrepareStep(.001).accepted);
+    CHECK_FALSE(domain.CaptureStateSnapshot(true).Reconstruction());
+    domain.DiscardStep();
+    // Discard is noexcept. The next trial resets the coefficients before its first RHS.
+    C::Domain cold("reference", CauchyTest::PeriodicQuads(mpi, 4), settings);
+    DensityWave(cold);
+    REQUIRE(domain.Advance(.001).accepted);
+    REQUIRE(cold.Advance(.001).accepted);
+    const auto actual = domain.Dofs().CoupledField().Owned().Read();
+    const auto expected = cold.Dofs().CoupledField().Owned().Read();
+    for (size_t row = 0; row < actual.View().RowCount(); ++row)
+        for (size_t c = 0; c < actual.View().RowSize(row); ++c)
+            CHECK(actual.View()(row, c) == expected.View()(row, c));
+}
+
 TEST_CASE("Steady BDF1 infinite-dt mode removes a nonconstant residual without advancing physical time")
 {
     for (const auto *layout : {"aos", "soa", "aosoa32"})
@@ -279,6 +378,7 @@ TEST_CASE("Steady BDF1 infinite-dt mode removes a nonconstant residual without a
                                  { return CauchyTest::PeriodicQuads(domainMPI, 4); });
         auto &domain = simulation.GetDomain(0);
         DensityWave(domain);
+        domain.Residual(); // Publish the initial spatial residual before measuring convergence.
         const auto before = domain.Diagnostics(config.Domains()[0].settings, {});
         REQUIRE(before[4] > 1e-3);
         REQUIRE(simulation.Advance(.01).accepted); // Irrelevant finite placeholder in steady mode.
@@ -483,6 +583,61 @@ TEST_CASE("Rotating physical domains retain a uniform inertial flow with explici
                 CHECK(values(iCell, j) == doctest::Approx(exact[j]).epsilon(2e-9).scale(1));
         for (const auto &stage : domain.LastImplicitStages())
             CHECK(stage.converged);
+    }
+}
+
+TEST_CASE("Cauchy implicit integrators achieve expected temporal convergence order")
+{
+    const auto mesh = CauchyTest::PeriodicQuads(mpi, 4);
+    const auto runTo = [&](const std::string &method, int steps, double T)
+    {
+        C::DomainSettings settings;
+        settings.numerics.reconstruction = "constant";
+        settings.numerics.cfv.maxOrder = 1;
+        settings.implicit.diagonal = "block";
+        settings.implicit.iterations = 30;
+        settings.implicit.relativeTolerance = 1e-13;
+        settings.implicit.absoluteTolerance = 1e-14;
+        settings.implicit.pseudoCFL = 1e6;
+        settings.implicit.maxPseudoCFL = 1e6;
+        C::TimeSettings time;
+        time.method = method;
+        C::Domain domain("order-" + method, mesh, settings, time);
+        DensityWave(domain);
+        const double dt = T / steps;
+        for (int s = 0; s < steps; ++s)
+            REQUIRE(domain.Advance(dt).accepted);
+        const auto read = domain.Dofs().CoupledField().Owned().Read();
+        std::vector<double> out(size_t(read.View().RowCount() * 5));
+        for (DNDS::index i = 0; i < read.View().RowCount(); ++i)
+            for (int j = 0; j < 5; ++j)
+                out[size_t(i * 5 + j)] = read.View()(i, j);
+        return out;
+    };
+    const auto l2Diff = [&](const std::vector<double> &a, const std::vector<double> &b)
+    {
+        double sum = 0;
+        for (size_t i = 0; i < a.size(); ++i)
+            sum += (a[i] - b[i]) * (a[i] - b[i]);
+        sum = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(sum, mpi.comm);
+        return std::sqrt(sum);
+    };
+    const double T = 0.08;
+    const auto ref = runTo("esdirk4", 64, T);
+    for (const auto &[method, minOrder] : std::vector<std::pair<std::string, double>>{{"bdf2", 1.8}, {"ditr", 1.8}, {"esdirk4", 3.5}})
+    {
+        CAPTURE(method);
+        const auto u1 = runTo(method, 4, T);
+        const auto u2 = runTo(method, 8, T);
+        const double e1 = l2Diff(u1, ref);
+        const double e2 = l2Diff(u2, ref);
+        REQUIRE(e1 > 1e-12);
+        REQUIRE(e2 > 0);
+        const double order = std::log2(e1 / e2);
+        CAPTURE(e1);
+        CAPTURE(e2);
+        CAPTURE(order);
+        CHECK(order >= minOrder);
     }
 }
 int main(int argc, char **argv)

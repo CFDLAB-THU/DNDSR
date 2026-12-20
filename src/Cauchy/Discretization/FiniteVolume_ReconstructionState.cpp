@@ -103,7 +103,7 @@ namespace DNDS::Cauchy
                                                        !(owner->settings.numerics.reconstruction == "gradient" &&
                                                          !owner->settings.numerics.positivity)) ||
                                                       owner->settings.numerics.positivity ||
-                                                      (owner->equation.Viscous() && owner->settings.numerics.UsesRANSGradientBarth() &&
+                                                      (owner->equation.Viscous() && owner->settings.numerics.ransP1Overlay &&
                                                        FiniteVolumeDetail::UsesUnlimitedViscousReconstruction(owner->settings))))
     {
         if (owner->reconstruction)
@@ -132,7 +132,7 @@ namespace DNDS::Cauchy
         }
         if (owner->limitedVRGeometry)
         {
-            limitedVRHistory.emplace(R::RowLayout::Dense(owner->metrics.NumCell(), 2), owner->metrics.Device());
+            limitedVRHistory.emplace(R::RowLayout::Dense(owner->metrics.NumCell(), owner->settings.numerics.limitedVR.HistoryWidth()), owner->metrics.Device());
             limitedVRHistory->SetName("Cauchy/reconstruction/limitedVRHistory", DNDS_ALLOCATION_SITE());
             // Construction-time initialization is synchronous and follows
             // the known allocation backend; history must start at zero on
@@ -222,6 +222,7 @@ namespace DNDS::Cauchy
                                       size_t(_means.PhysicalFieldNumber()),
                               "invalid interface donor publication");
         _means.RequireSchema(_owner->equation.Schema());
+        DNDS_check_throw_info(!_turbulence || _turbulenceVersion == _turbulence->Version(), "stale interface DES shield");
         for (index iField = 0; iField < _means.PhysicalFieldNumber(); ++iField)
         {
             _owner->metrics.ValidateField(
@@ -285,6 +286,13 @@ namespace DNDS::Cauchy
                               "foreign interface reconstruction state");
         reconstruction.binding.Check(state);
         InterfaceDonorPublication result(_data, state.NumericAlias());
+        if (prepared && _data->fluxPolicy.UsesDESDissipation() && HasInterfaces())
+        {
+            DNDS_check_throw_info(work.rhsTurbulence && work.rhsTurbulence->Layout().Width() == 2,
+                                  "prepared DES publication requires a cell shield");
+            result._turbulence = work.rhsTurbulence;
+            result._turbulenceVersion = result._turbulence->Version();
+        }
         for (index iField = 0; iField < state.PhysicalFieldNumber(); ++iField)
             result._meanVersions.push_back(
                 state.PhysicalField(iField).Owned().Version());
@@ -429,9 +437,11 @@ namespace DNDS::Cauchy
             R::ValidateViewDevices(R::Device::Host(), u, forward.View<R::TableRows>(), inverse.View<R::TableRows>());
             if (thermal)
                 thermal->values.ValidateDevice(R::Device::Host());
-            fallbacks = RequireNumericalSuccess(CPU::PrepareFaceCharacteristicMatrices(stencilRead.View(), u, flow.firstComponent,
-                                                                                       forward.View<R::TableRows>(), inverse.View<R::TableRows>(), gas, thermal),
-                                                "PrepareFaceCharacteristicMatrices");
+            stencilRead.VisitTyped([&](const auto &stencil)
+                                   { fallbacks = RequireNumericalSuccess(CPU::PrepareFaceCharacteristicMatrices(stencil, u, flow.firstComponent,
+                                                                                                                forward.View<R::TableRows>(), inverse.View<R::TableRows>(), gas, thermal, {},
+                                                                                                                _data->settings.numerics.characteristicFallbackCheck),
+                                                                         "PrepareFaceCharacteristicMatrices"); });
         }
         return fallbacks;
     }
@@ -501,12 +511,10 @@ namespace DNDS::Cauchy
     std::pair<index, real> FiniteVolume::PositivityReconstructionStats(const Workspace &work) const
     {
         DNDS_check_throw_info(work.owner == _data, "foreign equation workspace");
-        auto result = work.positivity
-                          ? work.positivity->LocalStatistics()
-                          : std::pair<index, real>{work.directPPLimited,
-                                                   work.directPPMinimum};
-        result.first = MPI::AllreduceValue<MPI::Reduction::Sum>(result.first, Metrics().Communicator());
-        result.second = MPI::AllreduceValue<MPI::Reduction::Min>(result.second, Metrics().Communicator());
+        if (work.positivity)
+            return work.positivity->GlobalStatistics();
+        std::pair<index, real> result{Reductions().Value<Runtime::Reduction::Sum>(work.directPPLimited),
+                                      Reductions().Value<Runtime::Reduction::Min>(work.directPPMinimum)};
         return result;
     }
 }

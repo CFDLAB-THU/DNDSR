@@ -1,13 +1,15 @@
 #include "Cauchy/Implicit/CPU/FiniteVolumeJacobianKernels.hpp"
 namespace DNDS::Cauchy::CPU
 {
-    void EvaluateEquationJacobianBlock(const EquationJacobianView &snapshot, index iRow, index iBlock, Eigen::Ref<Eigen::MatrixXd> output)
+    template <class Geometry>
+    void EvaluateEquationJacobianBlock(const EquationJacobianViewT<Geometry> &snapshot, index iRow, index iBlock, Eigen::Ref<Eigen::MatrixXd> output)
     {
         output.setZero();
         for (const auto &record : snapshot.geometry.Points(iRow, iBlock))
             AddEquationJacobianPoint(snapshot, ExpandJacobianPoint(snapshot.geometry.Point(iRow, record)), output, snapshot.means);
     }
-    void ApplyEquationJacobianBlock(const EquationJacobianView &snapshot, index iRow, index iBlock, JacobianInput input, Eigen::Ref<Eigen::VectorXd> output)
+    template <class Geometry>
+    void ApplyEquationJacobianBlock(const EquationJacobianViewT<Geometry> &snapshot, index iRow, index iBlock, JacobianInput input, Eigen::Ref<Eigen::VectorXd> output)
     {
         // Geometry classification and component selection are frozen at
         // preparation, not rediscovered inside each component product.
@@ -70,4 +72,10 @@ namespace DNDS::Cauchy::CPU
                 }
         }
     }
+    template void EvaluateEquationJacobianBlock(const EquationJacobianViewT<JacobianGeometryViewT<FiniteVolumeStencilView>> &snapshot, index iRow, index iBlock, Eigen::Ref<Eigen::MatrixXd> output);
+    template void EvaluateEquationJacobianBlock(const EquationJacobianViewT<JacobianGeometryViewT<CartesianFiniteVolumeStencilView<2>>> &snapshot, index iRow, index iBlock, Eigen::Ref<Eigen::MatrixXd> output);
+    template void EvaluateEquationJacobianBlock(const EquationJacobianViewT<JacobianGeometryViewT<CartesianFiniteVolumeStencilView<3>>> &snapshot, index iRow, index iBlock, Eigen::Ref<Eigen::MatrixXd> output);
+    template void ApplyEquationJacobianBlock(const EquationJacobianViewT<JacobianGeometryViewT<FiniteVolumeStencilView>> &snapshot, index iRow, index iBlock, JacobianInput input, Eigen::Ref<Eigen::VectorXd> output);
+    template void ApplyEquationJacobianBlock(const EquationJacobianViewT<JacobianGeometryViewT<CartesianFiniteVolumeStencilView<2>>> &snapshot, index iRow, index iBlock, JacobianInput input, Eigen::Ref<Eigen::VectorXd> output);
+    template void ApplyEquationJacobianBlock(const EquationJacobianViewT<JacobianGeometryViewT<CartesianFiniteVolumeStencilView<3>>> &snapshot, index iRow, index iBlock, JacobianInput input, Eigen::Ref<Eigen::VectorXd> output);
 }

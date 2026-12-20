@@ -1,6 +1,9 @@
 #define DOCTEST_CONFIG_IMPLEMENT
 #include "doctest.h"
 #include "Cauchy/Core/Domain.hpp"
+#include "Cauchy/Implicit/IterationChecks.hpp"
+#include "DNDS/Runtime/Communication/NCCLTransfer.hpp"
+#include "DNDS/Runtime/Execution/CUDAExecution.hpp"
 #include "Cauchy/Core/Simulation.hpp"
 #include "Cauchy/IO/AsyncOutput.hpp"
 #include "CartesianFixture.hpp"
@@ -16,13 +19,37 @@ namespace R = DNDS::Runtime;
 using I = DNDS::index;
 static DNDS::MPIInfo mpi;
 
+TEST_CASE("CUDA candidate publication honors the earliest failed update on its lane")
+{
+    R::EagerEngine engine;
+    const auto stream = engine.CreateStream(std::make_shared<R::CUDALauncher>(0));
+    const auto device = stream.Context().device;
+    C::IterationChecks checks(stream);
+    R::Array<DNDS::real> host(R::RowLayout::Dense(1, 1));
+    host.Write().View()(0, 0) = 3;
+    auto means = host.To(device);
+    host.Write().View()(0, 0) = 5;
+    auto candidate = host.To(device);
+    R::Array<I> firstInvalid(host.Layout());
+    firstInvalid.Write().View()(0, 0) = 42;
+    auto row = firstInvalid.To(device);
+    checks.Begin(6, 0);
+    checks.CaptureInvalidRow(C::IterationPhase::Candidate, row);
+    checks.Begin(6, 1);
+    checks.CaptureFinite(C::IterationPhase::Linear, candidate);
+    checks.CopyIfValid(candidate, means);
+    CHECK_THROWS_WITH_AS(checks.Observe(), doctest::Contains("update 6 stage 0 candidate"), std::exception);
+    CHECK(means.To(R::Device::Host()).Read().View()(0, 0) == 3);
+}
+
 TEST_CASE("ACM device correction matches CPU on flow4 and mechanical SA and SST")
 {
-    for (const std::string profile : {"none", "SA", "KOmegaSST", "SST-eulerScalar", "flow4-pMG"})
+    for (const std::string profile : {"none", "SA", "KOmegaSST", "SST-eulerScalar", "SST-P2", "flow4-pMG"})
     {
         CAPTURE(profile);
         const bool multigrid = profile == "flow4-pMG";
         const bool eulerScalar = profile == "SST-eulerScalar";
+        const bool sstP2 = profile == "SST-P2";
         C::DomainSettings settings;
         settings.mesh.dimension = 3;
         settings.equation.system = "incompressibleACM";
@@ -30,8 +57,8 @@ TEST_CASE("ACM device correction matches CPU on flow4 and mechanical SA and SST"
         settings.equation.acmPressureMean = 0;
         settings.equation.transport = "Newtonian";
         settings.equation.viscosity = .001;
-        settings.equation.rans.model = multigrid ? "none" : eulerScalar ? "KOmegaSST"
-                                                                        : profile;
+        settings.equation.rans.model = multigrid ? "none" : (eulerScalar || sstP2) ? "KOmegaSST"
+                                                                                   : profile;
         settings.equation.rans.viscosityReference = .001;
         settings.equation.referenceScales = {{"rho0", 1}, {"U0", 1}, {"L0", 1}, {"T0", 300}};
         std::vector<double> initial{.2, -.03, .04, -.1};
@@ -67,8 +94,10 @@ TEST_CASE("ACM device correction matches CPU on flow4 and mechanical SA and SST"
         if (polynomial)
         {
             settings.numerics.reconstruction = "variational";
-            settings.numerics.cfv.maxOrder = multigrid ? 2 : profile == "SA" ? 1
-                                                                             : 3;
+            settings.numerics.cfv.maxOrder = (multigrid || sstP2) ? 2 : profile == "SA" ? 1
+                                                                                        : 3;
+            if (sstP2)
+                settings.numerics.cfv.intOrder = 3;
             settings.numerics.cfv.SORInstead = false;
             settings.numerics.reconstructionIterations = 4;
             settings.numerics.reconstructionTolerance = 0;
@@ -84,15 +113,30 @@ TEST_CASE("ACM device correction matches CPU on flow4 and mechanical SA and SST"
         auto mesh = CFVTest::CartesianHexes(mpi, 3);
         std::optional<R::Array<double>> reference;
         std::vector<DNDS::real> referenceBounds;
-        for (const auto *mapping : {"cpu", "thread", "ctaSegments"})
+        const std::vector<const char *> mappings = sstP2
+                                                       ? std::vector<const char *>{"cpu", "thread", "ctaSegments", "cta512"}
+                                                       : std::vector<const char *>{"cpu", "thread", "ctaSegments"};
+        for (const auto *mapping : mappings)
         {
             CAPTURE(std::string_view(mapping));
             const bool cpu = std::string_view(mapping) == "cpu";
             // Compare the regional device update against a whole-domain CPU correction.
             settings.execution.overlap = !cpu;
+            // The CTest rank mapper gives each process a distinct device. A
+            // manual two-rank/one-card run still exercises staged MPI.
+            settings.execution.nonlinearReduction =
+                !cpu && std::string_view(mapping) == "ctaSegments" && mpi.size > 1 &&
+                        std::getenv("DNDS_TEST_GPU_UUID") && R::NCCLTransferProvider::Available()
+                    ? "nccl"
+                    : "mpi";
             settings.execution.device = cpu ? "cpu" : "cuda";
-            settings.execution.kernels.rhsMapping = cpu ? "auto" : mapping;
-            settings.execution.reconstructionKernel = !cpu && polynomial ? "fp64Pipelined" : "fp64";
+            settings.execution.kernels.rhsMapping = cpu ? "auto" : std::string_view(mapping) == "cta512" ? "ctaSegments"
+                                                                                                         : mapping;
+            if (sstP2)
+                // Both the register-rich 128-thread route and the unchanged
+                // 512-thread catalog must agree with the CPU correction.
+                settings.execution.kernels.rhsBlockSize = std::string_view(mapping) == "cta512" ? 512 : 128;
+            settings.execution.reconstructionKernel = !cpu && polynomial ? "fp64V2" : "fp64";
             C::Domain domain("acm", mesh, settings, time);
             CHECK(domain.CaptureStateSnapshot(false).PressureGauge() == std::optional<DNDS::real>(0));
             REQUIRE(domain.Advance(.0001).accepted);
@@ -115,6 +159,81 @@ TEST_CASE("ACM device correction matches CPU on flow4 and mechanical SA and SST"
                 for (I j = 0; j < I(initial.size()); ++j)
                     CHECK(actual.View()(iCell, j) == doctest::Approx(expected.View()(iCell, j)).epsilon(1e-8).scale(1));
         }
+    }
+}
+
+TEST_CASE("CUDA wall projection honors selected SST columns and read-only split flow")
+{
+    const auto mesh = CFVTest::CartesianHexes(mpi, 2, true);
+    mesh->BuildNodeWallDist([](auto zone)
+                            { return zone == 8; });
+    C::DomainSettings settings;
+    settings.mesh.dimension = 3;
+    settings.equation.transport = "NewtonianFourier";
+    settings.equation.viscosity = .001;
+    settings.equation.rans.model = "KOmegaSST";
+    settings.equation.rans.viscosityReference = .01;
+    settings.numerics.reconstruction = "constant";
+    settings.numerics.faceFallback = false;
+    settings.numerics.viscousGradient = "polynomial";
+    settings.boundaries["7"].kind = "extrapolate";
+    auto &wall = settings.boundaries["8"];
+    wall.kind = "noSlipWall";
+    wall.wallFunction = "nicholsNelson";
+    wall.thermal = "isothermal";
+    wall.temperature = .9;
+    const auto equation = C::EquationSystem::Resolve(settings.equation);
+    const C::FiniteVolume host(mesh, settings, equation);
+    R::EagerEngine engine;
+    const auto cpu = engine.CreateCPUStream();
+    const auto stream = engine.CreateStream(std::make_shared<R::CUDALauncher>(0));
+    const auto context = stream.Context();
+    const auto gpu = host.Placed(context.device, context);
+    auto reference = C::EquationDofs::Coupled(equation.Schema(), host.Metrics().BuildField(7));
+    auto combined = C::EquationDofs::Coupled(equation.Schema(), gpu.Metrics().BuildField(7));
+    DNDS::Algebra::DofBundle fields(gpu.Metrics().Space());
+    fields.Add("flow", gpu.Metrics().BuildField(5));
+    fields.Add("rans", gpu.Metrics().BuildField(2));
+    C::EquationDofs split(equation.Schema(), std::move(fields), {{"flow", "flow", 0}, {"rans", "rans", 0}});
+    R::Array<double> flow(R::RowLayout::Dense(host.Metrics().NumCell(), 5));
+    R::Array<double> turbulence(R::RowLayout::Dense(host.Metrics().NumCell(), 2));
+    {
+        auto mean = reference.WriteOwned();
+        auto f = flow.Write(), t = turbulence.Write();
+        const auto value = equation.Gas().Conservative({1, 1, 0, 0, 1});
+        for (I i = 0; i < host.Metrics().NumCell(); ++i)
+        {
+            for (I j = 0; j < 5; ++j)
+                f.View()(i, j) = mean.Block("flow")(i, j) = value[j];
+            t.View()(i, 0) = mean.Block("rans")(i, 0) = .02;
+            t.View()(i, 1) = mean.Block("rans")(i, 1) = .1;
+        }
+    }
+    combined.CoupledField().Owned().CopyFrom(reference.CoupledField().Owned(), context).Wait();
+    split.PhysicalField(0).Owned().CopyFrom(flow, context).Wait();
+    split.PhysicalField(1).Owned().CopyFrom(turbulence, context).Wait();
+    const auto &input = split.PhysicalField(0).Owned();
+    const auto pin = input.Read(context);
+    const auto epoch = input.MutationEpoch();
+    for (const uint8_t columns : {1, 2})
+    {
+        host.ApplyRANSWallFunction(engine, cpu, reference, 0, columns);
+        gpu.ApplyRANSWallFunction(engine, stream, combined, 0, columns);
+        gpu.ApplyRANSWallFunction(engine, stream, split, 0, columns);
+        engine.Synchronize();
+        CHECK(input.MutationEpoch() == epoch);
+        const auto full = combined.CoupledField().Owned().To(R::Device::Host(), context);
+        const auto scalars = split.PhysicalField(1).Owned().To(R::Device::Host(), context);
+        const auto a = full.Read(), b = scalars.Read();
+        const auto expected = reference.ReadOwned();
+        for (I i = 0; i < host.Metrics().NumCell(); ++i)
+            for (I j = 0; j < 2; ++j)
+            {
+                CHECK(a.View()(i, j + 5) == b.View()(i, j));
+                CHECK(b.View()(i, j) == doctest::Approx(expected.Block("rans")(i, j)).epsilon(1e-10));
+                if (columns == 1 && j == 1)
+                    CHECK(b.View()(i, j) == .1);
+            }
     }
 }
 
@@ -148,6 +267,7 @@ TEST_CASE("ACM CUDA exports zero tangential slip-wall flux and nonzero no-slip s
     int pid = int(getpid());
     MPI_Bcast(&pid, 1, MPI_INT, 0, mpi.comm);
     const auto prefix = (std::filesystem::temp_directory_path() / ("cauchy-cuda-wall-" + std::to_string(pid))).string();
+    domain.Residual(); // Wall traction is sampled from the last spatial evaluation.
     domain.WriteVisualization(prefix, 0);
     const auto file = H5Fopen((prefix + "_bnd.vtkhdf").c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
     REQUIRE(file >= 0);
@@ -183,6 +303,109 @@ TEST_CASE("ACM CUDA exports zero tangential slip-wall flux and nonzero no-slip s
         CHECK(std::filesystem::remove(prefix + ".vtkhdf"));
         CHECK(std::filesystem::remove(prefix + "_bnd.vtkhdf"));
     }
+}
+
+TEST_CASE("CUDA temporal statistics match CPU cell and wall moments after detached capture")
+{
+    C::DomainSettings settings;
+    settings.mesh.dimension = 3;
+    settings.boundaries["7"].kind = "noSlipWall";
+    settings.equation.transport = "NewtonianFourier";
+    settings.equation.viscosity = .02;
+    settings.numerics.reconstruction = "constant";
+    settings.initialPrimitive = {1., .1, .2, .03, 1.};
+    settings.statistics.enabled = true;
+    settings.statistics.timeScale = .002;
+    SUBCASE("volume and boundary") { settings.statistics.volume = true; }
+    SUBCASE("boundary flux only") { settings.statistics.volume = false; }
+    settings.implicit.linear.method = "jacobi";
+    settings.implicit.linear.stopping = "fixedCount";
+    C::TimeSettings time;
+    time.method = "ssprk3";
+    C::Domain cpu("host", CFVTest::CartesianHexes(mpi, 3), settings, time);
+    settings.execution.device = "cuda";
+    C::Domain gpu("gpu", CFVTest::CartesianHexes(mpi, 3), settings, time);
+    for (double dt : {.0001, .0002})
+    {
+        REQUIRE(cpu.Advance(dt).accepted);
+        REQUIRE(gpu.Advance(dt).accepted);
+    }
+    const auto a = *cpu.ReadStatistics(), b = *gpu.ReadStatistics();
+    CHECK(a.metadata == b.metadata);
+    REQUIRE(a.metadata.at("boundary").at("samples") == 2);
+    const auto compare = [](const auto &left, const auto &right)
+    {
+        REQUIRE(left.RowCount() == right.RowCount());
+        REQUIRE(left.Layout().Width() == right.Layout().Width());
+        const auto x = left.Read(), y = right.Read();
+        for (DNDS::index i = 0; i < left.RowCount(); ++i)
+            for (DNDS::index j = 0; j < left.Layout().Width(); ++j)
+                CHECK(x.View()(i, j) == doctest::Approx(y.View()(i, j)).epsilon(1e-9).scale(1.));
+    };
+    if (settings.statistics.volume)
+        compare(a.cells, b.cells);
+    else
+    {
+        CHECK(a.cells.RowCount() == 0);
+        CHECK(b.cells.RowCount() == 0);
+        CHECK(b.metadata.at("volume").at("samples") == 0);
+    }
+    compare(a.faces, b.faces);
+}
+
+TEST_CASE("Per-boundary flux and tangential force integration matches between CPU and CUDA")
+{
+    auto makeSettings = [](const std::string &device)
+    {
+        C::DomainSettings settings;
+        settings.mesh.dimension = 3;
+        settings.equation.system = "compressible";
+        settings.equation.eos = "perfectGas";
+        settings.equation.transport = "NewtonianFourier";
+        settings.equation.viscosity = .02;
+        settings.boundaries["7"].kind = "noSlipWall";
+        settings.boundaries["7"].integrateFlux = true;
+        settings.boundaries["8"].kind = "slipWall";
+        settings.boundaries["8"].integrateFlux = true;
+        settings.mesh.boundaryIds["NoSlip Wall [1]"] = 7;
+        settings.mesh.boundaryIds["Slip Wall [2]"] = 8;
+        settings.initialPrimitive = {1.0, 0.35, 0.05, 0.0, 1.0};
+        settings.numerics.reconstruction = "variational";
+        settings.numerics.cfv.maxOrder = 1;
+        settings.numerics.cfv.SORInstead = false;
+        settings.numerics.viscousGradient = "polynomial";
+        settings.execution.device = device;
+        settings.implicit.diagonal = "block";
+        settings.implicit.jacobianAction = "assembled";
+        settings.implicit.linear.method = "jacobi";
+        settings.implicit.linear.stopping = "fixedCount";
+        return settings;
+    };
+    C::TimeSettings time;
+    time.method = "bdf1";
+    C::Domain cpuDomain("cpu", CFVTest::CartesianHexes(mpi, 3, true), makeSettings("cpu"), time);
+    C::Domain cudaDomain("cuda", CFVTest::CartesianHexes(mpi, 3, true), makeSettings("cuda"), time);
+    cpuDomain.Residual();
+    cudaDomain.Residual();
+    const std::vector<int> zones{7, 8};
+    const auto cpuIntegrals = cpuDomain.MeasureBoundaryFluxes(zones);
+    const auto cudaIntegrals = cudaDomain.MeasureBoundaryFluxes(zones);
+    REQUIRE(cpuIntegrals.size() == 2);
+    REQUIRE(cudaIntegrals.size() == 2);
+    for (size_t i = 0; i < zones.size(); ++i)
+    {
+        CHECK(cpuIntegrals[i].zone == zones[i]);
+        CHECK(cudaIntegrals[i].zone == zones[i]);
+        CHECK(cudaIntegrals[i].area == doctest::Approx(cpuIntegrals[i].area).epsilon(1e-12));
+        REQUIRE(cudaIntegrals[i].flux.size() == cpuIntegrals[i].flux.size());
+        for (size_t c = 0; c < cpuIntegrals[i].flux.size(); ++c)
+            CHECK(cudaIntegrals[i].flux[c] == doctest::Approx(cpuIntegrals[i].flux[c]).epsilon(1e-10).scale(1.0));
+        for (int d = 0; d < 3; ++d)
+            CHECK(cudaIntegrals[i].tangentialForce[d] == doctest::Approx(cpuIntegrals[i].tangentialForce[d]).epsilon(1e-10).scale(1.0));
+    }
+    // Slip wall has zero tangential shear; no-slip wall has nonzero shear in x.
+    CHECK(std::abs(cudaIntegrals[1].tangentialForce[0]) < 1e-11);
+    CHECK(std::abs(cudaIntegrals[0].tangentialForce[0]) > 1e-6);
 }
 
 TEST_CASE("ACM polynomial CUDA face mappings match the host on a rotational seam")
@@ -283,9 +506,9 @@ TEST_CASE("Automatic A100 kernels advance raw P3 flow with frozen explicit refer
         }
         C::Domain domain("fluid", mesh, selected, time);
         const auto &resolved = domain.Discretization().Settings().execution;
-        if (automatic && C::IsA100Device(R::Device::CUDA(0)))
+        if (automatic && C::UsesA100KernelDefaults(R::Device::CUDA(0)))
         {
-            CHECK(resolved.reconstructionKernel == "fp64Pipelined");
+            CHECK(resolved.reconstructionKernel == "fp64V2");
             CHECK(resolved.kernels.rhsMapping == "auto");
             CHECK(resolved.kernels.rhsReduction == "auto");
             CHECK(resolved.kernels.polynomialPPThreads == 512);
@@ -438,7 +661,11 @@ TEST_CASE("Domain reconstruction selection runs quantized maps and shared or dir
         }
     }
     std::optional<R::Array<double>> reference;
-    for (const std::string kernel : {"fp64", "fp32", "fp64Direct"})
+    std::vector<std::string> kernels{"fp64", "fp64V2", "fp64Direct"};
+#ifdef DNDS_CFV_CUDA_ENABLE_V1_KERNELS
+    kernels.emplace_back("fp32");
+#endif
+    for (const auto &kernel : kernels)
     {
         CAPTURE(kernel);
         settings.execution.reconstructionKernel = kernel == "fp64Direct" ? "fp64" : kernel;
@@ -478,7 +705,7 @@ TEST_CASE("Asynchronous CUDA output freezes the accepted epoch before a new devi
     const auto prefix = (std::filesystem::temp_directory_path() / ("cauchy-device-writer-" + std::to_string(pid))).string();
     const C::Json input{{"defaults", {{"mesh", {{"dimension", 3}}}, {"boundaries", {{"7", {{"kind", "slipWall"}}}}}, {"execution", {{"device", "cuda"}}}, {"implicit", {{"iterations", 4}, {"minIterations", 2}, {"linear", {{"method", "jacobi"}}}}}}},
                         {"time", {{"method", "bdf1"}}},
-                        {"output", {{"prefix", prefix}, {"asynchronous", true}}}};
+                        {"output", {{"prefix", prefix}, {"asynchronous", true}, {"implicit", {{"exactCheckpoint", true}}}}}};
     const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
     const auto factory = [](I, const auto &, const auto &domainMPI)
     { return CFVTest::CartesianHexes(domainMPI, 2); };

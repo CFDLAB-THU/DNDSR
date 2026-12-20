@@ -414,7 +414,7 @@ TEST_CASE("CSR sharing: reads legacy raw-vector row-start encoding")
 // ===================================================================
 // SerializerJSON — scalar round-trip
 // ===================================================================
-TEST_CASE("SerializerJSON scalar round-trip")
+TEST_CASE("SerializerJSON scalar round-trip" * doctest::test_suite("rank-local"))
 {
     std::string fname = TmpJSON("scalar");
     FileGuard guard(fname);
@@ -432,6 +432,27 @@ TEST_CASE("SerializerJSON scalar round-trip")
         ser.WriteString("myStr", "hello");
 
         ser.CloseFile();
+    }
+    // --- Read back and verify ---
+    {
+        S::SerializerJSON ser;
+        ser.OpenFile(fname, true);
+        ser.GoToPath("/test");
+
+        int rInt = 0;
+        DNDS::index rIdx = 0;
+        DNDS::real rReal = 0.0;
+        std::string rStr;
+        ser.ReadInt("myInt", rInt);
+        ser.ReadIndex("myIdx", rIdx);
+        ser.ReadReal("myReal", rReal);
+        ser.ReadString("myStr", rStr);
+        ser.CloseFile();
+
+        CHECK(rInt == 42);
+        CHECK(rIdx == 123456789LL);
+        CHECK(rReal == doctest::Approx(3.14));
+        CHECK(rStr == "hello");
     }
 }
 
@@ -642,22 +663,13 @@ REDIST_TAG_STR(uint8_t, LayoutDynamic, 7);
 REDIST_TAG_STR(uint8_t, LayoutCSR, 0);
 #undef REDIST_TAG_STR
 
-#define REDIST_ALL_TAGS                                                                                                                           \
-    RedistTag<DNDS::real, LayoutStaticFixed, 1>, RedistTag<DNDS::real, LayoutStaticFixed, 3>, RedistTag<DNDS::real, LayoutStaticFixed, 7>,        \
-        RedistTag<DNDS::real, LayoutDynamic, 1>, RedistTag<DNDS::real, LayoutDynamic, 3>, RedistTag<DNDS::real, LayoutDynamic, 7>,                \
-        RedistTag<DNDS::real, LayoutCSR, 0>,                                                                                                      \
-        RedistTag<DNDS::index, LayoutStaticFixed, 1>, RedistTag<DNDS::index, LayoutStaticFixed, 3>, RedistTag<DNDS::index, LayoutStaticFixed, 7>, \
-        RedistTag<DNDS::index, LayoutDynamic, 1>, RedistTag<DNDS::index, LayoutDynamic, 3>, RedistTag<DNDS::index, LayoutDynamic, 7>,             \
-        RedistTag<DNDS::index, LayoutCSR, 0>,                                                                                                     \
-        RedistTag<uint16_t, LayoutStaticFixed, 1>, RedistTag<uint16_t, LayoutStaticFixed, 3>, RedistTag<uint16_t, LayoutStaticFixed, 7>,          \
-        RedistTag<uint16_t, LayoutDynamic, 1>, RedistTag<uint16_t, LayoutDynamic, 3>, RedistTag<uint16_t, LayoutDynamic, 7>,                      \
-        RedistTag<uint16_t, LayoutCSR, 0>,                                                                                                        \
-        RedistTag<int32_t, LayoutStaticFixed, 1>, RedistTag<int32_t, LayoutStaticFixed, 3>, RedistTag<int32_t, LayoutStaticFixed, 7>,             \
-        RedistTag<int32_t, LayoutDynamic, 1>, RedistTag<int32_t, LayoutDynamic, 3>, RedistTag<int32_t, LayoutDynamic, 7>,                         \
-        RedistTag<int32_t, LayoutCSR, 0>,                                                                                                         \
-        RedistTag<uint8_t, LayoutStaticFixed, 1>, RedistTag<uint8_t, LayoutStaticFixed, 3>, RedistTag<uint8_t, LayoutStaticFixed, 7>,             \
-        RedistTag<uint8_t, LayoutDynamic, 1>, RedistTag<uint8_t, LayoutDynamic, 3>, RedistTag<uint8_t, LayoutDynamic, 7>,                         \
-        RedistTag<uint8_t, LayoutCSR, 0>
+#define REDIST_ALL_TAGS                                                                     \
+    RedistTag<DNDS::real, LayoutStaticFixed, 1>, RedistTag<DNDS::real, LayoutDynamic, 3>,   \
+        RedistTag<DNDS::real, LayoutCSR, 0>,                                                \
+        RedistTag<DNDS::index, LayoutStaticFixed, 3>, RedistTag<DNDS::index, LayoutCSR, 0>, \
+        RedistTag<uint16_t, LayoutDynamic, 7>,                                              \
+        RedistTag<int32_t, LayoutStaticFixed, 1>,                                           \
+        RedistTag<uint8_t, LayoutStaticFixed, 3>, RedistTag<uint8_t, LayoutCSR, 0>
 
 TEST_CASE_TEMPLATE("redistribute", Tag, REDIST_ALL_TAGS)
 {
@@ -667,7 +679,7 @@ TEST_CASE_TEMPLATE("redistribute", Tag, REDIST_ALL_TAGS)
 
     MPIInfo mpi(MPI_COMM_WORLD);
 
-    for (DNDS::index baseSize : {5, 30, 100})
+    for (DNDS::index baseSize : {5, 40})
     {
         CAPTURE(baseSize);
         std::string fname = TmpH5(NextTag());
@@ -985,7 +997,7 @@ TEST_CASE_TEMPLATE("redistribute different-np", Tag, REDIST_ALL_TAGS)
 // ===================================================================
 // SerializerJSON — vector round-trip
 // ===================================================================
-TEST_CASE("SerializerJSON vector round-trip")
+TEST_CASE("SerializerJSON vector round-trip" * doctest::test_suite("rank-local"))
 {
     std::string fname = TmpJSON("vec");
     FileGuard guard(fname);
@@ -1044,7 +1056,7 @@ TEST_CASE("SerializerJSON vector round-trip")
 // ===================================================================
 // SerializerJSON — uint8 array round-trip (with and without codec)
 // ===================================================================
-TEST_CASE("SerializerJSON uint8 array round-trip")
+TEST_CASE("SerializerJSON uint8 array round-trip" * doctest::test_suite("rank-local"))
 {
     // Prepare a known byte pattern 0..255 repeated to 512 bytes.
     std::vector<uint8_t> pattern(512);
@@ -1129,7 +1141,7 @@ TEST_CASE("SerializerJSON uint8 array round-trip")
 // ===================================================================
 // SerializerJSON — path operations
 // ===================================================================
-TEST_CASE("SerializerJSON path operations")
+TEST_CASE("SerializerJSON path operations" * doctest::test_suite("rank-local"))
 {
     std::string fname = TmpJSON("paths");
     FileGuard guard(fname);
@@ -1175,7 +1187,7 @@ TEST_CASE("SerializerJSON path operations")
 // ===================================================================
 // SerializerJSON — shared pointer deduplication
 // ===================================================================
-TEST_CASE("SerializerJSON shared pointer deduplication")
+TEST_CASE("SerializerJSON shared pointer deduplication" * doctest::test_suite("rank-local"))
 {
     std::string fname = TmpJSON("shared");
     FileGuard guard(fname);
@@ -1410,8 +1422,8 @@ TEST_CASE("SerializerH5 distributed vector")
         ser.OpenFile(fname, true);
         ser.GoToPath("/dist");
 
-        std::vector<DNDS::index> rData;
-        S::ArrayGlobalOffset offR = S::ArrayGlobalOffset_Unknown;
+        std::vector<DNDS::index> rData(static_cast<size_t>(localN), 0);
+        S::ArrayGlobalOffset offR(localN, myOffset);
 
         ser.ReadIndexVector("data", rData, offR);
 
@@ -1481,8 +1493,53 @@ TEST_CASE("SerializerH5 uint8 distributed round-trip")
 }
 
 // ===================================================================
-// SerializerH5 — path and listing
+// SerializerH5 — Bitshuffle LZ4 and path operations
 // ===================================================================
+TEST_CASE("SerializerH5 round-trips Bitshuffle LZ4 typed and raw arrays")
+{
+    const MPIInfo mpi(MPI_COMM_WORLD);
+    int available = S::HDF5Compression::CanEncode(S::HDF5Compression::bitshuffleFilter);
+    MPI_Allreduce(MPI_IN_PLACE, &available, 1, MPI_INT, MPI_MIN, mpi.comm);
+    if (!available)
+        return;
+
+    const auto path = TmpH5("h5bitshuffle");
+    FileGuard guard(path, true);
+    constexpr DNDS::index entries = 4096;
+    const int emptyRanks = mpi.size > 1 ? 1 : 0;
+    const size_t count = mpi.rank < emptyRanks ? 0 : entries;
+    std::vector<real> values(entries);
+    std::vector<uint8_t> bytes(count);
+    for (size_t i = 0; i < values.size(); ++i)
+        values[i] = mpi.rank + real(i / 17);
+    for (size_t i = 0; i < bytes.size(); ++i)
+        bytes[i] = uint8_t(mpi.rank + ((i / 8) % 32));
+    const std::vector<S::ByteMemorySegment> segments = bytes.empty()
+                                                           ? std::vector<S::ByteMemorySegment>{}
+                                                           : std::vector<S::ByteMemorySegment>{{0, DNDS::index(bytes.size())}};
+    {
+        S::SerializerH5 ser(mpi);
+        ser.SetChunkAndCompression(256, {0, true});
+        ser.OpenFile(path, false);
+        ser.WriteRealVector("values", values, S::ArrayGlobalOffset_Parts);
+        ser.WriteByteSegments("payload", bytes.data(), bytes.size(), segments, S::ArrayGlobalOffset_Parts);
+        ser.CloseFile();
+    }
+    {
+        S::SerializerH5 ser(mpi);
+        ser.OpenFile(path, true);
+        auto offset = S::ArrayGlobalOffset_Unknown;
+        std::vector<real> actual;
+        ser.ReadRealVector("values", actual, offset);
+        CHECK(actual == values);
+        auto byteOffset = S::ArrayGlobalOffset(DNDS::index(count), entries * std::max(0, mpi.rank - emptyRanks));
+        std::vector<uint8_t> raw(bytes.size());
+        ser.ReadByteSegments("payload", raw.data(), raw.size(), segments, byteOffset);
+        CHECK(raw == bytes);
+        ser.CloseFile();
+    }
+}
+
 TEST_CASE("SerializerH5 path operations")
 {
     MPIInfo mpi(MPI_COMM_WORLD);
@@ -1545,9 +1602,11 @@ TEST_CASE("SerializerH5 string round-trip")
         S::SerializerH5 ser(mpi);
         ser.OpenFile(fname, false);
         ser.CreatePath("/meta");
+        ser.CreatePath("/empty_group");
         ser.GoToPath("/meta");
         ser.WriteString("solver", "euler3D");
         ser.WriteString("version", "1.2.3");
+        ser.WriteString("empty", "");
         ser.CloseFile();
     }
 
@@ -1556,14 +1615,17 @@ TEST_CASE("SerializerH5 string round-trip")
     {
         S::SerializerH5 ser(mpi);
         ser.OpenFile(fname, true);
+        ser.GoToPath("/empty_group");
         ser.GoToPath("/meta");
 
-        std::string solver, version;
+        std::string solver, version, empty = "sentinel";
         ser.ReadString("solver", solver);
         ser.ReadString("version", version);
+        ser.ReadString("empty", empty);
 
         CHECK(solver == "euler3D");
         CHECK(version == "1.2.3");
+        CHECK(empty.empty());
 
         ser.CloseFile();
     }

@@ -12,14 +12,14 @@ namespace DNDS::Cauchy
     class CPUAMG
     {
         index rows, width;
-        std::vector<index> slots;
+        std::vector<LocalIndex> slots;
         R::Array<real> blocks, diagonal, input, output;
         std::unique_ptr<Solver::AggregationAMG> solver;
         uint64_t diagonalEpoch = 0, offEpoch = 0;
         bool current = false;
 
     public:
-        CPUAMG(const LinearProblemContext &problem, int aggregateSize);
+        CPUAMG(const LinearProblemContext &problem, int aggregateSize, int maxLevels);
         void Update(R::EagerEngine &engine, const LinearProblemContext &problem);
 
         /// Retire queued field work before the synchronous host V-cycle. The

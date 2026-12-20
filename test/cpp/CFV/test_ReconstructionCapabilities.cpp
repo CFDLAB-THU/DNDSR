@@ -1,7 +1,7 @@
-#define DOCTEST_CONFIG_IMPLEMENT
 #include "doctest.h"
 #include "CFV/Plans/FiniteVolumePlan.hpp"
 #include "ReconstructionFixture.hpp"
+#include "MirroredWBAPFixture.hpp"
 #include "RotatedSectorFixture.hpp"
 #include "../Geom/NativeMeshOverlapFixture.hpp"
 
@@ -9,10 +9,15 @@ namespace C = DNDS::CFV;
 namespace G = DNDS::Geom;
 namespace R = DNDS::Runtime;
 using I = DNDS::index;
-static DNDS::MPIInfo mpi;
 
 namespace
 {
+    DNDS::MPIInfo CapabilitiesMPI()
+    {
+        DNDS::MPIInfo world;
+        world.setWorld();
+        return world;
+    }
     void Fill(C::FVField &field, const G::UnstructuredMesh &mesh)
     {
         auto write = field.Owned().Write();
@@ -52,8 +57,73 @@ namespace
     }
 }
 
+TEST_CASE("Slip-wall gradient and modal WBAP agree with a reflected interior donor")
+{
+    const auto mpi = CapabilitiesMPI();
+    for (const int dim : {2, 3})
+    {
+        const int vectorFirst = dim == 3 ? 1 : 0;
+        const auto full = MirroredWBAPTest::Evaluate(mpi, dim, true, false, R::Device::Host(), vectorFirst);
+        const auto half = MirroredWBAPTest::Evaluate(mpi, dim, false, true, R::Device::Host(), vectorFirst);
+        const auto disabled = MirroredWBAPTest::Evaluate(mpi, dim, false, false, R::Device::Host(), vectorFirst);
+        REQUIRE(half.size() == full.size());
+        REQUIRE(half.size() == disabled.size());
+        double difference = 0;
+        for (size_t i = 0; i < full.size(); ++i)
+        {
+            CHECK(half[i] == doctest::Approx(full[i]).epsilon(5e-10).scale(1));
+            difference = std::max(difference, std::abs(half[i] - disabled[i]));
+        }
+        if (mpi.rank == 0)
+            CHECK(difference > .01);
+    }
+    using Flag = C::BoundaryFaceFlag;
+    CHECK_FALSE(C::HasBoundaryFlag(0x80, Flag::WBAPMirror));
+    const auto marked = C::WithBoundaryFlag(0x80, Flag::WBAPMirror, true);
+    CHECK(C::HasBoundaryFlag(marked, Flag::WBAPMirror));
+    CHECK(C::WithBoundaryFlag(marked, Flag::WBAPMirror, false) == 0x80);
+    C::LocalIndex start = 0;
+    std::uint8_t flag = 1;
+    const G::tPoint normal = MirroredWBAPTest::Frame(3).col(0), reversed = -normal;
+    C::BoundaryFaceFlagsView positive{&flag, &start, normal.data()}, negative{&flag, &start, reversed.data()};
+    CHECK(positive.Reflection(0) == negative.Reflection(0));
+    const G::tGPoint linear = normal * normal.transpose();
+    CHECK((positive.Reflection(0) * linear * positive.Reflection(0)).isApprox(linear));
+}
+
+TEST_CASE("WBAP with a mirror on one MPI rank preserves the split interior-halo schedule")
+{
+    const auto mpi = CapabilitiesMPI();
+    if (mpi.size != 2)
+        return;
+    const auto mesh = MirroredWBAPTest::Build(mpi, 3, true);
+    C::FiniteVolumeMetricOptions options;
+    options.wbapMirrorZones = {31};
+    const auto metrics = C::FiniteVolumePlan::ConstructMetrics(mesh, options);
+    REQUIRE(metrics.NumCell() == 1);
+    REQUIRE(metrics.Cells().NumGhost() == 1);
+    CHECK((metrics.BoundaryFlags().flags != nullptr) == (mpi.rank == 0));
+    const auto gradient = C::GradientPlan::Prepare(*mesh, metrics);
+    auto input = metrics.BuildField(3), full = metrics.BuildField(3), split = metrics.BuildField(3);
+    {
+        auto w = input.Owned().Write();
+        for (int d = 0; d < 3; ++d)
+            w.View()(0, d) = (mpi.rank + 1) * (d + 1);
+    }
+    auto halo = metrics.BindHalo(input);
+    auto transfer = halo.Begin();
+    gradient.LimitWBAP3(input, split, {}, std::nullopt, C::ReconstructionRegion::Core);
+    transfer.Wait();
+    gradient.LimitWBAP3(input, split, {}, std::nullopt, C::ReconstructionRegion::HaloDependent);
+    gradient.LimitWBAP3(input, full);
+    auto s = split.Owned().Read(), f = full.Owned().Read();
+    for (int d = 0; d < 3; ++d)
+        CHECK(s.View()(0, d) == f.View()(0, d));
+}
+
 TEST_CASE("Sweep capability profiles preserve full Jacobi SOR and WBAP arithmetic in 2D and 3D")
 {
+    const auto mpi = CapabilitiesMPI();
     for (int dim : {2, 3})
     {
         auto mesh = dim == 2 ? G::OverlapTest::BuildNativeFixture(mpi, true, 4).mesh : CFVTest::CartesianHexes(mpi, 2);
@@ -124,6 +194,7 @@ TEST_CASE("Sweep capability profiles preserve full Jacobi SOR and WBAP arithmeti
 
 TEST_CASE("Original operator and preconditioner profiles remain independent under complete SVD truncation")
 {
+    const auto mpi = CapabilitiesMPI();
     // Rotated periodic closure also exercises a different source/target frame,
     // and leaves ranks beyond the two owners empty in np4/np8 runs.
     auto mesh = CFVTest::Sector(mpi);
@@ -164,8 +235,39 @@ TEST_CASE("Original operator and preconditioner profiles remain independent unde
     CHECK_THROWS(inverse.GetInverseDiagnostics());
 }
 
+TEST_CASE("Explicit single-cell SOR blocks retain Jacobi semantics across executor counts")
+{
+    const auto mpi = CapabilitiesMPI();
+    const auto mesh = G::OverlapTest::BuildNativeFixture(mpi, true, 4).mesh;
+    const auto metrics = C::FiniteVolumePlan::ConstructMetrics(mesh);
+    C::ReconstructionSettings settings;
+    settings.maxOrder = 2;
+    settings.SORInstead = false;
+    const auto jacobi = C::VariationalReconstructionPlan::ConstructRecCoeff(metrics, settings);
+    settings.SORInstead = true;
+    settings.sorBlockCells = 1;
+    nlohmann::ordered_json encoded = settings;
+    const auto decoded = encoded.get<C::ReconstructionSettings>();
+    CHECK(decoded.sorBlockCells == 1);
+    CHECK(decoded.SORInstead);
+    const auto blocked = C::VariationalReconstructionPlan::ConstructRecCoeff(metrics, decoded);
+    auto mean = metrics.BuildField(2), coefficients = jacobi.BuildCoefficients(2);
+    Fill(mean, *mesh);
+    Fill(coefficients, *mesh);
+    metrics.BindHalo(mean).Begin().Wait();
+    jacobi.BindHalo(coefficients).Begin().Wait();
+    auto reference = jacobi.BuildWorkspace(2), actual = blocked.BuildWorkspace(2);
+    const auto referenceBoundary = Boundary(jacobi, 2), blockBoundary = Boundary(blocked, 2);
+    jacobi.DoReconstructionIterTo(mean, coefficients, reference, referenceBoundary);
+    blocked.DoReconstructionIterTo(mean, coefficients, actual, blockBoundary);
+    Equal(reference.temporary, actual.temporary);
+    settings.sorBlockCells = -1;
+    CHECK_THROWS(C::VariationalReconstructionPlan::ConstructRecCoeff(metrics, settings));
+}
+
 TEST_CASE("Inverse-only preparation includes self-periodic diagonal corrections")
 {
+    const auto mpi = CapabilitiesMPI();
     auto mesh = G::UnstructuredMesh::FromNative(mpi, G::ConstructNativeMesh(NativePeriodicFixtures::QuadraticTorus(mpi)));
     mesh->PrepareNativeTopology();
     auto metrics = C::FiniteVolumePlan::ConstructMetrics(mesh);
@@ -182,6 +284,7 @@ TEST_CASE("Inverse-only preparation includes self-periodic diagonal corrections"
 
 TEST_CASE("Sampling-only preparation is independent of matrix capabilities and ranks agree before setup")
 {
+    const auto mpi = CapabilitiesMPI();
     auto mesh = G::OverlapTest::BuildNativeFixture(mpi, true, 2).mesh;
     auto metrics = C::FiniteVolumePlan::ConstructMetrics(mesh);
     C::ReconstructionCapabilities sampling{false, false, false, false, false};
@@ -226,15 +329,4 @@ TEST_CASE("Sampling-only preparation is independent of matrix capabilities and r
         mutation.Commit();
     }
     CHECK_THROWS(plan.StorageReport()); // Reduced profiles retain the same geometry-generation guard.
-}
-
-int main(int argc, char **argv)
-{
-    const int status = DNDS::MPI::Init_thread(&argc, &argv);
-    if (status != MPI_SUCCESS)
-        return status;
-    mpi.setWorld();
-    const int result = doctest::Context(argc, argv).run();
-    DNDS::MPI::Finalize();
-    return result;
 }

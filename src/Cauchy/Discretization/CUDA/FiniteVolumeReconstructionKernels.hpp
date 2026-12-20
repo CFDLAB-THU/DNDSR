@@ -2,6 +2,7 @@
 
 #include "DNDS/Runtime/Array/ArrayView.hpp"
 #include "DNDS/Runtime/Storage/Buffer.hpp"
+#include "Cauchy/Discretization/CellKernelViews.hpp"
 
 namespace DNDS::Cauchy::CUDA
 {
@@ -13,6 +14,12 @@ namespace DNDS::Cauchy::CUDA
      * host wait or MPI; the controller observes norms and decides stopping
      * only at its explicit convergence boundary.
      */
+    template <class Cells>
+    void ReconstructionUpdateNorm(Runtime::ExecutionContext, Cells,
+                                  Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows> current,
+                                  Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows> next,
+                                  Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::FixedRows<2>> partial,
+                                  Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::FixedRows<2>> result);
     void ReconstructionUpdateNorm(Runtime::ExecutionContext,
                                   Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows> current,
                                   Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows> next,

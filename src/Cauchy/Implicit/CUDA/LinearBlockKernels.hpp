@@ -1,4 +1,5 @@
 #pragma once
+#include "Cauchy/Config/LocalRows.hpp"
 
 #include "DNDS/Algebra/BlockMatrixStorage.hpp"
 #include "Cauchy/Implicit/LinearPattern.hpp"
@@ -23,7 +24,7 @@ namespace DNDS::Cauchy::CUDA
     {
         Algebra::BlockMatrixArrayView<const real> blocks;
         Columns columns;
-        Runtime::RowSelection rows;
+        LocalRowSelection rows;
         MatrixReadRows diagonal;
         index ownedRows = 0;
         int components = 0;

@@ -1,8 +1,10 @@
 #include "Cauchy/State/CPU/StatePropertiesKernels.hpp"
+#include "Cauchy/Discretization/CellKernelViews.hpp"
 #include "DNDS/Core/OMP.hpp"
 namespace DNDS::Cauchy::CPU
 {
-    void MeasureStateBounds(Algebra::DofComponentView<const real> mean, SpanView<real> result, SpanView<real> scratch) noexcept
+    template <class Cells>
+    void MeasureStateBounds(Algebra::DofComponentView<const real> mean, Cells cells, SpanView<real> result, SpanView<real> scratch) noexcept
     {
         const index width = result.size(), rows = mean.RowCount();
         const index workers = scratch.size() / width;
@@ -14,39 +16,59 @@ namespace DNDS::Cauchy::CPU
             auto bounds = scratch.Subspan(worker * width, width);
             std::fill(bounds.begin(), bounds.end(), missing);
             for (index iCell = start; iCell < end; ++iCell)
+            {
+                if (!cells.IsActive(iCell)) continue;
                 for (index j = 0; j < width / 2; ++j)
                 {
                     const auto value = mean(iCell, j);
                     bounds[2 * j] = std::fmax(bounds[2 * j], -value);
                     bounds[2 * j + 1] = std::fmax(bounds[2 * j + 1], value);
-                } });
+                }
+            } });
         std::fill(result.begin(), result.end(), missing);
         for (index worker = 0; worker < workers; ++worker)
             for (index j = 0; j < width; ++j)
                 result[j] = std::fmax(result[j], scratch[worker * width + j]);
     }
 
-    NumericalStatus ValidateMeanState(EquationLayoutView<const real> layout, AdmissibilityView bounds,
-                                      Runtime::ArrayView<const uint8_t, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> activeRows) noexcept
+    void MeasureStateBounds(Algebra::DofComponentView<const real> mean, SpanView<real> result, SpanView<real> scratch) noexcept
+    {
+        MeasureStateBounds(mean, CellKernelDetail::SelectedRows{{}, mean.RowCount()}, result, scratch);
+    }
+
+    template <class Cells>
+    NumericalStatus ValidateMeanState(EquationLayoutView<const real> layout, AdmissibilityView bounds, Cells cells) noexcept
     {
         return DispatchCPUEquationLayouts([&](auto values) -> NumericalStatus
                                           { return OMP::ForRowsStatus(0, values.RowCount(), [&](index iCell) -> NumericalStatus
                                                                       {
-                if (activeRows.RowCount() && !activeRows(iCell, 0)) return {};
+                if (!cells.IsActive(iCell)) return {};
                 if (!bounds.Admissible(ThermalAdmissibilityDetail::PointRow<decltype(values)>{values, iCell}))
                     return {NumericalError::InvalidState, 1, iCell};
                 return {}; }); }, layout);
     }
+    NumericalStatus ValidateMeanState(EquationLayoutView<const real> layout, AdmissibilityView bounds,
+                                      Runtime::ArrayView<const uint8_t, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> activeRows) noexcept
+    {
+        return ValidateMeanState(layout, bounds, CellKernelDetail::SelectedRows{activeRows, layout.View().RowCount()});
+    }
+    template <class Cells>
     NumericalStatus RefreshDerivedRows(EquationBlockArrayView<const real> rows, EquationBlockArrayView<const real> species,
                                        Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows> values,
                                        std::array<int, DerivedQuantityNumber> columns, bool useTemperatureGuess, PointEvaluator &evaluator,
-                                       index begin, index end) noexcept
+                                       Cells cells, index firstCell, index begin, index end) noexcept
     {
         auto rhoY = evaluator.SpeciesInput();
         if (end < 0)
             end = values.RowCount();
         for (index iRow = begin; iRow < end; ++iRow)
         {
+            if (!cells.IsActive(firstCell + iRow))
+            {
+                for (index j = 0; j < values.Width(); ++j)
+                    values(iRow, j) = 0;
+                continue;
+            }
             FlowState point;
             for (int component = 0; component < 5; ++component)
                 point[component] = rows(iRow, component);
@@ -62,9 +84,11 @@ namespace DNDS::Cauchy::CPU
         }
         return {};
     }
+    template <class Cells>
     NumericalStatus RefreshDerivedRows(EquationBlockArrayView<const real> flow, EquationBlockArrayView<const real> species,
                                        Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows> output,
-                                       std::array<int, DerivedQuantityNumber> columns, bool guess, SpanView<StatePropertiesWorker> workers) noexcept
+                                       std::array<int, DerivedQuantityNumber> columns, bool guess, SpanView<StatePropertiesWorker> workers,
+                                       Cells cells, index firstCell) noexcept
     {
         if (workers.empty())
             return {NumericalError::InvalidInput, 1, -1};
@@ -72,10 +96,33 @@ namespace DNDS::Cauchy::CPU
                                   {
             const index begin = part * (output.RowCount() / workers.size()) + std::min(part, output.RowCount() % workers.size());
             const index end = begin + output.RowCount() / workers.size() + (part < output.RowCount() % workers.size());
-            return RefreshDerivedRows(flow, species, output, columns, guess, workers[part].evaluator, begin, end); });
+            return RefreshDerivedRows(flow, species, output, columns, guess, workers[part].evaluator, cells, firstCell, begin, end); });
     }
+    NumericalStatus RefreshDerivedRows(EquationBlockArrayView<const real> flow, EquationBlockArrayView<const real> species,
+                                       Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows> output,
+                                       std::array<int, DerivedQuantityNumber> columns, bool guess, PointEvaluator &worker,
+                                       index begin, index end) noexcept
+    {
+        return RefreshDerivedRows(flow, species, output, columns, guess, worker,
+                                  CellKernelDetail::SelectedRows{{}, output.RowCount()}, 0, begin, end);
+    }
+    NumericalStatus RefreshDerivedRows(EquationBlockArrayView<const real> flow, EquationBlockArrayView<const real> species,
+                                       Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows> output,
+                                       std::array<int, DerivedQuantityNumber> columns, bool guess, SpanView<StatePropertiesWorker> workers) noexcept
+    {
+        return RefreshDerivedRows(flow, species, output, columns, guess, workers,
+                                  CellKernelDetail::SelectedRows{{}, output.RowCount()}, 0);
+    }
+#define DNDS_INSTANTIATE_DERIVED_ROWS(Cells)                                                                                                                                                                                                                                                                    \
+    template NumericalStatus RefreshDerivedRows(EquationBlockArrayView<const real>, EquationBlockArrayView<const real>, Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows>, std::array<int, DerivedQuantityNumber>, bool, PointEvaluator &, Cells, index, index, index) noexcept; \
+    template NumericalStatus RefreshDerivedRows(EquationBlockArrayView<const real>, EquationBlockArrayView<const real>, Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows>, std::array<int, DerivedQuantityNumber>, bool, SpanView<StatePropertiesWorker>, Cells, index) noexcept;
+    DNDS_INSTANTIATE_DERIVED_ROWS(CFV::StoredFiniteVolumeCellView)
+    DNDS_INSTANTIATE_DERIVED_ROWS(CFV::CartesianFiniteVolumeCellView<2>)
+    DNDS_INSTANTIATE_DERIVED_ROWS(CFV::CartesianFiniteVolumeCellView<3>)
+#undef DNDS_INSTANTIATE_DERIVED_ROWS
+    template <class Cells>
     NumericalStatus AccumulateStateDiagnostics(EquationBlockReadView flow, std::optional<EquationBlockReadView> species,
-                                               Algebra::DofComponentView<const real> rhs, CFV::FiniteVolumeHostView metric,
+                                               Algebra::DofComponentView<const real> rhs, Cells metric,
                                                PointEvaluator &evaluator, SpanView<real> result, index begin, index end) noexcept
     {
         const index width = rhs.ComponentNumber();
@@ -87,6 +134,8 @@ namespace DNDS::Cauchy::CPU
         {
             for (index iCell = begin; iCell < end; ++iCell)
             {
+                if (!metric.IsActive(iCell))
+                    continue;
                 const real volume = metric.GetCellVol(iCell);
                 result[0] += volume;
                 result[2] = 1;
@@ -103,6 +152,8 @@ namespace DNDS::Cauchy::CPU
         }
         for (index iCell = begin; iCell < end; ++iCell)
         {
+            if (!metric.IsActive(iCell))
+                continue;
             FlowState value;
             for (int j = 0; j < 5; ++j)
                 value[j] = flow(iCell, j);
@@ -125,8 +176,9 @@ namespace DNDS::Cauchy::CPU
         }
         return {};
     }
+    template <class Cells>
     NumericalStatus AccumulateStateDiagnostics(EquationBlockReadView flow, std::optional<EquationBlockReadView> species,
-                                               Algebra::DofComponentView<const real> rhs, CFV::FiniteVolumeHostView metric,
+                                               Algebra::DofComponentView<const real> rhs, Cells metric,
                                                SpanView<StatePropertiesWorker> workers, SpanView<real> result) noexcept
     {
         if (workers.empty())
@@ -152,4 +204,25 @@ namespace DNDS::Cauchy::CPU
                     result[j] += workers[part].diagnostics[j];
         return {};
     }
+    NumericalStatus AccumulateStateDiagnostics(EquationBlockReadView flow, std::optional<EquationBlockReadView> species,
+                                               Algebra::DofComponentView<const real> rhs, CFV::FiniteVolumeHostView metric,
+                                               PointEvaluator &evaluator, SpanView<real> result, index begin, index end) noexcept
+    {
+        return AccumulateStateDiagnostics<CFV::FiniteVolumeHostView>(flow, species, rhs, metric, evaluator, result, begin, end);
+    }
+    NumericalStatus AccumulateStateDiagnostics(EquationBlockReadView flow, std::optional<EquationBlockReadView> species,
+                                               Algebra::DofComponentView<const real> rhs, CFV::FiniteVolumeHostView metric,
+                                               SpanView<StatePropertiesWorker> workers, SpanView<real> result) noexcept
+    {
+        return AccumulateStateDiagnostics<CFV::FiniteVolumeHostView>(flow, species, rhs, metric, workers, result);
+    }
+#define DNDS_INSTANTIATE_CELL_PROPERTIES(Cells)                                                                                                                                                                              \
+    template void MeasureStateBounds(Algebra::DofComponentView<const real>, Cells, SpanView<real>, SpanView<real>) noexcept;                                                                                                 \
+    template NumericalStatus ValidateMeanState(EquationLayoutView<const real>, AdmissibilityView, Cells) noexcept;                                                                                                           \
+    template NumericalStatus AccumulateStateDiagnostics(EquationBlockReadView, std::optional<EquationBlockReadView>, Algebra::DofComponentView<const real>, Cells, PointEvaluator &, SpanView<real>, index, index) noexcept; \
+    template NumericalStatus AccumulateStateDiagnostics(EquationBlockReadView, std::optional<EquationBlockReadView>, Algebra::DofComponentView<const real>, Cells, SpanView<StatePropertiesWorker>, SpanView<real>) noexcept;
+    DNDS_INSTANTIATE_CELL_PROPERTIES(CFV::StoredFiniteVolumeCellView)
+    DNDS_INSTANTIATE_CELL_PROPERTIES(CFV::CartesianFiniteVolumeCellView<2>)
+    DNDS_INSTANTIATE_CELL_PROPERTIES(CFV::CartesianFiniteVolumeCellView<3>)
+#undef DNDS_INSTANTIATE_CELL_PROPERTIES
 }

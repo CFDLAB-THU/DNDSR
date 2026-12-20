@@ -3,7 +3,7 @@
 namespace DNDS::Cauchy::CPU
 {
     void FillLinearFactor(LinearDiagonalRows diagonal, OffDiagonalView blocks, Algebra::BlockMatrixView<real> factor,
-                          LinearColumnsView sourceBlocks,
+                          Runtime::ArrayView<const LocalIndex, Runtime::AccessBoundsChecks, Runtime::CSRRows> sourceBlocks,
                           index components, bool fullDiagonal, bool rowMajorBlocks)
     {
         WithLinearMatrixRows(diagonal, rowMajorBlocks, [&](auto rows)

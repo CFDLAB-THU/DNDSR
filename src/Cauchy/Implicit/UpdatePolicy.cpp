@@ -11,7 +11,7 @@ namespace DNDS::Cauchy
         {
             UpdatePolicyDescriptor _descriptor{
                 "singleStageImplicit", 1,
-                NonlinearDetail::ResidualObservation::BeforeUpdate, false};
+                NonlinearDetail::ResidualObservation::BeforeUpdate, false, 1, true};
 
         public:
             const UpdatePolicyDescriptor &Descriptor() const override
@@ -25,15 +25,12 @@ namespace DNDS::Cauchy
                 {
                     const index iteration = group.BeginIteration();
                     group.RefreshInterfaces(0, iteration);
-                    for (auto reference : group.domains)
-                    {
-                        auto &domain = reference.get();
-                        domain.Observe();
-                        if (!domain.LocalTerminal())
-                            domain.AdvanceStage(0);
-                    }
+                    group.ObserveAll();
                     group.FinishInterfaces();
-                    complete = group.FinishIteration();
+                    complete = group.AgreeTerminal();
+                    if (!complete)
+                        group.Correct();
+                    complete = group.PublishIteration(complete);
                 }
             }
         };
@@ -42,7 +39,7 @@ namespace DNDS::Cauchy
         {
             UpdatePolicyDescriptor _descriptor{
                 "ditrSequential2Stage", 2,
-                NonlinearDetail::ResidualObservation::AfterUpdate, true};
+                NonlinearDetail::ResidualObservation::AfterUpdate, true, 1, true};
 
         public:
             const UpdatePolicyDescriptor &Descriptor() const override
@@ -54,23 +51,12 @@ namespace DNDS::Cauchy
                 bool complete = false;
                 while (!complete)
                 {
-                    const index iteration = group.BeginIteration();
-                    group.RefreshInterfaces(0, iteration);
-                    // Correction auxiliary/RHS operators import the packet
-                    // event themselves. Keep independent core preparation
-                    // ahead of that edge; no policy-wide pre-update wait.
-                    for (auto reference : group.domains)
-                        reference.get().AdvanceStage(0);
-                    group.FinishInterfaces();
+                    group.BeginIteration();
+                    group.AdvanceCoupledStage(0);
+                    group.AdvanceCoupledStage(1);
 
-                    group.RefreshInterfaces(1, iteration);
-                    for (auto reference : group.domains)
-                        reference.get().AdvanceStage(1);
-                    group.FinishInterfaces();
-
-                    for (auto reference : group.domains)
-                        reference.get().Observe();
-                    complete = group.FinishIteration();
+                    group.ObserveAll();
+                    complete = group.FinishDITRIteration();
                 }
             }
         };
@@ -177,11 +163,21 @@ namespace DNDS::Cauchy
         }
         descriptor.Validate(requirements);
         auto result = factory();
-        DNDS_check_throw_info(result &&
+        DNDS_check_throw_info(result && result->Descriptor().supportsRankLinear == descriptor.supportsRankLinear &&
                                   result->Descriptor().Metadata() ==
                                       descriptor.Metadata(),
                               "nonlinear update-policy factory returned another descriptor");
         return result;
+    }
+    bool UpdatePolicyRegistry::SupportsRankLinear(const std::string &name, bool ditr)
+    {
+        if (name == "auto")
+            return true;
+        auto &registry = Registry();
+        std::lock_guard<std::mutex> lock(registry.mutex);
+        const auto entry = registry.policies.find(name);
+        return entry != registry.policies.end() && entry->second.descriptor.supportsRankLinear &&
+               entry->second.descriptor.coupledStages == (ditr ? 2 : 1);
     }
     std::vector<std::string> UpdatePolicyRegistry::Names()
     {

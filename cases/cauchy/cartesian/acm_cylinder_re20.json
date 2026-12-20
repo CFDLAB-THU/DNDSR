@@ -1,0 +1,56 @@
+{
+  "defaults": {
+    "mesh": {
+      "kind": "cartesian", "dimension": 2,
+      "cartesian": {
+        "origin": [-64, -64, 0], "side": 128, "height": 16,
+        "baseSize": 4, "minimumSide": 0.0625, "maximumLevel": 11,
+        "ordering": "hilbert", "balance": "face", "boundaryZones": [3, 4, 3, 3, 0, 0],
+        "sizeRegions": [
+          {"region": {"kind": "sphere", "center": [0, 0, 0], "radius": 1.5}, "size": 0.0625},
+          {"region": {"kind": "box", "center": [2, 0, 0], "halfExtents": [3, 1, 0]}, "size": 0.125},
+          {"region": {"kind": "box", "center": [0, 0, 0], "halfExtents": [8, 8, 0]}, "size": 0.5},
+          {"region": {"kind": "box", "center": [0, 0, 0], "halfExtents": [16, 16, 0]}, "size": 1},
+          {"region": {"kind": "box", "center": [0, 0, 0], "halfExtents": [32, 32, 0]}, "size": 2}
+        ],
+        "solids": [{"id": 0, "zone": 2, "region": {"kind": "sphere", "center": [0, 0, 0], "radius": 0.5}}],
+        "requiredFluidProbes": [[-2, 0, 0], [2, 0, 0]]
+      }
+    },
+    "equation": {
+      "system": "incompressibleACM", "eos": "none", "transport": "Newtonian",
+      "viscosity": 0.05, "viscosityModel": "constantKinematic", "acmAlpha": 0, "acmBeta2": 4,
+      "referenceScales": {"rho0": 1, "U0": 1, "L0": 1, "T0": 300}
+    },
+    "initialState": {"type": "primUP", "state": [1, 0, 0, 0]},
+    "boundaries": {
+      "2": {"kind": "noSlipWall"},
+      "3": {"kind": "velocityInlet", "state": {"type": "primUP", "state": [1, 0, 0, 0]}},
+      "4": {"kind": "pressureOutlet", "state": {"type": "primUP", "state": [1, 0, 0, 0]}}
+    },
+    "bodyForcing": {"enabled": true, "relaxationTime": 0.1, "wallVelocity": [0, 0, 0]},
+    "numerics": {
+      "reconstruction": "gradient", "flux": "rusanov", "limiter": "none",
+      "positivity": false, "faceFallback": false, "viscousGradient": "polynomial",
+      "reconstructionIterations": 80, "reconstructionTolerance": 1e-10,
+      "cfv": {"maxOrder": 1, "intOrder": 6, "jacobiRelax": 0.7, "boundaryDerivativeWeights": [1, 0, 0, 0]}
+    },
+    "implicit": {
+      "nIterCellSmoothScale": 0, "diagonal": "block", "jacobianAction": "assembled",
+      "iterations": 12000, "relativeTolerance": 1e-8, "absoluteTolerance": 1e-10,
+      "pseudoCFL": 1, "pseudoGrowth": 1.02, "maxPseudoCFL": 100,
+      "residualComponents": ["u", "v", "p"], "rejectUnconvergedStages": true,
+      "linear": {"method": "gmres", "preconditioner": "jacobi", "stopping": "residual", "iterations": 20}
+    }
+  },
+  "time": {
+    "method": "bdf1", "steady": true, "dt": 1, "steps": 1, "tEnd": 0,
+    "wallSeconds": 600
+  },
+  "output": {
+    "checkpointFullMesh": true,
+    "prefix": "data/cauchy/cartesian/acm_cylinder_re20/run", "historyInterval": 1,
+    "checkpointInterval": 0, "visualizationInterval": 0, "forceZones": [2],
+    "visualizationIncludeHoles": false
+  }
+}

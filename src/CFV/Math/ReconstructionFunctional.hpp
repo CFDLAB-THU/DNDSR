@@ -60,8 +60,8 @@ namespace DNDS::CFV
                                       std::isfinite(scaleMultiplier) && scaleMultiplier > 0 &&
                                       std::isfinite(geomWeightBias) && std::isfinite(geomWeightPower) &&
                                       std::isfinite(geomWeightPower1) && std::isfinite(geomWeightPower2) &&
-                                      dirWeightCombPowV >= 0 && dirWeightCombPowV <= 2,
-                                  "invalid isotropic functional configuration");
+                                      dirWeightCombPowV == 1,
+                                  "invalid isotropic functional configuration (dirWeightCombPowV must be 1 for Frobenius rotational invariance)");
             for (auto weight : manualDirWeights)
                 DNDS_check_throw_info(std::isfinite(weight) && weight >= 0, "invalid manual derivative weight");
         }
@@ -85,22 +85,55 @@ namespace DNDS::CFV
 
     namespace Math
     {
-        /// Unsquared per-order weights, matching the legacy isotropic schemes.
-        /// TEST_OPT's span inputs are face-major lengths, not cell axes.
-        inline std::array<real, 4> ReconstructionOrderWeights(const ReconstructionFunctionalSettings &settings,
-                                                              int dim, int degree, real area, real distance, const Geom::tPoint &faceSpan)
+        /// Compatibility alias is resolved before either geometry or direction
+        /// weights are selected. It leaves the configured length policy intact.
+        inline ReconstructionFunctionalSettings EffectiveReconstructionFunctional(ReconstructionFunctionalSettings settings, bool hqm)
+        {
+            if (hqm)
+            {
+                settings.dirWeightScheme = ReconstructionFunctionalSettings::DirectionalWeight::HQM_OPT;
+                settings.geomWeightScheme = ReconstructionFunctionalSettings::GeometricWeight::HQM_SD;
+                settings.geomWeightBias = 1;
+            }
+            return settings;
+        }
+
+        /// Common scalar multiplying all unsquared derivative orders. Cubic
+        /// TEST_OPT supplies its own fitted geometric factor below, so this
+        /// external geometric policy has no effect on that scheme.
+        DNDS_DEVICE_CALLABLE inline real ReconstructionGeometricWeightUnchecked(const ReconstructionFunctionalSettings &settings,
+                                                                                int dim, int degree, real area, real distance)
         {
             using S = ReconstructionFunctionalSettings;
+            if (settings.dirWeightScheme == S::DirectionalWeight::TEST_OPT && degree == 3)
+                return 1;
+            if (settings.geomWeightScheme == S::GeometricWeight::HQM_SD)
+                return settings.geomWeightBias + std::pow(std::pow(area, 1. / (dim - 1)) / distance, 0.5 * settings.geomWeightPower);
+            if (settings.geomWeightScheme == S::GeometricWeight::SD_Power)
+                return settings.geomWeightBias + std::pow(area, 0.5 * settings.geomWeightPower1) * std::pow(distance, 0.5 * settings.geomWeightPower2);
+            return 1;
+        }
+        inline real ReconstructionGeometricWeight(const ReconstructionFunctionalSettings &settings,
+                                                  int dim, int degree, real area, real distance)
+        {
             settings.Validate();
             DNDS_check_throw_info((dim == 2 || dim == 3) && degree >= 1 && degree <= 3 &&
                                       area > 0 && distance > 0 && std::isfinite(area) && std::isfinite(distance),
                                   "invalid functional face geometry");
-            std::array<real, 4> weights{1, 1, 0.5, 1. / 6};
-            real geometric = 1;
-            if (settings.geomWeightScheme == S::GeometricWeight::HQM_SD)
-                geometric = settings.geomWeightBias + std::pow(std::pow(area, 1. / (dim - 1)) / distance, 0.5 * settings.geomWeightPower);
-            else if (settings.geomWeightScheme == S::GeometricWeight::SD_Power)
-                geometric = settings.geomWeightBias + std::pow(area, 0.5 * settings.geomWeightPower1) * std::pow(distance, 0.5 * settings.geomWeightPower2);
+            return ReconstructionGeometricWeightUnchecked(settings, dim, degree, area, distance);
+        }
+
+        /// Unsquared per-order weights, matching the legacy isotropic schemes.
+        /// TEST_OPT's span inputs are face-major lengths, not cell axes.
+        DNDS_DEVICE_CALLABLE inline bool TryReconstructionOrderWeights(const ReconstructionFunctionalSettings &settings,
+                                                                       int dim, int degree, real area, real distance, const Geom::tPoint &faceSpan, std::array<real, 4> &weights)
+        {
+            using S = ReconstructionFunctionalSettings;
+            if ((dim != 2 && dim != 3) || degree < 1 || degree > 3 || !(area > 0) || !(distance > 0) ||
+                !std::isfinite(area) || !std::isfinite(distance))
+                return false;
+            weights = {1, 1, 0.5, 1. / 6};
+            const real geometric = ReconstructionGeometricWeightUnchecked(settings, dim, degree, area, distance);
             if (settings.dirWeightScheme == S::DirectionalWeight::HQM_OPT)
             {
                 if (degree == 2)
@@ -113,7 +146,6 @@ namespace DNDS::CFV
                 weights = settings.manualDirWeights;
             else if (settings.dirWeightScheme == S::DirectionalWeight::TEST_OPT)
             {
-                geometric = 1; // Legacy TEST_OPT includes its own geometric fit.
                 if (dim == 2)
                 {
                     const real ratio = area / distance, logarithm = std::log10(ratio);
@@ -125,7 +157,8 @@ namespace DNDS::CFV
                 else
                 {
                     const real a = faceSpan[0] / distance, b = faceSpan[1] / distance, logarithm = std::log10(std::hypot(a, b));
-                    DNDS_check_throw_info(a > 0 && b > 0, "TEST_OPT requires two nonzero face spans");
+                    if (!(a > 0) || !(b > 0))
+                        return false;
                     weights[0] = std::sqrt(std::pow(1.0031 + 0.86 * std::pow(a * b, 0.5327), 0.98132));
                     weights[1] = weights[0] * std::sqrt(0.3604 - 0.0774 * std::exp(-0.5 * sqr((logarithm - 1.8e-10) / 0.1325)));
                     weights[2] = weights[0] * std::sqrt(0.0676 - 0.0547 * std::exp(-0.5 * sqr((logarithm + 2.74e-10) / 0.1376)));
@@ -135,8 +168,18 @@ namespace DNDS::CFV
             for (auto &weight : weights)
             {
                 weight *= geometric;
-                DNDS_check_throw_info(std::isfinite(weight) && weight >= 0, "functional weight is not finite and nonnegative");
+                if (!std::isfinite(weight) || weight < 0)
+                    return false;
             }
+            return true;
+        }
+        inline std::array<real, 4> ReconstructionOrderWeights(const ReconstructionFunctionalSettings &settings,
+                                                              int dim, int degree, real area, real distance, const Geom::tPoint &faceSpan)
+        {
+            settings.Validate();
+            std::array<real, 4> weights{};
+            DNDS_check_throw_info(TryReconstructionOrderWeights(settings, dim, degree, area, distance, faceSpan, weights),
+                                  "functional geometry or weights are not finite and nonnegative");
             return weights;
         }
     }

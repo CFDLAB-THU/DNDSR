@@ -1,8 +1,18 @@
 #pragma once
 
-#include "Cauchy/Discretization/FiniteVolumeStencil.hpp"
+#include "Cauchy/Discretization/StencilBasisTraits.hpp"
 #include "Cauchy/Discretization/RANSReconstruction.hpp"
 #include "Cauchy/Physics/ThermalAdmissibility.hpp"
+
+// Keep the device policy/sampling chain in the launch-bounded caller. An
+// out-of-line Cartesian resampling specialization can otherwise exceed the
+// register allowance of the supported 512-thread launch. Host code needs no
+// force-inline attribute, and the numerical policy is identical on both paths.
+#if defined(__CUDACC__)
+#    define DNDS_CAUCHY_MODAL_DEVICE_INLINE __forceinline__
+#else
+#    define DNDS_CAUCHY_MODAL_DEVICE_INLINE inline
+#endif
 
 namespace DNDS::Cauchy
 {
@@ -15,7 +25,7 @@ namespace DNDS::Cauchy
     struct ModalPositivityGeometry
     {
         Runtime::ArrayView<const FiniteVolumeStencilView, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> stencil;
-        Runtime::ArrayView<const index, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> volumeOffsets;
+        Runtime::ArrayView<const CFV::LocalIndex, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> volumeOffsets;
         Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::FixedRows<3>> volumePoints;
         Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::TableRows> volumeBasis;
         CFV::ReconstructionPointBasisView basis;
@@ -26,6 +36,10 @@ namespace DNDS::Cauchy
         {
             Runtime::ValidateViewDevices(device, stencil, volumeOffsets, volumePoints, volumeBasis, basis);
         }
+        DNDS_DEVICE_CALLABLE bool IsActive(index cell) const { return stencil(0, 0).IsActive(cell); }
+        DNDS_DEVICE_CALLABLE index StencilCount() const { return stencil.RowCount(); }
+        DNDS_DEVICE_CALLABLE int ModeCount() const { return basis.polynomial.size - 1; }
+        DNDS_DEVICE_CALLABLE index VolumeParentCount() const { return volumeOffsets.RowCount() ? volumeOffsets.RowCount() - 1 : 0; }
         DNDS_DEVICE_CALLABLE index PointNumber(index iCell) const
         {
             const auto &mesh = stencil(0, 0);
@@ -85,6 +99,116 @@ namespace DNDS::Cauchy
             const auto point = PreparePoint(iCell, iPoint);
             for (int mode = 0; mode < basis.polynomial.size - 1; ++mode)
                 values[mode] = BasisValue(iCell, point, mode);
+        }
+    };
+
+    /// Typed production geometry. The legacy stored descriptor above remains
+    /// available for direct callers; this view borrows the same shared policy
+    /// and uses CFV's retained arithmetic/stored volume sampling publication.
+    template <class Stencil>
+    struct ModalPositivityGeometryT
+    {
+        Runtime::ArrayView<const Stencil, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> stencil;
+        typename StencilBasisTraits<Stencil>::PointBasis basis;
+        typename StencilBasisTraits<Stencil>::VolumeSampling volume;
+        index maximumCellPoints = 0;
+        void ValidateDevice(Runtime::Device device) const
+        {
+            Runtime::ValidateViewDevices(device, stencil, basis, volume);
+        }
+        DNDS_DEVICE_CALLABLE bool IsActive(index cell) const { return volume.IsActive(cell); }
+        DNDS_DEVICE_CALLABLE index StencilCount() const { return stencil.RowCount(); }
+        DNDS_DEVICE_CALLABLE int ModeCount() const { return PointBasisModeCount(basis); }
+        DNDS_DEVICE_CALLABLE index VolumeParentCount() const { return volume.quadrature.ParentCount(); }
+        DNDS_DEVICE_CALLABLE index PointNumber(index cell) const
+        {
+            if (!IsActive(cell))
+                return 0;
+            index points = volume.quadrature.End(cell) - volume.quadrature.Begin(cell);
+            const auto &mesh = stencil(0, 0);
+            for (const auto face : mesh.topology.CellFaces(cell))
+                points += mesh.metric.FaceQuadratureEnd(face) - mesh.metric.FaceQuadratureBegin(face);
+            return points;
+        }
+        struct PointEvaluation
+        {
+            decltype(volume.PreparePoint(0, 0)) prepared;
+            index row = 0;
+            int side = 0;
+            bool isVolume = false;
+        };
+        DNDS_DEVICE_CALLABLE PointEvaluation PreparePoint(index cell, index ordinal) const noexcept
+        {
+            const auto &mesh = stencil(0, 0);
+            const auto faces = mesh.topology.CellFaces(cell);
+            for (index slot = 0; slot < faces.size(); ++slot)
+            {
+                const index face = faces[slot], begin = mesh.metric.FaceQuadratureBegin(face);
+                const index count = mesh.metric.FaceQuadratureEnd(face) - begin;
+                if (ordinal < count)
+                {
+                    const int side = mesh.topology.CellIsFaceBack(cell, face, rowsize(slot)) ? 0 : 1;
+                    const index q = begin + ordinal;
+                    if constexpr (std::is_same_v<Stencil, FiniteVolumeStencilView>)
+                    {
+                        if (basis.cachedDerivatives)
+                            return {{}, q, side, false};
+                        const auto point = mesh.metric.periodic.FacePoint(face, side, mesh.metric.GetFacePoint(q));
+                        return {basis.PreparePoint(cell, {point[0], point[1], point[2]}), q, side, false};
+                    }
+                    else
+                        return {basis.PrepareFaceRow(cell, q, side, 1), q, side, false};
+                }
+                ordinal -= count;
+            }
+            const index q = volume.quadrature.Begin(cell) + ordinal;
+            return {volume.PreparePoint(cell, q), q, 0, true};
+        }
+        DNDS_DEVICE_CALLABLE real BasisValue(index cell, const PointEvaluation &point, int mode) const noexcept
+        {
+            if (point.isVolume)
+                return volume.EvaluateAtPoint(cell, point.row, point.prepared, 0, mode);
+            if constexpr (std::is_same_v<Stencil, FiniteVolumeStencilView>)
+                return basis.Evaluate(cell, point.row, point.side, point.prepared, 0, mode);
+            else
+                return basis.EvaluateFaceRow(cell, point.prepared, 0, mode);
+        }
+        DNDS_DEVICE_CALLABLE void PointBasis(index cell, index ordinal, SpanView<real> values) const noexcept
+        {
+            const auto point = PreparePoint(cell, ordinal);
+            for (int mode = 0; mode < ModeCount(); ++mode)
+                values[mode] = BasisValue(cell, point, mode);
+        }
+    };
+
+    /// One immutable workspace descriptor on the executing device. It keeps
+    /// kernel parameters bounded without duplicating geometry per cell or
+    /// copying any descriptor during an application.
+    template <class Geometry>
+    struct ModalPositivityGeometryReference
+    {
+        Runtime::ArrayView<const Geometry, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> descriptor;
+        int modes = 0;
+        index parents = 0, maximumCellPoints = 0;
+        void ValidateDevice(Runtime::Device device) const
+        {
+            descriptor.ValidateDevice(device);
+            DNDS_check_throw_info(descriptor.RowCount() == 1 && descriptor.Width() == 1 && modes > 0 && parents >= 0 && maximumCellPoints >= 0,
+                                  "invalid modal PP geometry descriptor");
+        }
+        DNDS_DEVICE_CALLABLE index StencilCount() const { return descriptor.RowCount(); }
+        DNDS_DEVICE_CALLABLE int ModeCount() const { return modes; }
+        DNDS_DEVICE_CALLABLE index VolumeParentCount() const { return parents; }
+        DNDS_DEVICE_CALLABLE bool IsActive(index cell) const { return descriptor(0, 0).IsActive(cell); }
+        DNDS_DEVICE_CALLABLE index PointNumber(index cell) const { return descriptor(0, 0).PointNumber(cell); }
+        DNDS_DEVICE_CALLABLE auto PreparePoint(index cell, index ordinal) const noexcept { return descriptor(0, 0).PreparePoint(cell, ordinal); }
+        DNDS_DEVICE_CALLABLE real BasisValue(index cell, const typename Geometry::PointEvaluation &point, int mode) const noexcept
+        {
+            return descriptor(0, 0).BasisValue(cell, point, mode);
+        }
+        DNDS_DEVICE_CALLABLE void PointBasis(index cell, index ordinal, SpanView<real> values) const noexcept
+        {
+            descriptor(0, 0).PointBasis(cell, ordinal, values);
         }
     };
 
@@ -149,9 +273,9 @@ namespace DNDS::Cauchy
         }
         /// A point is evaluated once into cell-local scratch. Reuse that basis
         /// across all components; no per-component polynomial power rebuilding.
-        template <class Output>
-        DNDS_DEVICE_CALLABLE inline void SamplePoint(const ModalPositivityGeometry &geometry, index iCell, index q,
-                                                     SpanView<const real> mean, SpanView<const real> coefficients, int modes, Output &&output) noexcept
+        template <class Geometry, class Output>
+        DNDS_DEVICE_CALLABLE DNDS_CAUCHY_MODAL_DEVICE_INLINE void SamplePoint(const Geometry &geometry, index iCell, index q,
+                                                                              SpanView<const real> mean, SpanView<const real> coefficients, int modes, Output &&output) noexcept
         {
 #ifdef __CUDA_ARCH__
             // The supported device profiles have 5/6/7 components. Constant
@@ -188,13 +312,14 @@ namespace DNDS::Cauchy
             }
 #endif
         }
+        template <class Geometry>
         struct Sampler
         {
-            const ModalPositivityGeometry &geometry;
+            const Geometry &geometry;
             index cell, points;
             SpanView<const real> mean;
             int modes;
-            DNDS_DEVICE_CALLABLE void operator()(SpanView<const real> coefficients, PointRows output) const noexcept
+            DNDS_DEVICE_CALLABLE DNDS_CAUCHY_MODAL_DEVICE_INLINE void operator()(SpanView<const real> coefficients, PointRows output) const noexcept
             {
                 for (index q = 0; q < points; ++q)
                     SamplePoint(geometry, cell, q, mean, coefficients, modes, output);
@@ -214,7 +339,7 @@ namespace DNDS::Cauchy
          * It is not always a blend from the original highest-order polynomial.
          */
         template <class Sample>
-        DNDS_DEVICE_CALLABLE ModalPositivityCellResult SelectAndCompress(
+        DNDS_DEVICE_CALLABLE DNDS_CAUCHY_MODAL_DEVICE_INLINE ModalPositivityCellResult SelectAndCompress(
             const ModalPositivityPolicy &p, SpanView<const real> mean,
             SpanView<real> coefficients, SpanView<real> reference,
             PointRows higher, PointRows lower, index points, const Sample &sample) noexcept
@@ -345,3 +470,5 @@ namespace DNDS::Cauchy
         }
     }
 }
+
+#undef DNDS_CAUCHY_MODAL_DEVICE_INLINE

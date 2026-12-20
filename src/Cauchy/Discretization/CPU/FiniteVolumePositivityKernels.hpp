@@ -43,6 +43,7 @@ namespace DNDS::Cauchy::CPU
     std::pair<index, real> PolynomialPositivityStatistics(PPScalarInput beta);
     /// Read-only whole-equation physical-step forecast. The caller reduces
     /// these statistics and chooses the common dt; no state repair occurs.
-    NumericalResult<std::pair<index, real>> LimitPhysicalStepRows(PPInput mean, PPInput rhs, CFV::FiniteVolumeHostView metric,
+    template <class Cells>
+    NumericalResult<std::pair<index, real>> LimitPhysicalStepRows(PPInput mean, PPInput rhs, Cells metric,
                                                                   ThermalView thermal, real dt, real relax, real scale, int compressionPower) noexcept;
 }

@@ -92,6 +92,7 @@ namespace DNDS::CFV
             .def_readwrite("jacobiRelax", &ReconstructionSettings::jacobiRelax)
             .def_readwrite("SORInstead", &ReconstructionSettings::SORInstead)
             .def_readwrite("coreFirst", &ReconstructionSettings::coreFirst)
+            .def_readwrite("sorBlockCells", &ReconstructionSettings::sorBlockCells)
             .def_readwrite("HQMWeights", &ReconstructionSettings::HQMWeights)
             .def_readwrite("cacheDiffBase", &ReconstructionSettings::cacheDiffBase)
             .def_readwrite("cacheDiffBaseOrder", &ReconstructionSettings::cacheDiffBaseOrder)
@@ -124,10 +125,13 @@ namespace DNDS::CFV
             .def(py::init<>())
             .def_readwrite("integrationOrder", &FiniteVolumeMetricOptions::integrationOrder)
             .def_readwrite("faceIntegrationOrder", &FiniteVolumeMetricOptions::faceIntegrationOrder)
+            .def_readwrite("geometryOrder", &FiniteVolumeMetricOptions::geometryOrder)
             .def_readwrite("axisymmetric", &FiniteVolumeMetricOptions::axisymmetric)
-            .def_readwrite("collectivePreflight", &FiniteVolumeMetricOptions::collectivePreflight);
+            .def_readwrite("collectivePreflight", &FiniteVolumeMetricOptions::collectivePreflight)
+            .def_readwrite("wbapMirrorZones", &FiniteVolumeMetricOptions::wbapMirrorZones,
+                           "Physical mesh zone IDs with stationary slip-wall reflection in gradient and modal WBAP.");
         py::class_<FiniteVolumePlan>(m, "FiniteVolumePlan")
-            .def_static("ConstructMetrics", py::overload_cast<ssp<Geom::UnstructuredMesh>, FiniteVolumeMetricOptions>(&FiniteVolumePlan::ConstructMetrics),
+            .def_static("ConstructMetrics", static_cast<FiniteVolumePlan (*)(ssp<Geom::UnstructuredMesh>, FiniteVolumeMetricOptions)>(&FiniteVolumePlan::ConstructMetrics),
                         py::arg("mesh"), py::arg("options"), "Collective metric preparation with named options.")
             .def_static("ConstructMetrics", [](ssp<Geom::UnstructuredMesh> mesh, int intOrder, bool axisymmetric, bool collectivePreflight, int faceIntOrder)
                         {
@@ -150,7 +154,10 @@ namespace DNDS::CFV
             .def("BindHalo", &FiniteVolumePlan::BindHalo, py::arg("field"), py::arg("options") = Runtime::TransferOptions{}, "Collective persistent direct MPI binding; explicitly begin/wait on each field stage.")
             .def("GetCellVol", &FiniteVolumePlan::GetCellVol)
             .def("GetCellCent", &FiniteVolumePlan::GetCellCent)
-            .def("BuildCellMaxLenScale", &FiniteVolumePlan::BuildCellMaxLenScale, "CPU setup: derive Euler-compatible principal-axis maximum lengths for local metric rows; rebuild after mesh changes.");
+            .def("GetCellBary", &FiniteVolumePlan::GetCellBary)
+            .def("GetCellScale", &FiniteVolumePlan::GetCellScale)
+            .def("GetCellMaxLenScale", &FiniteVolumePlan::GetCellMaxLenScale)
+            .def("BuildCellMaxLenScale", &FiniteVolumePlan::BuildCellMaxLenScale, "CPU setup: return Euler-compatible principal-axis maximum lengths for local metric rows.");
         py::class_<ReconstructionBoundaryValues>(m, "ReconstructionBoundaryValues")
             .def_property_readonly("values", [](ReconstructionBoundaryValues &value)
                                    { return Runtime::PythonArray::Share(value.values); });
@@ -172,6 +179,9 @@ namespace DNDS::CFV
         py::enum_<ReconstructionDeviceKernel>(m, "ReconstructionDeviceKernel")
             .value("FP64", ReconstructionDeviceKernel::FP64)
             .value("FP64MatrixShared", ReconstructionDeviceKernel::FP64MatrixShared)
+            .value("FP64V2", ReconstructionDeviceKernel::FP64V2)
+            .value("FP64V2SIMT", ReconstructionDeviceKernel::FP64V2SIMT)
+            .value("FP64V2MMA", ReconstructionDeviceKernel::FP64V2MMA)
             .value("FP64Pipelined", ReconstructionDeviceKernel::FP64Pipelined)
             .value("FloatFloatPipelined", ReconstructionDeviceKernel::FloatFloatPipelined)
             .value("FP32Pipelined", ReconstructionDeviceKernel::FP32Pipelined)
@@ -221,7 +231,7 @@ namespace DNDS::CFV
             .def("GetInverseDiagnostics", &VariationalReconstructionPlan::GetInverseDiagnostics)
             .def("GetCellInverseDiagnostics", &VariationalReconstructionPlan::GetCellInverseDiagnostics)
             .def("Validate", &VariationalReconstructionPlan::Validate)
-            .def("Place", &VariationalReconstructionPlan::Place, py::arg("device"), py::arg("context"), py::arg("options") = ReconstructionResidencyOptions{}, "Return the same logical CFV plan placed on the requested backend. CUDA setup is explicit and synchronous.")
+            .def("Place", &VariationalReconstructionPlan::Place, py::arg("device"), py::arg("context"), py::arg("options") = ReconstructionResidencyOptions{}, py::arg("sharedMetrics") = nullptr, "Return the same logical CFV plan placed on the requested backend. Optional resident metrics share neighbor storage; CUDA setup is explicit and synchronous.")
             .def("Device", &VariationalReconstructionPlan::Device)
             .def("RetainsHostPayloads", &VariationalReconstructionPlan::RetainsHostPayloads)
             .def("SupportsKernel", &VariationalReconstructionPlan::SupportsKernel)
@@ -245,16 +255,16 @@ namespace DNDS::CFV
             .def("SubmitCommitReconstruction", &VariationalReconstructionPlan::SubmitCommitReconstruction, py::arg("engine"), py::arg("stream"), py::arg("coefficients"), py::arg("workspace"), "Enqueue temporary-to-coefficient publication on the selected backend stream.")
             .def("DoLimiterWBAP_3Order", [](const VariationalReconstructionPlan &plan, FVField &coefficients, ReconstructionWorkspace &work, int order, const FaceCharacteristicTransform *transform)
                  { plan.DoLimiterWBAP_3Order(coefficients, work, order, transform ? FaceCharacteristicTransformRef(std::cref(*transform)) : std::nullopt); }, py::arg("coefficients"), py::arg("workspace"), py::arg("order"), py::arg("transform") = nullptr, "Call in descending order with a coefficient halo exchange after each order.")
-            .def("DoLimiterWBAP_3OrderTo", [](const VariationalReconstructionPlan &plan, const FVField &coefficients, ReconstructionWorkspace &work, int order, const FaceCharacteristicTransform *transform, ReconstructionRegion region, const Runtime::Array<real> *indicator, real threshold)
+            .def("DoLimiterWBAP_3OrderTo", [](const VariationalReconstructionPlan &plan, const FVField &coefficients, ReconstructionWorkspace &work, int order, const FaceCharacteristicTransform *transform, ReconstructionRegion region, const std::optional<Runtime::Array<real>> &indicator, real threshold)
                  { plan.DoLimiterWBAP_3OrderTo(coefficients, work, order,
                                                transform ? FaceCharacteristicTransformRef(std::cref(*transform)) : std::nullopt,
                                                region, indicator ? LimiterIndicatorRef(std::cref(*indicator)) : std::nullopt,
-                                               threshold); }, py::arg("coefficients"), py::arg("workspace"), py::arg("order"), py::arg("transform") = nullptr, py::arg("region") = ReconstructionRegion::All, py::arg("indicator") = nullptr, py::arg("threshold") = 0)
-            .def("SubmitLimiterWBAP_3OrderTo", [](const VariationalReconstructionPlan &plan, Runtime::EagerEngine &engine, const Runtime::ExecutionStream &stream, const FVField &coefficients, ReconstructionWorkspace &work, int order, const FaceCharacteristicTransform *transform, ReconstructionRegion region, const Runtime::Array<real> *indicator, real threshold)
+                                               threshold); }, py::arg("coefficients"), py::arg("workspace"), py::arg("order"), py::arg("transform") = nullptr, py::arg("region") = ReconstructionRegion::All, py::arg("indicator") = std::nullopt, py::arg("threshold") = 0)
+            .def("SubmitLimiterWBAP_3OrderTo", [](const VariationalReconstructionPlan &plan, Runtime::EagerEngine &engine, const Runtime::ExecutionStream &stream, const FVField &coefficients, ReconstructionWorkspace &work, int order, const FaceCharacteristicTransform *transform, ReconstructionRegion region, const std::optional<Runtime::Array<real>> &indicator, real threshold)
                  { plan.SubmitLimiterWBAP_3OrderTo(engine, stream, coefficients, work, order,
                                                    transform ? FaceCharacteristicTransformRef(std::cref(*transform)) : std::nullopt,
                                                    region, indicator ? LimiterIndicatorRef(std::cref(*indicator)) : std::nullopt,
-                                                   threshold); }, py::arg("engine"), py::arg("stream"), py::arg("coefficients"), py::arg("workspace"), py::arg("order"), py::arg("transform") = nullptr, py::arg("region") = ReconstructionRegion::All, py::arg("indicator") = nullptr, py::arg("threshold") = 0, "Enqueue one descending limiter order through the common CFV plan.")
+                                                   threshold); }, py::arg("engine"), py::arg("stream"), py::arg("coefficients"), py::arg("workspace"), py::arg("order"), py::arg("transform") = nullptr, py::arg("region") = ReconstructionRegion::All, py::arg("indicator") = std::nullopt, py::arg("threshold") = 0, "Enqueue one descending limiter order through the common CFV plan.")
             .def("BindHalo", &VariationalReconstructionPlan::BindHalo, py::arg("field"), py::arg("transport") = Runtime::TransferTransport::Direct, py::arg("options") = Runtime::TransferOptions{}, "Collective payload binding for this plan placement; explicitly order consumers after transfer completion.")
             .def("CheckStatus", &VariationalReconstructionPlan::CheckStatus)
             .def("Evaluate", &VariationalReconstructionPlan::Evaluate)

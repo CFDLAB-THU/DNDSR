@@ -1,6 +1,9 @@
 #define DOCTEST_CONFIG_IMPLEMENT
 #include "doctest.h"
 #include "Cauchy/Implicit/NonlinearSolver.hpp"
+#include "Cauchy/Implicit/IterationChecks.hpp"
+#include "Cauchy/Implicit/NonlinearNormSum.hpp"
+#include <future>
 #include "Cauchy/Implicit/PositivityReduction.hpp"
 #include "Cauchy/Implicit/ResidualConvergence.hpp"
 #include "Cauchy/Implicit/NonlinearIteration.hpp"
@@ -36,6 +39,73 @@ static C::NonlinearSolver MakeSolver(const C::FiniteVolume &fv, C::EquationDofs 
     return {fv, state, fv.BuildReconstructionState(state), fv.BuildWorkspace(state), engine, stream, settings,
             A::ComponentSelection(state.ComponentNumber(),
                                   state.Schema().ResolveComponents(settings.implicit.ResolveResidualComponents(settings.equation.system == "incompressibleACM")))};
+}
+TEST_CASE("The nonlinear norm submits its domain sum while the worker producer is pending")
+{
+    R::EagerEngine engine(1);
+    auto compute = engine.CreateCPUStream(), communication = engine.CreateCPUStream();
+    auto context = R::CommunicationContext::Duplicate(mpi.comm, false);
+    C::NonlinearNormSum norm(1, C::NumericalReductions(context), mpi.size, compute, communication);
+    std::promise<void> release;
+    auto gate = release.get_future().share();
+    std::atomic<bool> timedOut{false};
+    R::SubmitArrays(engine, compute, [gate, &timedOut](auto, auto values)
+                    {
+                        timedOut = gate.wait_for(std::chrono::seconds(3)) != std::future_status::ready;
+                        values(0, 0) = mpi.rank + 1; }, R::Write(norm.Local()));
+    norm.Submit(engine, compute);
+    release.set_value();
+    const auto sum = norm.Observe();
+    CHECK_FALSE(timedOut.load());
+    CHECK(sum.at(0) == mpi.size * (mpi.size + 1) / 2);
+}
+
+TEST_CASE("A spatial rate submission and observation leave an unrelated worker lane pending")
+{
+    C::DomainSettings settings;
+    settings.numerics.reconstruction = "constant";
+    settings.numerics.positivity = false;
+    const auto mesh = CauchyTest::PeriodicQuads(mpi, 3);
+    C::FiniteVolume fv(mesh, settings, C::EquationSystem::Resolve(settings.equation));
+    auto field = fv.Metrics().BuildField(5);
+    InitializeFlow5(fv, field, {1, .1, 0, 0, 1});
+    auto state = Bind(fv, field), rate = Bind(fv, fv.Metrics().BuildField(5));
+    R::EagerEngine engine(2);
+    auto compute = engine.CreateCPUStream(), independent = engine.CreateCPUStream();
+    auto solver = MakeSolver(fv, state, engine, compute, settings);
+    std::promise<void> release;
+    auto gate = release.get_future().share();
+    std::atomic<bool> timedOut{false};
+    engine.Submit(independent, [gate, &timedOut](auto)
+                  { timedOut = gate.wait_for(std::chrono::seconds(3)) != std::future_status::ready; });
+    auto observation = solver.SubmitRate(state, rate, 0);
+    observation();
+    release.set_value();
+    independent.Record().WaitHost();
+    CHECK_FALSE(timedOut.load());
+}
+
+TEST_CASE("Fixed-work checks retain the first failed stage and guard mean publication")
+{
+    R::EagerEngine engine(1);
+    auto stream = engine.CreateCPUStream();
+    C::IterationChecks checks(stream);
+    R::Array<DNDS::real> candidate(R::RowLayout::Dense(1, 1)), mean(candidate.Layout());
+    candidate.Write().View()(0, 0) = 7;
+    checks.Begin(3, 0);
+    checks.CopyIfValid(candidate, mean);
+    checks.Observe();
+    REQUIRE(mean.Read().View()(0, 0) == 7);
+    candidate.Write().View()(0, 0) = 11;
+    checks.Begin(4, 0);
+    checks.CaptureHost(C::IterationPhase::Inverse, []
+                       { return DNDS::NumericalStatus{DNDS::NumericalError::InvalidState, 1, 12}; });
+    checks.Begin(4, 1);
+    checks.CaptureHost(C::IterationPhase::Candidate, []
+                       { return DNDS::NumericalStatus{DNDS::NumericalError::InvalidState, 2, 15}; });
+    checks.CopyIfValid(candidate, mean);
+    CHECK_THROWS_WITH_AS(checks.Observe(), doctest::Contains("update 4 stage 0 diagonal inverse"), std::exception);
+    CHECK(mean.Read().View()(0, 0) == 7);
 }
 TEST_CASE("Cell geometry reduces pseudo-time in larger cells across periodic and MPI faces")
 {
@@ -187,6 +257,8 @@ TEST_CASE("Nonlinear controller state has a versioned JSON round trip")
     source.residual = {1e-4, 2e-5};
     source.initialResidual = {1, 2};
     source.referenceResidual = {3, 4};
+    source.algebraicRateRMS = {.2, .02};
+    source.algebraicRateMaxima = {1, .1};
     source.convergenceComponents = {"rho", "rhoE"};
     source.pseudoCFL = 12.5;
     source.levelCorrections = {4, 2};
@@ -205,6 +277,15 @@ TEST_CASE("Nonlinear controller state has a versioned JSON round trip")
     CHECK(restored.residual == source.residual);
     CHECK(restored.initialResidual == source.initialResidual);
     CHECK(restored.referenceResidual == source.referenceResidual);
+    CHECK(restored.algebraicRateRMS == source.algebraicRateRMS);
+    CHECK(restored.algebraicRateMaxima == source.algebraicRateMaxima);
+    auto old = encoded;
+    old.erase("algebraic_rate_maxima");
+    old.erase("algebraic_rate_rms");
+    CHECK(C::NonlinearSolveState::FromJson(old).algebraicRateMaxima[0] == 0);
+    auto invalid = encoded;
+    invalid["algebraic_rate_maxima"][1] = .01;
+    CHECK_THROWS(C::NonlinearSolveState::FromJson(invalid));
     CHECK(restored.convergenceComponents == source.convergenceComponents);
     CHECK(restored.pseudoCFL == source.pseudoCFL);
     CHECK(restored.levelCorrections == source.levelCorrections);
@@ -228,6 +309,7 @@ TEST_CASE("Mean-state Krylov scaling uses volume averages and one common momentu
     }
     struct Metric
     {
+        bool IsActive(DNDS::index) const { return true; }
         DNDS::real GetCellVol(DNDS::index iCell) const { return 1 + .25 * iCell; }
     };
     const auto read = values.Read();
@@ -263,20 +345,115 @@ TEST_CASE("Shared nonlinear controller observes coupled updates once and advance
                                               { return std::make_pair(0, 0.); },
                                               [&](int coupledStage, auto &current, bool applyCorrection)
                                               {
-                                                  CHECK(applyCorrection);
-                                                  if (coupledStage == 0)
+                                                  if (coupledStage == 0 && applyCorrection)
                                                       cfl.push_back(current.pseudoCFL);
                                                   visits.push_back(coupledStage);
-                                                  if (coupledStage == 1)
+                                                  if (coupledStage == 1 && applyCorrection)
                                                       value *= .5;
                                               }});
     CHECK(report.converged);
     CHECK(report.iterations == 2);
-    CHECK(report.initialResidual[0] == .5);
+    CHECK(report.initialResidual[0] == 1);
     CHECK(report.residual[0] == .25);
-    CHECK(visits == std::vector<int>{0, 1, 2, 3, 0, 1, 2, 3});
+    CHECK(visits == std::vector<int>{0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3});
     CHECK(cfl == std::vector<double>{1, 2});
     CHECK(report.pseudoCFL == 2);
+}
+TEST_CASE("DITR confirmation reopens both native stages and respects the live correction cap")
+{
+    C::ImplicitSettings settings;
+    settings.iterations = 9;
+    settings.minIterations = 1;
+    settings.absoluteTolerance = .1;
+    settings.relativeTolerance = 0;
+    const auto schema = C::EquationSystem::Resolve(C::EquationSettings{}).Schema();
+    C::NonlinearSolveSetup setup(settings, schema, mpi.rank, "ditrSequential2Stage",
+                                 {2, C::NonlinearDetail::ResidualObservation::AfterUpdate, true});
+    auto state = std::make_shared<C::NonlinearSolveState>();
+    C::NonlinearProblem problem;
+    problem.control.state = state;
+    std::vector<int> applied;
+    int round = -1;
+    problem.advanceStage = [&](int slot, auto &, bool apply)
+    {
+        if (slot == 0)
+            ++round;
+        if (apply)
+            applied.push_back(2 * round + slot);
+    };
+    problem.evaluate = [] {};
+    problem.measure = [&](auto &r)
+    { r[0] = round == 2 ? 1. : .01; };
+    problem.reconstruction = []
+    { return std::make_pair(0, 0.); };
+    auto session = C::NonlinearSession::Prepare(setup, 0, std::move(problem));
+    C::NonlinearSolveGroup group;
+    group.ditrConfirmations = 2;
+    group.domains.emplace_back(session);
+    bool lower = false;
+    SUBCASE("full confirmation") {}
+    SUBCASE("live change during confirmation") { lower = true; }
+    group.stopAfterCorrection = [&]()
+    {
+        if (lower && round == 3)
+        {
+            settings.iterations = 4;
+            session.UpdateSettings(settings);
+        }
+        return false;
+    };
+    C::SolveNonlinearGroup(group);
+    CHECK(applied == std::vector<int>{2, 3, 6, 7});
+    CHECK(session.Report().iterations == (lower ? 4 : 5));
+    CHECK(session.Report().converged == !lower);
+    CHECK(state->capped == lower);
+    CHECK(state->consecutiveReady == (lower ? 2 : 3));
+    CHECK(C::NonlinearSolveState::FromJson(state->ToJson()).consecutiveReady == state->consecutiveReady);
+}
+
+TEST_CASE("Pseudo-CFL growth starts after the configured nonlinear correction")
+{
+    C::ImplicitSettings settings;
+    settings.iterations = settings.minIterations = 5;
+    settings.pseudoCFL = 1;
+    settings.pseudoGrowth = 2;
+    settings.maxPseudoCFL = 4;
+    std::vector<double> expected{1, 2, 4, 4, 4};
+    SUBCASE("Zero is the default and grows after the first correction")
+    {
+        REQUIRE(settings.pseudoGrowthStart == 0);
+    }
+    SUBCASE("A start of three holds the first three corrections")
+    {
+        settings.pseudoGrowthStart = 3;
+        expected = {1, 1, 1, 2, 4};
+    }
+    SUBCASE("Negative starts are invalid")
+    {
+        settings.pseudoGrowthStart = -1;
+        CHECK_THROWS(settings.Validate());
+        return;
+    }
+
+    const auto schema = C::EquationSystem::Resolve(C::EquationSettings{}).Schema();
+    for (bool coupled : {false, true})
+    {
+        using Observation = C::NonlinearDetail::ResidualObservation;
+        C::NonlinearSolveSetup controller(
+            settings, schema, mpi.rank, coupled ? "ditrSequential2Stage" : "singleStageImplicit",
+            {coupled ? 2 : 1, coupled ? Observation::AfterUpdate : Observation::BeforeUpdate, coupled});
+        std::vector<double> applied;
+        C::SolveNonlinear(controller, 0, {{}, C::NonlinearIterationReport{}, 0, [] {}, [](auto &norms)
+                                          { std::fill(norms.begin(), norms.end(), 1.); },
+                                          []
+                                          { return std::make_pair(0, 0.); },
+                                          [&](int stage, auto &report, bool applyCorrection)
+                                          {
+                                              if (applyCorrection && stage == 0)
+                                                  applied.push_back(report.pseudoCFL);
+                                          }});
+        CHECK(applied == expected);
+    }
 }
 TEST_CASE("Nonlinear controller resumes after a completed correction without resetting references or CFL")
 {
@@ -369,11 +546,104 @@ TEST_CASE("Cauchy nonlinear progress reports completed iterations and zero-based
     CHECK(captured[2].observedIteration == 2);
     CHECK(captured[2].terminal);
 }
+TEST_CASE("Convergence conditions fold named component ratios in list order")
+{
+    C::EquationSettings equation;
+    equation.system = "incompressibleACM";
+    equation.eos = "none";
+    const auto schema = C::EquationSystem::Resolve(equation).Schema();
+    C::ImplicitSettings s;
+    s.absoluteTolerance = 0;
+    s.relativeTolerance = .1;
+    s.convergenceConditions = {
+        {"and", {"u", "v"}, {}, {}},
+        {"or", {"p"}, .01, {}},
+        {"and", {"w"}, 0., .025}};
+    s.Validate();
+    using Stop = C::BasicResidualConvergence<std::vector<double>>;
+    Stop stop(s, schema, std::vector<double>(4));
+    stop.Observe({1., 1., 1., 1.});
+    stop.Observe({.05, .05, .05, .1});
+    CHECK_FALSE(stop.Accepted()); // (true OR false) AND false
+    CHECK(stop.TargetRatio() == doctest::Approx(2.));
+    stop.Observe({.05, .2, .01, .005});
+    CHECK(stop.Accepted());
+    CHECK(stop.TargetRatio() == doctest::Approx(.5));
+    CHECK(stop.RelativeRatio() == doctest::Approx(.2));
+    stop.Observe({.05, .2, .01, .02});
+    CHECK_FALSE(stop.Accepted());
+    CHECK(stop.TargetRatio() == doctest::Approx(2.));
+    s.relativeTolerance = .25;
+    stop.Observe({.05, .2, .01, .02});
+    CHECK(stop.Accepted()); // inherited tolerances follow live changes
+    CHECK(stop.TargetRatio() == doctest::Approx(.8));
+    CHECK_THROWS(stop.Observe({0, 0, 0, std::numeric_limits<double>::quiet_NaN()}));
+    auto bad = s;
+    bad.convergenceConditions[0].combine = "or";
+    CHECK_THROWS(bad.Validate());
+    bad = s;
+    bad.convergenceConditions[1].combine = "xor";
+    CHECK_THROWS(bad.Validate());
+    bad = s;
+    bad.convergenceConditions[1].absoluteTolerance = -.1;
+    CHECK_THROWS(bad.Validate());
+    bad = s;
+    bad.convergenceConditions[0].components.clear();
+    CHECK_THROWS(bad.Validate());
+    bad = s;
+    bad.convergenceConditions[1].components = {"p", "p"};
+    CHECK_THROWS(bad.Validate());
+    bad.convergenceConditions[1].components = {"p", "flow.p"};
+    CHECK_THROWS(Stop(bad, schema, std::vector<double>(4)));
+}
+
+TEST_CASE("Ancillary continuity is relative to each stage and stays mandatory after an OR")
+{
+    C::ImplicitSettings s;
+    s.absoluteTolerance = s.algebraicRateTolerance = 0;
+    s.algebraicRateRelativeTolerance = .1;
+    s.convergenceConditions = {{"and", {"rho"}, .01, {}}, {"or", {"rhoE"}, .2, {}}};
+    s.iterations = 4;
+    s.Validate();
+    CHECK(s.AlgebraicRateRatio(3.) == 0);
+    CHECK(s.AlgebraicRateRatio(0., 0.) == 0);
+    CHECK(s.AlgebraicRateRatio(1., 0.) == std::numeric_limits<double>::max());
+    CHECK_THROWS(s.AlgebraicRateRatio(std::numeric_limits<double>::infinity()));
+    const auto schema = C::EquationSystem::Resolve(C::EquationSettings{}).Schema();
+    const C::NonlinearSolveSetup setup(s, schema, mpi.rank, "ditrSequential2Stage",
+                                       {2, C::NonlinearDetail::ResidualObservation::AfterUpdate, true});
+    int round = 0;
+    C::NonlinearProblem problem;
+    problem.evaluate = [] {};
+    problem.measure = [&](auto &r)
+    {
+        r.front() = 1.;
+        r.back() = round == 0 ? 1. : .1;
+    };
+    problem.reconstruction = []
+    { return std::make_pair(0, 0.); };
+    problem.advanceStage = [&](int stage, auto &, bool apply)
+    {
+        if (stage == 1 && apply)
+            ++round;
+    };
+    problem.algebraicRateRMS = [&]
+    {
+        return std::array<double, 2>{round ? .2 : 4., round == 0 ? .1 : (round == 1 ? .02 : .005)};
+    };
+    const auto result = C::SolveNonlinear(setup, 0, std::move(problem));
+    CHECK(result.converged);
+    CHECK(result.iterations == 2);
+    CHECK(result.algebraicRateMaxima[0] == 4.);
+    CHECK(result.algebraicRateMaxima[1] == .1);
+    CHECK(result.residualTargetRatio == doctest::Approx(.5));
+}
+
 TEST_CASE("Implicit convergence retains initial and running references without hiding unselected components")
 {
-    CHECK(C::ImplicitSettings{}.residualReference == "runningMaximum");
+    CHECK(C::ImplicitSettings{}.residualReference == "stepRunningMaximum");
     const auto schema = C::EquationSystem::Resolve(C::EquationSettings{}).Schema();
-    for (const auto *reference : {"initial", "runningMaximum"})
+    for (const auto *reference : {"initial", "runningMaximum", "stepRunningMaximum"})
     {
         C::ImplicitSettings settings;
         settings.relativeTolerance = .1;
@@ -386,7 +656,7 @@ TEST_CASE("Implicit convergence retains initial and running references without h
         policy.Observe({4, 1, 0, 0, 0});
         policy.Observe({.3, .2, 0, 0, 0});
         CHECK(policy.Initial() == C::FlowState{2, 3, 0, 0, 0});
-        const bool running = settings.residualReference == "runningMaximum";
+        const bool running = settings.residualReference != "initial";
         CHECK(policy.Reference()[0] == (running ? 4 : 2));
         CHECK(policy.Accepted() == running);
         CHECK(policy.TargetRatio() == doctest::Approx(running ? .75 : 1.5));
@@ -913,6 +1183,23 @@ TEST_CASE("Optional nonlinear phase output preserves exact corrections and recor
     CHECK(profile->seconds[C::NonlinearProfile::Total] >= profile->seconds[C::NonlinearProfile::Entry]);
     for (int phase = C::NonlinearProfile::Residual; phase < C::NonlinearProfile::Total; ++phase)
         CHECK(profile->seconds[phase] == 0);
+}
+
+TEST_CASE("NonlinearSolveGroup::PublishIteration does not interrupt already-terminal iterations")
+{
+    C::NonlinearSolveGroup group;
+    bool callbackCalled = false;
+    group.stopAfterCorrection = [&]()
+    {
+        callbackCalled = true;
+        return true;
+    };
+    CHECK(group.PublishIteration(true));
+    CHECK_FALSE(callbackCalled);
+    CHECK_FALSE(group.Interrupted());
+    CHECK(group.PublishIteration(false));
+    CHECK(callbackCalled);
+    CHECK(group.Interrupted());
 }
 int main(int argc, char **argv)
 {

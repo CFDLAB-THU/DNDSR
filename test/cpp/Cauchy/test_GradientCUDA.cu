@@ -1,10 +1,11 @@
 #include "DNDS/Runtime/Execution/CUDAStream.hpp"
-#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest.h"
+#include "CUDATestStream.hpp"
 #include "Cauchy/Discretization/CUDA/FiniteVolumeGradientKernels.hpp"
 #include "Cauchy/Discretization/CPU/FiniteVolumeGradientKernels.hpp"
 #include "Cauchy/Config/SimulationConfig.hpp"
 #include "CompactStencilFixture.hpp"
+#include "CFV/Detail/GradientKernels.hpp"
 #include <cuda_runtime.h>
 
 namespace C = DNDS::Cauchy;
@@ -51,8 +52,8 @@ TEST_CASE("CUDA Cauchy centered Barth PP and primitive means match generic CPU")
     auto gradient = Table<real>(1, 14, [](I, I j)
                                 { return j == 8 ? real(-10) : j == 10 ? real(-.2)
                                                                       : .01 * (j + 1); });
-    auto selected = Table<I>(1, 1, [](I, I)
-                             { return I(0); });
+    auto selected = Table<C::LocalIndex>(1, 1, [](I, I)
+                                         { return I(0); });
     CauchyTest::CompactStencilFixture::Input fixture;
     fixture.cellFaces = {{0, 1}};
     fixture.faceCells = {{0, 1}, {0, DNDS::UnInitIndex}};
@@ -70,7 +71,8 @@ TEST_CASE("CUDA Cauchy centered Barth PP and primitive means match generic CPU")
     CHECK(cpuGeometry.View().metric.periodic.OtherRotation(0, 0)(0, 1) == -1);
     CHECK(cpuGeometry.View().metric.periodic.OtherRotation(0, 0)(1, 0) == 1);
     const auto device = R::Device::CUDA(0), host = R::Device::Host();
-    const auto context = R::ExecutionContext::CUDA(0);
+    CauchyTest::NonDefaultCUDAStream nonDefaultStream;
+    const auto context = nonDefaultStream.Context();
     const CauchyTest::CompactStencilFixture gpuGeometry(fixture, context);
     // ACM stores velocity in [0,3), including when SA or SST follows it.
     for (const I components : {4, 5, 6})
@@ -111,6 +113,59 @@ TEST_CASE("CUDA Cauchy centered Barth PP and primitive means match generic CPU")
             REQUIRE(cudaStreamSynchronize(::DNDS::Runtime::CUDAStream(context)) == cudaSuccess);
         }
         Compare(actual, reference);
+        // Fused producer has the same boundary targets, periodic means and
+        // barycentric increments as staged CFV gradient + Cauchy Barth. Keep
+        // raw output too: SST auxiliary evaluation must not receive limited G.
+        for (const int dimension : {2, 3})
+        {
+            namespace F = DNDS::CFV::Detail;
+            auto offsets = Table<DNDS::CFV::LocalIndex>(2, 1, [](I row, I)
+                                                        { return 2 * row; })
+                               .To(device);
+            auto boundaryIds = Table<DNDS::CFV::LocalIndex>(2, 1, [](I row, I)
+                                                            { return row ? 0 : std::numeric_limits<DNDS::CFV::LocalIndex>::min(); })
+                                   .To(device);
+            auto weights = Table<real>(2, 3, [](I row, I d)
+                                       { return (row ? -.7 : .6) * (d + 1); })
+                               .To(device);
+            auto prescribed = Table<real>(1, components, [](I, I j)
+                                          { return .05 * (j + 1); })
+                                  .To(device);
+            auto starts = Table<I>(1, 1, [](I, I)
+                                   { return 0; })
+                              .To(device);
+            auto centers = Table<real>(2, 3, [](I row, I d)
+                                       { return row && d == 0 ? real(1) : real(0); })
+                               .To(device);
+            auto faces = Table<real>(2, 3, [](I row, I d)
+                                     { return d == 0 ? (row ? -.5 : .5) : d == 1 ? .1
+                                                                                 : 0; })
+                             .To(device);
+            R::Array<real> raw(R::RowLayout::Dense(1, components * dimension), device), staged(raw.Layout(), device);
+            R::Array<real> fusedRaw(raw.Layout(), device), fusedLimited(raw.Layout(), device);
+            {
+                const auto u = dCenter.Read(context), g = dNeighbor.Read(context), b = prescribed.Read(context), w = weights.Read(context);
+                const auto o = offsets.Read(context), ids = boundaryIds.Read(context);
+                const auto v = starts.Read(context);
+                const auto rows = selection.Read(context);
+                const auto c = centers.Read(context), f = faces.Read(context);
+                auto rawOut = raw.Write(context), stageOut = staged.Write(context), fusedOut = fusedRaw.Write(context), limitedOut = fusedLimited.Write(context);
+                const auto stencil = gpuGeometry.View();
+                const F::GradientKernelView plan{o.View<R::FixedRows<1>>(), ids.View<R::FixedRows<1>>(), w.View<R::FixedRows<3>>(), stencil.topology, stencil.metric.periodic, dimension};
+                const F::GradientField values{u.View<R::UniformTableRows>(), g.View<R::UniformTableRows>()};
+                const DNDS::CFV::Detail::DevicePeriodicBlocks vectors{v.View()};
+                const DNDS::CFV::LocalRowSelection selectedRows{R::RowSelectionShape::AllRows(1)};
+                F::LaunchGradient(context, plan, selectedRows, vectors, values, b.View<R::UniformTableRows>(), rawOut.View<R::UniformTableRows>());
+                K::LimitPhysicalGradients(context, {gpuGeometry.Descriptor(), 1, 2},
+                                          {u.View<R::TableRows>(), g.View<R::TableRows>()},
+                                          rawOut.View<R::TableRows>().ConstView(), stageOut.View<R::TableRows>(), rows.View<R::FixedRows<1>>(), dimension, 0, true);
+                F::LaunchGradientBarth(context, plan, {c.View<R::FixedRows<3>>(), f.View<R::FixedRows<3>>()}, selectedRows,
+                                       vectors, values, b.View<R::UniformTableRows>(), fusedOut.View<R::UniformTableRows>(), limitedOut.View<R::UniformTableRows>());
+                REQUIRE(cudaStreamSynchronize(::DNDS::Runtime::CUDAStream(context)) == cudaSuccess);
+            }
+            Compare(fusedRaw, raw.To(host));
+            Compare(fusedLimited, staged.To(host));
+        }
     }
     auto dm = mean.To(device), dghost = ghost.To(device), dg = gradient.To(device);
     auto rows = selected.To(device);

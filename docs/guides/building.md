@@ -136,6 +136,32 @@ coherent `external/cccl` headers used by experimental compute arithmetic.
 
 This installs all binary libraries into `external/cfd_externals/install/`.
 
+### Optional HDF5 compression
+
+The `cfd_externals` HDF5 build installs Bitshuffle and Zstandard in
+`<prefix>/lib/hdf5/plugin`. Use `--libs bitshuffle,hdf5_zstd --prefix <prefix>`
+to add both plugins to an existing compatible parallel HDF5 installation.
+If HDF5 or a VTK/Python reader uses another search path, add the plugin directory
+to `HDF5_PLUGIN_PATH`. [HDF5 registered filters](https://github.com/HDFGroup/hdf5_plugins/blob/master/docs/RegisteredFilterPlugins.md)
+
+| Output | Filter selector |
+| --- | --- |
+| DNDS serializer factory | `hdfCompression` |
+| Euler checkpoint or partition mesh | `dataIOControl.restartWriter.hdfCompression` or `dataIOControl.meshPartitionedWriter.hdfCompression` |
+| Cauchy VTKHDF | `output.hdfCompression` |
+| Cauchy checkpoint | `output.checkpointHdfCompression` |
+| Cauchy partition mesh | `defaults.mesh.hdfCompression` |
+
+Choose `none`, `deflate`, `bitshuffleLZ4`, or `zstd`. The default `none`
+uses contiguous storage when the chunk size is zero. Deflate and Zstandard
+default to level 1. Override with `hdfCompressionLevel` or
+`checkpointHdfCompressionLevel`, using 1–9 for deflate and 1–22 for Zstandard.
+Cauchy supplies 65,536 elements per chunk when compression is selected and the
+chunk size is omitted. With the DNDS factory, set a positive `hdfChunkSize`
+alongside the filter. Legacy `hdfDeflateLevel` and `hdfBitshuffleLZ4` still
+select the original filters when the new selector is `none`. Euler VTKHDF
+continues to use its existing `dataIOControl` deflate and Bitshuffle controls.
+
 ## CMake Module Architecture
 
 The build system is split into focused modules under `cmake/`.  The
@@ -269,6 +295,9 @@ Key options (set via `-D<OPTION>=<VALUE>` or in a preset):
 | `DNDS_USE_CUDA`             | OFF     | Enable CUDA GPU support                |
 | `DNDS_USE_NCCL`             | CUDA setting | Enable NCCL payload provider; explicit OFF supported |
 | `DNDS_USE_OMP`              | ON      | Enable OpenMP                          |
+| `DNDS_CAUCHY_LOCAL_IDX_WIDTH` | 64 | Width in bits of Cauchy-owned rank-local routing, traversal and point indices |
+| `DNDS_CFV_LOCAL_IDX_WIDTH` | 64 | Width in bits of CFV-owned rank-local incidence, quadrature and sampling indices |
+| `DNDS_CAUCHY_LINEAR_IDX_WIDTH` | 32 | Default width in bits of the Cauchy sparse matrix's column IDs and CSR offsets |
 | `DNDS_DIST_MT_USE_OMP`      | OFF     | Enable native distributed row teams; see [CPU threading](../architecture/CPUThreading.md) |
 | `DNDS_FAST_BUILD_FAST`      | ON      | Use -O3 -g0 on core library modules   |
 | `DNDS_LTO`                  | OFF     | Link-time optimization                 |
@@ -284,6 +313,36 @@ Key options (set via `-D<OPTION>=<VALUE>` or in a preset):
 | `DNDS_USE_PRECOMPILED_HEADER` | OFF  | Use precompiled headers                |
 | `DNDS_EIGEN_USE_BLAS`      | OFF     | Use external BLAS in Eigen             |
 | `DNDS_EIGEN_USE_LAPACK`    | OFF     | Use external LAPACK in Eigen           |
+
+Each index-width setting accepts 32 or 64 independently. Rebuild all consumers
+of the generated `DNDS/Config/IndexWidths.hpp` when changing these values.
+At 32 bits, the largest terminal offset for one rank-local table is
+2,147,483,647. Count the entries in each incidence, quadrature or sparse table,
+including its ghost entries where applicable. Mesh adjacency retains its Geom
+index type when shared by Cauchy and CFV. Checkpoints retain their portable
+entity identifiers.
+
+`implicit.linear.matrixStorage.indices` accepts `auto`, `int32` and `int64`.
+`auto` resolves to the configured linear width. AmgX requires `int32`, which
+can be selected explicitly even in a build with a 64-bit linear default.
+
+### Cauchy equation families and dimensions
+
+`DNDS_CAUCHY_ENABLE_COMPRESSIBLE`, `DNDS_CAUCHY_ENABLE_ACM`,
+`DNDS_CAUCHY_ENABLE_2D` and `DNDS_CAUCHY_ENABLE_3D` default to `ON`.
+Enable at least one family and one dimension. For example, configure with
+`-DDNDS_CAUCHY_ENABLE_ACM=OFF -DDNDS_CAUCHY_ENABLE_3D=OFF` for
+compressible 2D cases.
+
+The CPU flux catalog, CUDA flux catalog and CUDA volume-source instantiations
+use these selections. A compressible-only build also omits the generic ACM
+CUDA face kernels. An ACM-only build omits reduced-precision compressible face
+kernels. Shared geometry, reconstruction, solver infrastructure and generic
+physics code remain available to their other consumers. Cauchy validates
+each domain during configuration and when constructing FV operators directly.
+Reconfigure the build directory to change the supported cases. The full RANS
+integration suite exercises both equation families. Use an all-features build
+for that suite and select matching cases for a filtered build.
 
 ## Building the Python Package
 

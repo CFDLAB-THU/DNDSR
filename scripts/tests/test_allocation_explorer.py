@@ -9,7 +9,8 @@ import tempfile
 import unittest
 
 
-SCRIPT = Path(__file__).resolve().parents[1] / "diagnostics/allocation_explorer.py"
+SCRIPT = Path(__file__).resolve(
+).parents[1] / "diagnostics/allocation_explorer.py"
 SPEC = importlib.util.spec_from_file_location("allocation_explorer", SCRIPT)
 EXPLORER = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(EXPLORER)
@@ -32,11 +33,25 @@ class AllocationExplorerTest(unittest.TestCase):
                          ["CFV/VR/localInverse", "solver/sharedInverse"])
         self.assertIsNone(snapshot["unknown_provider_bytes"])
         with self.assertRaisesRegex(ValueError, "conflicting bytes"):
-            EXPLORER.parse_snapshots(FIXTURE + "10 cuda:0 bytes=513 provider=native\n", "conflict")
+            EXPLORER.parse_snapshots(
+                FIXTURE + "10 cuda:0 bytes=513 provider=native\n", "conflict")
 
     def test_snapshots_keep_process_identity_separate(self):
-        snapshots = EXPLORER.parse_snapshots(FIXTURE + FIXTURE.replace("pid=12", "pid=13"), "fixture")
-        self.assertEqual([snapshot["unique_bytes"] for snapshot in snapshots], [768, 768])
+        snapshots = EXPLORER.parse_snapshots(
+            FIXTURE + FIXTURE.replace("pid=12", "pid=13"), "fixture")
+        self.assertEqual([snapshot["unique_bytes"]
+                         for snapshot in snapshots], [768, 768])
+
+    def test_amgx_accounting_does_not_change_the_runtime_total(self):
+        report = {"schema": "dndsr.amgx.memory.v1", "device": "cuda:0",
+                  "allocator": {"requested_live": 256, "device_pool_unused": 128},
+                  "hierarchies": [{"levels": [{"numeric_borrowed": 512, "numeric_owned": 0}]}]}
+        text = FIXTURE + "AmgX memory accounting: " + \
+            json.dumps(report) + "\n" + FIXTURE
+        with_amgx, without_amgx = EXPLORER.parse_snapshots(text, "fixture")
+        self.assertEqual(with_amgx["amgx"], report)
+        self.assertEqual(with_amgx["unique_bytes"], 768)
+        self.assertNotIn("amgx", without_amgx)
 
     def test_safe_fragment_and_standalone_boundary(self):
         data = {"synthetic": True, "snapshots": EXPLORER.parse_snapshots(

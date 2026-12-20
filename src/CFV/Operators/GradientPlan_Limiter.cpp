@@ -1,5 +1,6 @@
 #include "CFV/Plans/GradientPlan.hpp"
 #include "CFV/Detail/GradientKernels.hpp"
+#include "CFV/Detail/CartesianGradient.hpp"
 #include "CFV/Detail/CharacteristicKernels.hpp"
 #include "DNDS/Runtime/Execution/EagerArray.hpp"
 #include "DNDS/Runtime/Execution/CUDAExecution.hpp"
@@ -21,9 +22,11 @@ namespace DNDS::CFV
             DNDS_check_throw_info(valid(transform.forward) && valid(transform.inverse),
                                   "gradient characteristic matrix shape or placement differs");
             const bool queued = transform.validation == CharacteristicValidation::Queued;
-            DNDS_check_throw_info((queued || (transform.validation == CharacteristicValidation::Frozen && transform.forwardVersion != 0 && transform.forwardVersion == transform.forward.Version() && transform.inverseVersion == transform.inverse.Version())) &&
-                                      transform.forwardIdentity == transform.forward.Identity() && transform.inverseIdentity == transform.inverse.Identity(),
-                                  "gradient characteristic matrices changed; finalize them before limiting");
+            DNDS_check_throw_info(transform.forwardIdentity == transform.forward.Identity() && transform.inverseIdentity == transform.inverse.Identity(),
+                                  "gradient WBAP characteristic storage was replaced after binding");
+            DNDS_check_throw_info(queued || (transform.validation == CharacteristicValidation::Frozen && transform.forwardVersion != 0 &&
+                                             transform.forwardVersion == transform.forward.Version() && transform.inverseVersion == transform.inverse.Version()),
+                                  "gradient WBAP frozen matrix values changed; finalize the transform before limiting");
         }
     }
     GradientFaceCharacteristicTransform GradientPlan::BuildQueuedFaceTransform(index first, index count) const
@@ -43,9 +46,26 @@ namespace DNDS::CFV
             return result;
         result.forward = R::Array<real>(R::RowLayout::Dense(_data->metrics.NumFaceProc(), count * count), Device());
         result.inverse = R::Array<real>(R::RowLayout::Dense(_data->metrics.NumFaceProc(), count * count), Device());
+        result.forward.SetName("CFV/gradient/characteristics/forward", DNDS_ALLOCATION_SITE());
+        result.inverse.SetName("CFV/gradient/characteristics/inverse", DNDS_ALLOCATION_SITE());
         result.forwardIdentity = result.forward.Identity();
         result.inverseIdentity = result.inverse.Identity();
         return result;
+    }
+    std::pair<FaceCharacteristicTransform, GradientFaceCharacteristicTransform>
+    GradientPlan::BuildSharedQueuedFaceTransforms(const VariationalReconstructionPlan &modalPlan, index first, index count) const
+    {
+        _data->metrics.Validate();
+        DNDS_check_throw_info(Device() == modalPlan.Device() && _data->metrics.SameNumericalDomain(modalPlan.MigrationMetrics()),
+                              "shared WBAP characteristics require matching gradient and modal mesh spaces and devices");
+        auto modal = modalPlan.BuildQueuedFaceTransform(first, count);
+        GradientFaceCharacteristicTransform gradient{first, count, modal.forward, modal.inverse, _data->identity};
+        gradient.validation = CharacteristicValidation::Queued;
+        gradient.forwardIdentity = modal.forwardIdentity;
+        gradient.inverseIdentity = modal.inverseIdentity;
+        if (count)
+            ValidateTransform(gradient, Device(), _data->metrics.NumFaceProc());
+        return {std::move(modal), std::move(gradient)};
     }
     void GradientPlan::SubmitValidateFaceTransform(R::EagerEngine &engine, const R::ExecutionStream &stream,
                                                    const GradientFaceCharacteristicTransform &transform, GradientWorkspace &workspace) const
@@ -65,6 +85,11 @@ namespace DNDS::CFV
                               "gradient device validation status shape differs");
         for (const auto *array : {&transform.forward, &transform.inverse})
             DNDS_check_throw_info(!Algebra::Detail::Overlaps(array->Storage(), workspace.deviceStatus.Storage()), "characteristic matrices alias validation status");
+        if (IsCartesian())
+        {
+            Detail::SubmitCartesianGradientValidateCharacteristics(_data->Cartesian(), _data->metrics, engine, stream, transform, workspace);
+            return;
+        }
 #ifdef DNDS_USE_CUDA
         R::SubmitArrays(engine, stream, [first = transform.first, count = transform.count](R::ExecutionContext c, auto left, auto right, auto status)
                         { Detail::LaunchValidateCharacteristics(c, {left, right, first, count}, status); }, R::Read(transform.forward), R::Read(transform.inverse), R::ReadWrite(workspace.deviceStatus));
@@ -151,7 +176,7 @@ namespace DNDS::CFV
                 disjoint(value.inverse);
             }
         }
-        if (Device().space == R::MemorySpace::CUDA)
+        if (Device().space == R::MemorySpace::CUDA && !IsCartesian())
             for (const auto *array : {&input.Owned(), &input.Ghost(), &output.Owned()})
                 DNDS_check_throw_info(array->Layout().Kind() == R::RowLayoutKind::Table, "CUDA gradient limiter requires combined AoS fields");
     }
@@ -163,7 +188,7 @@ namespace DNDS::CFV
         // Synchronous CPU convenience API preserves its input diagnostic.
         // Queued producers cannot be inspected on the controller. CPU leaves
         // assert this precondition; device validation reports through status.
-        if (indicator && Device() == R::Device::Host())
+        if (indicator && Device() == R::Device::Host() && !IsCartesian())
         {
             const auto read = indicator->get().Read();
             const auto values = read.View<R::FixedRows<1>>();
@@ -211,12 +236,20 @@ namespace DNDS::CFV
             DNDS_check_throw_info(workspace.limiterScratch.Identity() != array->Identity() &&
                                       !Algebra::Detail::Overlaps(workspace.limiterScratch.Storage(), array->Storage()),
                                   "gradient limiter scratch aliases an operand");
+        if (IsCartesian())
+        {
+            DNDS_check_throw_info(workspace.limiterScratch.RowCount() > 0 && workspace.limiterScratch.Layout().Width() >= 6 * input.Width(),
+                                  "Cartesian gradient limiter worker scratch is incomplete");
+            Detail::SubmitCartesianGradientLimiter(_data->Cartesian(), _data->metrics, _data->regionRows.Get(region), engine, stream,
+                                                   input, output, workspace, transform, region, indicator, threshold, centerWeight);
+            return;
+        }
         auto geometry = std::make_shared<FiniteVolumeTopologyRead>(_data->metrics.AcquireTopologyRead());
         const auto &selected = _data->regionRows.Get(region);
-        R::SubmitArrays(engine, stream, [geometry, shape = selected.shape, dimension, first, count, threshold, centerWeight, activated = bool(indicator)](R::ExecutionContext context, auto offsets, auto codes, auto parameters, auto rows, auto starts, auto owned, auto ghost, auto forward, auto inverse, auto activation, auto output, auto scratch, auto status)
+        R::SubmitArrays(engine, stream, [geometry, flags = _data->metrics.BoundaryFlags(), shape = selected.shape, dimension, first, count, threshold, centerWeight, activated = bool(indicator)](R::ExecutionContext context, auto offsets, auto codes, auto parameters, auto rows, auto starts, auto owned, auto ghost, auto forward, auto inverse, auto activation, auto output, auto scratch, auto status)
                         {
-                            const Detail::GradientLimiterView plan{offsets, geometry->View(), {codes, parameters}, int(dimension)};
-                            const Runtime::RowSelection selection{shape, rows};
+                            const Detail::GradientLimiterView plan{offsets, geometry->View(), {codes, parameters}, int(dimension), flags};
+                            const LocalRowSelection selection{shape, rows};
                             const Detail::GradientLimiterValues values{{owned, ghost}, forward, inverse, activation, first, count, threshold, centerWeight, activated};
                             if (context.device == R::Device::Host())
                                 Detail::LimitGradient(plan, selection, {{starts.data, starts.RowCount()}}, values, output, scratch);
@@ -227,6 +260,6 @@ namespace DNDS::CFV
                             }
 #endif
                         },
-                        R::ReadAs<R::FixedRows<1>>(_data->offsets), R::ReadAs<R::FixedRows<1>>(_data->metrics.FacePeriodicCodes()), R::ReadAs<R::FixedRows<1>>(_data->metrics.PeriodicParameters()), R::ReadAs<R::FixedRows<1>>(selected.indices), R::ReadAs<R::FixedRows<1>>(workspace.periodicVectorStarts), R::ReadAs<R::UniformTableRows>(input.Owned()), R::ReadAs<R::UniformTableRows>(region == ReconstructionRegion::Core ? workspace.empty : input.Ghost()), R::ReadAs<R::UniformTableRows>(forward), R::ReadAs<R::UniformTableRows>(inverse), R::ReadAs<R::UniformTableRows>(activation), R::WriteAs<R::UniformTableRows>(output.Owned()), R::WriteAs<R::UniformTableRows>(workspace.limiterScratch), R::ReadWrite(workspace.deviceStatus));
+                        R::ReadAs<R::FixedRows<1>>(_data->metrics.CellFaceOffsets()), R::ReadAs<R::FixedRows<1>>(_data->metrics.FacePeriodicCodes()), R::ReadAs<R::FixedRows<1>>(_data->metrics.PeriodicParameters()), R::ReadAs<R::FixedRows<1>>(selected.indices), R::ReadAs<R::FixedRows<1>>(workspace.periodicVectorStarts), R::ReadAs<R::UniformTableRows>(input.Owned()), R::ReadAs<R::UniformTableRows>(region == ReconstructionRegion::Core ? workspace.empty : input.Ghost()), R::ReadAs<R::UniformTableRows>(forward), R::ReadAs<R::UniformTableRows>(inverse), R::ReadAs<R::UniformTableRows>(activation), R::WriteAs<R::UniformTableRows>(output.Owned()), R::WriteAs<R::UniformTableRows>(workspace.limiterScratch), R::ReadWrite(workspace.deviceStatus));
     }
 }

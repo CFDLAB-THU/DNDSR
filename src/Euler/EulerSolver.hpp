@@ -44,6 +44,7 @@
 #include "DNDS/Memory/ObjectPool.hpp"
 #include "Solver/Linear.hpp"
 #include "Geom/Unstructured/UnstructuredMesh.hpp"
+#include "Geom/IO/NativeMeshArchive.hpp"
 #include "CFV/Legacy/VariationalReconstruction.hpp"
 #include "Euler/Gas.hpp"
 #include "Euler/EulerEvaluator.hpp"
@@ -610,6 +611,7 @@ namespace DNDS::Euler
                 std::string vtuFloatEncodeMode = "binary";
                 int hdfChunkSize = 32768;
                 int hdfDeflateLevel = 0;
+                bool hdfBitshuffleLZ4 = false;
                 bool hdfCollOnData = false;
                 bool hdfCollOnMeta = true;
                 bool outVolumeData = true;
@@ -626,7 +628,7 @@ namespace DNDS::Euler
                 real rectifyNearPlaneThres = 1e-10;
 
                 Serializer::SerializerFactory restartWriter;
-                Serializer::SerializerFactory meshPartitionedWriter;
+                Serializer::SerializerFactory meshPartitionedWriter = Geom::DefaultPartitionedMeshWriter();
                 std::string meshPartitionedReaderType = "H5";
 
                 std::string getOutPltName() const
@@ -697,6 +699,7 @@ namespace DNDS::Euler
                                DNDS::Config::range(0));
                     DNDS_FIELD(hdfDeflateLevel,             "HDF5 deflate compression level",
                                DNDS::Config::range(0, 9));
+                    DNDS_FIELD(hdfBitshuffleLZ4,            "Use Bitshuffle + LZ4 for VTKHDF. Requires a positive hdfChunkSize and hdfDeflateLevel=0");
                     DNDS_FIELD(hdfCollOnMeta,               "HDF5 collective I/O on metadata");
                     DNDS_FIELD(hdfCollOnData,               "HDF5 collective I/O on data arrays");
                     DNDS_FIELD(outVolumeData,               "Output volume data");
@@ -1393,7 +1396,7 @@ namespace DNDS::Euler
                 createOutputDir(logConfigFileName);
                 std::ofstream logConfig(logConfigFileName);
                 DNDS_assert(logConfig);
-                gSetting["___Compile_Time_Defines"] = DNDS_Defines_state;
+                gSetting["___Compile_Time_Defines"] = DNDS_CompileTimeDefines();
                 gSetting["___Runtime_PartitionNumber"] = mpi.size;
                 gSetting["___Commit_ID"] = GetSetVersionName();
                 // if (updateCommit)

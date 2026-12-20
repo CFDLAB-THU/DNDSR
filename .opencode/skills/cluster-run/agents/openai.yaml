@@ -1,4 +1,4 @@
 interface:
   display_name: "Cluster Run"
-  short_description: "Prepare, submit, and monitor Slurm cluster jobs"
-  default_prompt: "Use $cluster-run to prepare and execute this job through the selected cluster scheduler."
+  short_description: "Cross-build for clusters and manage scheduled jobs"
+  default_prompt: "Use $cluster-run to verify the target profile and carry out the requested build or scheduled run."

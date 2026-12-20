@@ -7,6 +7,7 @@
 #ifdef DNDS_USE_CUDA
 #    include "Cauchy/State/CUDA/FieldKernels.hpp"
 #endif
+#include <cmath>
 
 namespace DNDS::Cauchy
 {
@@ -51,8 +52,10 @@ namespace DNDS::Cauchy
         struct RestoreValidation
         {
             const RestoreExecution &execution;
+            std::shared_ptr<CFV::FiniteVolumeRead> geometry;
             R::Array<NumericalStatus> partial, result;
-            RestoreValidation(const RestoreExecution &run, index rows) : execution(run)
+            RestoreValidation(const RestoreExecution &run, index rows, std::shared_ptr<CFV::FiniteVolumeRead> read)
+                : execution(run), geometry(std::move(read))
             {
                 if (run.context.device == R::Device::Host())
                     return;
@@ -66,12 +69,21 @@ namespace DNDS::Cauchy
             void Check(EquationBlockArrayView<const real> values, bool capped = false, std::array<real, 2> caps = {})
             {
                 values.ValidateDevice(execution.context.device);
+                if (capped)
+                {
+                    DNDS_check_throw_info(values.ComponentNumber() > 0 && values.ComponentNumber() <= index(caps.size()),
+                                          "reconstruction restore cap count differs from its field slice");
+                    for (index column = 0; column < values.ComponentNumber(); ++column)
+                        DNDS_check_throw_info(std::isfinite(caps[column]) && caps[column] >= 0,
+                                              "reconstruction restore cap must be finite and nonnegative");
+                }
                 if (execution.context.device == R::Device::Host())
                 {
                     const auto status = std::make_shared<NumericalStatus>();
-                    execution.Run([values, capped, caps, status](auto)
-                                  { *status = capped ? CPU::RequireCappedRows(values, {caps.data(), index(caps.size())})
-                                                     : CPU::RequireFiniteRows(values, values.ComponentNumber()); });
+                    execution.Run([geometry = geometry, values, capped, caps, status](auto)
+                                  { geometry->VisitCells([&](const auto &cells)
+                                                         { *status = capped ? CPU::RequireCappedRows(cells, values, {caps.data(), values.ComponentNumber()})
+                                                                            : CPU::RequireFiniteRows(cells, values, values.ComponentNumber()); }); });
                     RequireNumericalSuccess(*status, "reconstruction restore validation");
                 }
                 else
@@ -80,8 +92,9 @@ namespace DNDS::Cauchy
                     {
                         auto scratch = partial.Write(execution.context), output = result.Write(execution.context);
                         const auto p = scratch.View<R::FixedRows<1>>(), r = output.View<R::FixedRows<1>>();
-                        execution.Run([values, capped, caps, p, r](auto context)
-                                      { CUDA::CheckFieldRows(context, values, capped, caps, p, r); });
+                        execution.Run([geometry = geometry, values, capped, caps, p, r](auto context)
+                                      { geometry->VisitCells([&](const auto &cells)
+                                                             { CUDA::CheckFieldRows(context, cells, values, capped, caps, p, r); }); });
                         scratch.Complete(execution.Completed());
                         output.Complete(execution.Completed());
                     }
@@ -109,6 +122,11 @@ namespace DNDS::Cauchy
         else
             state.PublishFinalized();
     }
+    void FiniteVolume::BeginLimitedVRStage(ReconstructionState &state) const
+    {
+        DNDS_check_throw_info(state.owner == _data, "foreign equation reconstruction state");
+        state.newLimitedVRStage = true;
+    }
     void FiniteVolume::CopyReconstructionState(ReconstructionState &destination,
                                                const ReconstructionState &source, std::optional<R::ExecutionStream> stream) const
     {
@@ -131,6 +149,7 @@ namespace DNDS::Cauchy
         auto restore = ReserveReconstructionRestoreImpl(state, warm, limitedVRHistory, {}, true,
                                                         OptionalRef<const EquationDofs>(finalized), stream);
         restore.Commit();
+        state.newLimitedVRStage = !limitedVRHistory;
         state.PublishFinalized();
     }
     std::optional<Runtime::Array<real>> FiniteVolume::LimitedVRHistory(const ReconstructionState &state) const
@@ -170,6 +189,8 @@ namespace DNDS::Cauchy
             // Declared first: scopes retire before their runtime/stream owner.
             std::shared_ptr<RestoreExecution> execution;
             std::shared_ptr<ReconstructionState> owner;
+            // Keep the checked activity publication through transactional copy.
+            std::shared_ptr<CFV::FiniteVolumeRead> geometry;
             R::SessionAccess::Lease session;
             std::optional<EquationDofs::ReadScope> source, fluxSource;
             std::optional<EquationDofs::WriteScope> destination, fluxDestination;
@@ -194,7 +215,8 @@ namespace DNDS::Cauchy
                 reservation = std::make_shared<Reservation>();
                 reservation->execution = std::make_shared<RestoreExecution>(stream, Device());
                 const auto context = reservation->execution->context;
-                RestoreValidation validation(*reservation->execution, Metrics().NumCell());
+                reservation->geometry = std::make_shared<CFV::FiniteVolumeRead>(Metrics().AcquireRead(context));
+                RestoreValidation validation(*reservation->execution, Metrics().NumCell(), reservation->geometry);
                 reservation->owner = std::move(retained);
                 reservation->session = state.session.Acquire();
                 DNDS_check_throw_info(state.owner == _data, "foreign equation reconstruction state");
@@ -226,7 +248,7 @@ namespace DNDS::Cauchy
                     DNDS_check_throw_info(historyInput->GetDevice() == context.device &&
                                               !historyInput->Layout().IsVariable() &&
                                               historyInput->RowCount() == Metrics().NumCell() &&
-                                              historyInput->Layout().Width() == 2,
+                                              historyInput->Layout().Width() == state.limitedVRHistory->Layout().Width(),
                                           "LVR history shape or placement differs");
                     for (index iField = 0; iField < guess.PhysicalFieldNumber(); ++iField)
                     {
@@ -245,6 +267,8 @@ namespace DNDS::Cauchy
                     const std::array<real, 2> caps{_data->settings.numerics.limitedVR.alphaMax,
                                                    _data->settings.numerics.limitedVR.contactAlphaMax};
                     validation.Check({values, 0, 2}, true, caps);
+                    if (values.Width() == 3)
+                        validation.Check({values, 2, 1}, true, {_data->settings.numerics.limitedVR.weakAlphaMax, 0});
                 }
                 std::vector<EquationBlockArrayView<const real>> inputRows, fluxInputRows;
                 std::vector<EquationBlockArrayView<real>> outputRows, fluxOutputRows;
@@ -401,6 +425,8 @@ namespace DNDS::Cauchy
         if (alpha)
             alpha->Complete(completed);
         work.rhsState.reset();
+        work.boundaryMomentumCurrent = work.boundaryFacialFluxCurrent = false;
+        work.lastSpatialResidual.reset();
         work.rhsCoefficients.reset();
         work.rhsUnlimitedViscousCoefficients.reset();
         state.finalizedFrom.reset();

@@ -1,7 +1,27 @@
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    set_source_files_properties(Motion/RigidExpression.cpp Geometry/OversetSizing.cpp Core/Simulation_Immersed.cpp Discretization/ImmersedWall.cpp Discretization/ImmersedStages.cpp Geometry/PreparedDomainGeometry.cpp
+        Geometry/PrepareCartesianDomainGeometry.cpp Geometry/StaticTreeOverset.cpp Geometry/OversetResume.cpp
+        Geometry/DomainGeometryAdmission.cpp Geometry/GeometryRedistribution.cpp
+        Core/ConnectedPressureGauge.cpp Core/Simulation_InitialRate.cpp IO/Domain_CheckpointRead.cpp
+        IO/DomainGeometryArchive.cpp IO/RestartGeometry.cpp Implicit/CartesianPseudoTimeScale.cpp PROPERTIES
+        COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
+endif()
+
 set(CPPS
+    Geometry/PreparedDomainGeometry.cpp
+    Geometry/PrepareCartesianDomainGeometry.cpp Geometry/StaticTreeOverset.cpp Geometry/OversetResume.cpp
+    Geometry/DomainGeometryAdmission.cpp
+    Geometry/GeometryRedistribution.cpp
+    Core/DomainMesh.cpp
     Core/DomainPlacement.cpp
+    Core/DomainRankGroup.cpp
     Core/DomainExecutionContext.cpp
+    Core/NumericalReductions.cpp
     Core/DomainComponents.cpp
+    Core/Domain_Migration.cpp
+    Core/Simulation_Immersed.cpp
+    Core/Simulation_Overset.cpp
+    Core/Simulation_InitialRate.cpp
     Core/Domain_Operations.cpp
     Core/DomainStateSnapshot.cpp
     Core/Domain.cpp
@@ -11,13 +31,18 @@ set(CPPS
     Core/Domain_ImplicitStep.cpp
     Core/Domain_TimeStep.cpp
     Core/ConnectedPressureGauge.cpp
+    Core/PressureComponents.cpp
     Core/Simulation.cpp
     Core/Simulation_Advance.cpp
+    Core/Simulation_Migration.cpp
 
     Config/SimulationConfig.cpp
+    Config/RestartConfiguration.cpp
+    Config/RestartPolicy.cpp
     Config/SimulationConfig_Validation.cpp
     Config/SimulationConfig_Schema.cpp
     Config/CUDAKernelDefaults.cpp
+    Config/CUDAKernelProfile.cpp
     Config/CUDARHSKernelSelector.cpp
 
     Physics/EquationSystem.cpp
@@ -38,13 +63,15 @@ set(CPPS
     State/MeanStateCheck.cpp
     State/StateDiagnostics.cpp
     Discretization/BoundaryForceReduction.cpp
+    Discretization/BoundaryFluxReduction.cpp
     Discretization/FlowErrorOperator.cpp
     State/EquationDofCommunication.cpp
     State/DerivedFields.cpp
     State/CPU/StatePropertiesKernels.cpp
-    Motion/RigidMotion.cpp
+    Motion/RigidMotion.cpp Motion/RigidExpression.cpp Geometry/OversetSizing.cpp
 
     Discretization/FiniteVolume_InterfaceInputs.cpp
+    Boundary/WallRaySearch.cpp
     Boundary/BoundarySystem.cpp
     Boundary/BoundarySystem_Operators.cpp
     Boundary/BoundaryPointOperator.cpp
@@ -54,6 +81,7 @@ set(CPPS
     Interface/CPU/InterfaceSamplingKernels.cpp
 
     Discretization/FiniteVolume.cpp
+    Discretization/FiniteVolume_HostWallColumns.cpp
     Discretization/FiniteVolume_Placement.cpp
     Discretization/FiniteVolumeInternal_SourceQuadrature.cpp
     Discretization/FiniteVolumeInternal_Stencil.cpp
@@ -71,6 +99,7 @@ set(CPPS
     Discretization/FiniteVolume_GradientHostQueued.cpp
     Discretization/FiniteVolume_DirectGradientQueued.cpp
     Discretization/FiniteVolume_SourcePreparation.cpp
+    Discretization/VolumeSourceGeometry.cpp
     Discretization/FiniteVolume_SourceQueued.cpp
     Discretization/FiniteVolume_SourceHostQueued.cpp
     Discretization/FiniteVolume_Positivity.cpp
@@ -79,9 +108,11 @@ set(CPPS
     Discretization/FiniteVolume_AuxiliaryQueued.cpp
     Discretization/FiniteVolume_Workspace.cpp
     Discretization/FiniteVolume_WorkspaceFactory.cpp
+    Discretization/ImmersedWall.cpp Discretization/ImmersedStages.cpp
     Discretization/FiniteVolume_Evaluation.cpp
     Discretization/FiniteVolume_Profiling.cpp
     Discretization/FiniteVolume_ReconstructionState.cpp
+    Discretization/FiniteVolume_Migration.cpp
     Discretization/FiniteVolume_ReconstructionRestore.cpp
     Discretization/FiniteVolume_BoundaryInputs.cpp
     Discretization/FiniteVolume_BoundaryQueued.cpp
@@ -109,10 +140,10 @@ set(CPPS
     Discretization/FiniteVolume_PrepareAuxValues.cpp
     Discretization/FiniteVolume_TimeStep.cpp
     Discretization/FiniteVolume_InitializeField.cpp
-    Discretization/WallDistanceSamples.cpp
     Discretization/PerfectGasKernelPoint.cpp
 
     Implicit/LinearPattern.cpp
+    Implicit/CartesianPseudoTimeScale.cpp
     Implicit/LinearProblem.cpp
     Implicit/LinearProblem_Queued.cpp
     Implicit/LinearProblem_Inverse.cpp
@@ -128,8 +159,12 @@ set(CPPS
     Implicit/LinearProblem_DofSGS.cpp
     Implicit/LinearProblem_ILU.cpp
     Implicit/LinearSolver.cpp
+    Implicit/RankLinearSystem.cpp
+    Implicit/InterfaceLinearization.cpp
     Implicit/LocalAMGPreconditioner.cpp
     Implicit/NonlinearSolve.cpp
+    Implicit/IterationChecks.cpp
+    Implicit/NonlinearNormSum.cpp
     Implicit/NonlinearSolver.cpp
     Implicit/NonlinearSolver_State.cpp
     Implicit/ACMPressureGauge.cpp
@@ -160,24 +195,38 @@ set(CPPS
     IO/FiniteVolume_FieldOutput.cpp
     IO/OutputFields.cpp
     IO/PreparedCheckpoint.cpp
+    IO/TemporalStatistics.cpp
+    IO/DomainGeometryArchive.cpp
+    IO/RestartGeometry.cpp
     IO/OutputMeasurement.cpp
+    IO/OutputMeasurementPlatform.cpp
     IO/BoundaryOutputPlan.cpp
     IO/PreparedVisualization.cpp
     IO/OutputQueue.cpp
+    IO/HistorySelection.cpp
     IO/AsyncOutput.cpp
     IO/CPU/OutputFieldsKernels.cpp
     IO/Simulation_Checkpoint.cpp
     IO/ProgressOutput.cpp
+    IO/BoundaryIntegration.cpp
+    IO/BoundaryName.cpp
+    IO/RunControl.cpp
+    IO/SteeringRules.cpp
+    IO/ControlServer.cpp
     IO/OutputPlan.cpp
     IO/OutputCoordinator.cpp
 
     Riemann/RiemannFlux.cpp)
 include("${PROJECT_SOURCE_DIR}/cmake/DndsCauchyRHS.cmake")
 dnds_generate_cauchy_rhs(_cpu_flux_sources _cpu_flux_include _cpu_flux_codegen cauchy_cpu_flux)
+configure_file(Config/BuildFeatures.hpp.in "${_cpu_flux_include}/CauchyBuildFeatures.hpp" @ONLY)
 list(APPEND CPPS ${_cpu_flux_sources})
 if(DNDS_USE_CUDA)
+    list(APPEND CPPS Implicit/CUDA/CartesianPseudoTimeScale.cu)
+    set_property(SOURCE Implicit/CUDA/CartesianPseudoTimeScale.cu APPEND PROPERTY
+        COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:--ftz=false;--fmad=false>")
     list(APPEND CPPS Interface/CUDA/InterfacePacketKernels.cu)
-    list(APPEND CPPS Implicit/CUDA/FrozenJacobianKernels.cu)
+    list(APPEND CPPS Implicit/IterationChecks_CUDA.cu Implicit/CUDA/FrozenJacobianKernels.cu)
     list(APPEND CPPS Implicit/CUDA/FiniteVolumeJacobianKernels.cu)
     list(APPEND CPPS Implicit/CUDA/FiniteVolumeJacobianKernels_Faces.cu)
     list(APPEND CPPS Implicit/CUDA/ACMJacobianKernels.cu)
@@ -186,34 +235,50 @@ if(DNDS_USE_CUDA)
     list(APPEND CPPS Core/CUDA/TimeStageKernels.cu)
     list(APPEND CPPS State/CUDA/FieldKernels.cu)
     list(APPEND CPPS State/CUDA/StateDiagnosticsKernels.cu)
-    list(APPEND CPPS Discretization/CUDA/BoundaryForceKernels.cu)
+    list(APPEND CPPS Discretization/CUDA/BoundaryForceKernels.cu Discretization/CUDA/BoundaryFluxKernels.cu)
     list(APPEND CPPS IO/CUDA/OutputFieldsKernels.cu IO/CUDA/BoundaryOutputGeometry.cu)
     list(APPEND CPPS Implicit/CUDA/LinearDiagonalKernels.cu)
     list(APPEND CPPS Implicit/CUDA/NonlinearKernels.cu Implicit/CUDA/NonlinearKernels_Positivity.cu)
     list(APPEND CPPS Multigrid/CUDA/PolynomialMultigridKernels.cu)
     list(APPEND CPPS Discretization/CUDA/FiniteVolumeAuxiliaryKernels.cu Discretization/CUDA/FiniteVolumeBoundaryKernels.cu)
     list(APPEND CPPS Discretization/CUDA/FiniteVolumeRHSKernels.cu Discretization/CUDA/FiniteVolumeRHSKernels_Placement.cpp)
+    list(APPEND CPPS Discretization/CUDA/WallModelKernels.cu)
+    list(APPEND CPPS Discretization/CUDA/CartesianFiniteVolumeRHSKernels.cu)
     # One manifest owns the valid C/M/D catalog. Generate one specialization
     # per CUDA TU in the build tree, shared by static and Python libraries.
     dnds_generate_cauchy_rhs(_rhs_sources _rhs_include _rhs_codegen cauchy_rhs)
     list(APPEND CPPS ${_rhs_sources})
     # Runtime-shaped ACM leaves provide both mappings for direct gradients,
     # first-order convection and polynomial shapes outside the static catalog.
-    foreach(acm_width IN ITEMS 4 5 6)
-        set(acm_source "${_rhs_include}/FiniteVolumeACMFluxKernels_C${acm_width}.cu")
-        configure_file(Discretization/CUDA/FiniteVolumeACMFluxKernels.cu.in "${acm_source}" @ONLY)
-        list(APPEND CPPS "${acm_source}")
-    endforeach()
-    # Keep reduced-precision face kernels in bounded instantiation groups.
-    # Their host dispatcher does not include the numerical kernel definitions.
-    list(APPEND CPPS
-        Discretization/CUDA/FiniteVolumeRHSKernels_Compute.cpp
-        Discretization/CUDA/FiniteVolumeRHSKernels_Compute_FP32_Polynomial.cu
-        Discretization/CUDA/FiniteVolumeRHSKernels_Compute_FP32_Dissipation.cu
-        Discretization/CUDA/FiniteVolumeRHSKernels_Compute_FP32_Flux.cu
-        Discretization/CUDA/FiniteVolumeRHSKernels_Compute_FloatFloat_Polynomial.cu
-        Discretization/CUDA/FiniteVolumeRHSKernels_Compute_FloatFloat_Dissipation.cu
-        Discretization/CUDA/FiniteVolumeRHSKernels_Compute_FloatFloat_Flux.cu)
+    if(DNDS_CAUCHY_ENABLE_ACM)
+        foreach(acm_width IN ITEMS 4 5 6)
+            set(acm_source "${_rhs_include}/FiniteVolumeACMFluxKernels_C${acm_width}.cu")
+            configure_file(Discretization/CUDA/FiniteVolumeACMFluxKernels.cu.in "${acm_source}" @ONLY)
+            list(APPEND CPPS "${acm_source}")
+        endforeach()
+        if(DNDS_CAUCHY_ENABLE_3D)
+            # The qualified SST P2 128-thread route can keep more private
+            # state in registers. The ordinary catalog retains its 128-register
+            # cap and remains valid for explicitly selected larger CTAs.
+            list(APPEND CPPS Discretization/CUDA/FiniteVolumeACMFluxKernels_RegisterRich.cu)
+            set_property(SOURCE Discretization/CUDA/FiniteVolumeACMFluxKernels_RegisterRich.cu
+                APPEND PROPERTY COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:--maxrregcount=255>")
+        endif()
+    endif()
+    if(DNDS_CAUCHY_ENABLE_COMPRESSIBLE)
+        # Keep reduced-precision face kernels in bounded instantiation groups.
+        # Their host dispatcher does not include the numerical kernel definitions.
+        list(APPEND CPPS Discretization/CUDA/FiniteVolumeRHSKernels_Compute.cpp)
+        if(DNDS_CAUCHY_CUDA_REDUCED_PRECISION)
+            list(APPEND CPPS
+                Discretization/CUDA/FiniteVolumeRHSKernels_Compute_FP32_Polynomial.cu
+                Discretization/CUDA/FiniteVolumeRHSKernels_Compute_FP32_Dissipation.cu
+                Discretization/CUDA/FiniteVolumeRHSKernels_Compute_FP32_Flux.cu
+                Discretization/CUDA/FiniteVolumeRHSKernels_Compute_FloatFloat_Polynomial.cu
+                Discretization/CUDA/FiniteVolumeRHSKernels_Compute_FloatFloat_Dissipation.cu
+                Discretization/CUDA/FiniteVolumeRHSKernels_Compute_FloatFloat_Flux.cu)
+        endif()
+    endif()
     list(APPEND CPPS Discretization/CUDA/FiniteVolumeRHSFacePackages.cpp Discretization/CUDA/FiniteVolumeRHSKernels_Segments.cu)
     # A 512-thread segment CTA has at most 128 registers per lane on the
     # qualified SM80/SM86 devices. Apply the same bound to its out-of-line
@@ -227,18 +292,27 @@ if(DNDS_USE_CUDA)
     set(_source_shape_file "${PROJECT_SOURCE_DIR}/scripts/manifests/cauchy_rhs_shapes.json")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_source_shape_file}")
     file(READ "${_source_shape_file}" _source_shapes)
-    foreach(source_model IN ITEMS ACM PerfectGas)
+    foreach(source_model IN LISTS _cauchy_families)
         if(source_model STREQUAL ACM)
-            set(_rans_widths 5 6)
+            set(_source_widths 4 5 6)
+            set(_source_flow_width 4)
         else()
-            set(_rans_widths 6 7)
+            set(_source_widths 5 6 7)
+            set(_source_flow_width 5)
         endif()
-        foreach(source_width IN LISTS _rans_widths)
-            foreach(source_dim IN ITEMS 2 3)
+        foreach(source_width IN LISTS _source_widths)
+            foreach(source_dim IN LISTS _cauchy_dimensions)
                 string(JSON _mode_count LENGTH "${_source_shapes}" modes_by_dimension ${source_dim})
                 math(EXPR _last_mode "${_mode_count} - 1")
                 foreach(_mode_index RANGE 0 ${_last_mode})
                     string(JSON source_modes GET "${_source_shapes}" modes_by_dimension ${source_dim} ${_mode_index})
+                    if(source_width EQUAL _source_flow_width AND NOT source_modes EQUAL 0)
+                        continue() # Laminar body forcing is cell-mean only.
+                    endif()
+                    set(source_body_only 0)
+                    if(source_width EQUAL _source_flow_width)
+                        set(source_body_only 1)
+                    endif()
                     set(_source_tu "${_rhs_include}/FiniteVolumeSourceKernels_${source_model}_C${source_width}_D${source_dim}_M${source_modes}.cu")
                     configure_file(Discretization/CUDA/FiniteVolumeSourceKernels_Shape.cu.in "${_source_tu}" @ONLY)
                     list(APPEND CPPS "${_source_tu}")
@@ -262,35 +336,31 @@ if(DNDS_USE_CUDA)
     list(FILTER _cauchy_checked_kernel_sources INCLUDE REGEX "\\.cu$")
     dnds_cuda_kernel_assertions(${_cauchy_checked_kernel_sources})
 endif()
-# These internal generated kernels have no DLL export API. The two final
-# consumers keep separate CUDA device links and their existing library names.
-# PCH and DLL builds retain their target-specific compiler contracts.
-if(UNIX AND NOT DNDS_USE_PRECOMPILED_HEADER)
-    set(_flux_objects ${_cpu_flux_sources})
-    if(DNDS_USE_CUDA)
-        list(APPEND _flux_objects ${_rhs_sources})
-    endif()
-    add_library(cauchy_flux_objects OBJECT EXCLUDE_FROM_ALL ${_flux_objects})
-    set_target_properties(cauchy_flux_objects PROPERTIES POSITION_INDEPENDENT_CODE ON)
-    dnds_configure_library_compilation(cauchy_flux_objects "${DNDS_PCH_TARGETS_FAST}" ON)
-    target_link_libraries(cauchy_flux_objects PRIVATE DNDS::ComputeScalar)
-    target_include_directories(cauchy_flux_objects PRIVATE "${_cpu_flux_include}")
-    add_dependencies(cauchy_flux_objects ${_cpu_flux_codegen})
-    if(DNDS_USE_CUDA)
-        target_include_directories(cauchy_flux_objects PRIVATE "${_rhs_include}")
-        add_dependencies(cauchy_flux_objects ${_rhs_codegen})
-    endif()
-    list(REMOVE_ITEM CPPS ${_flux_objects})
-    list(APPEND CPPS $<TARGET_OBJECTS:cauchy_flux_objects>)
+dnds_add_lib_pair(cauchy "${CPPS}" "solver;physics;cfv;geom;dnds;${DNDS_EXTERNAL_LIBS}" "physics_shared;cfv_shared;geom_shared;dnds_shared;${DNDS_EXTERNAL_LIBS}" "${DNDS_PCH_TARGETS_FAST}" ON ON)
+if(TARGET solver_objects)
+    target_sources(cauchy_shared PRIVATE $<TARGET_OBJECTS:solver_objects>)
+else()
+    target_link_libraries(cauchy_shared PRIVATE solver)
 endif()
-dnds_add_lib(cauchy "${CPPS}" "physics;cfv;geom;dnds;${DNDS_EXTERNAL_LIBS}" "${DNDS_PCH_TARGETS_FAST}" OFF ON ON)
-dnds_add_lib(cauchy_shared "${CPPS}" "physics_shared;cfv_shared;geom_shared;dnds_shared;${DNDS_EXTERNAL_LIBS}" "${DNDS_PCH_TARGETS_FAST}" ON ON ON)
-foreach(_consumer cauchy cauchy_shared)
+set(_cauchy_compile_targets cauchy cauchy_shared)
+if(TARGET cauchy_objects)
+    list(APPEND _cauchy_compile_targets cauchy_objects)
+    target_link_libraries(cauchy_objects PRIVATE DNDS::ComputeScalar)
+    target_compile_definitions(cauchy_objects PRIVATE CT_USE_SYSTEM_FMT=1)
+endif()
+foreach(_consumer IN LISTS _cauchy_compile_targets)
     target_include_directories(${_consumer} PRIVATE "${_cpu_flux_include}")
+    target_include_directories(${_consumer} SYSTEM PRIVATE "${DNDS_EXTERNAL_INCLUDE_HTTPLIB}")
     add_dependencies(${_consumer} ${_cpu_flux_codegen})
+    if(WIN32)
+        target_link_libraries(${_consumer} PRIVATE ws2_32)
+    endif()
+    if(DNDS_USE_CUDA AND DNDS_CAUCHY_CUDA_REDUCED_PRECISION)
+        target_compile_definitions(${_consumer} PRIVATE DNDS_CAUCHY_CUDA_REDUCED_PRECISION)
+    endif()
 endforeach()
 if(DNDS_USE_CUDA)
-    foreach(_rhs_consumer cauchy cauchy_shared)
+    foreach(_rhs_consumer IN LISTS _cauchy_compile_targets)
         target_include_directories(${_rhs_consumer} PRIVATE "${_rhs_include}")
         add_dependencies(${_rhs_consumer} ${_rhs_codegen})
     endforeach()

@@ -3,13 +3,14 @@
 
 namespace DNDS::Cauchy::CPU
 {
-    template <int C>
-    static NumericalStatus Assemble(const ACMJacobianPreparation &request)
+    template <int C, class Stencil>
+    static NumericalStatus Assemble(const ACMJacobianPreparationT<Stencil> &request)
     {
         return OMP::ForRowsStatus(0, request.rows.RowCount(), [&](index slot)
-                                  { return ACM::AssembleRow<C>(request, request.stencil, request.rows.RowAt(slot)); });
+                                  { return ACM::AssembleRow<C>(request, request.stencil, request.rows.RowAt(slot), request.mapping); });
     }
-    NumericalStatus PrepareACMFluxJacobian(const ACMJacobianPreparation &request) noexcept
+    template <class Stencil>
+    NumericalStatus PrepareACMFluxJacobian(const ACMJacobianPreparationT<Stencil> &request) noexcept
     {
         switch (request.profile)
         {
@@ -30,4 +31,7 @@ namespace DNDS::Cauchy::CPU
         }
         return {NumericalError::InvalidInput};
     }
+    template NumericalStatus PrepareACMFluxJacobian(const ACMJacobianPreparationT<FiniteVolumeStencilView> &) noexcept;
+    template NumericalStatus PrepareACMFluxJacobian(const ACMJacobianPreparationT<CartesianFiniteVolumeStencilView<2>> &) noexcept;
+    template NumericalStatus PrepareACMFluxJacobian(const ACMJacobianPreparationT<CartesianFiniteVolumeStencilView<3>> &) noexcept;
 }

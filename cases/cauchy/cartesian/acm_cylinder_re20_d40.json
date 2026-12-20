@@ -1,0 +1,63 @@
+{
+  "defaults": {
+    "mesh": {
+      "kind": "cartesian", "dimension": 2,
+      "cartesian": {
+        "origin": [-102.4, -102.4, 0], "side": 204.8, "height": 16,
+        "baseSize": 6.4, "minimumSide": 0.025, "maximumLevel": 13,
+        "ordering": "hilbert", "balance": "face", "boundaryZones": [3, 4, 3, 3, 0, 0],
+        "excludeSolidInteriorFromSizing": true, "wallResolution": 0.025,
+        "sizeRegions": [
+          {"region": {"kind": "sphere", "center": [0, 0, 0], "radius": 0.7}, "size": 0.025},
+          {"region": {"kind": "sphere", "center": [0, 0, 0], "radius": 1.2}, "size": 0.05},
+          {"region": {"kind": "sphere", "center": [0, 0, 0], "radius": 2.5}, "size": 0.1},
+          {"region": {"kind": "box", "center": [4, 0, 0], "halfExtents": [4, 2, 0]}, "size": 0.1},
+          {"region": {"kind": "sphere", "center": [0, 0, 0], "radius": 5.5}, "size": 0.2},
+          {"region": {"kind": "sphere", "center": [0, 0, 0], "radius": 9.6}, "size": 0.4},
+          {"region": {"kind": "sphere", "center": [0, 0, 0], "radius": 16}, "size": 0.8},
+          {"region": {"kind": "sphere", "center": [0, 0, 0], "radius": 25.6}, "size": 1.6},
+          {"region": {"kind": "sphere", "center": [0, 0, 0], "radius": 48}, "size": 3.2}
+        ],
+        "solids": [{"id": 0, "zone": 2, "region": {"kind": "sphere", "center": [0, 0, 0], "radius": 0.5}}],
+        "requiredFluidProbes": [[-2, 0, 0], [2, 0, 0]]
+      }
+    },
+    "equation": {
+      "system": "incompressibleACM", "eos": "none", "transport": "Newtonian",
+      "viscosity": 0.05, "viscosityModel": "constantKinematic", "acmAlpha": 0, "acmBeta2": 4,
+      "referenceScales": {"rho0": 1, "U0": 1, "L0": 1, "T0": 300}
+    },
+    "initialState": {"type": "primUP", "state": [1, 0, 0, 0]},
+    "boundaries": {
+      "2": {"kind": "noSlipWall", "integrateFlux": true},
+      "3": {"kind": "velocityInlet", "integrateFlux": true, "state": {"type": "primUP", "state": [1, 0, 0, 0]}},
+      "4": {"kind": "pressureOutlet", "integrateFlux": true, "state": {"type": "primUP", "state": [1, 0, 0, 0]}}
+    },
+    "bodyForcing": {"enabled": true, "relaxationTime": 0.1, "wallVelocity": [0, 0, 0]},
+    "numerics": {
+      "reconstruction": "gradient", "gradient": "greenGauss", "flux": "rusanov", "limiter": "none", "p1Limiter": "none",
+      "positivity": false, "faceFallback": false, "viscousGradient": "polynomial",
+      "reconstructionIterations": 80, "reconstructionTolerance": 1e-10,
+      "cfv": {"maxOrder": 1, "intOrder": 6, "jacobiRelax": 0.7, "boundaryDerivativeWeights": [1, 0, 0, 0]}
+    },
+    "implicit": {
+      "nIterCellSmoothScale": 0, "diagonal": "block", "jacobianAction": "assembled",
+      "iterations": 12000, "relativeTolerance": 1e-8, "absoluteTolerance": 1e-10,
+      "pseudoCFL": 0.5, "pseudoGrowth": 1.0074050416253135, "pseudoGrowthStart": 0, "maxPseudoCFL": 20,
+      "residualComponents": ["u", "v", "p"], "rejectUnconvergedStages": true,
+      "linear": {"method": "ilu", "stopping": "fixedCount", "iterations": 2},
+      "ilu": {"fill": 2}
+    }
+  },
+  "time": {
+    "method": "bdf1", "steady": true, "dt": 1, "steps": 1, "tEnd": 0,
+    "wallSeconds": 600
+  },
+  "output": {
+    "implicit": {"consoleInterval": 100, "historyInterval": 1, "checkpointInterval": 1000},
+    "checkpointFullMesh": true, "consoleInterval": 100, "historyPrecision": 17,
+    "prefix": "data/cauchy/cartesian/acm_cylinder_re20_d40/run", "historyInterval": 1,
+    "checkpointInterval": 0, "visualizationInterval": 0, "forceZones": [2],
+    "visualizationIncludeHoles": true
+  }
+}

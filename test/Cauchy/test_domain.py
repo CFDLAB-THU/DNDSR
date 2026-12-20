@@ -21,9 +21,11 @@ def test_configured_rans_fields_wall_setup_implicit_restart_and_output(tmp_path,
     mpi = DNDS.MPIInfo()
     mpi.setWorld()
     root = Path(__file__).resolve().parents[2]
-    mesh = Geom.with_native_topology(Geom.read_native_cgns(mpi, str(root / "data/mesh/Uniform_3x3_wall.cgns"), 2))
+    mesh = Geom.with_native_topology(Geom.read_native_cgns(
+        mpi, str(root / "data/mesh/Uniform_3x3_wall.cgns"), 2))
     with mesh.acquire_read(faces=True) as read:
-        local_zones = {int(read.boundary_info(i).zone) for i in range(mesh.NumBnd())}
+        local_zones = {int(read.boundary_info(i).zone)
+                       for i in range(mesh.NumBnd())}
     zones = set().union(*MPI.COMM_WORLD.allgather(local_zones))
     config = {"defaults": {
         "equation": {"transport": "NewtonianFourier", "viscosity": .001,
@@ -40,7 +42,8 @@ def test_configured_rans_fields_wall_setup_implicit_restart_and_output(tmp_path,
                      "linear": {"method": "gmres", "preconditioner": "ilu"}},
         "boundaries": {str(zone): {"kind": "noSlipWall"} for zone in zones},
     }, "time": {"method": "bdf1", "positivity": {"enabled": True}}}
-    initial = {"rhoNuTilde": .02} if model == "SA" else {"rhoK": .02, "rhoOmega": .1}
+    initial = {"rhoNuTilde": .02} if model == "SA" else {
+        "rhoK": .02, "rhoOmega": .1}
     config["defaults"]["equation"]["rans"].update({
         "model": model, "useQCR": True, "desScale": .65, "desMode": 3})
     config["defaults"]["initialRANS"] = initial
@@ -62,7 +65,8 @@ def test_configured_rans_fields_wall_setup_implicit_restart_and_output(tmp_path,
     assert domain.limit_physical_step(1e-6).dt == 1e-6
     residual = domain.residual_fields()
     assert set(residual) == set(fields)
-    assert all(np.all(np.isfinite(array.numpy())) for array in residual.values())
+    assert all(np.all(np.isfinite(array.numpy()))
+               for array in residual.values())
     assert domain.advance(1e-6).accepted
     for report in domain.implicit_stages:
         assert len(report.residual) == 5 + len(initial)
@@ -72,10 +76,12 @@ def test_configured_rans_fields_wall_setup_implicit_restart_and_output(tmp_path,
             assert report.multigrid_cycles > 0
     values = fields["rans"].numpy()
     assert np.all(values >= 0)
-    changed = np.max(np.abs(values - np.array(list(initial.values()))), initial=0.)
+    changed = np.max(
+        np.abs(values - np.array(list(initial.values()))), initial=0.)
     assert MPI.COMM_WORLD.allreduce(changed, op=MPI.MAX) > 0
     saved = {name: array.numpy().copy() for name, array in fields.items()}
-    path = MPI.COMM_WORLD.bcast(str(tmp_path / "sa.h5") if MPI.COMM_WORLD.rank == 0 else None, root=0)
+    path = MPI.COMM_WORLD.bcast(
+        str(tmp_path / "sa.h5") if MPI.COMM_WORLD.rank == 0 else None, root=0)
     domain.write_checkpoint(path, json.dumps(config))
     assert domain.advance(1e-6).accepted
     domain.read_checkpoint(path, json.dumps(config))
@@ -87,7 +93,8 @@ def test_configured_rans_fields_wall_setup_implicit_restart_and_output(tmp_path,
     with h5py.File(path + ".output.vtkhdf", "r") as output:
         for component in initial:
             assert component in output["VTKHDF/CellData"]
-            assert np.all(np.isfinite(output[f"VTKHDF/CellData/{component}"][:]))
+            assert np.all(np.isfinite(
+                output[f"VTKHDF/CellData/{component}"][:]))
 
 
 @pytest.mark.mpi
@@ -99,10 +106,12 @@ def test_configured_mixture_fields_implicit_step_and_native_worker_refresh(tmp_p
     mpi = DNDS.MPIInfo()
     mpi.setWorld()
     root = Path(__file__).resolve().parents[2]
-    mechanism = Path(os.environ.get("DNDS_MECH_PATH", root / "external/cfd_externals/install/data")) / "h2o2.yaml"
+    mechanism = Path(os.environ.get("DNDS_MECH_PATH", root /
+                     "external/cfd_externals/install/data")) / "h2o2.yaml"
     if not mechanism.is_file():
         pytest.skip("installed h2o2 mechanism is unavailable")
-    mesh = Geom.with_native_topology(Geom.read_native_cgns(mpi, str(root / "data/mesh/Uniform_3x3_wall.cgns"), 2))
+    mesh = Geom.with_native_topology(Geom.read_native_cgns(
+        mpi, str(root / "data/mesh/Uniform_3x3_wall.cgns"), 2))
     with mesh.acquire_read(faces=True) as read:
         zones = {int(read.boundary_info(i).zone) for i in range(mesh.NumBnd())}
     zones = set().union(*MPI.COMM_WORLD.allgather(zones))
@@ -122,8 +131,10 @@ def test_configured_mixture_fields_implicit_step_and_native_worker_refresh(tmp_p
         "boundaries": {str(zone): {"kind": "extrapolate"} for zone in zones},
     }, "time": {"method": "bdf1", "positivity": {"enabled": True}}}
     if rans:
-        config["defaults"]["equation"].update({"transport": "NewtonianFourier", "rans": {"model": rans_model, "viscosityReference": .01}})
-        initial_rans = {"rhoNuTilde": .02} if rans_model == "SA" else {"rhoK": .02, "rhoOmega": .1}
+        config["defaults"]["equation"].update({"transport": "NewtonianFourier", "rans": {
+                                              "model": rans_model, "viscosityReference": .01}})
+        initial_rans = {"rhoNuTilde": .02} if rans_model == "SA" else {
+            "rhoK": .02, "rhoOmega": .1}
         config["defaults"]["initialRANS"] = initial_rans
         config["defaults"]["numerics"]["ransState"] = {
             "referenceConservative": {"rho": config["defaults"]["initialPrimitive"][0], **initial_rans}}
@@ -149,11 +160,14 @@ def test_configured_mixture_fields_implicit_step_and_native_worker_refresh(tmp_p
             pytest.skip("Cantera is disabled in this build")
         raise
     fields = domain.fields
-    assert set(fields) == ({"flow", "rans", "species"} if rans else {"flow", "species"})
-    before_flow, before_species = fields["flow"].numpy().copy(), fields["species"].numpy().copy()
+    assert set(fields) == ({"flow", "rans", "species"}
+                           if rans else {"flow", "species"})
+    before_flow, before_species = fields["flow"].numpy(
+    ).copy(), fields["species"].numpy().copy()
     residual = domain.residual_fields()
     assert set(residual) == set(fields)
-    derived = domain.make_derived_fields([DerivedQuantity.Temperature, DerivedQuantity.Pressure])
+    derived = domain.make_derived_fields(
+        [DerivedQuantity.Temperature, DerivedQuantity.Pressure])
     assert derived.refresh(domain)
     assert derived.current(domain)
     assert domain.stable_step(.5) > 0
@@ -161,8 +175,10 @@ def test_configured_mixture_fields_implicit_step_and_native_worker_refresh(tmp_p
     np.testing.assert_array_equal(fields["flow"].numpy(), before_flow)
     np.testing.assert_array_equal(fields["species"].numpy(), before_species)
     assert domain.advance(1e-6).accepted
-    np.testing.assert_allclose(fields["flow"].numpy(), before_flow, rtol=1e-11, atol=1e-12)
-    local_change = np.max(np.abs(fields["species"].numpy() - before_species), initial=0.)
+    np.testing.assert_allclose(
+        fields["flow"].numpy(), before_flow, rtol=1e-11, atol=1e-12)
+    local_change = np.max(
+        np.abs(fields["species"].numpy() - before_species), initial=0.)
     assert MPI.COMM_WORLD.allreduce(local_change, op=MPI.MAX) > 1e-10
     for report in domain.implicit_stages:
         assert len(report.residual) == 14 + (len(initial_rans) if rans else 0)
@@ -172,7 +188,8 @@ def test_configured_mixture_fields_implicit_step_and_native_worker_refresh(tmp_p
         assert report.converged, (report.iterations, report.residual_target_ratio,
                                   report.initial_residual, report.residual)
     if rans_model == "SA":
-        np.testing.assert_allclose(fields["rans"].numpy(), .02, rtol=1e-11, atol=1e-12)
+        np.testing.assert_allclose(
+            fields["rans"].numpy(), .02, rtol=1e-11, atol=1e-12)
     elif rans:
         assert np.all(np.isfinite(fields["rans"].numpy()))
         assert np.all(fields["rans"].numpy() >= 0)
@@ -180,7 +197,8 @@ def test_configured_mixture_fields_implicit_step_and_native_worker_refresh(tmp_p
     assert derived.refresh(domain)
     assert derived.current(domain)
     saved = {name: array.numpy().copy() for name, array in fields.items()}
-    path = MPI.COMM_WORLD.bcast(str(tmp_path / "mixture.h5") if MPI.COMM_WORLD.rank == 0 else None, root=0)
+    path = MPI.COMM_WORLD.bcast(
+        str(tmp_path / "mixture.h5") if MPI.COMM_WORLD.rank == 0 else None, root=0)
     domain.write_checkpoint(path, json.dumps(config))
     assert domain.advance(1e-6).accepted
     domain.read_checkpoint(path, json.dumps(config))
@@ -198,21 +216,25 @@ def test_configured_mixture_fields_implicit_step_and_native_worker_refresh(tmp_p
         # Exercise the same chemistry through physical Strang and CPU workers.
         # The C++ test supplies the independent nonconstant composition oracle.
         split_config = json.loads(json.dumps(config))
-        split_config["time"].update({"method": "esdirk2", "sourceSplitting": "strang"})
+        split_config["time"].update(
+            {"method": "esdirk2", "sourceSplitting": "strang"})
         split = Domain(mesh, json.dumps(split_config))
         assert split.uses_strang_source
         split_fields = split.fields
         initial_split_flow = split_fields["flow"].numpy()
         initial_split_species = split_fields["species"].numpy()
         assert split.advance(1e-6).accepted
-        np.testing.assert_allclose(split_fields["flow"].numpy(), initial_split_flow, rtol=1e-11, atol=1e-12)
-        change = np.max(np.abs(split_fields["species"].numpy() - initial_split_species), initial=0.)
+        np.testing.assert_allclose(split_fields["flow"].numpy(
+        ), initial_split_flow, rtol=1e-11, atol=1e-12)
+        change = np.max(
+            np.abs(split_fields["species"].numpy() - initial_split_species), initial=0.)
         assert MPI.COMM_WORLD.allreduce(change, op=MPI.MAX) > 1e-10
         assert all(report.converged for report in split.implicit_stages)
         split_path = path + ".strang"
         split.write_checkpoint(split_path, json.dumps(split_config))
         assert split.advance(1e-6).accepted
-        expected = {name: array.numpy() for name, array in split_fields.items()}
+        expected = {name: array.numpy()
+                    for name, array in split_fields.items()}
         split.read_checkpoint(split_path, json.dumps(split_config))
         assert split.advance(1e-6).accepted
         for name, array in split_fields.items():
@@ -222,11 +244,13 @@ def test_configured_mixture_fields_implicit_step_and_native_worker_refresh(tmp_p
 def build_domain(layout="aos", flux="Roe", workers=0, method="ssprk3", steady=False, time_pp=False, lvr_variant=None, tagged=False, initial_field=None, device="cpu"):
     mpi = DNDS.MPIInfo()
     mpi.setWorld()
-    path = Path(__file__).resolve().parents[2] / "data/mesh/Uniform_3x3_wall.cgns"
+    path = Path(__file__).resolve(
+    ).parents[2] / "data/mesh/Uniform_3x3_wall.cgns"
     mesh = Geom.with_native_topology(Geom.read_native_cgns(mpi, str(path), 2))
     # Zone names/values come from the actual fixture, not rank-local assumptions.
     with mesh.acquire_read(faces=True) as read:
-        local_zones = {int(read.boundary_info(i).zone) for i in range(mesh.NumBnd())}
+        local_zones = {int(read.boundary_info(i).zone)
+                       for i in range(mesh.NumBnd())}
     zones = set().union(*MPI.COMM_WORLD.allgather(local_zones))
     primitive = [1.2, .3, -.2, .4, 1.1]
     config = {"defaults": {
@@ -236,7 +260,8 @@ def build_domain(layout="aos", flux="Roe", workers=0, method="ssprk3", steady=Fa
         "boundaries": {str(zone): {"kind": "farfield", "primitive": primitive} for zone in zones},
     }, "time": {"method": method, "steady": steady, "positivity": {"enabled": time_pp}}}
     if device == "cuda":
-        config["defaults"]["execution"].update({"device": device, "fieldGrouping": "coupled"})
+        config["defaults"]["execution"].update(
+            {"device": device, "fieldGrouping": "coupled"})
         config["defaults"]["implicit"] = {"linear": {"method": "jacobi"}}
     if tagged:
         config["defaults"].pop("initialPrimitive")
@@ -264,10 +289,12 @@ def build_domain(layout="aos", flux="Roe", workers=0, method="ssprk3", steady=Fa
 def test_tagged_physical_inputs_match_code_unit_frontend():
     physical, _ = build_domain(layout="soa", workers=2, tagged=True)
     code, _ = build_domain(layout="soa", workers=2)
-    np.testing.assert_allclose(physical.fields["flow"].numpy(), code.fields["flow"].numpy(), rtol=2e-14, atol=2e-14)
+    np.testing.assert_allclose(physical.fields["flow"].numpy(
+    ), code.fields["flow"].numpy(), rtol=2e-14, atol=2e-14)
     assert physical.advance(.001).accepted
     assert code.advance(.001).accepted
-    np.testing.assert_allclose(physical.fields["flow"].numpy(), code.fields["flow"].numpy(), rtol=2e-14, atol=2e-14)
+    np.testing.assert_allclose(physical.fields["flow"].numpy(
+    ), code.fields["flow"].numpy(), rtol=2e-14, atol=2e-14)
 
 
 @pytest.mark.mpi
@@ -275,12 +302,15 @@ def test_spatial_expression_uses_physical_state_units_and_conservative_output():
     field = {"exprtkInitializers": [{"stateType": "primRhoP_phy", "exprs": [
         "inRegion := 1; UExprtk[1] := UExprtk[1] + 0.3; 0;"
     ]}]}
-    domain, primitive = build_domain(layout="aosoa32", tagged=True, initial_field=field)
+    domain, primitive = build_domain(
+        layout="aosoa32", tagged=True, initial_field=field)
     rho, u, v, w, p = primitive
     u += .1  # Physical velocity increment .3 / U0=3.
-    expected = np.array([rho, rho*u, rho*v, rho*w, p/.4 + .5*rho*(u*u+v*v+w*w)])
+    expected = np.array(
+        [rho, rho*u, rho*v, rho*w, p/.4 + .5*rho*(u*u+v*v+w*w)])
     values = domain.fields["flow"].numpy()
-    np.testing.assert_allclose(values, np.broadcast_to(expected, values.shape), rtol=2e-13, atol=2e-13)
+    np.testing.assert_allclose(values, np.broadcast_to(
+        expected, values.shape), rtol=2e-13, atol=2e-13)
 
 
 @pytest.mark.mpi
@@ -294,14 +324,18 @@ def test_coordinated_simulation_python_owners_and_reversed_subgroups(split, tmp_
     comm = world.Split(world.rank % 2, -world.rank) if split else world
     mesh_mpi = DNDS.MPIInfo(comm.handle)
     control = DNDS.MPIInfo(world.handle)
-    path = Path(__file__).resolve().parents[2] / "data/mesh/Uniform_3x3_wall.cgns"
-    mesh = Geom.with_native_topology(Geom.read_native_cgns(mesh_mpi, str(path), 2))
+    path = Path(__file__).resolve(
+    ).parents[2] / "data/mesh/Uniform_3x3_wall.cgns"
+    mesh = Geom.with_native_topology(
+        Geom.read_native_cgns(mesh_mpi, str(path), 2))
     with mesh.acquire_read(faces=True) as read:
-        local_zones = {int(read.boundary_info(i).zone) for i in range(mesh.NumBnd())}
+        local_zones = {int(read.boundary_info(i).zone)
+                       for i in range(mesh.NumBnd())}
     zones = set().union(*world.allgather(local_zones))
     ranks = [list(reversed([r for r in range(world.size) if r % 2 == side])) if split
              else list(range(world.size)) for side in range(2)]
-    meshes = [mesh if not split or world.rank % 2 == side else None for side in range(2)]
+    meshes = [mesh if not split or world.rank %
+              2 == side else None for side in range(2)]
     config = {"domains": [{"name": str(side), "ranks": ranks[side]} for side in range(2)],
               "defaults": {"numerics": {"reconstruction": "constant"},
                            "boundaries": {str(zone): {"kind": "farfield"} for zone in zones}},
@@ -333,7 +367,8 @@ def test_coordinated_simulation_python_owners_and_reversed_subgroups(split, tmp_
         done = binding.submit(engine, lane)
     done.wait()
     assert total.numpy().item() == sum(1 + r for r in ranks[local])
-    archive = world.bcast(str(tmp_path / "simulation.h5") if world.rank == 0 else None, root=0)
+    archive = world.bcast(str(tmp_path / "simulation.h5")
+                          if world.rank == 0 else None, root=0)
     shared_flow = domain.fields["flow"]
     simulation.write_checkpoint(archive, reconstruction=True,
                                 output_controller={"schema": "python-test"})
@@ -343,11 +378,13 @@ def test_coordinated_simulation_python_owners_and_reversed_subgroups(split, tmp_
     assert simulation.time == domain.time == .002
     # Restoring preserves the original Domain/accepted allocation, including
     # handles retained across read. The C++ test uses nonconstant BDF states.
-    np.testing.assert_array_equal(shared_flow.numpy(), domain.fields["flow"].numpy())
+    np.testing.assert_array_equal(
+        shared_flow.numpy(), domain.fields["flow"].numpy())
     simulation.write_visualization(str(Path(archive).with_suffix("")))
     if world.rank == 0:
         for i_domain in range(2):
-            assert Path(archive).with_suffix("").with_name(f"simulation_domain{i_domain}.vtkhdf").is_file()
+            assert Path(archive).with_suffix("").with_name(
+                f"simulation_domain{i_domain}.vtkhdf").is_file()
     del shared_flow
     # The receiver zone exists, but the donor selection does not. This reaches
     # the patch guard rather than the earlier unused-BC configuration check.
@@ -366,7 +403,8 @@ def test_coordinated_simulation_python_owners_and_reversed_subgroups(split, tmp_
     del domain
     gc.collect()
     values = flow.numpy()
-    np.testing.assert_allclose(values, np.tile([1, 0, 0, 0, 2.5], (values.shape[0], 1)), rtol=0, atol=2e-14)
+    np.testing.assert_allclose(values, np.tile(
+        [1, 0, 0, 0, 2.5], (values.shape[0], 1)), rtol=0, atol=2e-14)
     del values, flow, meshes, mesh
     gc.collect()
     if split:
@@ -380,20 +418,25 @@ def test_shared_state_real_residual_ssprk3_and_restart(tmp_path, layout, flux, w
     rho, u, v, w, p = primitive
     exact = [rho, rho*u, rho*v, rho*w, p/.4 + .5*rho*(u*u+v*v+w*w)]
     flow = domain.fields["flow"]
-    np.testing.assert_allclose(flow.numpy(), np.tile(exact, (flow.shape[0], 1)), atol=1e-14)
+    np.testing.assert_allclose(flow.numpy(), np.tile(
+        exact, (flow.shape[0], 1)), atol=1e-14)
     assert domain.fields["flow"].identity == flow.identity
     assert domain.stable_step(.5) > 0
-    np.testing.assert_allclose(domain.residual_fields()["flow"].numpy(), 0, atol=3e-13)
+    np.testing.assert_allclose(domain.residual_fields()[
+                               "flow"].numpy(), 0, atol=3e-13)
     assert domain.advance(.001).accepted
     assert domain.step == 1
     assert domain.time == .001
     with flow.read():
         assert domain.prepare_step(.001).accepted
         with pytest.raises(RuntimeError):
+            domain.residual_fields()
+        with pytest.raises(RuntimeError):
             domain.commit_step()
     domain.commit_step()
     assert domain.step == 2
-    path = MPI.COMM_WORLD.bcast(str(tmp_path / "cauchy.h5") if MPI.COMM_WORLD.rank == 0 else None, root=0)
+    path = MPI.COMM_WORLD.bcast(
+        str(tmp_path / "cauchy.h5") if MPI.COMM_WORLD.rank == 0 else None, root=0)
     domain.write_checkpoint(path, '{"test":"python"}')
     with pytest.raises(RuntimeError):
         domain.read_checkpoint(path, "{" if MPI.COMM_WORLD.rank == 0 else '{}')
@@ -421,11 +464,14 @@ def test_configured_implicit_method_and_retained_shared_state(tmp_path, method, 
         assert domain.coupled_target_ratio <= 1
     assert all(report.converged for report in domain.implicit_stages)
     assert all(report.reconstruction_iterations == 0 and report.reconstruction_relative_update == 0
-               for report in domain.implicit_stages)  # Direct gradients do not run iterative VR.
+               # Direct gradients do not run iterative VR.
+               for report in domain.implicit_stages)
     assert domain.step == 1 and domain.time == .001
     np.testing.assert_allclose(flow.numpy(), before, atol=2e-14)
-    path = MPI.COMM_WORLD.bcast(str(tmp_path / "implicit.h5") if MPI.COMM_WORLD.rank == 0 else None, root=0)
-    domain.write_checkpoint(path, '{"test":"implicit-python"}', include_reconstruction=True)
+    path = MPI.COMM_WORLD.bcast(
+        str(tmp_path / "implicit.h5") if MPI.COMM_WORLD.rank == 0 else None, root=0)
+    domain.write_checkpoint(
+        path, '{"test":"implicit-python"}', include_reconstruction=True)
     assert domain.advance(.002).accepted
     domain.read_checkpoint(path, '{"test":"implicit-python"}')
     assert domain.step == 1 and domain.time == .001
@@ -440,7 +486,8 @@ def test_configured_implicit_method_and_retained_shared_state(tmp_path, method, 
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.cuda)])
 def test_python_coupled_iteration_matches_native_step_and_restart(tmp_path, device):
     if device == "cuda" and (not R.cuda_enabled or MPI.COMM_WORLD.size != 1):
-        pytest.skip("single-device DITR restart comparison requires a CUDA build and one MPI rank")
+        pytest.skip(
+            "single-device DITR restart comparison requires a CUDA build and one MPI rank")
 
     def values_on_host(domain):
         field, = domain.fields.values()
@@ -452,14 +499,18 @@ def test_python_coupled_iteration_matches_native_step_and_restart(tmp_path, devi
     perturb = {"exprtkInitializers": [{"stateType": "primRhoP", "exprs": [
         "inRegion := 1; UExprtk[0] := UExprtk[0] * (1 + 0.01 * x[0]); 0;"
     ]}]}
-    native, _ = build_domain(method="ditr", initial_field=perturb, device=device)
-    scripted, _ = build_domain(method="ditr", initial_field=perturb, device=device)
+    native, _ = build_domain(
+        method="ditr", initial_field=perturb, device=device)
+    scripted, _ = build_domain(
+        method="ditr", initial_field=perturb, device=device)
     initial = values_on_host(native)
-    path = MPI.COMM_WORLD.bcast(str(tmp_path / "ditr.h5") if MPI.COMM_WORLD.rank == 0 else None)
+    path = MPI.COMM_WORLD.bcast(
+        str(tmp_path / "ditr.h5") if MPI.COMM_WORLD.rank == 0 else None)
     for step in (1, 2):
         if step == 2:
             scripted.write_checkpoint(path, '{}', include_reconstruction=True)
-            scripted, _ = build_domain(method="ditr", initial_field=perturb, device=device)
+            scripted, _ = build_domain(
+                method="ditr", initial_field=perturb, device=device)
             scripted.read_checkpoint(path, '{}')
         assert native.advance(.001).accepted
         assert advance_domain(scripted, .001).accepted
@@ -470,9 +521,11 @@ def test_python_coupled_iteration_matches_native_step_and_restart(tmp_path, devi
         assert (a.iterations, a.linear_iterations, a.converged) == (
             b.iterations, b.linear_iterations, b.converged)
         assert a.linear_iterations > 0
-        np.testing.assert_allclose(b.residual, a.residual, rtol=1e-12, atol=1e-14)
+        np.testing.assert_allclose(
+            b.residual, a.residual, rtol=1e-12, atol=1e-14)
         values = values_on_host(scripted)
-        np.testing.assert_allclose(values, values_on_host(native), rtol=1e-12, atol=1e-14)
+        np.testing.assert_allclose(
+            values, values_on_host(native), rtol=1e-12, atol=1e-14)
         diff = np.max(np.abs(values - initial), initial=0.)
         assert MPI.COMM_WORLD.allreduce(diff, op=MPI.MAX) > 1e-9
 
@@ -489,12 +542,15 @@ def test_registered_python_policy_matches_native_connected_domains(method, split
     comm = world.Split(world.rank if split else 0, world.rank)
     mpi = DNDS.MPIInfo(comm.handle)
     root = Path(__file__).resolve().parents[2]
-    mesh = Geom.with_native_topology(Geom.read_native_cgns(mpi, str(root / "data/mesh/Uniform_3x3_wall.cgns"), 2))
+    mesh = Geom.with_native_topology(Geom.read_native_cgns(
+        mpi, str(root / "data/mesh/Uniform_3x3_wall.cgns"), 2))
     with mesh.acquire_read(faces=True) as read:
-        local_zones = {int(read.boundary_info(i).zone) for i in range(mesh.NumBnd())}
+        local_zones = {int(read.boundary_info(i).zone)
+                       for i in range(mesh.NumBnd())}
     zones = set().union(*world.allgather(local_zones))
     coupled = min(zones)
-    domains = [{"name": str(i), "ranks": [i] if split else [0, 1]} for i in range(2)]
+    domains = [{"name": str(i), "ranks": [i] if split else [0, 1]}
+               for i in range(2)]
     # A pressure jump across identical patches makes donor freshness observable.
     domains[1]["overrides"] = {"initialPrimitive": [1., 0., 0., 0., 1.1]}
     meshes = [mesh if world.rank in d["ranks"] else None for d in domains]
@@ -514,8 +570,10 @@ def test_registered_python_policy_matches_native_connected_domains(method, split
                        for i in range(2)],
         "time": {"method": method},
     }
+
     def run():
-        sim = Simulation(meshes, DNDS.MPIInfo(world.handle), json.dumps(config))
+        sim = Simulation(meshes, DNDS.MPIInfo(
+            world.handle), json.dumps(config))
         assert sim.advance(.001).accepted
         diagnostics = sim.interface_diagnostics()
         assert diagnostics.query_points > 0
@@ -526,7 +584,8 @@ def test_registered_python_policy_matches_native_connected_domains(method, split
                 stage, = domain.implicit_stages
                 assert stage.linear_iterations > 0
                 field, = domain.fields.values()
-                results.append((field.numpy().copy(), stage.iterations, stage.residual))
+                results.append(
+                    (field.numpy().copy(), stage.iterations, stage.residual))
         return results, (diagnostics.query_points, diagnostics.map_builds)
 
     expected, native_matching = run()
@@ -536,7 +595,8 @@ def test_registered_python_policy_matches_native_connected_domains(method, split
     for (field, iterations, residual), (ref, count, ref_residual) in zip(actual, expected, strict=True):
         assert iterations == count
         np.testing.assert_allclose(field, ref, rtol=1e-12, atol=1e-14)
-        np.testing.assert_allclose(residual, ref_residual, rtol=1e-12, atol=1e-14)
+        np.testing.assert_allclose(
+            residual, ref_residual, rtol=1e-12, atol=1e-14)
     del meshes, mesh, mpi
     comm.Free()
 
@@ -545,7 +605,8 @@ def test_registered_python_policy_matches_native_connected_domains(method, split
 def test_rank_local_invalid_config_is_collectively_rejected():
     mpi = DNDS.MPIInfo()
     mpi.setWorld()
-    path = Path(__file__).resolve().parents[2] / "data/mesh/Uniform_3x3_wall.cgns"
+    path = Path(__file__).resolve(
+    ).parents[2] / "data/mesh/Uniform_3x3_wall.cgns"
     mesh = Geom.with_native_topology(Geom.read_native_cgns(mpi, str(path), 2))
     with pytest.raises(RuntimeError):
         Domain(mesh, "{" if MPI.COMM_WORLD.rank == 0 else "{}")
@@ -572,12 +633,15 @@ def test_explicit_numerical_rejection_returns_a_status():
 @pytest.mark.mpi
 def test_explicit_derived_refresh_shared_storage_and_freshness():
     domain, primitive = build_domain(layout="soa")
-    fields = domain.make_derived_fields([DerivedQuantity.Pressure, DerivedQuantity.Temperature])
-    assert fields.quantities == [DerivedQuantity.Temperature, DerivedQuantity.Pressure]
+    fields = domain.make_derived_fields(
+        [DerivedQuantity.Pressure, DerivedQuantity.Temperature])
+    assert fields.quantities == [
+        DerivedQuantity.Temperature, DerivedQuantity.Pressure]
     assert not fields.current(domain)
     assert fields.refresh(domain)
     rho, _, _, _, p = primitive
-    np.testing.assert_allclose(fields.values.numpy(), np.tile([p/rho, p], (domain.fields["flow"].shape[0], 1)))
+    np.testing.assert_allclose(fields.values.numpy(), np.tile(
+        [p/rho, p], (domain.fields["flow"].shape[0], 1)))
     assert fields.current(domain)
     assert not fields.refresh(domain, only_if_stale=True)
     retained = fields.values
@@ -598,15 +662,18 @@ def test_steady_bdf1_override_keeps_the_physical_clock_frozen():
     before = domain.fields["flow"].numpy().copy()
     assert domain.advance(.03).accepted
     assert domain.steady and domain.time == 0 and domain.step == 1
-    assert len(domain.implicit_stages) == 1 and domain.implicit_stages[0].converged
+    assert len(
+        domain.implicit_stages) == 1 and domain.implicit_stages[0].converged
     assert domain.previous_dt == 0
-    np.testing.assert_allclose(domain.fields["flow"].numpy(), before, atol=3e-14)
+    np.testing.assert_allclose(
+        domain.fields["flow"].numpy(), before, atol=3e-14)
 
 
 @pytest.mark.mpi
 @pytest.mark.parametrize("method", ["ssprk3", "bdf2"])
 def test_physical_step_selection_retains_state_and_restores_growth_history(tmp_path, method):
-    domain, _ = build_domain(layout="soa", workers=2, method=method, time_pp=True)
+    domain, _ = build_domain(layout="soa", workers=2,
+                             method=method, time_pp=True)
     flow = domain.fields["flow"]
     before = flow.numpy().copy()
     assert domain.previous_dt == 0
@@ -624,7 +691,8 @@ def test_physical_step_selection_retains_state_and_restores_growth_history(tmp_p
     domain.discard_step()
     assert domain.previous_dt == .001
     assert domain.limit_physical_step(.1).dt == .002
-    path = MPI.COMM_WORLD.bcast(str(tmp_path / "time-step.h5") if MPI.COMM_WORLD.rank == 0 else None, root=0)
+    path = MPI.COMM_WORLD.bcast(
+        str(tmp_path / "time-step.h5") if MPI.COMM_WORLD.rank == 0 else None, root=0)
     domain.write_checkpoint(path, '{"test":"physical-step-python"}')
     assert domain.advance(.004).accepted
     assert domain.previous_dt == .004
@@ -644,8 +712,10 @@ def test_native_lvr_config_and_warm_restart_through_shared_python_arrays(tmp_pat
     assert domain.step == 1 and domain.time == .001
     assert domain.implicit_stages[0].converged
     np.testing.assert_allclose(flow.numpy(), before, atol=3e-14)
-    path = MPI.COMM_WORLD.bcast(str(tmp_path / "lvr.h5") if MPI.COMM_WORLD.rank == 0 else None, root=0)
-    domain.write_checkpoint(path, '{"test":"lvr-python"}', include_reconstruction=True)
+    path = MPI.COMM_WORLD.bcast(
+        str(tmp_path / "lvr.h5") if MPI.COMM_WORLD.rank == 0 else None, root=0)
+    domain.write_checkpoint(
+        path, '{"test":"lvr-python"}', include_reconstruction=True)
     assert domain.advance(.001).accepted
     domain.read_checkpoint(path, '{"test":"lvr-python"}')
     assert domain.fields["flow"].identity == flow.identity
@@ -664,7 +734,8 @@ def test_queued_device_matrix_action_and_jacobi_fixed_point():
     perturb = {"exprtkInitializers": [{"stateType": "primRhoP", "exprs": [
         "inRegion := 1; UExprtk[0] := UExprtk[0] * (1 + 0.01 * x[0]); 0;"
     ]}]}
-    domain, _ = build_domain(method="bdf1", initial_field=perturb, device="cuda")
+    domain, _ = build_domain(
+        method="bdf1", initial_field=perturb, device="cuda")
     state = domain.dofs
     operators = C.FiniteVolumeOperators(domain)
     engine = R.EagerEngine(0, R.AccessTrackingContext())
@@ -674,24 +745,29 @@ def test_queued_device_matrix_action_and_jacobi_fixed_point():
     operators.evaluate(state, expected, work, engine, producer)
     replay_workspace = operators.build_workspace(state)
     operators.prepare_reconstruction(state, replay_workspace, engine, producer)
-    event = operators.submit_prepared_residual(state, replayed, replay_workspace, engine, producer)
+    event = operators.submit_prepared_residual(
+        state, replayed, replay_workspace, engine, producer)
     del replay_workspace
     consumer.wait_for(event)
     for name in replayed.field_names:
-        R.Algebra.copy_async(engine, consumer, consumed.fields[name], replayed.fields[name])
+        R.Algebra.copy_async(
+            engine, consumer, consumed.fields[name], replayed.fields[name])
     del replayed
     consumer.record().wait()
     for name, field in expected.fields.items():
         reference = field.owned.to(R.Device.host()).numpy()
         assert np.max(np.abs(reference)) > 1e-6
-        np.testing.assert_allclose(consumed.fields[name].owned.to(R.Device.host()).numpy(), reference, rtol=3e-10, atol=2e-11)
+        np.testing.assert_allclose(consumed.fields[name].owned.to(
+            R.Device.host()).numpy(), reference, rtol=3e-10, atol=2e-11)
     request = C.AuxiliaryRequest()
     request.face_spectral_radius = True
     request.cell_spectral_sum = True
     aux = operators.build_auxiliary_values(request)
     operators.prepare_correction_aux(state, work, aux, engine, producer)
-    problem = operators.build_linear_problem(state, off_diagonal=C.OffDiagonalStorage.DirectEvaluated)
-    inv_dt = R.Array(R.RowLayout.dense(state.space.owned_rows, 1), np.dtype("float64"))
+    problem = operators.build_linear_problem(
+        state, off_diagonal=C.OffDiagonalStorage.DirectEvaluated)
+    inv_dt = R.Array(R.RowLayout.dense(
+        state.space.owned_rows, 1), np.dtype("float64"))
     for row in range(state.space.owned_rows):
         inv_dt[row, 0] = 100.
     controls = C.JacobianPreparation()

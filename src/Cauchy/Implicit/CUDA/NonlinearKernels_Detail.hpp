@@ -52,10 +52,11 @@ namespace DNDS::Cauchy::CUDA::NonlinearDetail
                               "nonlinear CUDA profile requires combined AoS width 4 through 7");
         CheckRows(context, input, input.RowCount(), input.Width());
     }
-    inline void CheckCells(Runtime::ExecutionContext context, NonlinearCells cells, index rows)
+    template <class Cells>
+    inline void CheckCells(Runtime::ExecutionContext context, Cells cells, index rows)
     {
         cells.ValidateDevice(context.device);
-        DNDS_check_throw_info(cells.RowCount() >= rows, "nonlinear cell metrics do not cover owned rows");
+        DNDS_check_throw_info(cells.NumCell() >= rows, "nonlinear cell metrics do not cover owned rows");
     }
     inline void CheckThermal(const ThermalView &thermal, int n)
     {

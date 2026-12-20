@@ -1,17 +1,22 @@
 #pragma once
 
 #include "Cauchy/Core/DomainComponents.hpp"
+#include "DNDS/Runtime/Execution/SessionAccess.hpp"
 
 namespace DNDS::Cauchy::IO
 {
-    /// Detached accepted-checkpoint publication transaction. Distributed file
+    /// Exclusive accepted-checkpoint publication transaction. Distributed file
     /// input and ID remapping may populate the trial allocation, but accepted
     /// state/reconstruction/history change only after every domain reserves.
     /// An abandoned destination writer is explicitly cancelled.
     struct DomainCheckpointRead
     {
+        // Released last on abandonment, after all reservations have unwound.
+        Runtime::SessionAccess::Lease trialClaim;
+        std::shared_ptr<TemporalStatistics> statistics;
         real time = 0, lastDt = 0;
         std::optional<real> pressureGauge;
+        std::optional<Runtime::Array<index>> pressureComponents;
         StateEpoch epoch;
         std::unique_ptr<EquationTimeStepper> stepper;
         std::optional<Runtime::Array<real>> guess, limitedVRHistory;
@@ -40,6 +45,6 @@ namespace DNDS::Cauchy::IO
         std::optional<EquationDofs> middleWarm, middleFinal;
         std::optional<Runtime::Array<real>> middleHistory;
         std::array<std::optional<Runtime::Array<real>>, 2> coupledSourceDerivative;
-        bool ditr = false;
+        bool ditr = false, separateInitial = true;
     };
 }

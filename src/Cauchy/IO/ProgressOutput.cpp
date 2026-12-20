@@ -1,7 +1,7 @@
 #include "Cauchy/IO/ProgressOutput.hpp"
 
 #include "DNDS/IO/OutputDir.hpp"
-#include "DNDS/Errors.hpp"
+#include "DNDS/Core/Errors.hpp"
 #include <fmt/format.h>
 
 #include <spdlog/logger.h>
@@ -100,11 +100,11 @@ namespace DNDS::Cauchy
     }
 
     ProgressHistory::ProgressHistory(CsvSchema schema, std::string bare, index segmentRows, int precision,
-                                     std::optional<CsvLogPosition> resume)
+                                     std::optional<CsvLogPosition> resume, std::function<void(const CsvRow &)> retain)
         : _columns(ColumnNames(schema)),
           _log(resume ? CsvLog(std::move(schema), bare, ".csv", segmentRows, *resume)
                       : CsvLog(std::move(schema), bare, ".csv", segmentRows)),
-          _precision(precision)
+          _precision(precision), _retain(std::move(retain))
     {
         DNDS_check_throw_info(!_columns.empty() && !bare.empty() && segmentRows > 0,
                               "invalid Cauchy detailed-history construction");
@@ -116,6 +116,8 @@ namespace DNDS::Cauchy
     void ProgressHistory::Write(const ProgressRow &row)
     {
         _log.WriteLine(row._row, _precision);
+        if (_retain)
+            _retain(row._row);
     }
     void ProgressHistory::Flush() { _log.Flush(); }
 
@@ -237,7 +239,15 @@ namespace DNDS::Cauchy
                     column.name = "kinetic_energy";
             result.push_back({"continuity_rms", T::Real});
             result.push_back({"mean_pressure", T::Real});
+            for (const auto *name : {"continuity_rms_0", "continuity_rms_1", "continuity_max_0", "continuity_max_1",
+                                     "mapped_continuity_rms", "refreshed_continuity_rms"})
+                result.push_back({name, T::Real});
         }
+        for (const auto *name : {"stage_converged", "capped_stages", "rank_linear_solves", "overset_epoch",
+                                 "overset_repartitioned", "overset_migrated_fg_cells",
+                                 "mesh_owned", "mesh_active", "mesh_fresh", "mesh_retired_pieces", "mesh_prolonged",
+                                 "mesh_restricted", "initial_repair_iterations"})
+            result.push_back({name, T::Integer});
         for (const auto &name : EquationComponentNames(schema))
             result.push_back({"res_" + name, T::Real});
         if (stateBounds)
@@ -256,7 +266,9 @@ namespace DNDS::Cauchy
     ProgressOutputController::ProgressOutputController(EquationSchema schema, OutputSettings settings, std::string domain,
                                                        std::string bareHistory, bool writer,
                                                        std::shared_ptr<OperationalLogger> logger,
-                                                       std::optional<CsvLogPosition> resume)
+                                                       std::optional<CsvLogPosition> resume,
+                                                       std::function<void(const CsvRow &)> retain,
+                                                       std::vector<BoundaryFluxSinkConfig> boundarySinks)
         : _schema(std::move(schema)), _settings(std::move(settings)), _domain(std::move(domain)), _writer(writer),
           _logger(std::move(logger))
     {
@@ -264,8 +276,85 @@ namespace DNDS::Cauchy
         // Multi-domain coordinators pass the configured domain name.
         DNDS_check_throw_info(_logger, "invalid Cauchy progress-output controller");
         if (_writer)
+        {
             _history = std::make_unique<ProgressHistory>(DetailedHistorySchema(_schema, _settings.historyStateBounds), bareHistory,
-                                                         _settings.historySegmentRows, _settings.historyPrecision, resume);
+                                                         _settings.historySegmentRows, _settings.historyPrecision, resume,
+                                                         std::move(retain));
+            if (!boundarySinks.empty())
+            {
+                const auto bndSchema = BoundaryFluxHistorySchema(_schema);
+                _boundarySinks.reserve(boundarySinks.size());
+                for (auto &cfg : boundarySinks)
+                {
+                    std::function<void(const CsvRow &)> bndRetain;
+                    if (cfg.retain)
+                        bndRetain = [cb = std::move(cfg.retain), zone = cfg.spec.zone](const CsvRow &row)
+                        { cb(zone, row); };
+                    _boundarySinks.push_back({std::move(cfg.spec),
+                                              std::make_unique<ProgressHistory>(bndSchema, cfg.barePath,
+                                                                                _settings.historySegmentRows,
+                                                                                _settings.historyPrecision,
+                                                                                cfg.resume, std::move(bndRetain))});
+                }
+            }
+        }
+    }
+
+    CsvSchema BoundaryFluxHistorySchema(const EquationSchema &schema)
+    {
+        using T = CsvColumnType;
+        std::vector<CsvColumn> cols{
+            {"step", T::Integer},
+            {"stage", T::Integer},
+            {"coupled_stage", T::Integer},
+            {"iteration", T::Integer},
+            {"attempt", T::Integer},
+            {"time", T::Real},
+            {"dt", T::Real},
+            {"wall", T::Real},
+            {"status", T::Integer},
+            {"area", T::Real}};
+        for (const auto &name : EquationComponentNames(schema))
+            cols.push_back({"flux_" + name, T::Real});
+        cols.push_back({"force_t_x", T::Real});
+        cols.push_back({"force_t_y", T::Real});
+        cols.push_back({"force_t_z", T::Real});
+        return CsvSchema(std::move(cols));
+    }
+
+    void ProgressOutputController::WriteBoundaryFluxes(const ProgressLocation &location, ProgressRecordStatus status,
+                                                       const std::vector<BoundaryFluxIntegral> &fluxes)
+    {
+        if (!_writer || _boundarySinks.empty() || fluxes.empty())
+            return;
+        const auto names = EquationComponentNames(_schema);
+        for (const auto &entry : fluxes)
+        {
+            const auto it = std::find_if(_boundarySinks.begin(), _boundarySinks.end(),
+                                         [zone = entry.zone](const BoundarySink &sink)
+                                         { return sink.spec.zone == zone; });
+            if (it == _boundarySinks.end())
+                continue;
+            DNDS_check_throw_info(entry.flux.size() == names.size(),
+                                  "Cauchy boundary flux integral shape differs from equation schema");
+            auto row = it->history->NewRow();
+            row.Set("step", location.step);
+            row.Set("stage", location.stage);
+            row.Set("coupled_stage", location.coupledStage);
+            row.Set("iteration", location.iteration);
+            row.Set("attempt", location.attempt);
+            row.Set("time", location.time);
+            row.Set("dt", location.dt);
+            row.Set("wall", location.wall);
+            row.Set("status", index(status));
+            row.Set("area", entry.area);
+            for (size_t j = 0; j < names.size(); ++j)
+                row.Set("flux_" + names[j], entry.flux[j]);
+            row.Set("force_t_x", entry.tangentialForce[0]);
+            row.Set("force_t_y", entry.tangentialForce[1]);
+            row.Set("force_t_z", entry.tangentialForce[2]);
+            it->history->Write(row);
+        }
     }
     ProgressRow ProgressOutputController::Base(const ProgressLocation &location, ProgressRecordStatus status) const
     {
@@ -306,6 +395,13 @@ namespace DNDS::Cauchy
     {
         row.Set("pseudo_cfl", progress.pseudoCFL);
         row.Set("residual_target_ratio", progress.residualTargetRatio);
+        if (_schema.family == "incompressibleACM")
+        {
+            row.Set("continuity_rms_0", progress.algebraicRateRMS[0]);
+            row.Set("continuity_max_0", progress.algebraicRateMaxima[0]);
+            row.Set("continuity_rms_1", progress.algebraicRateRMS[1]);
+            row.Set("continuity_max_1", progress.algebraicRateMaxima[1]);
+        }
         row.Set("linear_iterations", progress.linearIterations);
         row.Set("vr_sweeps", index(progress.reconstructionIterations));
         if (progress.reconstructionUpdateMeasured)
@@ -331,9 +427,12 @@ namespace DNDS::Cauchy
                                           _domain.empty() ? "" : "D[" + _domain + "] ",
                                           location.step, location.stage, location.iteration);
         const auto physical = FormatTimeProgress(location, progress.pseudoCFL);
-        const auto positivity = fmt::format("PP [rhs({},{:.3f}),inc({},{:.3f})]",
+        const auto [reconstructionLimited, minimumBeta] = progress.reconstructionPositivity;
+        const auto positivity = fmt::format("PP [rec({},{:.3f}),rhs({},{:.3f}),inc({},{:.3f})]",
+                                            reconstructionLimited, minimumBeta,
                                             progress.rhsLimited, progress.minimumRHSAlpha,
                                             progress.incrementLimited, progress.minimumIncrementAlpha);
+        const bool limited = reconstructionLimited || progress.rhsLimited || progress.incrementLimited;
         std::string vr = fmt::format("VR [{},", progress.reconstructionIterations);
         if (progress.reconstructionUpdateMeasured)
             vr += fmt::format("{:.3e}]", progress.reconstructionRelativeUpdate);
@@ -353,8 +452,8 @@ namespace DNDS::Cauchy
                                         style.red, residual, style.reset,
                                         style.orange, convergence, style.reset,
                                         style.green, physical, style.reset,
-                                        (progress.rhsLimited || progress.incrementLimited) ? style.yellow : "", positivity,
-                                        (progress.rhsLimited || progress.incrementLimited) ? style.reset : "",
+                                        limited ? style.yellow : "", positivity,
+                                        limited ? style.reset : "",
                                         vr, progress.linearIterations,
                                         style.cyan, stageAverage, style.reset,
                                         status.empty() ? "" : "   ",
@@ -397,6 +496,7 @@ namespace DNDS::Cauchy
                 FillNonlinear(row, entry.progress);
                 row.Set("stage_iteration_wall_mean", stageAverage);
                 _history->Write(row);
+                WriteBoundaryFluxes(observation, ProgressRecordStatus::NonlinearIteration, entry.progress.boundaryFluxes);
             }
             if (_settings.implicit.consoleInterval > 0 &&
                 (entry.location.iteration % _settings.implicit.consoleInterval == 0 || entry.progress.terminal ||
@@ -418,6 +518,9 @@ namespace DNDS::Cauchy
         progress.initialResidual = report.initialResidual;
         progress.referenceResidual = report.referenceResidual;
         progress.residualTargetRatio = report.residualTargetRatio;
+        progress.algebraicRateRMS = report.algebraicRateRMS;
+        progress.algebraicRateMaxima = report.algebraicRateMaxima;
+        row.Set("stage_converged", index(report.converged));
         progress.pseudoCFL = report.pseudoCFL;
         progress.linearIterations = report.linearIterations;
         progress.rhsLimited = report.rhsLimited;
@@ -476,6 +579,31 @@ namespace DNDS::Cauchy
             row.Set("pp_alpha_min", progress.positivity[3]);
             row.Set("characteristic_fallbacks", index(progress.positivity[4]));
             row.Set("implicit_stages", progress.implicitStages);
+            row.Set("capped_stages", progress.cappedStages);
+            if (progress.rankSolves)
+                row.Set("rank_linear_solves", *progress.rankSolves);
+            if (progress.motion)
+            {
+                const auto &m = *progress.motion;
+                row.Set("mesh_owned", m.owned);
+                row.Set("mesh_active", m.active);
+                row.Set("mesh_fresh", m.fresh);
+                row.Set("mesh_retired_pieces", m.retired);
+                row.Set("mesh_prolonged", m.refined);
+                row.Set("mesh_restricted", m.coarsened);
+                if (m.oversetEpoch)
+                {
+                    row.Set("overset_epoch", *m.oversetEpoch);
+                    row.Set("overset_repartitioned", index(m.repartitioned));
+                    row.Set("overset_migrated_fg_cells", m.migratedForegroundCells);
+                    if (_schema.family == "incompressibleACM")
+                    {
+                        row.Set("mapped_continuity_rms", m.initialRMS);
+                        row.Set("refreshed_continuity_rms", m.endpointRMS);
+                        row.Set("initial_repair_iterations", m.repairIterations);
+                    }
+                }
+            }
             row.Set("nonlinear_iterations", progress.nonlinearIterations);
             row.Set("linear_iterations", progress.linearIterations);
             row.Set("coupled_iterations", progress.coupledIterations);
@@ -488,6 +616,8 @@ namespace DNDS::Cauchy
                 FillResiduals(row, progress.residual);
             FillStateBounds(row, progress.stateBounds);
             _history->Write(row);
+            if (!progress.boundaryFluxes.empty())
+                WriteBoundaryFluxes(location, ProgressRecordStatus::AcceptedStepEnd, progress.boundaryFluxes);
         }
         if (printConsole)
         {
@@ -516,11 +646,23 @@ namespace DNDS::Cauchy
         FlushIterations();
         if (_history)
             _history->Flush();
+        for (auto &sink : _boundarySinks)
+            if (sink.history)
+                sink.history->Flush();
         _logger->Flush();
     }
     CsvLogPosition ProgressOutputController::HistoryPosition() const
     {
         DNDS_check_throw_info(_writer && _history, "history position is available only on its writer");
         return _history->Position();
+    }
+    std::map<std::string, CsvLogPosition> ProgressOutputController::BoundaryHistoryPositions() const
+    {
+        DNDS_check_throw_info(_writer, "boundary history positions are available only on their writer");
+        std::map<std::string, CsvLogPosition> result;
+        for (const auto &sink : _boundarySinks)
+            if (sink.history)
+                result.emplace(sink.spec.canonicalName, sink.history->Position());
+        return result;
     }
 }

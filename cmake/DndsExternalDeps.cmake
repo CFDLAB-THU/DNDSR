@@ -157,6 +157,10 @@ find_path(DNDS_EXTERNAL_INCLUDE_SPDLOG spdlog/spdlog.h PATHS
     "${PROJECT_SOURCE_DIR}/external/spdlog/include"
     NO_DEFAULT_PATH REQUIRED)
 
+find_path(DNDS_EXTERNAL_INCLUDE_HTTPLIB httplib.h PATHS
+    "${PROJECT_SOURCE_DIR}/external/cpp-httplib"
+    NO_DEFAULT_PATH REQUIRED)
+
 find_path(DNDS_EXTERNAL_INCLUDE_SUPERLU superlu_dist.pc.in PATHS
     "${PROJECT_SOURCE_DIR}/external/superlu_dist-8.2.1" 
     NO_DEFAULT_PATH)
@@ -301,13 +305,10 @@ foreach(LIB ${DNDS_EXTERNAL_LIBS})
     list(APPEND DNDS_EXTERNAL_LIBS_REAL ${LIB_REAL})
 endforeach()
 
-# Install only the bundled libs (not MPI/libstdc++) into dndsr_external/
+# Install only the bundled libs (not MPI/libstdc++) into dndsr_external/ at install time
 foreach(LIB ${DNDS_BUNDLED_LIBS})
-    file(INSTALL ${LIB} DESTINATION ${CMAKE_INSTALL_PREFIX}/DNDSR/lib/dndsr_external FOLLOW_SYMLINK_CHAIN)
-endforeach()
-# Also copy bundled libs into python package tree for editable installs
-foreach(LIB ${DNDS_BUNDLED_LIBS})
-    file(INSTALL ${LIB} DESTINATION ${PROJECT_SOURCE_DIR}/python/DNDSR/_lib/dndsr_external FOLLOW_SYMLINK_CHAIN)
+    install(CODE "file(INSTALL \"${LIB}\" DESTINATION \"\${CMAKE_INSTALL_PREFIX}/DNDSR/lib/dndsr_external\" FOLLOW_SYMLINK_CHAIN)" COMPONENT py)
+    install(CODE "file(INSTALL \"${LIB}\" DESTINATION \"${PROJECT_SOURCE_DIR}/python/DNDSR/_lib/dndsr_external\" FOLLOW_SYMLINK_CHAIN)" COMPONENT py)
 endforeach()
 
 list(REMOVE_DUPLICATES DNDS_EXTERNAL_LIBS_DIRS)
@@ -331,7 +332,7 @@ elseif(WIN32)
     # Generate the shell script
     set(SCRIPT_NAME "${CMAKE_INSTALL_PREFIX}/DNDSR/set_library_path.bat")
     file(WRITE ${SCRIPT_NAME} "@echo off\n")
-    file(APPEND ${SCRIPT_NAME} "set PATH=%PATH%;${LIBRARY_PATH}\n")
+    file(APPEND ${SCRIPT_NAME} "set PATH=%PATH%;${DNDS_EXTERNAL_LIBS_DIRS_SHELL_LIST}\n")
     message(STATUS "Generated LIBRARY script: ${SCRIPT_NAME}")
 else()
     message(WARNING "The list of libraries might need be aded to dynamic linking: \n"
@@ -422,27 +423,23 @@ endif()
 # -------------------------------------------------------------------
 if (MPI_CXX_FOUND)
     set(DNDS_EXTERNAL_INCLUDES ${MPI_CXX_INCLUDE_DIRS} ${DNDS_EXTERNAL_INCLUDES})
+    # FindMPI can report no includes when mpicxx is the C++ compiler. NVCC
+    # does not inherit that wrapper's implicit mpi.h search directory.
+    if(DNDS_USE_CUDA AND NOT MPI_CXX_INCLUDE_DIRS)
+        find_path(_dnds_mpi_header_dir mpi.h
+                  PATHS ${CMAKE_CXX_IMPLICIT_INCLUDE_DIRECTORIES}
+                  NO_DEFAULT_PATH NO_CACHE)
+        if(_dnds_mpi_header_dir)
+            list(PREPEND DNDS_EXTERNAL_INCLUDES "$<$<COMPILE_LANGUAGE:CUDA>:${_dnds_mpi_header_dir}>")
+        endif()
+    endif()
     message(STATUS "MPI_CXX_INCLUDE_DIRS ${MPI_CXX_INCLUDE_DIRS}")
 endif()
 
-set(DNDS_INCLUDES ${PROJECT_SOURCE_DIR}/src  CACHE INTERNAL "Project Public Includes")
+set(DNDS_INCLUDES ${PROJECT_SOURCE_DIR}/src ${PROJECT_BINARY_DIR}/generated/include CACHE INTERNAL "Project Public Includes")
 
-# Historical includes are an explicit overlay, not forwarding files at module
-# roots. Native code uses canonical paths and can disable this compatibility
-# layer to verify that it has no accidental dependency on the old spellings.
-option(DNDS_ENABLE_LEGACY_INCLUDES "Expose historical DNDS/Geom/CFV include paths" ON)
-add_library(dnds_compat_headers INTERFACE)
-target_include_directories(dnds_compat_headers INTERFACE
-    ${PROJECT_SOURCE_DIR}/src
-    ${PROJECT_SOURCE_DIR}/src/DNDS/Compat/Include
-    ${PROJECT_SOURCE_DIR}/src/Geom/Compat/Include
-    ${PROJECT_SOURCE_DIR}/src/CFV/Compat/Include)
-if(DNDS_ENABLE_LEGACY_INCLUDES)
-    list(APPEND DNDS_INCLUDES
-        ${PROJECT_SOURCE_DIR}/src/DNDS/Compat/Include
-        ${PROJECT_SOURCE_DIR}/src/Geom/Compat/Include
-        ${PROJECT_SOURCE_DIR}/src/CFV/Compat/Include)
-endif()
+# Canonical module-rooted includes only; historical Compat/Include forwarding
+# headers were retired in Plan 63-D.
 
 # -------------------------------------------------------------------
 # Compile definitions for external-dep-related features

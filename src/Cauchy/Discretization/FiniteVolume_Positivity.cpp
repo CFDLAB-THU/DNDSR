@@ -12,7 +12,8 @@ namespace DNDS::Cauchy
     std::pair<index, real> FiniteVolume::PositivityWorkspace::LocalStatistics() const
     {
         auto &data = *state;
-        DNDS_check_throw_info(data.beta.Storage().IsIdle(), "modal PP statistics require the enclosing completed schedule");
+        if (!data.device)
+            DNDS_check_throw_info(data.hostCompletion.Storage().IsIdle(), "modal PP statistics require the enclosing completed schedule");
         if (data.device && data.pending)
         {
             DNDS_check_throw_info(data.device->status.Storage().IsIdle() && data.device->count.Storage().IsIdle() &&
@@ -27,6 +28,27 @@ namespace DNDS::Cauchy
             data.pending = false;
         }
         return {data.limited, data.minimum};
+    }
+
+    std::pair<index, real> FiniteVolume::PositivityWorkspace::GlobalStatistics() const
+    {
+        auto &data = *state;
+        if (data.device && data.device->producer)
+        {
+            if (data.pending)
+                (void)LocalStatistics();
+            const auto &storage = *data.device;
+            const auto &lane = *storage.producer;
+            auto engine = lane.LockEngine();
+            storage.countSum->Submit(engine, lane);
+            storage.minimumValue->Submit(engine, lane).WaitHost();
+            const auto count = storage.total.To(R::Device::Host());
+            const auto minimum = storage.lowest.To(R::Device::Host());
+            return {count.Read().View()(0, 0), minimum.Read().View()(0, 0)};
+        }
+        const auto local = LocalStatistics();
+        return {data.owner->reductions.Value<R::Reduction::Sum>(local.first),
+                data.owner->reductions.Value<R::Reduction::Min>(local.second)};
     }
 
     void FiniteVolume::PositivityWorkspace::Apply(const EquationDofs &input, const EquationDofs &unlimited,
@@ -52,15 +74,15 @@ namespace DNDS::Cauchy
         }
         auto outputScope = flux.WriteOwned();
         const auto coefficients = outputScope.ComponentLayout();
-        auto beta = data.beta.Write();
-        auto degree = data.degree.Write();
-        CPU::ModalPositivityRequest request{data.geometry, data.policy, means.View(),
-                                            initial ? initial->View() : Algebra::DofComponentView<const real>{}, coefficients.View(),
-                                            beta.View<R::FixedRows<1>>(), degree.View<R::FixedRows<1>>(), bool(initial)};
-        const auto result = RequireNumericalSuccess(CPU::LimitPositiveModalCoefficients(request,
+        auto completion = data.hostCompletion.Write();
+        const auto result = std::visit([&](const auto &geometry)
+                                       {
+        CPU::ModalPositivityRequestT<std::decay_t<decltype(geometry)>> request{geometry, data.policy, means.View(), initial ? initial->View() : Algebra::DofComponentView<const real>{}, coefficients.View(), {}, {}, bool(initial)};
+        return RequireNumericalSuccess(CPU::LimitPositiveModalCoefficients(request,
                                                                                         {data.cpuWorkers.data(), index(data.cpuWorkers.size())}),
-                                                    "cell-local modal PP");
+                                                    "cell-local modal PP"); }, data.geometry);
         data.limited = result.limited;
         data.minimum = result.minimum;
+        completion.View()(0, 0) = result.limited;
     }
 }

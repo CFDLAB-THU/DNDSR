@@ -4,19 +4,74 @@
 
 set(LIBNAME geom)
 
+# Certificate decisions and outward-rounded interval endpoints must retain
+# IEEE finite/NaN behavior even in a caller-selected fast numerical build.
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    set_source_files_properties(Elements/Geometry/P1Queries.cpp Spatial/BoundingBoxTree.cpp Geometry/AnalyticRegion.cpp SizeField/SizeField.cpp Boundary/BoundaryGeometry.cpp Boundary/PreparedBoundaryQueries.cpp Cartesian/ImmersedSurface.cpp Cartesian/PreparedCartesianWall.cpp Cartesian/PreparedWallSizing.cpp Cartesian/CartesianMeshSettings.cpp Cartesian/StaticMesh.cpp IO/BoundaryCGNS.cpp TreeOverset/ForegroundSnapshot.cpp TreeOverset/PartitionPolicy.cpp Cartesian/DistributedSizeField.cpp Interface/DistributedDonorPointRoute.cpp PROPERTIES
+        COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
+    set_source_files_properties(Cartesian/CartesianSolidSnapshot.cpp Cartesian/CartesianActiveComponents.cpp TreeOverset/Handoff.cpp
+        PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
+endif()
+
 set(LINKS dnds)
+
+set(DNDS_GEOM_EXACT_BACKEND "AUTO" CACHE STRING "Exact geometry arithmetic: AUTO, GMP or CPP")
+set_property(CACHE DNDS_GEOM_EXACT_BACKEND PROPERTY STRINGS AUTO GMP CPP)
+if(NOT DNDS_GEOM_EXACT_BACKEND MATCHES "^(AUTO|GMP|CPP)$")
+    message(FATAL_ERROR "DNDS_GEOM_EXACT_BACKEND must be AUTO, GMP or CPP")
+endif()
+set(DNDS_GEOM_USE_GMP OFF)
+if(NOT DNDS_GEOM_EXACT_BACKEND STREQUAL "CPP")
+    find_path(DNDS_GEOM_GMP_INCLUDE_DIR gmp.h)
+    find_library(DNDS_GEOM_GMP_LIBRARY NAMES gmp)
+    if(DNDS_GEOM_GMP_INCLUDE_DIR AND DNDS_GEOM_GMP_LIBRARY)
+        set(DNDS_GEOM_USE_GMP ON)
+        set_property(SOURCE Elements/Geometry/P1Queries.cpp APPEND PROPERTY
+            COMPILE_DEFINITIONS DNDS_GEOM_EXACT_GMP=1)
+        set_property(SOURCE Elements/Geometry/P1Queries.cpp APPEND PROPERTY
+            INCLUDE_DIRECTORIES "${DNDS_GEOM_GMP_INCLUDE_DIR}")
+        list(APPEND LINKS "${DNDS_GEOM_GMP_LIBRARY}")
+    elseif(DNDS_GEOM_EXACT_BACKEND STREQUAL "GMP")
+        message(FATAL_ERROR "GMP geometry arithmetic requested but gmp.h or libgmp is missing")
+    endif()
+endif()
+message(STATUS "Geom exact arithmetic uses GMP: ${DNDS_GEOM_USE_GMP}")
 
 set(LINKS_SHARED
 dnds_shared
 ${DNDS_EXTERNAL_LIBS}
 )
+if(DNDS_GEOM_USE_GMP)
+    list(APPEND LINKS_SHARED "${DNDS_GEOM_GMP_LIBRARY}")
+endif()
 
 message(STATUS "DNDS_PCH_TARGETS: ${DNDS_PCH_TARGETS}")
 
 set(CPPS
+Boundary/BoundaryGeometry.cpp
+Boundary/PreparedBoundaryQueries.cpp
+DyadicTree/LeafContacts.cpp
+Cartesian/ImmersedSurface.cpp
+Cartesian/PreparedCartesianWall.cpp
+Cartesian/PreparedWallSizing.cpp Cartesian/CartesianMeshSettings.cpp Cartesian/StaticMesh.cpp
+Cartesian/CartesianSolidSnapshot.cpp
+Cartesian/CartesianActiveComponents.cpp
+IO/BoundaryCGNS.cpp
 Elements/Elements.cpp
+Elements/Geometry/P1Queries.cpp
+Geometry/AnalyticRegion.cpp
+SizeField/SizeField.cpp
+TreeOverset/ForegroundSnapshot.cpp
+TreeOverset/Handoff.cpp
+TreeOverset/PartitionPolicy.cpp
+TreeOverset/NativeMigration.cpp
+TreeOverset/ActiveCellFaces.cpp
+Cartesian/DistributedSizeField.cpp
+Cartesian/CartesianTreeIO.cpp
+Cartesian/HyperTreeGridOutput.cpp
 Periodic/PeriodicInfo.cpp
 Interface/BoundaryInterface.cpp
+Interface/DistributedDonorPointRoute.cpp
 Spatial/ElementGeometry.cpp
 Spatial/BoundingBoxTree.cpp
 Spatial/SurfacePointMap.cpp
@@ -53,6 +108,7 @@ Refinement/NativeMeshRefinement_Elevation.cpp
 Refinement/NativeMeshExtraction.cpp
 Geometry/NativeMeshSmoothing.cpp
 IO/NativeMeshOutput.cpp
+IO/PosedMeshOutput.cpp
 IO/NativeMeshSerialOutput.cpp
 Transition/MeshTransition.cpp
 Access/EntitySpace.cpp
@@ -70,11 +126,8 @@ if (DNDS_USE_CUDA)
 list(APPEND CPPS Periodic/PeriodicInfo.cu)
 endif()
 
-dnds_add_lib(${LIBNAME} "${CPPS}" "${LINKS}" "${DNDS_PCH_TARGETS}"
-    OFF ON ON)  # SHARED,FAST, EXCLUDE
-
-dnds_add_lib(${LIBNAME}_shared "${CPPS}" "${LINKS_SHARED}" "${DNDS_PCH_TARGETS}"
-    ON ON ON)  # SHARED,FAST, EXCLUDE
+dnds_add_lib_pair(${LIBNAME} "${CPPS}" "${LINKS}" "${LINKS_SHARED}" "${DNDS_PCH_TARGETS}"
+    ON ON)  # FAST, EXCLUDE
 # Public headers and inline accessors expose the underlying native module.
 target_link_libraries(${LIBNAME}_shared INTERFACE dnds_shared)
 
@@ -87,13 +140,13 @@ target_link_libraries(${LIBNAME}_shared INTERFACE dnds_shared)
 install(TARGETS ${LIBNAME}_shared
     LIBRARY DESTINATION "DNDSR/lib"
     ARCHIVE DESTINATION "DNDSR/lib"
-    COMPONENT py
+    COMPONENT py OPTIONAL
 )
 
 # Also install into the python package tree for editable installs
 install(TARGETS ${LIBNAME}_shared
     LIBRARY DESTINATION "${PROJECT_SOURCE_DIR}/python/DNDSR/_lib"
-    COMPONENT py
+    COMPONENT py OPTIONAL
 )
 
 set(CPPS_BIND
@@ -113,8 +166,11 @@ dnds_add_py_module(${LIBNAME}_pybind11 "${CPPS_BIND}" "${LIBNAME}_shared;${LINKS
 
 install(
   TARGETS ${LIBNAME}_pybind11
-  DESTINATION "${PROJECT_SOURCE_DIR}/python/DNDSR/Geom/_ext"
-  RUNTIME_DEPENDENCY_SET DNDS_LIB_DEPENDENCY_XXX
-  COMPONENT py
+  DESTINATION "DNDSR/Geom/_ext"
+  COMPONENT py OPTIONAL
 )
-
+install(
+  TARGETS ${LIBNAME}_pybind11
+  DESTINATION "${PROJECT_SOURCE_DIR}/python/DNDSR/Geom/_ext"
+  COMPONENT py OPTIONAL
+)

@@ -55,7 +55,11 @@
 #    define DISABLE_WARNING_DEPRECATED_DECLARATIONS DISABLE_WARNING("-Wdeprecated-declarations")
 #    define DISABLE_WARNING_UNUSED_VALUE DISABLE_WARNING("-Wunused-value")
 #    define DISABLE_WARNING_MAYBE_UNINITIALIZED // not supported by clang
-#    define DISABLE_WARNING_CLASS_MEMACCESS DISABLE_WARNING("-Wclass-memaccess")
+#    if __has_warning("-Wclass-memaccess")
+#        define DISABLE_WARNING_CLASS_MEMACCESS DISABLE_WARNING("-Wclass-memaccess")
+#    else
+#        define DISABLE_WARNING_CLASS_MEMACCESS
+#    endif
 
 #elif defined(__GNUC__) // unix + gcc/clang
 #    define DO_PRAGMA(X) _Pragma(#X)

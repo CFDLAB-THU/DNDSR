@@ -49,6 +49,7 @@ namespace DNDS::Geom
         std::shared_ptr<const Data> _data;
         using Visitor = void (*)(void *, index);
         void QueryImpl(const tPoint &point, real gap, void *context, Visitor visit) const;
+        void QueryBoxImpl(const SpatialBox &box, void *context, Visitor visit) const;
 
     public:
         explicit BoundingBoxTree(const std::vector<SpatialBox> &boxes, BoundingBoxBackend backend = BoundingBoxBackend::CGAL);
@@ -67,6 +68,19 @@ namespace DNDS::Geom
             { visit(item); };
             QueryImpl(point, gap, &callback, [](void *context, index item)
                       { (*static_cast<decltype(callback) *>(context))(item); });
+        }
+        /// Inclusive comparison-only box intersection. Degenerate query boxes
+        /// and closed touching contacts are retained by both backends. A caller
+        /// doing certified search supplies outward-enclosing primitive/query
+        /// boxes and performs its exact primitive test on these candidates.
+        /// Unlike Query(point,gap), no floating distance predicate is involved.
+        template <class F>
+        void QueryBox(const SpatialBox &box, F &&visit) const
+        {
+            auto callback = [&](index item)
+            { visit(item); };
+            QueryBoxImpl(box, &callback, [](void *context, index item)
+                         { (*static_cast<decltype(callback) *>(context))(item); });
         }
     };
 }

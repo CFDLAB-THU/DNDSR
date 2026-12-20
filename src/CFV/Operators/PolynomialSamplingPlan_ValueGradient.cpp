@@ -10,12 +10,12 @@ namespace DNDS::CFV
     void PolynomialSamplingPlan::EvaluateValueGradient(const FVField &mean, const FVField &coefficients,
                                                        const PolynomialSampleOutputs &outputs) const
     {
-        if (Device() != Runtime::Device::Host())
+        if (IsCartesian() || Device() != Runtime::Device::Host())
         {
             EvaluateDeviceValueGradient(mean, coefficients, outputs);
             return;
         }
-        auto geometry = _mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux());
+        auto geometry = Unstructured().mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux());
         Validate();
         const index components = mean.Width(), modes = _modes;
         const int dimension = _dimension;
@@ -66,7 +66,7 @@ namespace DNDS::CFV
 
         const auto meanRead = mean.Owned().Read(), coefficientRead = coefficients.Owned().Read();
         const auto cellRead = _cells.Read();
-        const auto basisRead = _basis.Read();
+        const auto basisRead = Unstructured().basis.Read();
         std::array<std::optional<R::Array<real>::WriteLease>, 3> writes;
         try
         {

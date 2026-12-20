@@ -1,6 +1,7 @@
 #pragma once
 #include "Cauchy/State/EquationDofs.hpp"
 #include "DNDS/Runtime/Execution/EagerEngine.hpp"
+#include "CFV/Plans/FiniteVolumePlan.hpp"
 
 namespace DNDS::Cauchy::NonlinearOperatorDetail
 {
@@ -11,4 +12,6 @@ namespace DNDS::Cauchy::NonlinearOperatorDetail
      * the supplied stream before publishing the changed values.
      */
     void SubmitPressureOffset(Runtime::EagerEngine &, const Runtime::ExecutionStream &, EquationDofs &, real offset);
+    /// Cell-mean variant: shifts only the active numerical domain.
+    void SubmitPressureOffset(Runtime::EagerEngine &, const Runtime::ExecutionStream &, EquationDofs &, real offset, const CFV::FiniteVolumePlan &);
 }
