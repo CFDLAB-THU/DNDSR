@@ -5,9 +5,9 @@
 #include "DNDS/Core/PointerAnnotations.hpp"
 #include <climits>
 
-namespace DNDS::Geom::WallSearchDetail
+namespace DNDS::Geom::Setup
 {
-    /// Member-only gathers for replicated patches or bounded BVH directories.
+    /// Member-only gathers for bounded directories and rank metadata.
     /// Every mesh owns its in-place receive buffers in mesh rank order. They
     /// stay at stable addresses through Wait. Post all groups before waiting.
     /// No allocation or throwing work occurs between posts.
@@ -22,7 +22,7 @@ namespace DNDS::Geom::WallSearchDetail
         MPI_Request &Request() noexcept
         {
             if (_requests.size() == _requests.capacity())
-                MPI::Abort(_control, "wall gathers exceed reserved request capacity");
+                MPI::Abort(_control, "mesh gathers exceed reserved request capacity");
             return _requests.emplace_back(MPI_REQUEST_NULL);
         }
 
@@ -32,7 +32,7 @@ namespace DNDS::Geom::WallSearchDetail
             MPI::LocalStage(control, [&]
                             {
                 const size_t count = CheckedSize::Multiply(groups, columns);
-                DNDS_check_throw_info(count <= size_t(INT_MAX), "too many wall gather requests");
+                DNDS_check_throw_info(count <= size_t(INT_MAX), "too many mesh gather requests");
                 _requests.reserve(count); });
         }
         GatherRound(const GatherRound &) = delete;
@@ -42,33 +42,33 @@ namespace DNDS::Geom::WallSearchDetail
         void PostCounts(const MPIInfo &group, std::vector<int> &counts) noexcept
         {
             if (MPI_Iallgather(MPI_IN_PLACE, 0, MPI_INT, counts.data(), 1, MPI_INT, group.comm, &Request()) != MPI_SUCCESS)
-                MPI::Abort(_control, "failed to post wall counts");
+                MPI::Abort(_control, "failed to post mesh counts");
         }
 
         /// One rank-major row per member, prefilled at the local rank.
         /// The caller validates the agreed width and receive extent before posting.
         template <class T>
         void PostFixed(const MPIInfo &group, std::vector<T> &values, int width,
-                       DNDS_RAW_POINTER(abi, "MPI wire type for the wall directory") MPI_Datatype scalar) noexcept
+                       DNDS_RAW_POINTER(abi, "MPI wire type for the mesh directory") MPI_Datatype scalar) noexcept
         {
             if (MPI_Iallgather(MPI_IN_PLACE, 0, scalar, values.data(), width, scalar, group.comm, &Request()) != MPI_SUCCESS)
-                MPI::Abort(_control, "failed to post wall directory");
+                MPI::Abort(_control, "failed to post mesh directory");
         }
 
         /// Counts and starts are in units of the specified scalar MPI type.
         template <class T>
-        void Post(const MPIInfo &group, std::vector<T> &values, DNDS_RAW_POINTER(abi, "MPI wire type for the wall payload") MPI_Datatype scalar,
+        void Post(const MPIInfo &group, std::vector<T> &values, DNDS_RAW_POINTER(abi, "MPI wire type for the mesh payload") MPI_Datatype scalar,
                   const std::vector<int> &counts, const std::vector<int> &starts) noexcept
         {
             if (!values.empty() && MPI_Iallgatherv(MPI_IN_PLACE, 0, scalar, values.data(), counts.data(), starts.data(),
                                                    scalar, group.comm, &Request()) != MPI_SUCCESS)
-                MPI::Abort(_control, "failed to post wall payload");
+                MPI::Abort(_control, "failed to post mesh payload");
         }
 
         void Wait() noexcept
         {
             if (!_requests.empty() && MPI_Waitall(int(_requests.size()), _requests.data(), MPI_STATUSES_IGNORE) != MPI_SUCCESS)
-                MPI::Abort(_control, "failed to complete wall gather");
+                MPI::Abort(_control, "failed to complete mesh gather");
             _requests.clear();
         }
     };

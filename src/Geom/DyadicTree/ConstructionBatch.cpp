@@ -1,6 +1,7 @@
 #include "ConstructionBatch.hpp"
 #include "LeafRepartition.hpp"
 #include "Geom/Setup/MeshCounts.hpp"
+#include "Geom/Setup/GatherRound.hpp"
 #include "Geom/Setup/PartitionOrder.hpp"
 #include "DNDS/Core/CommunicationAnnotations.hpp"
 #include <numeric>
@@ -24,6 +25,75 @@ namespace DNDS::Geom::DyadicTree
     }
     template DistributedDyadicTree<2> ConstructionBatch::Root<2>(const std::shared_ptr<Runtime::CommunicationContext> &, unsigned, SfcOrdering);
     template DistributedDyadicTree<3> ConstructionBatch::Root<3>(const std::shared_ptr<Runtime::CommunicationContext> &, unsigned, SfcOrdering);
+
+    struct ConstructionBatch::Import : Setup::MeshMember
+    {
+        Owned &input;
+        using Plane = DistributedDyadicTree<2>;
+        using Volume = DistributedDyadicTree<3>;
+        std::variant<std::shared_ptr<Plane::State>, std::shared_ptr<Volume::State>> state;
+
+        static MPIInfo Membership(const Owned &in)
+        {
+            DNDS_check_throw_info(in.context && (in.dimension == 2 || in.dimension == 3), "invalid imported tree membership");
+            return MPIInfo(in.context->Communicator());
+        }
+        explicit Import(Owned &in) : MeshMember(Membership(in)), input(in) {}
+        std::string Describe() const
+        {
+            return std::to_string(input.dimension) + "/" + std::to_string(input.height) + "/" +
+                   std::to_string(int(input.ordering)) + "/" + std::to_string(input.generation);
+        }
+        template <int dim>
+        DNDS_LOCAL_OPERATOR void Prepare()
+        {
+            using Mesh = DistributedDyadicTree<dim>;
+            auto keys = Mesh::PrepareOwned(input.context, SfcCodec<dim>(input.height, input.ordering),
+                                           std::move(input.keys), input.generation);
+            keys->rankExtents.resize(size_t(mpi.size));
+            keys->rankExtents[mpi.rank] = Mesh::OwnedExtent(*keys);
+            state = std::move(keys);
+        }
+        DNDS_LOCAL_OPERATOR Tree Publish()
+        {
+            return std::visit([](auto &keys) -> Tree
+                              {
+                using Mesh = std::conditional_t<std::is_same_v<std::decay_t<decltype(keys)>, std::shared_ptr<Plane::State>>, Plane, Volume>;
+                Mesh::PrepareDirectory(*keys);
+                return Mesh(std::move(keys)); }, state);
+        }
+        auto &Extents() noexcept
+        {
+            return std::visit([](auto &keys) -> auto &
+                              { return keys->rankExtents; }, state);
+        }
+    };
+
+    std::vector<std::optional<ConstructionBatch::Tree>> ConstructionBatch::Restore(
+        const std::shared_ptr<Runtime::CommunicationContext> &context, std::vector<OwnedSlot> inputs)
+    {
+        DNDS_check_throw_info(context, "missing tree archive control context");
+        const MPIInfo control(context->Communicator());
+        Setup::MeshGroup<Import> group(control, context, inputs);
+        std::vector<std::optional<Tree>> results;
+        MPI::LocalStage(control, [&]
+                        {
+            results.resize(inputs.size());
+            for(Import &lane : group.members)
+            {
+                if(lane.input.dimension == 2) lane.Prepare<2>();
+                else lane.Prepare<3>();
+            } });
+        static_assert(sizeof(std::array<uint64_t, 3>) == 3 * sizeof(uint64_t));
+        Setup::GatherRound round(control, group.members.size(), 1);
+        for (Import &lane : group.members)
+            round.PostFixed(lane.mpi, lane.Extents(), 3, MPI_UINT64_T);
+        round.Wait();
+        MPI::LocalStage(control, [&]
+                        {
+            for(Import &lane : group.members) results[lane.slot].emplace(lane.Publish()); });
+        return results;
+    }
 
     struct ConstructionBatch::Member : Setup::MeshMember
     {

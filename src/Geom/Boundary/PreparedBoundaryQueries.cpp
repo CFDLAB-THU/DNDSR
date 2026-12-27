@@ -4,7 +4,7 @@
 #include "Geom/Setup/MeshCredits.hpp"
 #include "DNDS/Core/CommunicationAnnotations.hpp"
 #include "DNDS/Runtime/Communication/CommunicationPolicies.hpp"
-#include "Geom/Geometry/WallGather.hpp"
+#include "Geom/Setup/GatherRound.hpp"
 #include <sstream>
 #include <algorithm>
 #include <climits>
@@ -351,7 +351,7 @@ namespace DNDS::Geom
                                  BoundaryDirectory::Describe(in->source,in->settings)};
                 } });
         auto contexts = R::CommunicationPolicies::Prepare(mpi, settings);
-        WallSearchDetail::GatherRound gather(mpi, inputs.size(), 1);
+        Setup::GatherRound gather(mpi, inputs.size(), 1);
         MPI::LocalStage(mpi, [&]
                         {
             for(size_t i=0;i<inputs.size();++i)

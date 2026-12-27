@@ -1,5 +1,6 @@
 #include "CartesianSolidSnapshot.hpp"
-#include "CartesianTreeArchiveData.hpp"
+#include "CartesianArchiveBatch.hpp"
+#include "Geom/DyadicTree/LeafContacts.hpp"
 #include "DNDS/Core/OMP.hpp"
 #include "Geom/Setup/EntityHaloBatch.hpp"
 #include "Geom/Setup/MeshGroup.hpp"
@@ -13,22 +14,16 @@ namespace DNDS::Geom::Cartesian
         const std::shared_ptr<Runtime::CommunicationContext> &context, const Serializer::SerializerBaseSSP &serializer,
         Serializer::ArrayGlobalOffset partition, DyadicTree::BalanceMode *balance)
     {
-        Runtime::Array<uint8_t> holes;
-        auto mesh = CartesianTreeMesh<dim>::ReadArchive(context, serializer, "cartesian_tree", holes, partition, balance);
-        const auto snapshot = ReadArchive(context, serializer, "cartesian_solid", partition);
+        auto input = CartesianArchiveBatch::Read(dim, context, serializer, partition);
+        const auto mode = std::get<CartesianArchiveBatch::Image<dim>>(*input).rows.mode;
+        std::vector<CartesianArchiveBatch::Slot> slots;
         context->LocalStage([&]
-                            {
-            DNDS_check_throw_info(holes.RowCount() == snapshot.NumOwned(), "tree and solid archive row counts differ");
-            const auto holeRead = holes.Read();
-            const auto records = snapshot.Records().Read();
-            const auto holeView = holeRead.View();
-            const auto recordView = records.View();
-            OMP::ForSetupRows(0, holes.RowCount(), [&](index row)
-                              { DNDS_check_throw_info(holeView(row, 0) == !recordView(row, 0).IsActive(),
-                                                      "tree archive hole flag disagrees with the complete solid record"); }); });
-        auto space = CartesianCellSpace<dim>::Build(std::move(mesh));
-        auto solid = snapshot.Replay(space);
-        return {std::move(space), std::move(solid)};
+                            { slots.emplace_back(std::move(input)); });
+        auto result = CartesianArchiveBatch::Restore(context, std::move(slots));
+        if (balance)
+            *balance = mode;
+        return {std::get<CartesianCellSpace<dim>>(std::move(*result.spaces.front())),
+                std::get<CartesianSolidMask<dim>>(std::move(*result.masks.front()))};
     }
 
     template <int dim>
@@ -182,16 +177,59 @@ namespace DNDS::Geom::Cartesian
                                                                      const CartesianSolidMask<dim> &mask,
                                                                      DyadicTree::BalanceMode balance)
     {
-        const auto &mesh = space.Mesh();
-        const auto &tree = mesh.Topology();
-        const auto context = tree.Context();
-        std::shared_ptr<const Data> result;
-        context->LocalStage([&]
-                            { result = CaptureRows(space, mask, balance); });
-        Runtime::Detail::IOAgree(result->treeMetadata, MPIInfo(context->Communicator()), false);
-        Setup::AgreeControl(context, std::array<uint64_t, 1>{result->generation});
-        DNDS_check_throw_info(mesh.Periodic().IsBalanced(tree, balance), "cannot capture a tree violating its declared balance");
-        return CartesianSolidSnapshot(std::move(result));
+        using Batch = CartesianSolidSnapshotBatch;
+        auto result = Batch::Capture(space.Mesh().Topology().Context(), {Batch::Source<dim>{space, mask, balance}});
+        return std::get<CartesianSolidSnapshot>(std::move(*result.front()));
+    }
+
+    std::vector<CartesianSolidSnapshotBatch::Snapshot> CartesianSolidSnapshotBatch::Capture(
+        const std::shared_ptr<Runtime::CommunicationContext> &control, const std::vector<SourceSlot> &sources)
+    {
+        using Contacts = DyadicTree::LeafContacts;
+        DNDS_check_throw_info(control, "solid capture requires a control context");
+        const MPIInfo mpi(control->Communicator());
+        std::vector<Snapshot> result;
+        std::vector<MPI::GroupDescription> groups;
+        std::vector<Contacts::Slot> scans;
+        std::vector<DyadicTree::TreeQueryCounters> counters;
+        std::vector<std::vector<uint8_t>> marks;
+        const int n = sources.size() <= size_t(INT_MAX) ? int(sources.size()) : -1;
+        std::array<int, 2> extent{n, -n};
+        MPI::AllreduceInPlace<MPI::Reduction::Min>(extent, mpi.comm);
+        DNDS_check_throw_info(extent[0] >= 0 && extent[0] == -extent[1], "solid capture slot counts differ");
+        int scan = 0;
+        MPI::LocalStage(mpi, [&]
+                        {
+            result.resize(sources.size());
+            groups.resize(sources.size());
+            scans.resize(sources.size());
+            counters.resize(sources.size());
+            marks.resize(sources.size());
+            for (size_t i = 0; i < sources.size(); ++i)
+                if (sources[i])
+                    std::visit([&](const auto &in) {
+                        constexpr int dim = std::decay_t<decltype(in)>::dimension;
+                        using SnapshotType = CartesianSolidSnapshot<dim>;
+                        const auto &mesh = in.space.Mesh();
+                        const auto &tree = mesh.Topology();
+                        auto data = SnapshotType::CaptureRows(in.space, in.mask, in.balance);
+                        groups[i] = {tree.Size(), tree.Rank() == 0, data->treeMetadata + "/" + std::to_string(data->generation)};
+                        result[i].emplace(SnapshotType(std::move(data)));
+                        if (in.balance == DyadicTree::BalanceMode::Face) return;
+                        scans[i].emplace(Contacts::Input<dim>{tree, in.balance, mesh.Periodic().Mask(), 65536, counters[i], marks[i]});
+                        scan = 1;
+                    }, *sources[i]); });
+        MPI::AgreeGroupDescriptions(mpi, groups);
+        if (MPI::AllreduceValue<MPI::Reduction::Max>(scan, mpi.comm))
+        {
+            Contacts::Build(control, scans);
+            MPI::LocalStage(mpi, [&]
+                            {
+                for (const auto &rows : marks)
+                    DNDS_check_throw_info(std::none_of(rows.begin(), rows.end(), [](uint8_t flag) { return flag != 0; }),
+                                          "cannot capture a tree violating its declared balance"); });
+        }
+        return result;
     }
 
     /// Keep each permutation and output at a stable address through the
@@ -447,6 +485,28 @@ namespace DNDS::Geom::Cartesian
                         auto image = CartesianSolidSnapshot<dim>::CaptureFaceLocal(input.source, input.mask, inventory);
                         requests[i].emplace(Batch::Job<dim>{std::move(image), input.target, std::cref(input.route)}); }, *slots[i]); });
         return Batch::Route(control, requests, std::move(context));
+    }
+
+    std::vector<CartesianSolidSnapshotBatch::Mask> CartesianSolidSnapshotBatch::ReplayTargets(
+        const std::shared_ptr<Runtime::CommunicationContext> &control,
+        const std::vector<CartesianSpaceBatch::Result> &spaces, const std::vector<Snapshot> &images)
+    {
+        DNDS_check_throw_info(control, "solid replay requires a control context");
+        Batch::Requests requests;
+        MPI::LocalStage(MPIInfo(control->Communicator()), [&]
+                        {
+            DNDS_check_throw_info(spaces.size() == images.size(), "archive slot count differs");
+            requests.resize(spaces.size());
+            for (size_t i = 0; i < spaces.size(); ++i)
+            {
+                DNDS_check_throw_info(bool(spaces[i]) == bool(images[i]), "archive slot membership differs");
+                if (images[i])
+                    std::visit([&](const auto &image) {
+                        constexpr int dim = std::is_same_v<std::decay_t<decltype(image)>, CartesianSolidSnapshot<2>> ? 2 : 3;
+                        requests[i].emplace(Batch::Job<dim>{image, std::get<CartesianCellSpace<dim>>(*spaces[i])});
+                    }, *images[i]);
+            } });
+        return Batch::Project(control, requests);
     }
 
     std::vector<CartesianSolidSnapshotBatch::Mask> CartesianSolidSnapshotBatch::Replay(

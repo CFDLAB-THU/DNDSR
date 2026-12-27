@@ -1,6 +1,9 @@
 #include "Cauchy/Core/Simulation.hpp"
 #include "Cauchy/Core/DomainMesh.hpp"
-#include "DomainGeometryArchive.hpp"
+#include "Geom/Cartesian/CartesianArchiveBatch.hpp"
+#include "Geom/Setup/PreparationBatch.hpp"
+#include "DNDS/Runtime/Communication/CommunicationPolicies.hpp"
+#include "DNDS/Core/OMP.hpp"
 #include "CheckpointMetadata.hpp"
 #include "Cauchy/Geometry/OversetResume.hpp"
 #include "DNDS/Runtime/Array/ArrayIO.hpp"
@@ -114,76 +117,182 @@ namespace DNDS::Cauchy
         DNDS_check_throw_info(!config.TreeOverset() || !config.TreeOverset()->motionInterval || source.resume,
                               "moving restart requires the admitted overset interval");
         serializer->CloseFile();
-        source.read = [paths = std::move(paths), resume = source.resume, group = config.TreeOverset(), material = std::move(material)](index id, const DomainConfig &domain, const MPIInfo &mpi)
+        source.paths = std::move(paths);
+        source.group = config.TreeOverset();
+        source.material = std::move(material);
+        return source;
+    }
+
+    namespace
+    {
+        using Archives = Geom::Cartesian::CartesianArchiveBatch;
+
+        /// File-only provider. Preserve the writer cuts for rank-local IBM
+        /// solves when possible. A stationary center mask cannot replace
+        /// the configured whole-box wall certificates.
+        Archives::Slot ReadTreeRows(const DomainSettings &settings, const std::string &path,
+                                    const std::shared_ptr<Runtime::CommunicationContext> &context,
+                                    bool requireTree)
         {
-            const auto context = std::make_shared<Runtime::CommunicationContext>(mpi.comm);
-            if (resume)
+            if (settings.immersedWall.enabled && !settings.mesh.cartesian.archive.empty())
+                return {};
+            const MPIInfo mpi(context->Communicator());
+            MPI::LocalStage(mpi, [&]
+                            { DNDS_check_throw_info(std::filesystem::is_regular_file(path), "missing domain checkpoint geometry source"); });
+            auto input = std::make_shared<Serializer::SerializerH5>(mpi);
+            input->OpenFile(path, true);
+            const auto sections = input->ListCurrentPath();
+            const bool embedded = sections.count("cartesian_tree");
+            MPI::LocalStage(mpi, [&]
+                            {
+                DNDS_check_throw_info(embedded == bool(sections.count("cartesian_solid")), "incomplete Cartesian checkpoint geometry");
+                DNDS_check_throw_info(!requireTree || embedded, "an overset restart requires the committed Cartesian tree"); });
+            Archives::Slot result;
+            if (embedded)
             {
-                const auto &name = domain.placement.name;
-                const bool bg = name == group->background;
-                if (bg || std::any_of(group->foreground.begin(), group->foreground.end(), [&](const auto &fg)
-                                      { return fg.domain == name; }))
+                auto partition = Serializer::ArrayGlobalOffset_EvenSplit;
+                if (settings.immersedWall.enabled && !settings.mesh.repartition)
                 {
-                    context->LocalStage([&]
-                                        { DNDS_check_throw_info(std::filesystem::is_regular_file(paths.at(id)),
-                                                                "missing overset checkpoint shard"); });
-                    resume->domains[id].emplace(ReadOversetShard(paths[id], mpi, bg && group->backgroundMinActiveIntervals));
+                    const auto previous = input->GetCurrentPath();
+                    input->GoToPath("cell_ids");
+                    int ranks = 0;
+                    input->ReadInt("writer_ranks", ranks);
+                    input->GoToPath(previous);
+                    if (ranks == mpi.size)
+                        partition = Serializer::ArrayGlobalOffset_Unknown;
                 }
+                result = Archives::Read(settings.mesh.dimension, context, input, partition);
+            }
+            input->CloseFile();
+            return result;
+        }
+    }
+
+    std::vector<std::optional<PreparedDomainGeometry>> Simulation::CheckpointGeometry::Restore(
+        const std::shared_ptr<Runtime::CommunicationContext> &control,
+        const std::vector<std::optional<DomainMeshInput>> &inputs) const
+    {
+        const MPIInfo mpi(control->Communicator());
+        std::vector<index> files, custom;
+        std::vector<std::optional<DomainMeshInput>> native, configured;
+        std::vector<Archives::Slot> embedded;
+        std::vector<std::optional<PreparedDomainGeometry>> sources;
+        std::vector<Runtime::CommunicationPolicies::Setting> policies;
+        std::array<int, 3> kinds{};
+        MPI::LocalStage(mpi, [&]
+                        {
+            DNDS_check_throw_info(paths.size() == inputs.size(), "checkpoint geometry slot count mismatch");
+            native.resize(inputs.size());
+            configured.resize(inputs.size());
+            embedded.resize(inputs.size());
+            sources.resize(inputs.size());
+            policies.resize(inputs.size());
+            for (size_t i = 0; i < inputs.size(); ++i)
+                if (const auto &in = inputs[i])
+                {
+                    const auto &settings = in->domain.settings;
+                    const bool tree = settings.mesh.kind == "cartesian";
+                    policies[i] = {in->context, settings.implicit.collectiveChecks, MPI_COMM_NULL,
+                                   tree ? "tree" : material ? "factory" : "native"};
+                    if (tree || resume)
+                        files.push_back(index(i));
+                    if (tree) continue;
+                    if (material)
+                    {
+                        DNDS_check_throw_info(settings.mesh.scale == 1 && settings.mesh.rotationZDegrees == 0,
+                                              "a custom material restart factory needs identity preprocessing");
+                        custom.push_back(index(i));
+                    }
+                    else
+                    {
+                        native[i].emplace(*in);
+                        kinds[0] = 1;
+                    }
+                } });
+        const auto contexts = Runtime::CommunicationPolicies::Prepare(mpi, policies);
+        OMP::set_full_parallel_OMP();
+        Geom::Setup::PrepareGroups(mpi, files, [&](index id)
+                                   {
+            const auto &in = *inputs[id];
+            const auto &domain = in.domain;
+            const auto &name = domain.placement.name;
+            const auto &ctx = contexts[id];
+            const MPIInfo member(ctx->Communicator());
+            const bool background = resume && name == group->background;
+            const double start = MPI_Wtime();
+            if (background || (resume && std::any_of(group->foreground.begin(), group->foreground.end(),
+                                                       [&](const auto &fg) { return fg.domain == name; })))
+            {
+                MPI::LocalStage(member, [&] {
+                    DNDS_check_throw_info(std::filesystem::is_regular_file(paths[id]), "missing overset checkpoint shard");
+                });
+                resume->domains[id].emplace(ReadOversetShard(paths[id], member, background && group->backgroundMinActiveIntervals));
             }
             if (domain.settings.mesh.kind == "cartesian")
             {
-                if (!domain.settings.mesh.cartesian.archive.empty() && domain.settings.immersedWall.enabled)
+                embedded[id] = ReadTreeRows(domain.settings, paths[id], ctx, background);
+                if (embedded[id])
+                    kinds[1] = 1;
+                else
                 {
-                    // The stationary input contains whole-box certificates.
-                    // A checkpoint's active-center mask alone cannot supply
-                    // these certificates for the wall visibility checks.
-                    DomainSetupTimings timings;
-                    return ReadDomainGeometry(domain, mpi, context, timings, {});
+                    configured[id].emplace(in);
+                    kinds[2] = 1;
                 }
-                context->LocalStage([&]
-                                    { DNDS_check_throw_info(id >= 0 && size_t(id) < paths.size() &&
-                                                                std::filesystem::is_regular_file(paths[size_t(id)]),
-                                                            "missing domain checkpoint geometry source"); });
-                auto input = std::make_shared<Serializer::SerializerH5>(mpi);
-                input->OpenFile(paths[size_t(id)], true);
-                const auto sections = input->ListCurrentPath();
-                context->LocalStage([&]
-                                    { DNDS_check_throw_info(bool(sections.count("cartesian_tree")) == bool(sections.count("cartesian_solid")),
-                                                            "incomplete Cartesian checkpoint geometry"); });
-                context->LocalStage([&]
-                                    { DNDS_check_throw_info(!resume || domain.placement.name != group->background || sections.count("cartesian_tree"),
-                                                            "an overset restart requires the committed Cartesian tree"); });
-                if (sections.count("cartesian_tree"))
-                {
-                    auto partition = Serializer::ArrayGlobalOffset_EvenSplit;
-                    if (domain.settings.immersedWall.enabled && !domain.settings.mesh.repartition)
-                    {
-                        // Rank-local ILU depends on the exact tree cuts. Even a
-                        // uniform split can round a cut differently on restart.
-                        const auto previous = input->GetCurrentPath();
-                        input->GoToPath("cell_ids");
-                        int ranks = 0;
-                        input->ReadInt("writer_ranks", ranks);
-                        input->GoToPath(previous);
-                        if (ranks == mpi.size)
-                            partition = Serializer::ArrayGlobalOffset_Unknown;
-                    }
-                    auto geometry = DomainGeometryArchive::ReadCartesian(domain.settings.mesh.dimension,
-                                                                         context->WithPreflight(domain.settings.implicit.collectiveChecks), input, partition);
-                    input->CloseFile();
-                    return geometry;
-                }
-                input->CloseFile();
             }
-            else if (material)
-            {
-                DNDS_check_throw_info(domain.settings.mesh.scale == 1 && domain.settings.mesh.rotationZDegrees == 0,
-                                      "a custom material restart factory needs identity preprocessing");
-                return material(id, domain, mpi);
-            }
-            DomainSetupTimings timings;
-            return ReadDomainGeometry(domain, mpi, context, timings, {});
-        };
-        return source;
+            in.timings.meshIngress = MPI_Wtime() - start; }, "another group rejected checkpoint geometry input");
+        Geom::Setup::PrepareGroups(mpi, custom, [&](index id)
+                                   {
+            const auto &in = *inputs[id];
+            const double start = MPI_Wtime();
+            sources[id].emplace(material(id, in.domain, MPIInfo(in.context->Communicator())));
+            in.timings.meshIngress += MPI_Wtime() - start; }, "another group rejected the material factory");
+        MPI::AllreduceInPlace<MPI::Reduction::Max>(kinds, mpi.comm);
+        if (kinds[0])
+        {
+            auto meshes = ReadDomainMeshes(control, native);
+            MPI::LocalStage(mpi, [&]
+                            {
+                for (size_t i = 0; i < native.size(); ++i)
+                    if (native[i]) sources[i].emplace(std::move(meshes[i])); });
+        }
+        if (kinds[1])
+        {
+            const auto start = MPI_Wtime();
+            auto restored = Archives::Restore(control, std::move(embedded));
+            const auto elapsed = MPI_Wtime() - start;
+            MPI::LocalStage(mpi, [&]
+                            {
+                for (size_t i = 0; i < inputs.size(); ++i)
+                    if (restored.spaces[i])
+                        std::visit([&](auto &space) {
+                            constexpr int dim = std::is_same_v<std::decay_t<decltype(space)>, Geom::Cartesian::CartesianCellSpace<2>> ? 2 : 3;
+                            auto &mask = std::get<Geom::Cartesian::CartesianSolidMask<dim>>(*restored.masks[i]);
+                            sources[i].emplace(std::move(space), std::move(mask));
+                            inputs[i]->timings.meshPreparation = elapsed;
+                        }, *restored.spaces[i]); });
+        }
+        if (kinds[2])
+        {
+            auto fresh = ReadCartesianDomains(control, configured);
+            MPI::LocalStage(mpi, [&]
+                            {
+                for (size_t i = 0; i < configured.size(); ++i)
+                    if (configured[i]) sources[i].emplace(std::move(*fresh[i])); });
+        }
+        return sources;
+    }
+
+    PreparedDomainGeometry Simulation::CheckpointGeometry::operator()(index id, const DomainConfig &domain, const MPIInfo &mpi) const
+    {
+        const auto context = Runtime::CommunicationContext::Duplicate(mpi.comm);
+        std::vector<std::optional<DomainMeshInput>> inputs;
+        DomainSetupTimings timings;
+        MPI::LocalStage(mpi, [&]
+                        {
+            DNDS_check_throw_info(id >= 0 && size_t(id) < paths.size(), "bad checkpoint geometry slot");
+            inputs.resize(paths.size());
+            inputs[id].emplace(DomainMeshInput{domain, context, timings, {}}); });
+        auto sources = Restore(context, inputs);
+        return std::move(sources[id].value());
     }
 }

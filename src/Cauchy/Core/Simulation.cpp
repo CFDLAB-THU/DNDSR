@@ -126,14 +126,13 @@ namespace DNDS::Cauchy
             progress = progress.WithPrefix(domainPrefix);
             complete[iDomain].emplace(progress.Stage("complete"));
             progressByDomain[iDomain].emplace(progress);
-            if(!factory && domain.settings.mesh.kind=="unstructured")
+            if(checkpoint || (!factory && domain.settings.mesh.kind=="unstructured"))
                 inputs[iDomain].emplace(DomainMeshInput{domain,_placement.Context(iDomain),_setupTimings[iDomain],progress});
             else providers.push_back(iDomain);
             if(domain.settings.immersedWall.enabled) immersed.push_back(iDomain);
             } });
-        // Independent file-backed domains share the native preparation
-        // schedule. Factories, including checkpoint restore, already own
-        // their geometry and must never enter that schedule a second time.
+        // A tagged checkpoint exposes its file and geometry phases. Only
+        // external factories retain the per-membership provider contract.
         if (!factory && std::any_of(_config.Domains().begin(), _config.Domains().end(),
                                     [](const auto &d)
                                     { return d.settings.mesh.kind == "unstructured"; }))
@@ -144,7 +143,9 @@ namespace DNDS::Cauchy
                 for(auto id:members)
                     if(inputs[id]) sources[id].emplace(std::move(meshes[id])); });
         }
-        if (factory)
+        if (checkpoint)
+            sources = checkpoint->Restore(_placement.ControlContext(), inputs);
+        else if (factory)
             Geom::Setup::PrepareGroups(control, providers, [&](index id)
                                        {
                 const MPIInfo mpi(_placement.Context(id)->Communicator());

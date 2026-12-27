@@ -6,7 +6,7 @@
 #include "Geom/Connectivity/AdjacencyRegistry.hpp"
 #include "Geom/Setup/EntityHaloBatch.hpp"
 #include "Geom/Setup/MeshGroup.hpp"
-#include "Geom/Geometry/WallGather.hpp"
+#include "Geom/Setup/GatherRound.hpp"
 #include "DNDS/Core/CommunicationAnnotations.hpp"
 #include "DNDS/Core/OMP.hpp"
 #include <sstream>
@@ -141,7 +141,7 @@ namespace DNDS::Geom
 
         void ReplicatedSearch(const MPIInfo &control, std::vector<ReplicatedWall> &walls, int waves)
         {
-            WallSearchDetail::GatherRound round(control, walls.size(), 2);
+            Setup::GatherRound round(control, walls.size(), 2);
             for (auto &wall : walls)
                 round.PostCounts(wall.mpi, wall.counts);
             round.Wait();

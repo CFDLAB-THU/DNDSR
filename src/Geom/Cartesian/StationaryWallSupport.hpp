@@ -1,7 +1,9 @@
 #pragma once
 
 #include "ImmersedSurface.hpp"
+#include "DNDS/Core/CommunicationAnnotations.hpp"
 #include "Geom/Boundary/PreparedBoundaryQueries.hpp"
+#include <variant>
 
 namespace DNDS::Geom::Cartesian
 {
@@ -24,6 +26,7 @@ namespace DNDS::Geom::Cartesian
     /// Setup retains the whole-box certificates through face validation.
     class StationaryWallSupport
     {
+        friend class StationarySupportBatch;
         struct Data;
         struct SetupData;
         std::shared_ptr<const Data> _data;
@@ -34,8 +37,8 @@ namespace DNDS::Geom::Cartesian
             : _data(std::move(data)), _setup(std::move(setup)), _certificateKinds(std::move(certificateKinds)) {}
 
         template <int dim, class OnFailure>
-        void CheckFaces(const CartesianCellSpace<dim> &space, const CartesianSolidMask<dim> &numerical,
-                        int fluxOrder, int reconstructionOrder, bool requireInteriorFaceVisibility, OnFailure onFailure) const;
+        DNDS_LOCAL_OPERATOR void CheckFaces(const CartesianCellSpace<dim> &space, const CartesianSolidMask<dim> &numerical,
+                                            int fluxOrder, int reconstructionOrder, bool requireInteriorFaceVisibility, OnFailure onFailure) const;
 
     public:
         enum class Purpose
@@ -80,6 +83,13 @@ namespace DNDS::Geom::Cartesian
                                                         unsigned maximumLevel, int fluxOrder = 1,
                                                         int reconstructionOrder = 1,
                                                         bool requireInteriorFaceVisibility = false) const;
+        /// Local variant for a control-communicator coordinated setup phase.
+        template <int dim>
+        DNDS_LOCAL_OPERATOR StationaryWallRefinement MarkFacesForRefinementLocal(const CartesianCellSpace<dim> &space,
+                                                                                 const CartesianSolidMask<dim> &numerical,
+                                                                                 unsigned maximumLevel, int fluxOrder = 1,
+                                                                                 int reconstructionOrder = 1,
+                                                                                 bool requireInteriorFaceVisibility = false) const;
         /// Certify a child of an owned wall-band leaf before ownership changes.
         /// The axis-aligned child box and exact child center are in the old
         /// support's physical frame. parentSide is the old band's cell width.
@@ -100,5 +110,28 @@ namespace DNDS::Geom::Cartesian
         /// One sample on the rank owning the containing leaf per primitive.
         std::vector<WallIntercept> Quadrature() const;
         std::vector<PhysicalWallCell> OutputCells() const;
+    };
+    /// Collect only support needed by unresolved wall boxes. Every slot
+    /// participates in the same envelope, facet and quadrature rounds.
+    /// The solver uses the same local geometry with its wider leaf support.
+    class StationarySupportBatch
+    {
+        friend class StationaryWallSupport;
+        struct Lane;
+
+    public:
+        template <int dim>
+        struct Input
+        {
+            const CartesianCellSpace<dim> &space;
+            const CartesianSolidMask<dim> &certified;
+            const PreparedBoundaryQueries &boundary;
+            index body;
+            int zone;
+            size_t budget;
+        };
+        using Slot = std::optional<std::variant<Input<2>, Input<3>>>;
+        static std::vector<std::optional<StationaryWallSupport>> Build(
+            const std::shared_ptr<Runtime::CommunicationContext> &control, const std::vector<Slot> &slots);
     };
 }

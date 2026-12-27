@@ -13,6 +13,7 @@
 namespace DNDS::Cauchy
 {
     class RunControl;
+    struct DomainMeshInput;
     class SpatialBatch;
     class IndependentLinearSystems;
     class InterfaceCoupling;
@@ -45,13 +46,19 @@ namespace DNDS::Cauchy
         /// an arbitrary user factory, which must still use identity transforms.
         struct CheckpointGeometry
         {
-            GeometryFactory read;
+            GeometryFactory material;
+            std::vector<std::string> paths;
+            std::optional<TreeOversetSettings> group;
             std::shared_ptr<OversetResume> resume;
             real time = 0;
-            PreparedDomainGeometry operator()(index id, const DomainConfig &domain, const MPIInfo &mpi) const
-            {
-                return read(id, domain, mpi);
-            }
+
+            /// File shards and external material factories are explicit provider
+            /// boundaries. Submit built-in mesh readers and archive reconstruction
+            /// in aligned batches before accepting any domain geometry.
+            std::vector<std::optional<PreparedDomainGeometry>> Restore(
+                const std::shared_ptr<Runtime::CommunicationContext> &control,
+                const std::vector<std::optional<DomainMeshInput>> &inputs) const;
+            PreparedDomainGeometry operator()(index id, const DomainConfig &domain, const MPIInfo &mpi) const;
         };
         struct GeometryFactoryTag
         {

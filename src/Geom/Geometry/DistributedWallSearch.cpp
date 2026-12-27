@@ -1,5 +1,5 @@
 #include "WallPointBatch.hpp"
-#include "WallGather.hpp"
+#include "Geom/Setup/GatherRound.hpp"
 #include "Geom/Setup/MeshGroup.hpp"
 #include "DNDS/Core/CommunicationAnnotations.hpp"
 #include "DNDS/Core/Span.hpp"
@@ -624,7 +624,7 @@ namespace DNDS::Geom
 
             size_t Prepare(Batch &batch)
             {
-                GatherRound gather(batch.control, batch.members.size(), 1);
+                Setup::GatherRound gather(batch.control, batch.members.size(), 1);
                 MPI::LocalStage(batch.control, [&]
                                 { for (Selection &item : batch.members) item.PrepareOwner(); });
                 for (Selection &item : batch.members)

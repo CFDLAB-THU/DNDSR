@@ -4,7 +4,7 @@
 #include "Geom/Cartesian/StaticMeshBatch.hpp"
 #include <cstdlib>
 #include "Cauchy/Core/Simulation.hpp"
-#include "Cauchy/IO/DomainGeometryArchive.hpp"
+#include "Geom/Cartesian/CartesianSolidSnapshot.hpp"
 #include "Geom/Cartesian/StaticMesh.hpp"
 #include "Geom/Cartesian/LogicalSymmetryPlane.hpp"
 #include "Geom/IO/BoundaryCGNS.hpp"
@@ -520,12 +520,28 @@ namespace DNDS::Cauchy
                                                   (!std::filesystem::exists(base + std::string(archiveSuffix)) || !std::filesystem::exists(input) ||
                                                    !std::filesystem::equivalent(base + std::string(archiveSuffix), input)),
                                               "partition archive would overwrite an input mesh or wall");
-        auto sizedGeometry = sized ? BuildSizedBackground(config, placement, *sized) : std::optional<PreparedDomainGeometry>{};
+        using Images = Geom::Cartesian::CartesianSolidSnapshotBatch;
+        const MPIInfo batch(placement.Control());
         std::vector<DomainSetupTimings> fileTimings(bases.size());
-        std::vector<std::optional<DomainMeshInput>> partitions(bases.size());
-        for (auto id : placement.LocalDomains())
-            if (!bases[id].empty() && config.Domains()[id].settings.mesh.kind == "unstructured")
-                partitions[id].emplace(DomainMeshInput{config.Domains()[id], placement.Context(id), fileTimings[id], {}, false});
+        std::vector<std::optional<DomainMeshInput>> partitions(bases.size()), trees(bases.size());
+        std::vector<index> writers;
+        MPI::LocalStage(batch, [&]
+                        {
+            for (auto id : placement.LocalDomains())
+                if (!bases[id].empty())
+                {
+                    writers.push_back(id);
+                    if (wallOnly || sized) continue;
+                    const auto &domain = config.Domains()[id];
+                    auto &requests = domain.settings.mesh.kind == "unstructured" ? partitions : trees;
+                    requests[id].emplace(DomainMeshInput{domain, placement.Context(id), fileTimings[id], {}, false});
+                } });
+        std::vector<std::optional<PreparedDomainGeometry>> geometry(bases.size());
+        if (sized)
+            geometry[*sized] = BuildSizedBackground(config, placement, *sized);
+        else if (!wallOnly && std::any_of(config.Domains().begin(), config.Domains().end(), [](const auto &d)
+                                          { return d.settings.mesh.kind == "cartesian"; }))
+            geometry = ReadCartesianDomains(placement.ControlContext(), trees);
         auto files = ReadDomainMeshes(placement.ControlContext(), partitions);
         if (std::any_of(config.Domains().begin(), config.Domains().end(), [](const auto &domain)
                         { return domain.settings.mesh.kind == "unstructured" && domain.settings.mesh.partitionWallDistance; }))
@@ -539,14 +555,49 @@ namespace DNDS::Cauchy
                         walls[id].emplace(DomainWallInput{*files[id],config.Domains()[id].settings,{}}); });
             EnsureDomainWallDistances(MPIInfo(placement.Control()), walls, placement.ControlContext());
         }
-        for (const auto id : placement.LocalDomains())
-        {
-            if (bases[id].empty())
-                continue;
+        // Capture the original-frame primary cones and tree images before
+        // any writer opens its file. A stronger tree balance claim requires
+        // contact discovery even when its face topology is already available.
+        std::vector<std::optional<Geom::NativeOwnedMeshData>> primary;
+        std::vector<Images::SourceSlot> sources;
+        std::vector<MPI::GroupDescription> inventories;
+        MPI::LocalStage(batch, [&]
+                        {
+            primary.resize(bases.size());
+            sources.resize(bases.size());
+            inventories.resize(bases.size());
+            for (const auto id : writers)
+            {
+                if (files[id])
+                {
+                    const auto &mpi = files[id]->getMPI();
+                    auto &inventory = inventories[id];
+                    inventory.members = mpi.size;
+                    inventory.leader = !mpi.rank;
+                    primary[id].emplace(Geom::NativeMeshAssembler::CaptureLocal(*files[id]->CurrentNativeState(), mpi,
+                        inventory.bytes, Geom::NativeMeshAssembler::CaptureScope::Primary));
+                }
+                if (geometry[id])
+                {
+                    const auto balance = Geom::Cartesian::StaticBalance(sized ? InitialBackgroundSizing(config, *sized, 0)
+                                                                            : config.Domains()[id].settings.mesh.cartesian);
+                    geometry[id]->VisitSource([&](const auto &source) {
+                        using Source = std::decay_t<decltype(source)>;
+                        if constexpr (!std::is_same_v<Source, ssp<Geom::UnstructuredMesh>>)
+                        {
+                            constexpr int dim = std::is_same_v<Source, CartesianDomainSource<2>> ? 2 : 3;
+                            sources[id].emplace(Images::Source<dim>{source.space, source.solid, balance});
+                        }
+                    });
+                }
+            } });
+        MPI::AgreeGroupDescriptions(batch, inventories);
+        auto snapshots = Images::Capture(placement.ControlContext(), sources);
+        Geom::Setup::PrepareGroups(batch, writers, [&](index id)
+                                   {
             const auto &domain = config.Domains()[id];
             const auto context = placement.Context(id);
             const MPIInfo mpi(context->Communicator());
-            DomainSetupTimings timings;
             const auto &settings = domain.settings.mesh;
             const auto compression = SelectHDFOutput(mpi.comm, settings.hdfChunkSize, settings.hdfDeflateLevel,
                                                      settings.hdfBitshuffleLZ4, settings.hdfCompression);
@@ -563,10 +614,8 @@ namespace DNDS::Cauchy
                         symmetry = Geom::Cartesian::LogicalSymmetryPlane::FromSettings(settings.cartesian, settings.dimension).AsBoundarySymmetry();
                     auto wall = Geom::Cartesian::ReadCartesianWallSource(settings.dimension, settings.cartesian.wall, context, symmetry);
                     Geom::WriteBoundaryArchive(wall, path);
-                    continue;
+                    return;
                 }
-                auto geometry = sized ? std::move(*sizedGeometry) : ReadDomainGeometry(domain, mpi, context, timings, {});
-                auto archive = DomainGeometryArchive::Capture(geometry, Geom::Cartesian::StaticBalance(sized ? InitialBackgroundSizing(config, *sized, 0) : settings.cartesian));
                 auto writer = std::make_shared<Serializer::SerializerH5>(mpi);
                 writer->SetChunkAndCompression(compression.chunkSize, {settings.hdfDeflateLevel, settings.hdfBitshuffleLZ4,
                                                                        compression.filter, settings.hdfCompressionLevel});
@@ -576,22 +625,27 @@ namespace DNDS::Cauchy
                     if (!mpi.rank && std::filesystem::path(path).has_parent_path())
                         std::filesystem::create_directories(std::filesystem::path(path).parent_path()); });
                 writer->OpenFile(path, false);
-                archive.Write(context, writer);
+                std::visit([&](const auto &image) {
+                    image.WriteTreeArchive(context, writer, "cartesian_tree");
+                    image.WriteArchive(context, writer, "cartesian_solid");
+                }, snapshots[id].value());
                 writer->CloseFile();
                 if (!mpi.rank)
                     log() << "Cartesian mesh " << domain.placement.name << ": " << path << std::endl;
-                continue;
+                return;
             }
-            auto mesh = std::move(files[id]);
             auto writer = Geom::DefaultPartitionedMeshWriter();
             writer.hdfChunkSize = compression.chunkSize;
             writer.hdfDeflateLevel = settings.hdfDeflateLevel;
             writer.hdfBitshuffleLZ4 = settings.hdfBitshuffleLZ4;
             writer.hdfCompression = compression.filter;
             writer.hdfCompressionLevel = settings.hdfCompressionLevel;
-            Geom::SerializeMesh(*mesh, bases[id], writer);
+            const auto path = std::get<0>(writer.ModifyFilePath(bases[id], mpi, "part_%d", false));
+            auto file = writer.BuildSerializer(mpi);
+            file->OpenFile(path, false);
+            Geom::WriteNativeMeshArchive(primary[id].value(), mpi, file, "meshPart");
+            file->CloseFile();
             if (mpi.rank == 0)
-                log() << "Partitioned mesh " << domain.placement.name << ": " << bases[id] << archiveSuffix << std::endl;
-        }
+                log() << "Partitioned mesh " << domain.placement.name << ": " << bases[id] << archiveSuffix << std::endl; }, "another group failed to write its partition archive");
     }
 }

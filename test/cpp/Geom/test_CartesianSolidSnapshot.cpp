@@ -1,6 +1,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT
 #include "doctest.h"
 #include "Geom/Cartesian/CartesianSolidSnapshot.hpp"
+#include "Geom/Cartesian/CartesianArchiveBatch.hpp"
 #include "Geom/Cartesian/CartesianSpaceBatch.hpp"
 #include "Geom/Cartesian/CartesianActiveComponents.hpp"
 #include "DNDS/MPI/GroupDescriptions.hpp"
@@ -415,6 +416,69 @@ TEST_CASE("Solid migration groups 2D and 3D snapshots with permuted memberships"
         if (mpi.rank == 0)
             images[0].reset();
         CHECK_THROWS(Batch::Replay(control, slots, images));
+    }
+    if (subset != MPI_COMM_NULL)
+        MPI_Comm_free(&subset);
+    MPI_Comm_free(&reversed);
+}
+
+namespace
+{
+    template <int dim>
+    C::CartesianArchiveBatch::Slot ArchiveRows(MPI_Comm group, D::SfcOrdering order)
+    {
+        auto source = Space<dim>(order, 3, true, false, true, group);
+        const auto mask = C::CartesianSolidMask<dim>::Prepare(source, {Slab<dim>(.375, .625)});
+        auto snapshot = C::CartesianSolidSnapshot<dim>::Capture(source, mask);
+        const auto context = source.Mesh().Topology().Context();
+        auto file = std::make_shared<DNDS::Serializer::SerializerJSON>();
+        snapshot.WriteTreeArchive(context, file, "cartesian_tree");
+        snapshot.WriteArchive(context, file, "cartesian_solid");
+        return C::CartesianArchiveBatch::Read(dim, context, file, DNDS::Serializer::ArrayGlobalOffset_Unknown,
+                                              D::BalanceMode::Full);
+    }
+}
+
+TEST_CASE("Archive replay batches periodic contacts and halos after closing the files")
+{
+    using Batch = C::CartesianArchiveBatch;
+    const auto control = R::CommunicationContext::Duplicate(mpi.comm);
+    MPI_Comm reversed = MPI_COMM_NULL, subset = MPI_COMM_NULL;
+    MPI_Comm_split(mpi.comm, 0, -mpi.rank, &reversed);
+    MPI_Comm_split(mpi.comm, mpi.size == 1 || mpi.rank + 1 < mpi.size ? 0 : MPI_UNDEFINED, -mpi.rank, &subset);
+    {
+        std::vector<Batch::Slot> images(3);
+        images[0] = ArchiveRows<3>(reversed, D::SfcOrdering::Hilbert);
+        if (subset != MPI_COMM_NULL)
+            images[2] = ArchiveRows<2>(subset, D::SfcOrdering::Morton);
+        auto bad = images;
+        if (mpi.rank == 0)
+        {
+            auto &rows = std::get<Batch::Image<2>>(*bad[2]).rows;
+            rows.holes = R::Array<uint8_t>(R::RowLayout::Dense(rows.holes.RowCount() + 1, 1));
+        }
+        CHECK_THROWS(Batch::Restore(control, std::move(bad)));
+        const auto before = memberCollectives;
+        observeMembers = true;
+        const auto result = Batch::Restore(control, images);
+        observeMembers = false;
+        CHECK(memberCollectives == before);
+        for (size_t i = 0; i < images.size(); ++i)
+        {
+            REQUIRE(bool(result.spaces[i]) == bool(images[i]));
+            REQUIRE(bool(result.masks[i]) == bool(images[i]));
+            if (!images[i])
+                continue;
+            std::visit([&](const auto &image)
+                       {
+                constexpr int dim = std::decay_t<decltype(image)>::dimension;
+                const auto &space = std::get<C::CartesianCellSpace<dim>>(*result.spaces[i]);
+                const auto &tree = space.Mesh().Topology();
+                CHECK(tree.Codec().Ordering() == image.rows.order);
+                CHECK(tree.Generation() == image.rows.generation);
+                CHECK(space.Mesh().Periodic() == image.rows.periodic);
+                SameSolid(image.solid, space, std::get<C::CartesianSolidMask<dim>>(*result.masks[i])); }, *images[i]);
+        }
     }
     if (subset != MPI_COMM_NULL)
         MPI_Comm_free(&subset);

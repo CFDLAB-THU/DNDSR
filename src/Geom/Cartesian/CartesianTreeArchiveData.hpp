@@ -1,10 +1,31 @@
 #pragma once
 
-#include "CartesianGeometry.hpp"
+#include "PeriodicAxesPolicy.hpp"
+#include "Geom/DyadicTree/Sfc.hpp"
 #include "Geom/IO/ArchiveProtocol.hpp"
 
 namespace DNDS::Geom::Cartesian::TreeArchiveDetail
 {
+    /// File provider output. Leaf order, rank extents, balance and contacts
+    /// must still be checked before these arrays become a mesh.
+    template <int dim>
+    struct Rows
+    {
+        unsigned height;
+        uint64_t generation;
+        DyadicTree::SfcOrdering order;
+        DyadicTree::BalanceMode mode;
+        CartesianRoot<dim> root;
+        PeriodicAxes<dim> periodic;
+        std::array<int32_t, 2 * dim> zones;
+        Runtime::Array<uint32_t> keys;
+        Runtime::Array<uint8_t> holes;
+    };
+
+    template <int dim>
+    Rows<dim> ReadRows(const MPIInfo &mpi, Serializer::SerializerBaseSSP serializer,
+                       const std::string &name, Serializer::ArrayGlobalOffset partition);
+
     template <int dim, class Ordering, class Balance>
     std::string Metadata(unsigned height, Ordering ordering, Balance balance, uint64_t generation,
                          const CartesianRoot<dim> &root, const std::array<int32_t, 2 * dim> &zones,

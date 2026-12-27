@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CartesianSolid.hpp"
+#include "CartesianSpaceBatch.hpp"
 #include "Geom/IO/ArchiveProtocol.hpp"
 #include <variant>
 
@@ -108,6 +109,28 @@ namespace DNDS::Geom::Cartesian
         using Slot = std::optional<std::variant<Input<2>, Input<3>>>;
         using Snapshot = std::optional<std::variant<CartesianSolidSnapshot<2>, CartesianSolidSnapshot<3>>>;
         using Mask = std::optional<std::variant<CartesianSolidMask<2>, CartesianSolidMask<3>>>;
+
+        template <int dim>
+        struct Source
+        {
+            static constexpr int dimension = dim;
+            const CartesianCellSpace<dim> &space;
+            const CartesianSolidMask<dim> &mask;
+            DyadicTree::BalanceMode balance;
+        };
+        using SourceSlot = std::optional<std::variant<Source<2>, Source<3>>>;
+
+        /// Prepare independent partition images before opening files. Face
+        /// balance follows from the publication. Check stronger claims in
+        /// one contact scan across all requesting memberships.
+        static std::vector<Snapshot> Capture(const std::shared_ptr<Runtime::CommunicationContext> &control,
+                                             const std::vector<SourceSlot> &sources);
+
+        /// Archive images already have the destination row order. Borrow
+        /// both tables through one collective exact-key and record halo pass.
+        static std::vector<Mask> ReplayTargets(const std::shared_ptr<Runtime::CommunicationContext> &control,
+                                               const std::vector<CartesianSpaceBatch::Result> &spaces,
+                                               const std::vector<Snapshot> &images);
 
         /// Capture the admitted source and transfer all records by exact leaf key.
         /// Reuse the admitted control context when available.

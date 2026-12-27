@@ -324,7 +324,17 @@ def check_tree_construction(args, commands):
     wall = cart / 'PreparedCartesianWall.cpp'
     facets = cart / 'WallContactBatch.cpp'
     points = geom / 'Boundary/PreparedBoundaryQueries.cpp'
+    archive = cart / 'CartesianArchiveBatch.cpp'
+    snapshots = cart / 'CartesianSolidSnapshot.cpp'
+    support = cart / 'StationaryWallSupport.cpp'
+    refinement = cart / 'StationaryWallRefinement.cpp'
+    restart = Path('src/Cauchy/IO/RestartGeometry.cpp')
     local = {
+        archive: tuple(f'Replay<{dim}>::{op}' for dim in (2, 3) for op in ('Validate', 'Scan', 'Accept')),
+        support: ('Lane::PrepareFacets', 'Lane::Initialize', 'Lane::AcceptBounds', 'Lane::Next', 'Lane::Pack',
+                  'Lane::Retain', 'Lane::Consume', 'Lane::Finish', 'StationaryWallSupport::CheckFaces',
+                  'StationaryWallSupport::MarkFacesForRefinementLocal'),
+        refinement: ('RefineCertificates',),
         mesh: ('ImportCache::CacheWall', 'ImportCache::CachePassive', 'ImportCache::AcceptWall'),
         volume: ('Lane::Next', 'Lane::Answer', 'Lane::Consume', 'Lane::StartMinima', 'Lane::Apply'),
         material: ('Member::Measure', 'PreparedMeshSizing::PosedContributions', 'Metric::Initialize', 'Metric::Smooth'),
@@ -333,14 +343,15 @@ def check_tree_construction(args, commands):
                  'BoundarySearchIndex::Evaluate', 'Lane::Next', 'Lane::Pack', 'Lane::Answer', 'Lane::Consume'),
         wall: tuple(f'Work<{dim}>::{op}' for dim in (2, 3)
                     for op in ('PrepareContacts', 'PrepareQueries', 'Classify', 'Publish')),
-        split: ('Predict', 'Contribute', 'RequestCut', 'Adopt', 'ReadMarks', 'Expand', 'Validate'),
+        split: ('Predict', 'Contribute', 'RequestCut', 'Adopt', 'ReadMarks', 'Expand', 'Validate',
+                'Import::Prepare', 'Import::Publish'),
         contacts: ('Describe', 'Offer', 'Grant', 'Request', 'Answer', 'Consume', 'Publish'),
         spaces: ('FreshMember::RequestGhosts', 'FreshMember::Publish'),
         solids: ('Prepare', 'Publish'),
         sizing: tuple(f'Scan<{dim}>::{name}' for dim in (2, 3) for name in ('Select', 'Evaluate', 'Accept')),
     }
     sources = [checked_source(commands, file) for file in (
-        reader, *local, dyadic / 'LeafRepartition.cpp', geom / 'Setup/EntityHaloBatch.cpp',
+        reader, restart, snapshots, *local, dyadic / 'LeafRepartition.cpp', geom / 'Setup/EntityHaloBatch.cpp',
         geom / 'TreeOverset/ActiveCellFaces.cpp')]
     g = 'DNDS::Geom::'
     c = g + 'Cartesian::'
@@ -358,7 +369,16 @@ def check_tree_construction(args, commands):
     surface = c + 'WallContactBatch::Run'
     boxes = c + 'SizeContributionBatch::Run'
     directories = g + 'PreparedBoundaryQueries::PrepareBatch'
-    gather = g + 'WallSearchDetail::GatherRound::'
+    gather = g + 'Setup::GatherRound::'
+    repair = c + 'StationaryRefinementBatch::Run'
+    envelopes = c + 'StationarySupportBatch::Build'
+    replay = c + 'CartesianArchiveBatch::Restore'
+    images = c + 'CartesianSolidSnapshotBatch::'
+    restore = 'DNDS::Cauchy::Simulation::CheckpointGeometry::Restore'
+    partition = 'DNDS::Cauchy::WritePartitionedMeshes'
+    read_native = 'DNDS::Cauchy::ReadDomainMeshes'
+    collect = d + 'LeafContacts::Build'
+    fixed = [gather + 'PostFixed', gather + 'Wait']
     queries = g + 'BoundaryQueryBatch::Run'
     groups = g + 'Setup::PrepareGroups'
     phases = g + 'Setup::RunMeshPhases'
@@ -367,12 +387,23 @@ def check_tree_construction(args, commands):
     providers = {
         ingress: (reader, ['DNDS::Runtime::CommunicationPolicies::Prepare', build]),
         build: (mesh, [construction + op for op in ('Import', 'Refine', 'Spaces', 'Finish', 'Report')]),
-        construction + 'Import': (mesh, [groups, groups, directories]),
-        directories: (points, ['DNDS::Runtime::CommunicationPolicies::Prepare', gather + 'PostFixed', gather + 'Wait']),
+        construction + 'Import': (mesh, [groups, replay, groups, directories]),
+        directories: (points, ['DNDS::Runtime::CommunicationPolicies::Prepare', *fixed]),
+        restore: (restart, ['DNDS::Runtime::CommunicationPolicies::Prepare', groups, groups, read_native,
+                            replay, ingress]),
+        partition: (reader, ['DNDS::Cauchy::BuildSizedBackground', ingress, read_native,
+                             'DNDS::Cauchy::EnsureDomainWallDistances', 'DNDS::MPI::AgreeGroupDescriptions',
+                             images + 'Capture', groups]),
+        images + 'Capture': (snapshots, ['DNDS::MPI::AgreeGroupDescriptions', collect]),
+        replay: (archive, [branch + 'Restore', collect, fresh, images + 'ReplayTargets']),
+        images + 'ReplayTargets': (snapshots, [images + 'Batch::Project']),
+        branch + 'Restore': (split, fixed),
+        envelopes: (support, fixed),
+        repair: (refinement, [envelopes, mask, collect, collect, fresh, mask]),
         construction + 'Refine': (mesh, [construction + 'Size', construction + 'Spaces', construction + 'Classify',
                                           construction + 'Size', passive, construction + 'Size']),
         construction + 'Classify': (mesh, [grouped_walls]),
-        construction + 'Finish': (mesh, [construction + 'Classify', mask, groups]),
+        construction + 'Finish': (mesh, [construction + 'Classify', mask, repair]),
         grouped_walls: (wall, [surface, queries]),
         passive: (material, [g + 'ReadSerialMeshesOwned', g + 'DeriveAndPartitionNativeMeshesOwned', groups,
                              g + 'NativeMeshTopology::BuildBatch', g + 'NativeMeshAssembler::BuildBatch',
@@ -393,7 +424,8 @@ def check_tree_construction(args, commands):
     }
     # The outer refinement, balance and credit loops have real round
     # dependencies. Only gate loops that traverse independent slots.
-    loops = [ingress, directories, construction + 'Refine', construction + 'Classify', grouped_walls, passive, boxes,
+    loops = [ingress, directories, restore, partition, replay, images + 'Capture', images + 'ReplayTargets',
+             branch + 'Restore', construction + 'Import', construction + 'Refine', construction + 'Classify', grouped_walls, passive, boxes,
              construction + 'Size', construction + 'Spaces', construction + 'Finish',
              rounds + 'EvaluateFields', rounds + 'FindContacts', rounds + 'Split', branch + 'Split',
              branch + 'Member::Recut', fresh, mask]
@@ -409,10 +441,12 @@ def check_tree_construction(args, commands):
         return result.returncode
     if 'LOOP-GATE rejected=0 unmatched=0' not in lines:
         raise ValueError('missing Cartesian construction loop check')
-    check_phase_order(lines, providers, {groups, g + 'Cartesian::BuildStaticMesh',
+    guard = {name: {fixed[0]: (fixed[1], set())} for name in (directories, envelopes, branch + 'Restore')}
+    check_phase_order(lines, providers, {groups, g + 'Cartesian::BuildStaticMesh', *fixed,
+                                         'DNDS::Cauchy::ReadDomainGeometry', c + 'RefineStationaryWall',
                                          c + 'EvaluateDistributedSize', g + 'PreparedBoundaryQueries::ClassifyPoints',
                                          g + 'PreparedBoundaryQueries::NearestWithin',
-                                         'DNDS::Cauchy::PrepareCartesianDomainGeometry'})
+                                         'DNDS::Cauchy::PrepareCartesianDomainGeometry'}, in_flight=guard)
     roots = [line for line in lines if line.startswith('ROOT ')]
     for path, names in local.items():
         for name in names:

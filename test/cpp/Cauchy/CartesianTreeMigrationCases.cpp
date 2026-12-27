@@ -8,6 +8,7 @@
 #include "Cauchy/Geometry/PrepareCartesianDomainGeometry.hpp"
 #include "Cauchy/Core/DomainPlacement.hpp"
 #include "Geom/Cartesian/StaticMeshBatch.hpp"
+#include "Geom/Cartesian/StationaryWallSupport.hpp"
 #include "../Geom/BoundaryWallFixture.hpp"
 #include <numeric>
 
@@ -393,6 +394,8 @@ namespace
     thread_local int recutMemberReductions = 0;
     thread_local int recutMemberGathers = 0;
     thread_local int directoryPosts = 0;
+    thread_local int pendingDirectories = 0;
+    thread_local int maxPendingDirectories = 0;
     struct RecutProbe
     {
         explicit RecutProbe(MPI_Comm control)
@@ -400,6 +403,7 @@ namespace
             recutMemberReductions = 0;
             recutMemberGathers = 0;
             directoryPosts = 0;
+            pendingDirectories = maxPendingDirectories = 0;
             recutControl = control;
         }
         ~RecutProbe() { recutControl = MPI_COMM_NULL; }
@@ -611,6 +615,108 @@ TEST_CASE("Imported wall and repeated passive P1 sizing agree across distributed
     }
 }
 
+TEST_CASE("Stationary wall repair refines fluid center crossings and agrees across batched grids")
+{
+    namespace CT = DNDS::Geom::CartesianInput;
+    using Batch = DNDS::Geom::Cartesian::StaticMeshBatch;
+    using Supports = DNDS::Geom::Cartesian::StationarySupportBatch;
+    using Kind = DNDS::Geom::Cartesian::SolidCellKind;
+    const DNDS::MPIInfo control(MPI_COMM_WORLD);
+    const BoundaryWallTest::Fixture wall(control, 2, {{{-.2, -.73, 0}, {.2, .73, 0}, 41}});
+    const BoundaryWallTest::Fixture other(control, 2, {{{-.2, -.68, 0}, {.2, .82, 0}, 42}});
+    std::array<CT::CartesianMeshSettings, 2> settings;
+    for (size_t slot = 0; slot < settings.size(); ++slot)
+    {
+        auto &s = settings[slot];
+        s.side = 4;
+        s.origin = {-2., -2., 0.};
+        s.height = 6;
+        s.maximumLevel = 5;
+        s.baseSize = 1;
+        s.wall.file = slot ? other.path : wall.path;
+        s.wall.readerRank = control.size - 1;
+        s.wall.maximumFacetsPerRound = 3;
+        s.wall.bodies.push_back({slot ? 42 : 41, slot ? 9 : 7, "imported", {{-1, "Box0"}}, 0, 0});
+        s.wallRefinement.maximumLevel = 5;
+    }
+    const auto controlContext = R::CommunicationContext::Duplicate(control.comm);
+    const std::array contexts{R::CommunicationContext::Duplicate(control.comm), R::CommunicationContext::Duplicate(control.comm)};
+    auto rejected = settings[0];
+    rejected.wallRefinement.maximumLevel = 2; // h=1: both centers are outside the thin wall.
+    std::vector<Batch::Slot> invalid(2);
+    invalid[0].emplace(Batch::Input{2, rejected, contexts[0]});
+    invalid[1].emplace(Batch::Input{2, settings[1], contexts[1]});
+    CHECK_THROWS(Batch::Build(controlContext, invalid));
+
+    std::array<ImportedSizingSnapshot, 2> reference;
+    for (size_t slot = 0; slot < settings.size(); ++slot)
+    {
+        const auto single = C::PrepareCartesianDomainGeometry(2, settings[slot], contexts[slot]);
+        reference[slot] = ImportedSizing(single, slot ? 42 : 41, slot ? 9 : 7);
+        auto unrefined = settings[slot];
+        unrefined.wallRefinement.maximumLevel = -1;
+        const auto original = C::PrepareCartesianDomainGeometry(2, unrefined, contexts[slot]);
+        const auto originalSnapshot = ImportedSizing(original, slot ? 42 : 41, slot ? 9 : 7);
+        CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Max>(int(reference[slot].keys != originalSnapshot.keys), control.comm) > 0);
+        CHECK(reference[slot].badHoleLabels == 0);
+        // The finest repaired boxes at x=0 have width .25. They cross
+        // x=+/-.2, so even a solid center cannot certify the whole box.
+        CHECK(reference[slot].selectedWallHoles == 0);
+    }
+    // Retry after collective rejection using the original settings and context.
+    std::vector<Batch::Slot> slots(2);
+    for (size_t slot = 0; slot < settings.size(); ++slot)
+        slots[slot].emplace(Batch::Input{2, settings[slot], contexts[slot]});
+    auto results = Batch::Build(controlContext, slots);
+    std::vector<Supports::Slot> requests(results.size());
+    for (size_t i = 0; i < results.size(); ++i)
+    {
+        REQUIRE(results[i].has_value());
+        const auto &mesh = std::get<DNDS::Geom::Cartesian::StaticMesh<2>>(*results[i]);
+        const auto &body = settings[i].wall.bodies.front();
+        requests[i].emplace(Supports::Input<2>{mesh.space, mesh.solid, *mesh.wall, body.id, body.zone, 3});
+    }
+    std::vector<std::optional<DNDS::Geom::Cartesian::StationaryWallSupport>> support;
+    {
+        RecutProbe probe(controlContext->Communicator());
+        support = Supports::Build(controlContext, requests);
+        CHECK(recutMemberReductions == 0);
+        CHECK(recutMemberGathers == 0);
+        CHECK(maxPendingDirectories == 2);
+    }
+    for (size_t slot = 0; slot < results.size(); ++slot)
+    {
+        REQUIRE(support[slot].has_value());
+        auto mesh = std::get<DNDS::Geom::Cartesian::StaticMesh<2>>(std::move(*results[slot]));
+        I inside = 0;
+        {
+            const auto read = mesh.space.Mesh().AcquireRead();
+            const auto view = read.HostView();
+            const auto &centers = support[slot]->Centers();
+            REQUIRE(centers.size() == size_t(view.ownedCells));
+            for (I row = 0; row < view.ownedCells; ++row)
+            {
+                const auto x = view.CellCenter(row);
+                const bool solid = std::abs(x[0]) < .2 && x[1] > (slot ? -.68 : -.73) && x[1] < (slot ? .82 : .73);
+                CHECK(centers[row].kind == (solid ? Kind::Hole : Kind::Fluid));
+                if (solid)
+                {
+                    ++inside;
+                    CHECK(support[slot]->CertificateKind(row) == Kind::ForcingBand);
+                    CHECK(centers[row].body == (slot ? 42 : 41));
+                    CHECK(centers[row].zone == (slot ? 9 : 7));
+                }
+            }
+        }
+        CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(inside, control.comm) > 0);
+        C::PreparedDomainGeometry prepared(std::move(mesh.space), std::move(mesh.solid), {}, {}, std::move(mesh.wall), std::move(mesh.passive));
+        const auto actual = ImportedSizing(prepared, slot ? 42 : 41, slot ? 9 : 7);
+        CHECK(actual.keys == reference[slot].keys);
+        CHECK(actual.solidKinds == reference[slot].solidKinds);
+        CHECK(actual.badHoleLabels == 0);
+    }
+}
+
 namespace
 {
     template <int dim>
@@ -742,7 +848,10 @@ extern "C" int MPI_Iallgather(const void *in, int n, MPI_Datatype type, void *ou
                               MPI_Comm comm, MPI_Request *request)
 {
     if (recutControl != MPI_COMM_NULL && comm != recutControl)
+    {
         ++directoryPosts;
+        maxPendingDirectories = std::max(maxPendingDirectories, ++pendingDirectories);
+    }
     return PMPI_Iallgather(in, n, type, out, m, result, comm, request);
 }
 
@@ -987,6 +1096,8 @@ extern "C" int MPI_Ialltoall(const void *in, int n, MPI_Datatype type, void *out
 
 extern "C" int MPI_Waitall(int count, MPI_Request requests[], MPI_Status statuses[])
 {
+    if (recutControl != MPI_COMM_NULL && count)
+        pendingDirectories = 0;
     if (mixedRecut.enabled && count)
     {
         if (mixedRecut.submitted && !mixedRecut.retired)
