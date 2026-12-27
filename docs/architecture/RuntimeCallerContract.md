@@ -55,8 +55,14 @@ lease check itself throws even when called by a solver. A coordinated UT may
 catch an agreed preflight rejection before posting and verify that unused
 reservations were canceled.
 
-The Cauchy executable opts its controller into `MPI::SolverFailureScope`.
-Preflight and collective operator catches then abort at the failure boundary,
+The Cauchy executable and `pyCauchy` opt their controllers into `MPI::SolverFailureScope`.
+An application constructing a C++ `Simulation` with an external mesh factory
+should establish this scope on the control communicator before construction.
+A factory can fail while another member is still in MPI. Outside this scope,
+the grouped setup API assumes that a throwing provider has already coordinated
+its failure within its own membership before the common admission vote.
+
+In solver scope, preflight and collective operator catches abort at the failure boundary,
 with a local diagnostic, in either agreement mode. The optional checks switch
 still controls agreements on success. **In a production solver path, never
 catch and recover from an exception if the try contains any collectively
@@ -82,6 +88,13 @@ outcomes, agree an explicit status after the local calculation and before the ne
 communication phase. Cauchy's rejected `StepResult` is such a domain-wide status; arbitrary
 `std::exception` is not. Python controllers have the same duty and must abort the
 MPI run on unexpected exceptions rather than locally catching and continuing.
+
+During checked FV evaluation outside solver scope, a launcher can reject a
+consumer dependency or a halo publication after the batch has posted.
+`SpatialHalos` retains the first rejection, processes the remaining transfers
+and passes the failure to the next admission already in the schedule.
+The synchronous caller joins outstanding work before releasing input leases.
+Discard unpublished outputs and workspace before a coordinated test retry.
 
 ## Execution, access and final release
 

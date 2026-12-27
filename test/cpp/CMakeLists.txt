@@ -36,10 +36,12 @@ endif()
 message(STATUS "DNDS_TEST_OMP_THREADS: ${DNDS_TEST_OMP_THREADS}")
 
 # These independent numerical/admission oracles exercise NaNs, signed zero,
-# strict singular-value cutoffs and tiny representable singular modes.
+# strict singular-value cutoffs, tiny representable singular modes and
+# exact boundary injection across different Cartesian bank profiles.
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     set_source_files_properties(
         CFV/test_SmallFilteredInverse.cpp CFV/SmallFilteredInverseFixture.cpp
+        CFV/test_CartesianBankCapabilities.cpp
         CFV/CartesianSweepStorageCases.cpp CFV/CartesianRadialCases.cpp
         CFV/CartesianReconstructionAMGFixture.cpp CFV/CartesianReconstructionAMGExportCases.cpp
         CFV/CartesianReconstructionAMGProviderCases.cpp

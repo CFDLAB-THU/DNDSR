@@ -78,33 +78,34 @@ namespace
                 u(iCell, j) = value[j];
         }
     }
-    /// Native CPU-worker launcher with one controlled controller-side rejection.
-    /// The core command runs on a real worker; the following dependent command
-    /// is rejected before acceptance. Correct unwinding must leave no pending
-    /// accesses from the completed prefix.
-    class RejectAuxiliaryDependent final : public R::StreamLauncher
+    /// Reject one submission after accepting a real worker prefix. On ranks
+    /// with a direct mean transfer the second command publishes its halo.
+    /// An empty route can submit a marker at that position instead.
+    class RejectResidualSubmission final : public R::StreamLauncher
     {
         R::EagerEngine _worker{1};
         R::ExecutionStream _stream = _worker.CreateCPUStream();
         std::atomic<bool> _joinRecorded{false};
+        const bool _inject;
         int _computes = 0;
 
     public:
-        std::atomic<bool> rejected{false}, coreCompleted{false};
+        explicit RejectResidualSubmission(bool inject) : _inject(inject) {}
+        std::atomic<bool> rejected{false}, prefixCompleted{false};
         R::ExecutionContext Context() const override { return _stream.Context(); }
         void Submit(Work work, R::CommandKind kind, Retirement retire = {}) override
         {
             DNDS_check_throw_info(kind == R::CommandKind::Compute, "test launcher only accepts compute commands");
             const int command = ++_computes;
-            if (command == 2)
+            if (_inject && command == 2)
             {
                 rejected = true;
-                throw std::runtime_error("controlled auxiliary dependent submission rejection");
+                throw std::runtime_error("controlled residual submission rejection");
             }
             _worker.SubmitOperation(_stream, [this, work = std::move(work)](auto context)
                                     {
                 work(context);
-                coreCompleted = true; }, std::move(retire));
+                prefixCompleted = true; }, std::move(retire));
         }
         void WaitFor(R::StreamEvent event) override { _stream.WaitFor(std::move(event)); }
         R::StreamEvent Record() override
@@ -523,9 +524,19 @@ TEST_CASE("Auxiliary provenance includes DOF row identity when payload buffers a
     pending.cellSpectralSum.emplace(other, original.Owned(), original.Ghost());
     CHECK_THROWS(preparation.Finish(pending));
 }
-TEST_CASE("Synchronous residual completes its queued core before dependent rejection unwinds leases")
+TEST_CASE("Synchronous residual coordinates submission rejection and retires its prefix before retry")
 {
-    const auto mesh = CauchyTest::PeriodicQuads(mpi, 2);
+    int width = 4;
+    bool inject = true;
+    SUBCASE("Every rank has work and rejects locally") {}
+    SUBCASE("One rank rejects while the other members observe the failed batch")
+    {
+        // At eight ranks this includes four empty owners. They can reach a
+        // different number of commands before the next admission agreement.
+        width = 2;
+        inject = mpi.rank == 0;
+    }
+    const auto mesh = CauchyTest::PeriodicQuads(mpi, width);
     C::DomainSettings settings;
     settings.numerics.reconstruction = "constant";
     settings.numerics.cfv.maxOrder = 1;
@@ -541,13 +552,16 @@ TEST_CASE("Synchronous residual completes its queued core before dependent rejec
     auto work = fv.BuildWorkspace(logical), referenceWork = fv.BuildWorkspace(logical);
     R::EagerEngine baseline;
     fv.Evaluate(logical, referenceLogical, *referenceReconstruction, *referenceWork, baseline, baseline.CreateCPUStream());
-    auto launcher = std::make_shared<RejectAuxiliaryDependent>();
+    auto launcher = std::make_shared<RejectResidualSubmission>(inject);
     R::EagerEngine engine(0, std::make_shared<R::AccessTrackingContext>());
     const auto stream = engine.CreateStream(launcher);
-    CHECK_THROWS(fv.Evaluate(logical, resultLogical, *reconstruction, *work, engine, stream));
-    CHECK(launcher->rejected);
-    CHECK(launcher->ObservedJoin());
-    CHECK(launcher->coreCompleted);
+    const auto expectedError = inject ? "controlled residual submission rejection" : "a peer rejected the transfer batch";
+    CHECK_THROWS_WITH_AS(fv.Evaluate(logical, resultLogical, *reconstruction, *work, engine, stream),
+                         doctest::Contains(expectedError), std::exception);
+    CHECK(launcher->rejected.load() == inject);
+    if (inject)
+        CHECK(launcher->ObservedJoin());
+    CHECK(launcher->prefixCompleted);
     {
         auto released = state.Owned().Write();
         released.CancelUnmodified();

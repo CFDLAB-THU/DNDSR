@@ -951,6 +951,13 @@ namespace DNDS::Cauchy
             std::vector<R::TransferOperation> _posted;
             std::exception_ptr _failure;
 
+            void RecordFailure()
+            {
+                MPI::AbortIfSolverFailure("spatial batch preparation failed");
+                if (!_failure)
+                    _failure = std::current_exception();
+            }
+
         public:
             // A local producer can reject input while a previous layer
             // is still live. Keep its first failure, retire that layer and
@@ -966,8 +973,7 @@ namespace DNDS::Cauchy
                 }
                 catch (...)
                 {
-                    MPI::AbortIfSolverFailure("spatial batch preparation failed");
-                    _failure = std::current_exception();
+                    RecordFailure();
                 }
             }
             std::exception_ptr Failure() const { return _failure; }
@@ -1004,10 +1010,21 @@ namespace DNDS::Cauchy
                 size_t next = 0;
                 for (size_t i = 0; i < _posted.size(); ++i)
                 {
-                    if (next < _tickets.size() && _tickets[next].first == i)
-                        schedule.AwaitPublished(std::move(_tickets[next++].second).Accept(std::move(_posted[i])));
-                    else
-                        schedule.Await(_posted[i]);
+                    // A launcher can reject the consumer edge or the host
+                    // publication after the transfer was posted. Retire the
+                    // other edges and report the first local failure at the
+                    // next common admission, before any rank can retry.
+                    try
+                    {
+                        if (next < _tickets.size() && _tickets[next].first == i)
+                            schedule.AwaitPublished(std::move(_tickets[next++].second).Accept(std::move(_posted[i])));
+                        else
+                            schedule.Await(_posted[i]);
+                    }
+                    catch (...)
+                    {
+                        RecordFailure();
+                    }
                 }
                 _posted.clear();
                 _fields.clear();
@@ -1696,7 +1713,9 @@ namespace DNDS::Cauchy
         halos.Post(checked, _rank.Engine(), _rank.Compute(), _rank.Communication());
         halos.Consume(schedule, _rank.Compute());
         checked.LocalStage([&]
-                           { schedule.RecordCompute().WaitHost(); });
+                           {
+            halos.Check();
+            schedule.RecordCompute().WaitHost(); });
     }
 
     void SpatialBatch::PrepareRestoredDonors(const R::CommunicationContext &checked, const std::vector<SpatialInput> &inputs)
