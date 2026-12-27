@@ -45,6 +45,16 @@ namespace DNDS::Geom::WallSearchDetail
                 MPI::Abort(_control, "failed to post wall counts");
         }
 
+        /// One rank-major row per member, prefilled at the local rank.
+        /// The caller validates the agreed width and receive extent before posting.
+        template <class T>
+        void PostFixed(const MPIInfo &group, std::vector<T> &values, int width,
+                       DNDS_RAW_POINTER(abi, "MPI wire type for the wall directory") MPI_Datatype scalar) noexcept
+        {
+            if (MPI_Iallgather(MPI_IN_PLACE, 0, scalar, values.data(), width, scalar, group.comm, &Request()) != MPI_SUCCESS)
+                MPI::Abort(_control, "failed to post wall directory");
+        }
+
         /// Counts and starts are in units of the specified scalar MPI type.
         template <class T>
         void Post(const MPIInfo &group, std::vector<T> &values, DNDS_RAW_POINTER(abi, "MPI wire type for the wall payload") MPI_Datatype scalar,

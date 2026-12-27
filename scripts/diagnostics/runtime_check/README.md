@@ -403,9 +403,13 @@ solid masks. It checks selected local entry points and loops over independent
 slots. A loop that advances to a finer level or another credit round has
 a dependency on the previous result. Those loops are reviewed separately.
 
-The checker counts calls to `PrepareGroups` at the remaining archive,
-imported wall, passive field and repair boundaries. It cannot establish
-the behavior of an erased size callback. The analytical ingress test in
+The checker requires grouped boundary directory posts before the join,
+contact and point rounds, passive source preparation and both sizing
+routes. It counts calls to `PrepareGroups` at the remaining file and
+stationary repair boundaries. It cannot establish the behavior of an
+erased callback. The imported-wall probe isolates directory setup from
+CGNS I/O and counts nonblocking posts, blocking gathers and reductions.
+The analytical ingress test in
 [CartesianTreeMigrationCases.cpp](../../../test/cpp/Cauchy/CartesianTreeMigrationCases.cpp)
 intercepts blocking all-reductions and all-gathers on communicators other
 than the supplied control group. It permits shared decisions and exercises

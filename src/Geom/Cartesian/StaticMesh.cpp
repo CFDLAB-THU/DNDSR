@@ -7,7 +7,8 @@
 #include "Geom/Setup/MeshGroup.hpp"
 #include "MaterialSizing.hpp"
 #include "StationaryWallRefinement.hpp"
-#include <set>
+#include "DNDS/Core/OMP.hpp"
+#include "DNDS/Core/CommunicationAnnotations.hpp"
 #include "DNDS/Serializer/SerializerH5.hpp"
 #include "Geom/Cartesian/CartesianSolidSnapshot.hpp"
 #include "Geom/Cartesian/PreparedCartesianWall.hpp"
@@ -15,7 +16,6 @@
 #include "Geom/IO/BoundaryCGNS.hpp"
 #include "LogicalSymmetryPlane.hpp"
 #include "Geom/Setup/RecordBatch.hpp"
-#include "Geom/Access/GeometryRows.hpp"
 #include <chrono>
 #include <cstdio>
 
@@ -109,78 +109,6 @@ namespace DNDS::Geom::Cartesian
                 field = AnalyticalSizing<dim>(std::move(field), bodies, settings.baseSize, settings.wallResolution, settings.excludeSolidInteriorFromSizing);
         }
 
-        // Project only certified interior spans. Redistribution changes rank
-        // cuts, while every descendant remains in its seed's SFC interval.
-        using Span = std::array<uint64_t, 2>;
-        template <int dim>
-        std::vector<Span> InteriorSpans(const PreparedCartesianWall<dim> &wall,
-                                        const DyadicTree::DistributedDyadicTree<dim> &tree)
-        {
-            std::vector<Span> spans;
-            tree.Context()->LocalStage([&]
-                                       {
-                auto inside = wall.InsideBodies().Read();
-                for (index i = 0; i < tree.OwnedCount(); ++i)
-                {
-                    if (inside.View()[i].size() == 0) continue;
-                    const auto interval = tree.Codec().Interval(tree.OwnedNode(i));
-                    if (!spans.empty() && spans.back()[1] == interval.begin)
-                        spans.back()[1] = interval.end;
-                    else
-                        spans.push_back({interval.begin, interval.end});
-                } });
-            return spans;
-        }
-
-        template <int dim>
-        SizePreparation<dim> ExcludeInterior(std::vector<Span> spans, SizePreparation<dim> caps, real background)
-        {
-            return [spans = std::move(spans), caps = std::move(caps), background](
-                       const auto &tree, const auto &root, auto phase, const auto &keys,
-                       const SizeField<dim> &base, uint64_t version) -> SizeField<dim>
-            {
-                const auto context = tree.Context();
-                std::vector<std::vector<index>> send;
-                context->LocalStage([&]
-                                    {
-                    send.resize(tree.Size());
-                    for (size_t i = 0; i < spans.size(); ++i)
-                    {
-                        const int first = tree.Directory().Owner(spans[i][0]);
-                        const int last = tree.Directory().Owner(spans[i][1] - 1);
-                        for (int peer = first; peer <= last; ++peer)
-                            if (tree.Directory().Cuts()[peer] < tree.Directory().Cuts()[peer+1])
-                                send[peer].push_back(index(i));
-                    } });
-                const auto received = Setup::ExchangeRecords(context, spans, send);
-                SizeField<dim> prepared;
-                if (caps)
-                    prepared = caps(tree, root, phase, keys, base, version);
-                SizeField<dim> result;
-                context->LocalStage([&]
-                                    {
-                    if (!caps) prepared = base;
-                    auto read = received.rows.Read();
-                    const auto rows = ReadGeometryRows<2>(read);
-                    const RootQueryGeometry<dim> geometry(root, tree.Topology().Height());
-                    std::set<std::array<uint64_t, 6>> interior;
-                    // Both source rank order and the full-scan keys are in SFC order.
-                    index i = 0;
-                    for (const auto &key : keys)
-                    {
-                        const auto cell = tree.Codec().Interval(key);
-                        while (i < received.rows.RowCount() && rows(i, 1) <= cell.begin) ++i;
-                        if (i < received.rows.RowCount() && rows(i, 0) <= cell.begin && cell.end <= rows(i, 1))
-                            interior.insert(SolidDetail::BoxControl(geometry.CellBounds(key)));
-                    }
-                    result = [interior = std::move(interior), prepared = std::move(prepared), background, version](const Box<dim> &box) {
-                        if (interior.count(SolidDetail::BoxControl(WorldBox(box))))
-                            return SizeEnvelope{background, background, version};
-                        return prepared(box);
-                    }; });
-                return result;
-            };
-        }
     }
 
     template <int dim>
@@ -279,29 +207,77 @@ namespace DNDS::Geom::Cartesian
             if (requestedBalance > storedBalance)
                 DNDS_check_throw_info(space.Mesh().Periodic().IsBalanced(space.Mesh().Topology(), requestedBalance),
                                       "Cartesian archive fails requested 2:1 balance");
-            std::shared_ptr<const PreparedBoundaryQueries> wall;
-            if (!settings.wall.file.empty())
-            {
-                std::optional<BoundarySymmetry> symmetry;
-                if (settings.wall.symmetrySide >= 0)
-                    context->LocalStage([&]
-                                        {
-                        auto frame = settings;
-                        const auto &root = space.Mesh().Root();
-                        frame.side = root.side;
-                        for (int axis = 0; axis < dim; ++axis)
-                        {
-                            frame.origin[axis] = root.origin[axis];
-                            frame.periodicAxes[axis] = space.Mesh().Periodic().enabled[axis];
-                            for (int column = 0; column < dim; ++column)
-                                frame.axes[axis][column] = root.axes[axis][column];
-                        }
-                        symmetry = LogicalSymmetryPlane::FromSettings(frame, dim).AsBoundarySymmetry(); });
-                wall = std::make_shared<const PreparedBoundaryQueries>(ReadCartesianWall(dim, settings.wall, context, symmetry));
-            }
-            StaticMesh<dim> result{std::move(space), std::move(loaded.second), std::move(wall), nullptr};
+            StaticMesh<dim> result{std::move(space), std::move(loaded.second), nullptr, nullptr};
             return result;
         }
+
+        /// Local cache construction is independent of the construction
+        /// controller, its communication context and its progress callbacks.
+        struct ImportCache
+        {
+            DNDS_LOCAL_OPERATOR static void CacheWall(const BoundaryGeometry &source,
+                                                      const CartesianInput::CartesianMeshSettings &settings, StaticTreeSizing::Imports &imports, std::vector<WallBodyZones> &wallZones)
+            {
+                for (const auto &input : settings.wall.bodies)
+                {
+                    wallZones.push_back({input.id, input.zone, {}});
+                    const real cap = input.size > 0 ? input.size : settings.wallResolution;
+                    if (cap > 0)
+                        imports.rules.emplace(input.id, WallSizeRule{input.id, cap, input.band});
+                }
+                if (!imports.seed && imports.rules.empty())
+                    return;
+                imports.wall = std::cref(source);
+                imports.facets.resize(size_t(source.Size()));
+                OMP::ForSetupRows(0, source.Size(), [&](index row)
+                                  {
+                    const auto body=source.Primitive(row).bodyId;
+                    if(body<0 || (!imports.seed && !imports.rules.count(body))) return;
+                    const auto face=source.PredicateGeometry(row);
+                    auto &facet=imports.facets[row].emplace(ElementsGeometry::PreparedSimplex::Prepare(
+                        ElementsGeometry::P1GeometryView(face.Type(),face.Coordinates().data(),face.Coordinates().cols())));
+                    DNDS_check_throw_info(facet.ValidateGeometry()==ElementsGeometry::QueryStatus::Inside,"invalid wall sizing facet"); });
+            }
+            template <int dim>
+            DNDS_LOCAL_OPERATOR static void AcceptWall(const CartesianWallBatch::Result &result, bool seed,
+                                                       const DyadicTree::DistributedDyadicTree<dim> &tree, StaticTreeSizing::Imports &imports, std::vector<SolidBodyCertificate> &bodies)
+            {
+                const auto &wall = std::get<PreparedCartesianWall<dim>>(*result);
+                if (seed)
+                {
+                    auto inside = wall.InsideBodies().Read();
+                    for (index i = 0; i < tree.OwnedCount(); ++i)
+                    {
+                        if (!inside.View()[i].size())
+                            continue;
+                        const auto interval = tree.Codec().Interval(tree.OwnedNode(i));
+                        auto &spans = imports.spans;
+                        if (!spans.empty() && spans.back()[1] == interval.begin)
+                            spans.back()[1] = interval.end;
+                        else
+                            spans.push_back({interval.begin, interval.end});
+                    }
+                    imports.seed = false;
+                    return;
+                }
+                auto imported = wall.Certificates();
+                bodies.insert(bodies.end(), std::make_move_iterator(imported.begin()), std::make_move_iterator(imported.end()));
+            }
+            DNDS_LOCAL_OPERATOR static void CachePassive(StaticTreeSizing::Imports &imports,
+                                                         const PreparedMeshSizing &passive, const std::vector<SourcePose> &poses,
+                                                         const CartesianInput::CartesianMeshSettings &settings, real minimum)
+            {
+                imports.material = true;
+                imports.contributions = passive.PosedContributions(poses);
+                for (const auto &item : imports.contributions)
+                {
+                    const auto &source = settings.meshSizeSources.at(size_t(item.source));
+                    DNDS_check_throw_info(item.cap >= minimum,
+                                          "inadmissible cap on " + source.file + " persistent cell " + std::to_string(item.persistentCell) +
+                                              " required depth " + std::to_string(std::ceil(std::log2(settings.side / item.cap))));
+                }
+            }
+        };
 
         /// Stable candidate storage through the contact seed, regional pass,
         /// optional material pass and final admission. No phase can mutate
@@ -321,8 +297,7 @@ namespace DNDS::Geom::Cartesian
             std::array<int32_t, 2 * dim> zones;
             SolidGuardSettings guards;
             std::vector<SolidBodyCertificate> bodies;
-            SizePreparation<dim> preparation, sizingPreparation;
-            std::vector<WallSizeRule> surfaceRules;
+            StaticTreeSizing::Imports imports;
             std::vector<WallBodyZones> wallZones;
             std::optional<PreparedBoundaryQueries> boundary;
             std::shared_ptr<const PreparedMeshSizing> passive;
@@ -353,6 +328,11 @@ namespace DNDS::Geom::Cartesian
                 for (int side = 0; side < 2 * dim; ++side)
                     zones[side] = periodic.enabled[side / 2] ? 0 : settings.boundaryZones[side];
                 ConfigureSizing<dim>(settings, field, adaptation, bodies);
+                imports.background = settings.baseSize;
+                imports.contact = settings.wallResolution;
+                imports.exclude = settings.excludeSolidInteriorFromSizing;
+                imports.seed = Seed();
+                imports.budget = batch;
                 guards.maximumHoleVolumeFraction = settings.maximumHoleVolumeFraction;
                 guards.minimumActiveVolumeFraction = settings.minimumActiveVolumeFraction;
                 for (const auto &point : settings.requiredFluidProbes)
@@ -362,129 +342,42 @@ namespace DNDS::Geom::Cartesian
                 stage.emplace(progress.Stage("mesh/tree-initialize"));
             }
 
-            SizeField<dim> ApplyInterior(SizeField<dim> prepared) const
-            {
-                context->LocalStage([&]
-                                    { prepared = AnalyticalSizing<dim>(std::move(prepared), bodies, settings.baseSize, settings.wallResolution, true); });
-                return prepared;
-            }
-
-            void ReadWall()
+            /// Archives define their own geometry frame, including which
+            /// root side is a symmetry plane. Only the physical source is
+            /// read here. Directory preparation follows all file providers.
+            void ReadWall(const Ingress::Result &archive, std::optional<PreparedBoundaryQueries::Input> &input)
             {
                 auto stage = progress.Stage("mesh/read-boundary");
-                std::vector<WallSizeRule> sizing;
-                context->LocalStage([&]
-                                    {
-                    for (const auto &input : settings.wall.bodies)
-                    {
-                        wallZones.push_back({input.id, input.zone, {}});
-                        const real cap = input.size > 0 ? input.size : settings.wallResolution;
-                        if (cap > 0)
-                            sizing.push_back({input.id, cap, input.band});
-                        surfaceRules.push_back({input.id, cap > 0 ? cap : settings.baseSize, 0});
-                    } });
-                boundary.emplace(ReadCartesianWall(dim, settings.wall, context,
-                                                   settings.wall.symmetrySide < 0 ? std::optional<BoundarySymmetry>{} : std::optional<BoundarySymmetry>{LogicalSymmetryPlane::FromSettings(settings, dim).AsBoundarySymmetry()}));
-
-                if (!sizing.empty())
-                    sizingPreparation = PreparedWallSizing<dim>::Prepare(
-                                            boundary->Source(), context, std::move(sizing), {size_t(settings.wall.maximumFacetsPerRound), 1})
-                                            .Preparation();
-                if (!Seed())
-                {
-                    preparation = std::move(sizingPreparation);
-                    return;
-                }
-                auto surface = PreparedWallSizing<dim>::Prepare(boundary->Source(), context, std::move(surfaceRules),
-                                                                {batch, 1, settings.baseSize});
-                preparation = [this, surface = std::move(surface)](const auto &current, const auto &frame,
-                                                                   auto phase, const auto &keys, const auto &base, uint64_t version)
-                {
-                    if (!sizingPreparation)
-                        return ApplyInterior(surface.Evaluate(current, frame, phase, keys, base, version));
-                    auto all = sizingPreparation(current, frame, phase, keys, base, version);
-                    return ApplyInterior(surface.Evaluate(current, frame, phase, keys, all, version));
-                };
+                std::optional<BoundarySymmetry> symmetry;
+                if (settings.wall.symmetrySide >= 0)
+                    context->LocalStage([&]
+                                        {
+                        auto frame=settings;
+                        if(archive)
+                        {
+                            const auto &mesh=std::get<StaticMesh<dim>>(*archive).space.Mesh();
+                            frame.side=mesh.Root().side;
+                            for(int axis=0;axis<dim;++axis)
+                            {
+                                frame.origin[axis]=mesh.Root().origin[axis];
+                                frame.periodicAxes[axis]=mesh.Periodic().enabled[axis];
+                                for(int column=0;column<dim;++column)
+                                    frame.axes[axis][column]=mesh.Root().axes[axis][column];
+                            }
+                        }
+                        symmetry=LogicalSymmetryPlane::FromSettings(frame,dim).AsBoundarySymmetry(); });
+                auto source = ReadCartesianWallSource(dim, settings.wall, context, std::move(symmetry));
+                input.emplace(PreparedBoundaryQueries::Input{std::move(source), context, {size_t(settings.wall.maximumRequestsPerRound)}});
             }
 
-            void Classify(const CartesianSpaceBatch::Result &result, bool seed)
+            void RequestWall(CartesianWallBatch::Slot &slot, const CartesianSpaceBatch::Result &result, bool seed)
             {
                 const auto &space = std::get<CartesianCellSpace<dim>>(*result);
-                if (seed)
-                {
-                    const auto classified = PreparedCartesianWall<dim>::Prepare(space, *boundary, wallZones, {}, {batch, 1});
-                    auto spans = InteriorSpans(classified, *tree);
-                    context->LocalStage([&]
-                                        {
-                        preparation = ExcludeInterior<dim>(std::move(spans), std::move(sizingPreparation), settings.baseSize);
-                        if (!bodies.empty())
-                            preparation = [this, imported = std::move(preparation)](const auto &...args)
-                            { return ApplyInterior(imported(args...)); }; });
-                    return;
-                }
-                auto wallStage = progress.Stage("mesh/tree-wall");
-                auto prepared = PreparedCartesianWall<dim>::Prepare(space, *boundary, std::move(wallZones),
-                                                                    guards.requiredFluidProbes, {batch, 1});
-                context->LocalStage([&]
-                                    {
-                    auto imported = prepared.Certificates();
-                    bodies.insert(bodies.end(), std::make_move_iterator(imported.begin()), std::make_move_iterator(imported.end())); });
+                slot.emplace(CartesianWallBatch::Input<dim>{space, *boundary, wallZones, seed ? std::vector<tPoint>{} : guards.requiredFluidProbes, {batch, 1}});
             }
-
-            void ReadPassive()
-            {
-                volumeStage.emplace(progress.Stage("mesh/volume-sizing"));
-                passive = std::make_shared<PreparedMeshSizing>(dim, settings, context);
-                auto contributions = passive->Contributions(request.motion);
-                context->LocalStage([&]
-                                    {
-                    for(const auto &item:contributions)
-                    {
-                        const auto &source=settings.meshSizeSources.at(size_t(item.source));
-                        DNDS_check_throw_info(item.cap>=std::max({request.minimumPassiveCap,adaptation.minimumSide,std::ldexp(root.side,-settings.maximumLevel)}),
-                            "inadmissible cap on "+source.file+" persistent cell "+std::to_string(item.persistentCell)+
-                            " required depth "+std::to_string(std::ceil(std::log2(root.side/item.cap))));
-                    } });
-                // Rebuild the remote cap table for the current ownership at
-                // each split and on the final balanced publication. Imported
-                // interior spans and analytical solids wrap the complete field.
-                const bool admitted = Seed();
-                preparation = [this, admitted, walls = std::move(preparation), contributions = std::move(contributions)](const auto &current, const auto &frame, auto phase, const auto &keys,
-                                                                                                                         const auto &base, uint64_t version)
-                {
-                    auto caps = EvaluateDistributedSize(current, frame, contributions, settings.baseSize, version, nullptr,
-                                                        bool(periodic.Mask()), adaptation.sizingRoute);
-                    SizeField<dim> merged;
-                    context->LocalStage([&]
-                                        {
-                        DNDS_check_throw_info(keys.size()==caps.size(),"incomplete passive sizing scan");
-                        const RootQueryGeometry<dim> geometry(frame,current.Topology().Height());
-                        std::map<std::array<uint64_t,6>,real> limits;
-                        for(size_t j=0;j<caps.size();++j)
-                        {
-                            if(caps[j]>=settings.baseSize)continue;
-                            const auto key=SolidDetail::BoxControl(geometry.CellBounds(keys[j]));
-                            auto &limit=limits.try_emplace(key,caps[j]).first->second;
-                            limit=std::min(limit,caps[j]);
-                        }
-                        merged=[limits=std::move(limits),base](const Box<dim> &box){
-                            auto value=base(box);
-                            if(auto it=limits.find(SolidDetail::BoxControl(WorldBox(box)));it!=limits.end())
-                                value.lower=std::min(value.lower,it->second);
-                            return value;
-                        }; });
-                    if (walls)
-                        merged = walls(current, frame, phase, keys, merged, version);
-                    if (!admitted && settings.excludeSolidInteriorFromSizing)
-                        context->LocalStage([&]
-                                            { merged = AnalyticalSizing<dim>(std::move(merged), bodies, settings.baseSize, settings.wallResolution, true); });
-                    return merged;
-                };
-            }
-
             void SetSize(StaticTreeSizing::Slot &slot)
             {
-                slot.emplace(StaticTreeSizing::Input<dim>{*tree, root, field, adaptation, periodic, preparation, contacts, sizing});
+                slot.emplace(StaticTreeSizing::Input<dim>{*tree, root, field, adaptation, periodic, imports, bodies, contacts, sizing});
             }
 
             void SetSpace(CartesianSpaceBatch::FreshSlot &slot)
@@ -540,14 +433,14 @@ namespace DNDS::Geom::Cartesian
         {
             using Members = std::vector<std::reference_wrapper<TreeMember>>;
             Setup::MeshGroup<TreeMember> group;
-            Members fresh, archives, seeded, walls, passive, repairs;
+            Members fresh, archives, seeded, imports, walls, passive, repairs;
             std::vector<Ingress::Result> results;
-            bool hasSeed = false, hasPassive = false, profile = false;
+            bool hasSeed = false, hasPassive = false, profile = false, hasWalls = false, hasImports = false;
 
             Construction(const MPIInfo &control, const std::shared_ptr<Runtime::CommunicationContext> &context,
                          const std::vector<Ingress::Slot> &inputs) : group(control, context, inputs)
             {
-                std::array<int, 3> live{};
+                std::array<int, 5> live{};
                 MPI::LocalStage(control, [&]
                                 {
                     results.resize(inputs.size());
@@ -555,6 +448,7 @@ namespace DNDS::Geom::Cartesian
                     {
                         const auto &s = m.request.settings;
                         if (s.wallRefinement.maximumLevel >= 0) repairs.emplace_back(m);
+                        if (!s.wall.file.empty()) imports.emplace_back(m);
                         if (!s.archive.empty())
                         {
                             archives.emplace_back(m);
@@ -570,11 +464,13 @@ namespace DNDS::Geom::Cartesian
                         live[2] |= m.request.profile;
                     }
                     live[0] = !seeded.empty();
-                    live[1] = !passive.empty(); });
+                    live[1] = !passive.empty(); live[3]=!walls.empty(); live[4]=!imports.empty(); });
                 MPI::AllreduceInPlace<MPI::Reduction::Max>(live, control.comm);
                 hasSeed = live[0];
                 hasPassive = live[1];
                 profile = live[2];
+                hasWalls = live[3];
+                hasImports = live[4];
             }
 
             void Import()
@@ -587,9 +483,29 @@ namespace DNDS::Geom::Cartesian
                                 {
                     for (TreeMember &m : fresh)
                         std::visit([](auto &c) { c.Initialize(); }, m.state); });
-                Setup::PrepareGroups(group.control, walls, [](TreeMember &m)
-                                     { std::visit([](auto &c)
-                                                  { c.ReadWall(); }, m.state); }, "Cartesian wall import failed");
+                if (!hasImports)
+                    return;
+                std::vector<std::optional<PreparedBoundaryQueries::Input>> sources;
+                MPI::LocalStage(group.control, [&]
+                                { sources.resize(results.size()); });
+                Setup::PrepareGroups(group.control, imports, [&](TreeMember &m)
+                                     { std::visit([&](auto &c)
+                                                  { c.ReadWall(results[m.slot], sources[m.slot]); }, m.state); }, "Cartesian wall import failed");
+                auto prepared = PreparedBoundaryQueries::PrepareBatch(group.context, sources);
+                MPI::LocalStage(group.control, [&]
+                                {
+                    for(TreeMember &m:imports)
+                    {
+                        auto &boundary=prepared[m.slot].value();
+                        if(auto &result=results[m.slot])
+                            std::visit([&](auto &mesh){
+                                mesh.wall=std::make_shared<const PreparedBoundaryQueries>(std::move(boundary));
+                            },*result);
+                        else std::visit([&](auto &c){
+                            c.boundary.emplace(std::move(boundary));
+                            ImportCache::CacheWall(c.boundary->Source(),c.settings,c.imports,c.wallZones);
+                        },m.state);
+                    } });
             }
 
             void Size(const Members &members, const std::string &name)
@@ -623,31 +539,63 @@ namespace DNDS::Geom::Cartesian
                 return spaces;
             }
 
+            void Classify(const std::vector<CartesianSpaceBatch::Result> &spaces, bool seed)
+            {
+                const auto &members = seed ? seeded : walls;
+                std::vector<CartesianWallBatch::Slot> slots;
+                std::vector<Diagnostics::SetupProgress::Scope> stages;
+                MPI::LocalStage(group.control, [&]
+                                {
+                    slots.resize(results.size());
+                    for(TreeMember &m:members)
+                    {
+                        if(!seed) stages.emplace_back(m.request.progress.Stage("mesh/tree-wall"));
+                        std::visit([&](auto &c){c.RequestWall(slots[m.slot],spaces[m.slot],seed);},m.state);
+                    } });
+                auto classified = CartesianWallBatch::Build(group.context, std::move(slots));
+                MPI::LocalStage(group.control, [&]
+                                {
+                    for(TreeMember &m:members)
+                        std::visit([&](auto &c){ImportCache::AcceptWall(classified[m.slot],seed,*c.tree,c.imports,c.bodies);},m.state); });
+            }
+
             void Refine()
             {
                 if (hasSeed)
                 {
                     Size(seeded, "contact");
                     auto seeds = Spaces(true);
-                    Setup::PrepareGroups(group.control, seeded, [&](TreeMember &m)
-                                         { std::visit([&](auto &c)
-                                                      { c.Classify(seeds[m.slot], true); }, m.state); }, "Cartesian seed classification failed");
+                    Classify(seeds, true);
                 }
                 Size(fresh, "base");
                 if (hasPassive)
                 {
-                    Setup::PrepareGroups(group.control, passive, [&](TreeMember &m)
-                                         { std::visit([](auto &c)
-                                                      { c.ReadPassive(); }, m.state); }, "Cartesian passive mesh import failed");
+                    std::vector<std::optional<PreparedMeshSizing::Input>> sources;
+                    MPI::LocalStage(group.control, [&]
+                                    {
+                        sources.resize(results.size());
+                        for(TreeMember &m:passive)
+                        {
+                            std::visit([](auto &c){c.volumeStage.emplace(c.progress.Stage("mesh/volume-sizing"));},m.state);
+                            sources[m.slot].emplace(PreparedMeshSizing::Input{m.request.dimension,m.request.settings,m.request.context});
+                        } });
+                    auto prepared = PreparedMeshSizing::PrepareBatch(group.context, sources);
+                    MPI::LocalStage(group.control, [&]
+                                    {
+                        for(TreeMember &m:passive) std::visit([&](auto &c){
+                            c.passive=std::move(prepared[m.slot]);
+                            const auto poses=c.passive->ResolvePoses(c.request.motion);
+                            ImportCache::CachePassive(c.imports,*c.passive,poses,c.settings,
+                                std::max({c.request.minimumPassiveCap,c.adaptation.minimumSide,std::ldexp(c.root.side,-c.settings.maximumLevel)}));
+                        },m.state); });
                     Size(passive, "passive");
                 }
             }
 
             void Finish(std::vector<CartesianSpaceBatch::Result> &spaces)
             {
-                Setup::PrepareGroups(group.control, walls, [&](TreeMember &m)
-                                     { std::visit([&](auto &c)
-                                                  { c.Classify(spaces[m.slot], false); }, m.state); }, "Cartesian wall classification failed");
+                if (hasWalls)
+                    Classify(spaces, false);
                 std::vector<CartesianSolidBatch::Slot> masks;
                 MPI::LocalStage(group.control, [&]
                                 {

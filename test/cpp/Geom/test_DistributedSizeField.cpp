@@ -2,6 +2,7 @@
 #include "doctest.h"
 #include "NativeMeshOverlapFixture.hpp"
 #include "Geom/Cartesian/DistributedSizeField.hpp"
+#include "Geom/Cartesian/SizeContributionBatch.hpp"
 #include "Geom/Cartesian/CartesianTreeMesh.hpp"
 
 namespace C = DNDS::Geom::Cartesian;
@@ -504,6 +505,14 @@ static void CheckRotatedOracle(D::SfcOrdering order)
     C::DistributedSizeCounters totals;
     const auto caps = C::EvaluateDistributedSize(tree, root, mpi.rank ? std::vector<C::SizeContribution>{} : sources, 1, 1, &totals);
     CHECK(C::EvaluateDistributedSize(tree, root, mpi.rank ? std::vector<C::SizeContribution>{} : sources, 1, 1, nullptr, false, C::SizingRoute::Source) == caps);
+    // Compare both grouped transports with the full leaf oracle below.
+    const auto local = mpi.rank ? std::vector<C::SizeContribution>{} : sources;
+    std::vector<double> fromSource, fromOwner;
+    using Batch = C::SizeContributionBatch;
+    Batch::Run(context, {Batch::Input<dim>{tree, root, local, 1, false, C::SizingRoute::Source, fromSource},
+                         Batch::Input<dim>{tree, root, local, 1, false, C::SizingRoute::BackgroundOwner, fromOwner}});
+    CHECK(fromSource == caps);
+    CHECK(fromOwner == caps);
     for (DNDS::index row = 0; row < tree.OwnedCount(); ++row)
     {
         const auto key = tree.OwnedNode(row);
@@ -533,6 +542,31 @@ TEST_CASE("World and normalized closed-box caps agree with exhaustive leaf tests
         CheckRotatedOracle<2>(order);
         CheckRotatedOracle<3>(order);
     }
+}
+
+TEST_CASE("Grouped 3D sizing continues long hit lists across empty senders")
+{
+    const auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    using Batch = C::SizeContributionBatch;
+    const auto tree = D::DistributedDyadicTree<3>::Uniform(context, 21, 4, D::SfcOrdering::Hilbert);
+    const C::CartesianRoot<3> root;
+    std::vector<C::SizeContribution> sources;
+    if (mpi.rank == mpi.size - 1)
+        sources.push_back({{G::tPoint::Zero(), G::tPoint::Ones()}, .0625});
+    std::vector<double> reduced, direct;
+    std::vector<Batch::Slot> inputs{
+        Batch::Input<3>{tree, root, sources, 1, true, C::SizingRoute::Source, reduced},
+        Batch::Input<3>{tree, root, sources, 1, true, C::SizingRoute::BackgroundOwner, direct}};
+    // A failure on the only source must be visible to the receive-only
+    // ranks. Retry on the same control and input buffers.
+    if (!sources.empty())
+        sources.front().support.lower[0] = -.1;
+    CHECK_THROWS(Batch::Run(context, inputs));
+    if (!sources.empty())
+        sources.front().support.lower[0] = 0;
+    Batch::Run(context, inputs);
+    CHECK(reduced == std::vector<double>(size_t(tree.OwnedCount()), .0625));
+    CHECK(direct == reduced);
 }
 
 TEST_CASE("A local lattice support has no outgoing payload and rounding alone cannot set a cap")

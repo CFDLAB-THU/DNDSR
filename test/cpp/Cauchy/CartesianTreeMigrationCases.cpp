@@ -6,6 +6,9 @@
 #include "Cauchy/Core/Simulation.hpp"
 #include "Cauchy/Core/DomainMesh.hpp"
 #include "Cauchy/Geometry/PrepareCartesianDomainGeometry.hpp"
+#include "Cauchy/Core/DomainPlacement.hpp"
+#include "Geom/Cartesian/StaticMeshBatch.hpp"
+#include "../Geom/BoundaryWallFixture.hpp"
 #include <numeric>
 
 namespace
@@ -383,6 +386,65 @@ namespace
             }
         }
     }
+
+    // Count only blocking member reductions, scoped to the batch. Control
+    // agreement and the explicitly grouped nonblocking route posts are legal.
+    thread_local MPI_Comm recutControl = MPI_COMM_NULL;
+    thread_local int recutMemberReductions = 0;
+    thread_local int recutMemberGathers = 0;
+    thread_local int directoryPosts = 0;
+    struct RecutProbe
+    {
+        explicit RecutProbe(MPI_Comm control)
+        {
+            recutMemberReductions = 0;
+            recutMemberGathers = 0;
+            directoryPosts = 0;
+            recutControl = control;
+        }
+        ~RecutProbe() { recutControl = MPI_COMM_NULL; }
+    };
+
+    struct ImportedSizingSnapshot
+    {
+        std::vector<uint64_t> keys;
+        std::array<uint64_t, 3> solidKinds{};
+        uint64_t cappedLeaves = 0;
+        uint64_t selectedWallHoles = 0;
+        uint64_t badHoleLabels = 0;
+    };
+
+    ImportedSizingSnapshot ImportedSizing(const C::PreparedDomainGeometry &prepared, I body = 41, int zone = 7)
+    {
+        ImportedSizingSnapshot result;
+        prepared.VisitSource([&](const auto &geometry)
+                             {
+            using Source = std::decay_t<decltype(geometry)>;
+            if constexpr (!std::is_same_v<Source, DNDS::ssp<T::G::UnstructuredMesh>>)
+            {
+                const auto &tree = geometry.space.Mesh().Topology();
+                const auto solid = geometry.solid.AcquireRead();
+                for (I row = 0; row < tree.OwnedCount(); ++row)
+                {
+                    const auto key = tree.OwnedNode(row);
+                    result.keys.insert(result.keys.end(), key.anchor.begin(), key.anchor.end());
+                    result.keys.push_back(key.level);
+                    const auto record = solid.HostView().Record(row);
+                    result.keys.push_back(static_cast<uint64_t>(record.kind));
+                    result.keys.push_back(static_cast<uint64_t>(record.body));
+                    result.keys.push_back(static_cast<uint64_t>(record.zone));
+                    ++result.solidKinds.at(static_cast<size_t>(record.kind));
+                    if (record.kind == DNDS::Geom::Cartesian::SolidCellKind::Hole)
+                    {
+                        ++result.selectedWallHoles;
+                        result.badHoleLabels += record.body != body || record.zone != zone;
+                    }
+                    if (key.level >= 4)
+                        ++result.cappedLeaves;
+                }
+            } });
+        return result;
+    }
 }
 
 TEST_CASE("Cartesian ownership routes preserve exact cell fields holes halos and source lifetime")
@@ -398,24 +460,159 @@ TEST_CASE("Common Cartesian Simulation migration retains fixed-work BDF DITR pMG
     Trajectory<2>(false, 2);
 }
 
-namespace
+TEST_CASE("Imported wall and repeated passive P1 sizing agree across distributed reduction routes")
 {
-    // Count only blocking member reductions, scoped to the batch. Control
-    // agreement and the explicitly grouped nonblocking route posts are legal.
-    thread_local MPI_Comm recutControl = MPI_COMM_NULL;
-    thread_local int recutMemberReductions = 0;
-    thread_local int recutMemberGathers = 0;
-    struct RecutProbe
+    namespace CT = DNDS::Geom::CartesianInput;
+    const DNDS::MPIInfo control(MPI_COMM_WORLD);
+    const BoundaryWallTest::Fixture wall(control, 2, {{{-.55, -.55, 0}, {.55, .55, 0}, 41}});
+    const BoundaryWallTest::Fixture otherWall(control, 2, {{{.2, -.8, 0}, {1.4, .4, 0}, 42}});
+    const auto sourcePath = (std::filesystem::path(__FILE__).parent_path().parent_path().parent_path().parent_path() /
+                             "data/mesh/UniformSquare_10.cgns")
+                                .string();
+
+    auto makeSettings = [&](const std::string &route)
     {
-        explicit RecutProbe(MPI_Comm control)
-        {
-            recutMemberReductions = 0;
-            recutMemberGathers = 0;
-            recutControl = control;
-        }
-        ~RecutProbe() { recutControl = MPI_COMM_NULL; }
+        CT::CartesianMeshSettings settings;
+        settings.side = 6;
+        settings.origin = {-3., -3., 0.};
+        settings.height = 6;
+        settings.maximumLevel = 5;
+        settings.baseSize = .75;
+        settings.wallResolution = .375;
+        settings.sizingRoute = route;
+        settings.construction.redistribution = "always";
+        settings.wall.file = wall.path;
+        settings.wall.readerRank = control.size - 1;
+        settings.wall.maximumRequestsPerRound = 3;
+        settings.wall.maximumFacetsPerRound = 3;
+        settings.wall.bodies.push_back({41, 7, "imported", {{-1, "Box0"}}, .375, .75});
+        CT::CartesianMeshSourceSettings passive;
+        passive.file = sourcePath;
+        passive.metric = "maximumEdge";
+        passive.multiplier = 2.25;
+        passive.averageMinPasses = 1;
+        settings.meshSizeSources = {passive, passive};
+        settings.meshSizeSources.back().averageMinPasses = 0;
+        settings.excludeSolidInteriorFromSizing = true;
+        return settings;
     };
 
+    const auto build = [&](const std::string &route, bool wallSizing = true)
+    {
+        auto settings = makeSettings(route);
+        if (!wallSizing)
+        {
+            settings.wallResolution = 0;
+            settings.wall.bodies.front().size = 0;
+            settings.wall.bodies.front().band = 0;
+        }
+        return C::PrepareCartesianDomainGeometry(2, settings, R::CommunicationContext::Duplicate(control.comm));
+    };
+    const auto ownerReduced = build("backgroundOwner");
+    const auto sourceReduced = build("source");
+    const auto contactOnly = build("backgroundOwner", false);
+    const auto expected = ImportedSizing(ownerReduced);
+    const auto actual = ImportedSizing(sourceReduced);
+    const auto contact = ImportedSizing(contactOnly);
+    REQUIRE(expected.keys == actual.keys);
+    CHECK(expected.solidKinds == actual.solidKinds);
+    CHECK(expected.cappedLeaves == actual.cappedLeaves);
+    CHECK(expected.selectedWallHoles == actual.selectedWallHoles);
+    CHECK(expected.badHoleLabels == 0);
+    CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Max>(int(expected.keys != contact.keys), control.comm) > 0);
+    CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(expected.solidKinds[2], control.comm) > 0);
+    CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(expected.selectedWallHoles, control.comm) > 0);
+    CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(expected.cappedLeaves, control.comm) > 0);
+
+    // A second import has its own geometry and wall sizing policy; reusing
+    // the first import's labels or contact bands must be observable.
+    auto other = makeSettings("backgroundOwner");
+    other.wall.file = otherWall.path;
+    other.wall.bodies.front() = {42, 9, "other", {{-1, "Box0"}}, .375, 0};
+    other.excludeSolidInteriorFromSizing = false;
+    const auto second = C::PrepareCartesianDomainGeometry(2, other, R::CommunicationContext::Duplicate(control.comm));
+    const auto secondSnapshot = ImportedSizing(second, 42, 9);
+    CHECK(secondSnapshot.badHoleLabels == 0);
+    CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(secondSnapshot.selectedWallHoles, control.comm) > 0);
+    CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Max>(int(secondSnapshot.keys != expected.keys), control.comm) > 0);
+
+    // Exercise the same imports in one production batch with reversed,
+    // overlapping groups. The final rank is control-only when possible.
+    std::vector<int> firstRanks, secondRanks;
+    const int participants = control.size > 2 ? control.size - 1 : control.size;
+    for (int r = participants - 1; r >= 0; --r)
+    {
+        firstRanks.push_back(r);
+        if (r > 0 || participants == 1)
+            secondRanks.push_back(r);
+    }
+    std::reverse(secondRanks.begin(), secondRanks.end());
+    C::DomainPlacement placement(control.comm, {{"first", firstRanks}, {"second", secondRanks}});
+    auto firstSettings = makeSettings("source");
+    auto secondSettings = other;
+    firstSettings.wall.readerRank = int(firstRanks.size()) - 1;
+    secondSettings.wall.readerRank = int(secondRanks.size()) - 1;
+    std::array<std::optional<ImportedSizingSnapshot>, 2> reference;
+    for (I slot = 0; slot < 2; ++slot)
+        if (placement.DomainRank(slot) >= 0)
+        {
+            const auto &settings = slot ? secondSettings : firstSettings;
+            const auto single = C::PrepareCartesianDomainGeometry(2, settings, placement.Context(slot));
+            reference[size_t(slot)] = ImportedSizing(single, slot ? 42 : 41, slot ? 9 : 7);
+        }
+    using Batch = DNDS::Geom::Cartesian::StaticMeshBatch;
+    std::vector<Batch::Slot> slots(2);
+    if (placement.DomainRank(0) >= 0)
+        slots[0].emplace(Batch::Input{2, firstSettings, placement.Context(0)});
+    if (placement.DomainRank(1) >= 0)
+        slots[1].emplace(Batch::Input{2, secondSettings, placement.Context(1)});
+    auto results = Batch::Build(placement.ControlContext(), slots);
+
+    // Isolate directory preparation from the blocking CGNS reader. Even
+    // the rank outside both groups must enter admission and rejection.
+    using Queries = DNDS::Geom::PreparedBoundaryQueries;
+    std::vector<std::optional<Queries::Input>> directories(results.size());
+    int expectedPosts = 0;
+    for (size_t slot = 0; slot < results.size(); ++slot)
+        if (results[slot])
+        {
+            const auto &wallSource = std::get<DNDS::Geom::Cartesian::StaticMesh<2>>(*results[slot]).wall;
+            directories[slot].emplace(Queries::Input{wallSource->Source(), placement.Context(slot), wallSource->Settings()});
+            ++expectedPosts;
+        }
+    auto invalid = directories;
+    if (placement.DomainRank(0) == 0)
+        invalid[0]->settings.maximumPointBytes = 0;
+    CHECK_THROWS(Queries::PrepareBatch(placement.ControlContext(), invalid));
+    {
+        RecutProbe probe(placement.Control());
+        const auto rebuilt = Queries::PrepareBatch(placement.ControlContext(), directories);
+        CHECK(recutMemberReductions == 0);
+        CHECK(recutMemberGathers == 0);
+        CHECK(directoryPosts == expectedPosts);
+        for (size_t i = 0; i < directories.size(); ++i)
+        {
+            REQUIRE(bool(rebuilt[i]) == bool(directories[i]));
+            if (rebuilt[i])
+                rebuilt[i]->ValidateFor(directories[i]->source);
+        }
+    }
+    for (size_t slot = 0; slot < results.size(); ++slot)
+    {
+        REQUIRE(results[slot].has_value() == reference[slot].has_value());
+        if (!results[slot])
+            continue;
+        auto mesh = std::get<DNDS::Geom::Cartesian::StaticMesh<2>>(std::move(*results[slot]));
+        C::PreparedDomainGeometry prepared(std::move(mesh.space), std::move(mesh.solid), {}, {}, std::move(mesh.wall), std::move(mesh.passive));
+        const auto actual = ImportedSizing(prepared, slot ? 42 : 41, slot ? 9 : 7);
+        CHECK(actual.keys == reference[slot]->keys);
+        CHECK(actual.solidKinds == reference[slot]->solidKinds);
+        CHECK(actual.badHoleLabels == 0);
+    }
+}
+
+namespace
+{
     template <int dim>
     C::PreparedDomainGeometry RecutSource(const std::shared_ptr<R::CommunicationContext> &context, bool exhausted = false)
     {
@@ -539,6 +736,14 @@ extern "C" int MPI_Allreduce(const void *in, void *out, int count, MPI_Datatype 
     if (recutControl != MPI_COMM_NULL && comm != recutControl)
         ++recutMemberReductions;
     return PMPI_Allreduce(in, out, count, type, op, comm);
+}
+
+extern "C" int MPI_Iallgather(const void *in, int n, MPI_Datatype type, void *out, int m, MPI_Datatype result,
+                              MPI_Comm comm, MPI_Request *request)
+{
+    if (recutControl != MPI_COMM_NULL && comm != recutControl)
+        ++directoryPosts;
+    return PMPI_Iallgather(in, n, type, out, m, result, comm, request);
 }
 
 extern "C" int MPI_Allgather(const void *in, int n, MPI_Datatype type, void *out, int m, MPI_Datatype result, MPI_Comm comm)

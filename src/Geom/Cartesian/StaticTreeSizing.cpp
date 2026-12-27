@@ -1,7 +1,10 @@
 #include "StaticTreeSizing.hpp"
 #include "Geom/DyadicTree/ConstructionBatch.hpp"
 #include "Geom/DyadicTree/LeafContacts.hpp"
-#include "Geom/Setup/PreparationBatch.hpp"
+#include "Geom/Setup/MeshRecords.hpp"
+#include "Geom/Cartesian/CartesianSolid.hpp"
+#include "WallContactBatch.hpp"
+#include "SizeContributionBatch.hpp"
 #include "DNDS/Core/CommunicationAnnotations.hpp"
 
 namespace DNDS::Geom::Cartesian
@@ -12,13 +15,56 @@ namespace DNDS::Geom::Cartesian
         using Contacts = DyadicTree::LeafContacts;
         using Clock = std::chrono::steady_clock;
 
+        /// A span may cross a construction recut. Route to exactly the
+        /// current nonempty owners. The wire uses the inclusive last index
+        /// so a height-21 octree may end at the exclusive value 2^63.
+        struct Intervals : Setup::MeshMember
+        {
+            using Span = StaticTreeSizing::Imports::Span;
+            struct Input
+            {
+                const Runtime::CommunicationContext &context;
+                const std::vector<uint64_t> &cuts;
+                const std::vector<Span> &source;
+                std::vector<Span> &local;
+            };
+            const Input &in;
+            std::vector<Setup::MeshRecord> outgoing, received;
+            explicit Intervals(const Input &input) : MeshMember(MPIInfo(input.context.Communicator())), in(input) {}
+            std::string Describe() const { return "certified-interior"; }
+            DNDS_LOCAL_OPERATOR void Route()
+            {
+                const auto &cuts = in.cuts;
+                for (const auto &span : in.source)
+                {
+                    DNDS_check_throw_info(span[0] < span[1] && span[1] <= cuts.back(), "invalid certified SFC interval");
+                    auto peer = std::upper_bound(cuts.begin(), cuts.end(), span[0]) - cuts.begin() - 1;
+                    for (; peer < mpi.size && cuts[peer] < span[1]; ++peer)
+                        if (cuts[peer] < cuts[peer + 1])
+                            outgoing.push_back({int(peer), index(span[0]), index(span[1] - 1)});
+                }
+            }
+            DNDS_LOCAL_OPERATOR void Accept()
+            {
+                auto &local = in.local;
+                local.clear();
+                for (const auto &r : received)
+                    local.push_back({uint64_t(r.key), uint64_t(r.value) + 1});
+                // Mesh ranks can be permuted relative to the control order.
+                std::sort(local.begin(), local.end());
+            }
+        };
+        using InteriorSlot = std::optional<Intervals::Input>;
+
         template <int dim>
         struct Scan
         {
             const StaticTreeSizing::Input<dim> &input;
             RootQueryGeometry<dim> geometry;
-            std::vector<DyadicTree::DyadicNodeKey<dim>> keys;
-            std::optional<SizeEvaluation<dim>> prepared;
+            std::vector<StaticTreeSizing::Imports::Span> interior;
+            std::vector<real> materialCaps, wallCaps;
+            std::vector<uint8_t> touched;
+            WallDetail::ContactCounters bands, surface;
             std::optional<SizeEnvelope> constant;
             std::vector<uint8_t> marks;
             bool settled = false;
@@ -29,7 +75,7 @@ namespace DNDS::Geom::Cartesian
                 const auto &r = input;
                 SizeDetail::ValidateLimits(r.tree, r.root, r.settings);
                 DNDS_check_throw_info(r.field, "missing static size field");
-                if (!r.preparation)
+                if (!r.imports.Distributed())
                 {
                     constant = Sizing::ConstantEnvelope<dim>(r.field);
                     if (constant)
@@ -41,34 +87,62 @@ namespace DNDS::Geom::Cartesian
                 r.counters.balance.mode = r.settings.balanceMode;
             }
 
-            /// Only distributed support providers need the actual key list.
-            DNDS_LOCAL_OPERATOR void Select()
-            {
-                keys.clear();
-                const auto &tree = input.tree;
-                keys.reserve(size_t(tree.OwnedCount()));
-                for (index row = 0; row < tree.OwnedCount(); ++row)
-                    keys.push_back(tree.OwnedNode(row));
-            }
-
-            void Prepare(SizeEvaluationPhase phase)
+            /// Describe local support without submitting a transfer. A
+            /// contact-only seed and a wider sizing band are independent
+            /// tests. Their two radius policies share a transport round.
+            DNDS_LOCAL_OPERATOR void Select(SizeContributionBatch::Slot &volume, WallContactBatch::Slot &band,
+                                            WallContactBatch::Slot &seed, InteriorSlot &spans)
             {
                 const auto &r = input;
-                auto lookup = r.preparation(r.tree, r.root, phase, keys, r.field, 1);
-                prepared.emplace(r.tree, r.root, 1, std::move(lookup));
+                const auto &in = r.imports;
+                const auto &tree = r.tree;
+                const auto n = size_t(tree.OwnedCount());
                 ++r.counters.preparationBatches;
-                r.counters.preparedKeys += keys.size();
+                r.counters.preparedKeys += n;
+                if (in.material)
+                    volume.emplace(SizeContributionBatch::Input<dim>{tree, r.root, in.contributions, in.background,
+                                                                     bool(r.periodic.Mask()), r.settings.sizingRoute, materialCaps});
+                if (!in.wall)
+                    return;
+                if (!in.rules.empty())
+                {
+                    wallCaps.assign(n, in.background);
+                    band.emplace(WallContactBatch::Input<dim>{tree, r.root, *in.wall, in.facets, in.budget, false,
+                                                              [&in](index id, real error) -> std::optional<real>
+                                                              {
+                                                                  const auto it = in.rules.find(id);
+                                                                  if (it == in.rules.end())
+                                                                      return {};
+                                                                  return ElementsGeometry::NonnegativeSumUpper(it->second.band, error);
+                                                              },
+                                                              [this, &in](index row, index body, bool, real)
+                                                              {
+                                                                  wallCaps[row] = std::min(wallCaps[row], in.rules.at(body).cap);
+                                                              },
+                                                              bands});
+                }
+                if (in.seed)
+                {
+                    touched.assign(n, 0);
+                    seed.emplace(WallContactBatch::Input<dim>{tree, r.root, *in.wall, in.facets, in.budget, false,
+                                                              [](index, real error) -> std::optional<real>
+                                                              { return error; },
+                                                              [this](index row, index, bool, real)
+                                                              { touched[row] = 1; }, surface});
+                }
+                else if (in.exclude)
+                    spans.emplace(Intervals::Input{*tree.Context(), tree.Directory().Cuts(), in.spans, interior});
             }
 
-            // The owner has already finished any distributed support
-            // query. Only the returned local box lookup is valid here.
+            /// Evaluate only completed owner rows. A certified interior
+            /// overrides all volume and band caps. Analytical contacts
+            /// still apply when seed cells miss the imported surface.
             DNDS_LOCAL_OPERATOR void Evaluate(bool final)
             {
                 const auto &r = input;
-                if (prepared)
-                    prepared->ValidateFor(r.tree, r.root, 1);
-                const auto &field = prepared ? prepared->Field() : r.field;
-                DNDS_check_throw_info(field, "missing prepared size field");
+                const auto &in = r.imports;
+                const auto &field = r.field;
+                size_t span = 0;
                 auto &measured = r.counters;
                 marks.assign(size_t(r.tree.OwnedCount()), 0);
                 if (!final)
@@ -91,6 +165,33 @@ namespace DNDS::Geom::Cartesian
                         std::copy_n(bounds.lower.data(), dim, box.lower.begin());
                         std::copy_n(bounds.upper.data(), dim, box.upper.begin());
                         value = field(box);
+                        if (in.material)
+                            value.lower = std::min(value.lower, materialCaps.at(row));
+                        if (!wallCaps.empty())
+                            value.lower = std::min(value.lower, wallCaps.at(row));
+                        if (in.seed && !touched.at(row))
+                            value = {in.background, in.background, 1};
+                        if (!interior.empty())
+                        {
+                            const auto cell = r.tree.Codec().Interval(node);
+                            while (span < interior.size() && interior[span][1] <= cell.begin)
+                                ++span;
+                            if (span < interior.size() && interior[span][0] <= cell.begin && cell.end <= interior[span][1])
+                                value = {in.background, in.background, 1};
+                        }
+                        if (in.exclude && (in.wall || in.material))
+                            for (const auto &body : r.analytical)
+                            {
+                                const auto relation = SolidDetail::Query(body, bounds);
+                                if (relation == RegionBoxRelation::Inside)
+                                {
+                                    value = {in.background, in.background, 1};
+                                    break;
+                                }
+                                if (in.contact > 0 && relation == RegionBoxRelation::Uncertain)
+                                    value.lower = std::min(value.lower, in.contact);
+                                value.upper = in.background;
+                            }
                     }
                     DNDS_check_throw_info(value.version == 1 && value.lower >= r.settings.minimumSide &&
                                               value.upper >= value.lower && std::isfinite(value.upper),
@@ -102,7 +203,6 @@ namespace DNDS::Geom::Cartesian
                                           "requested BG size cannot satisfy depth and floor simultaneously");
                     marks[row] = 1;
                 }
-                prepared.reset();
             }
 
             DNDS_LOCAL_OPERATOR void Accept(Construction::Result &result, bool balance)
@@ -151,7 +251,7 @@ namespace DNDS::Geom::Cartesian
             const std::shared_ptr<Runtime::CommunicationContext> &context;
             MPIInfo control;
             std::vector<Local> scans;
-            std::vector<size_t> providers;
+            std::array<int, 3> providers{};
             std::vector<Construction::Slot> splits;
             std::vector<Contacts::Slot> contacts;
 
@@ -168,32 +268,53 @@ namespace DNDS::Geom::Cartesian
                     for (size_t i = 0; i < slots.size(); ++i)
                         if (slots[i])
                             std::visit([&](const auto &r)
-                                       { scans[i].emplace(std::in_place_type<Scan<std::decay_t<decltype(r)>::dimension>>, r); }, *slots[i]); });
+                                       {
+                        scans[i].emplace(std::in_place_type<Scan<std::decay_t<decltype(r)>::dimension>>, r);
+                        providers[0]|=r.imports.material;
+                        providers[1]|=bool(r.imports.wall);
+                        providers[2]|=bool(r.imports.wall) && r.imports.exclude && !r.imports.seed;
+                    }, *slots[i]); });
+                MPI::AllreduceInPlace<MPI::Reduction::Max>(providers, control.comm);
             }
 
-            /// Only the import-specific field adapters enter this boundary.
-            /// Local analytical fields do not communicate even on empty owners.
+            /// Transactions are scoped to this exact tree generation.
+            /// All nonmembers participate in the control rounds. No
+            /// domain-local callback may coordinate a remote lookup.
             void EvaluateFields(bool final)
             {
+                std::vector<SizeContributionBatch::Slot> volume;
+                std::vector<WallContactBatch::Slot> walls;
+                std::vector<InteriorSlot> spans;
+                if (providers[0] || providers[1])
+                {
+                    MPI::LocalStage(control, [&]
+                                    {
+                        volume.resize(scans.size());
+                        walls.resize(CheckedSize::Multiply(scans.size(),size_t(2)));
+                        spans.resize(scans.size());
+                        for(size_t i=0;i<scans.size();++i)
+                            if(scans[i])
+                                std::visit([&](auto &s){
+                                    if(s.input.imports.Distributed() && (final || !s.settled))
+                                        s.Select(volume[i],walls[2*i],walls[2*i+1],spans[i]);
+                                },*scans[i]); });
+                    if (providers[0])
+                        SizeContributionBatch::Run(context, volume);
+                    if (providers[1])
+                        WallContactBatch::Run(context, walls);
+                    if (providers[2])
+                    {
+                        Setup::MeshGroup<Intervals> group(control, context, spans);
+                        using Route = Setup::MeshPhase<&Intervals::Route, Setup::MeshRecords<Intervals>, &Intervals::Accept>;
+                        Setup::RunMeshPhases<Route>(group);
+                    }
+                }
                 MPI::LocalStage(control, [&]
                                 {
-                    providers.clear();
-                    for (size_t i = 0; i < scans.size(); ++i)
-                        if (scans[i])
-                            std::visit([&](auto &s)
-                                       {
-                                if (!s.input.preparation || (!final && s.settled)) return;
-                                s.Select();
-                                providers.push_back(i); }, *scans[i]); });
-                Setup::PrepareGroups(control, providers, [&](size_t i)
-                                     { std::visit([&](auto &s)
-                                                  { s.Prepare(final ? SizeEvaluationPhase::FinalLeaves : SizeEvaluationPhase::Leaves); }, *scans[i]); }, "distributed sizing provider failed on another group");
-                MPI::LocalStage(control, [&]
-                                {
-                    for (auto &lane : scans)
-                        if (lane)
-                            std::visit([&](auto &s)
-                                       { if (final ? bool(s.input.preparation) : !s.settled) s.Evaluate(final); }, *lane); });
+                    for(auto &lane:scans)
+                        if(lane) std::visit([&](auto &s){
+                            if(final?s.input.imports.Distributed():!s.settled) s.Evaluate(final);
+                        },*lane); });
             }
 
             void FindContacts()

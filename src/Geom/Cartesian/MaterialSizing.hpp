@@ -48,11 +48,29 @@ namespace DNDS::Geom::Cartesian
         };
         std::vector<Entry> _entries;
         std::string _revision;
+        PreparedMeshSizing() = default;
+        struct Member;
 
     public:
         PreparedMeshSizing(int dim, const CartesianInput::CartesianMeshSettings &settings,
                            const ssp<Runtime::CommunicationContext> &context);
+        struct Input
+        {
+            int dimension;
+            const CartesianInput::CartesianMeshSettings &settings;
+            ssp<Runtime::CommunicationContext> context;
+        };
+
+        /// Flatten source lists into canonical (tree,source) order. Ghost
+        /// assembly, synchronous smoothing and revision summaries span
+        /// all memberships, including ranks without local sources.
+        static std::vector<ssp<PreparedMeshSizing>> PrepareBatch(
+            const ssp<Runtime::CommunicationContext> &control, const std::vector<std::optional<Input>> &inputs);
         const std::string &Revision() const { return _revision; }
+        /// Resolve externally supplied pose callbacks before entering
+        /// the checked material geometry operator.
+        std::vector<SourcePose> ResolvePoses(const SourceMotion &motion) const;
+        std::vector<SizeContribution> PosedContributions(const std::vector<SourcePose> &poses) const;
         std::vector<SizeContribution> LocalContributions(const SourceMotion &motion = {}) const;
         std::vector<SizeContribution> Contributions(const SourceMotion &motion = {}) const;
     };

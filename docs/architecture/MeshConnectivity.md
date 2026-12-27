@@ -685,11 +685,23 @@ dimension, root, periodic axes, ordering and refinement limits.
    local face classification. Center masks and whole-box certificates use
    different validation rules.
 
-The analytical path uses the control group throughout these rounds.
-Archive replay, imported wall queries, passive size sources and optional
-stationary wall repair still enter individual membership providers.
-`PrepareGroups` coordinates failure across those calls. It does not
-overlap their internal collectives.
+[Imported walls](PreparedBoundaryQueries.md) publish their directories in
+one round. A contact-only seed can supply certified SFC intervals for
+later rounds. After each recut, route these intervals to their new owners
+before applying interior exclusions. The seed and final classification
+each use [CartesianWallBatch](../../src/Geom/Cartesian/PreparedCartesianWall.cpp).
+The two stages have different leaf sets.
+
+[Passive sources](../../src/Geom/Cartesian/MaterialSizing.cpp) occupy
+ordered (tree, source) slots for assembly, neighbor smoothing, radius and
+revision. Each scan of the current leaves combines material caps and wall
+bands with the regional field. The source and background-owner routes
+share the same physical and normalized closed-box tests. The last scan
+checks the balanced publication. A source pose callback must be local.
+
+Wall file import, archive replay and optional stationary repair retain
+membership providers. `PrepareGroups` coordinates failure across those
+calls. The calls themselves can still block one another.
 
 ### Cartesian placement and motion
 

@@ -319,7 +319,20 @@ def check_tree_construction(args, commands):
     solids = cart / 'CartesianSolidBatch.cpp'
     split = dyadic / 'ConstructionBatch.cpp'
     contacts = dyadic / 'LeafContacts.cpp'
+    volume = cart / 'SizeContributionBatch.cpp'
+    material = cart / 'MaterialSizing.cpp'
+    wall = cart / 'PreparedCartesianWall.cpp'
+    facets = cart / 'WallContactBatch.cpp'
+    points = geom / 'Boundary/PreparedBoundaryQueries.cpp'
     local = {
+        mesh: ('ImportCache::CacheWall', 'ImportCache::CachePassive', 'ImportCache::AcceptWall'),
+        volume: ('Lane::Next', 'Lane::Answer', 'Lane::Consume', 'Lane::StartMinima', 'Lane::Apply'),
+        material: ('Member::Measure', 'PreparedMeshSizing::PosedContributions', 'Metric::Initialize', 'Metric::Smooth'),
+        facets: ('Lane::Next', 'Lane::Pack', 'Lane::Consume'),
+        points: ('BoundaryDirectory::Describe', 'BoundaryDirectory::Build', 'BoundaryDirectory::Accept',
+                 'BoundarySearchIndex::Evaluate', 'Lane::Next', 'Lane::Pack', 'Lane::Answer', 'Lane::Consume'),
+        wall: tuple(f'Work<{dim}>::{op}' for dim in (2, 3)
+                    for op in ('PrepareContacts', 'PrepareQueries', 'Classify', 'Publish')),
         split: ('Predict', 'Contribute', 'RequestCut', 'Adopt', 'ReadMarks', 'Expand', 'Validate'),
         contacts: ('Describe', 'Offer', 'Grant', 'Request', 'Answer', 'Consume', 'Publish'),
         spaces: ('FreshMember::RequestGhosts', 'FreshMember::Publish'),
@@ -327,7 +340,7 @@ def check_tree_construction(args, commands):
         sizing: tuple(f'Scan<{dim}>::{name}' for dim in (2, 3) for name in ('Select', 'Evaluate', 'Accept')),
     }
     sources = [checked_source(commands, file) for file in (
-        reader, mesh, *local, dyadic / 'LeafRepartition.cpp', geom / 'Setup/EntityHaloBatch.cpp',
+        reader, *local, dyadic / 'LeafRepartition.cpp', geom / 'Setup/EntityHaloBatch.cpp',
         geom / 'TreeOverset/ActiveCellFaces.cpp')]
     g = 'DNDS::Geom::'
     c = g + 'Cartesian::'
@@ -340,6 +353,13 @@ def check_tree_construction(args, commands):
     run = c + 'StaticTreeSizing::Run'
     fresh = c + 'CartesianSpaceBatch::BuildFresh'
     mask = c + 'CartesianSolidBatch::Build'
+    grouped_walls = c + 'CartesianWallBatch::Build'
+    passive = c + 'PreparedMeshSizing::PrepareBatch'
+    surface = c + 'WallContactBatch::Run'
+    boxes = c + 'SizeContributionBatch::Run'
+    directories = g + 'PreparedBoundaryQueries::PrepareBatch'
+    gather = g + 'WallSearchDetail::GatherRound::'
+    queries = g + 'BoundaryQueryBatch::Run'
     groups = g + 'Setup::PrepareGroups'
     phases = g + 'Setup::RunMeshPhases'
     # Count even the conditional provider boundaries. A new single-tree
@@ -347,15 +367,23 @@ def check_tree_construction(args, commands):
     providers = {
         ingress: (reader, ['DNDS::Runtime::CommunicationPolicies::Prepare', build]),
         build: (mesh, [construction + op for op in ('Import', 'Refine', 'Spaces', 'Finish', 'Report')]),
-        construction + 'Import': (mesh, [groups, groups]),
-        construction + 'Refine': (mesh, [construction + 'Size', construction + 'Spaces', groups,
-                                          construction + 'Size', groups, construction + 'Size']),
-        construction + 'Finish': (mesh, [groups, mask, groups]),
+        construction + 'Import': (mesh, [groups, groups, directories]),
+        directories: (points, ['DNDS::Runtime::CommunicationPolicies::Prepare', gather + 'PostFixed', gather + 'Wait']),
+        construction + 'Refine': (mesh, [construction + 'Size', construction + 'Spaces', construction + 'Classify',
+                                          construction + 'Size', passive, construction + 'Size']),
+        construction + 'Classify': (mesh, [grouped_walls]),
+        construction + 'Finish': (mesh, [construction + 'Classify', mask, groups]),
+        grouped_walls: (wall, [surface, queries]),
+        passive: (material, [g + 'ReadSerialMeshesOwned', g + 'DeriveAndPartitionNativeMeshesOwned', groups,
+                             g + 'NativeMeshTopology::BuildBatch', g + 'NativeMeshAssembler::BuildBatch',
+                             c + 'PrepareMaterialSizes']),
+        boxes: (volume, [c + '(anonymous namespace)::Round'] * 2),
+        queries: (points, [phases]),
         construction + 'Size': (mesh, [run]),
         construction + 'Spaces': (mesh, [fresh]),
         run: (sizing, [rounds + op for op in ('Initialize', 'EvaluateFields', 'Split', 'BeginBalance',
                                               'FindContacts', 'Split', 'EvaluateFields')]),
-        rounds + 'EvaluateFields': (sizing, [groups]),
+        rounds + 'EvaluateFields': (sizing, [boxes, surface, phases]),
         rounds + 'FindContacts': (sizing, [d + 'LeafContacts::Build']),
         rounds + 'Split': (sizing, [branch + 'Split']),
         branch + 'Split': (split, [branch + 'Member::' + op for op in ('PredictAll', 'Recut', 'Recut')]),
@@ -365,7 +393,8 @@ def check_tree_construction(args, commands):
     }
     # The outer refinement, balance and credit loops have real round
     # dependencies. Only gate loops that traverse independent slots.
-    loops = [ingress, construction + 'Size', construction + 'Spaces', construction + 'Finish',
+    loops = [ingress, directories, construction + 'Refine', construction + 'Classify', grouped_walls, passive, boxes,
+             construction + 'Size', construction + 'Spaces', construction + 'Finish',
              rounds + 'EvaluateFields', rounds + 'FindContacts', rounds + 'Split', branch + 'Split',
              branch + 'Member::Recut', fresh, mask]
     result = subprocess.run([str(args.checker.resolve()), '--annotated-only', '--jobs=4', '--phase-calls',
@@ -381,6 +410,8 @@ def check_tree_construction(args, commands):
     if 'LOOP-GATE rejected=0 unmatched=0' not in lines:
         raise ValueError('missing Cartesian construction loop check')
     check_phase_order(lines, providers, {groups, g + 'Cartesian::BuildStaticMesh',
+                                         c + 'EvaluateDistributedSize', g + 'PreparedBoundaryQueries::ClassifyPoints',
+                                         g + 'PreparedBoundaryQueries::NearestWithin',
                                          'DNDS::Cauchy::PrepareCartesianDomainGeometry'})
     roots = [line for line in lines if line.startswith('ROOT ')]
     for path, names in local.items():

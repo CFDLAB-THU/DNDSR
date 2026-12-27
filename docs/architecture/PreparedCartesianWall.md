@@ -15,7 +15,9 @@ auto mask = Cartesian::CartesianSolidMask<dim>::Prepare(
 ```
 
 Preparation is a matching CPU collective, including ranks with no owned leaves
-or boundary facets. All sources have the same rank set and ordering. A body
+or boundary facets. Each wall and its tree have the same ordered rank
+membership. `CartesianWallBatch::Build` accepts different memberships
+across slots. A body
 zone map is required for every selected body. Stable imported BC labels, or
 section labels when no BC label exists, map to positive downstream zones;
 unmapped patches explicitly use that body's default zone.

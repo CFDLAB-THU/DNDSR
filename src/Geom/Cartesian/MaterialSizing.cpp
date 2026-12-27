@@ -1,6 +1,8 @@
 #include "MaterialSizing.hpp"
 #include "Geom/Setup/EntityHaloBatch.hpp"
 #include "Geom/Setup/MeshGroup.hpp"
+#include "Geom/Setup/PreparationBatch.hpp"
+#include "Geom/IO/SerialMeshBatch.hpp"
 #include "DNDS/Core/CommunicationAnnotations.hpp"
 #include "Geom/Quadratures/Quadrature.hpp"
 #include "Geom/Unstructured/UnstructuredMeshHelpers.hpp"
@@ -264,95 +266,232 @@ namespace DNDS::Geom::Cartesian
                          static_cast<unsigned long long>(r.postPeak));
     }
 
-    PreparedMeshSizing::PreparedMeshSizing(int dim, const CartesianInput::CartesianMeshSettings &settings,
-                                           const ssp<Runtime::CommunicationContext> &context)
+    struct PreparedMeshSizing::Member : Setup::MeshMember
     {
-        const MPIInfo mpi(context->Communicator());
-        nlohmann::json revisions = nlohmann::json::array();
-        for (const auto &source : settings.meshSizeSources)
+        const Input &request;
+        size_t offset = 0;
+        explicit Member(const Input &r) : MeshMember(MPIInfo(r.context->Communicator())), request(r) {}
+        std::string Describe() const
         {
-            auto &entry = _entries.emplace_back();
-            entry.settings = source;
-            const auto &file = source.file;
-            const std::string extension = ".dnds.h5";
-            const bool archive = file.size() >= extension.size() && file.compare(file.size() - extension.size(), extension.size(), extension) == 0;
-            auto mapper = [&](const std::string &name)
-            {
-                if (source.boundaryIds.empty())
-                    return 2;
-                auto it = source.boundaryIds.find(name);
-                DNDS_check_throw_info(it != source.boundaryIds.end(), "unknown passive mesh boundary " + name);
-                return it->second;
-            };
-            auto primary = archive ? ReadNativeMeshFromArchiveOwned(mpi, Serializer::SerializerFactory("H5"), file.substr(0, file.size() - extension.size()),
-                                                                    source.repartition, {}, 1, true, true)
-                                   : ReadAndDeriveNativeMeshFromCGNSOwned(mpi, dim, file, {}, mapper, {}, 0, 0, 0, {}, context);
-            entry.mesh = UnstructuredMesh::FromNative(mpi, source.averageMinPasses ? PrepareNativeMeshForSolverOwned(std::move(primary), mpi, {}) : AssembleNativeMesh(mpi, std::move(primary), 1));
-            entry.state = entry.mesh->CurrentNativeState();
+            return std::to_string(request.dimension) + "/" + nlohmann::ordered_json(request.settings.meshSizeSources).dump();
         }
+
+        DNDS_LOCAL_OPERATOR static void Measure(const Entry &entry, int dim, real &radius, uint64_t &revision)
+        {
+            auto &mesh = *entry.mesh;
+            const auto cells = mesh.Entities(EntityKind::Cell);
+            const auto &sizes = entry.sizes;
+            const auto scope = mesh.AcquireRead(MeshReadRequirements::Primary());
+            const auto view = scope.HostView();
+            DNDS_check_throw_info(view.Dimension() == dim, "wrong passive source dimension");
+            auto field = sizes->Read(cells);
+            tSmallCoords xyz;
+            for (index i = 0; i < cells.NumOwned(); ++i)
+            {
+                view.GetCoordsOnCell(i, xyz);
+                uint64_t hash = 14695981039346656037ULL;
+                Mix(hash, mesh.OriginalEntityId(EntityKind::Cell, i));
+                Mix(hash, uint64_t(view.GetCellElement(i).type));
+                Mix(hash, SizeDetail::Bits(field.BorrowRow(i)[0]));
+                for (index j = 0; j < xyz.cols(); ++j)
+                {
+                    // A conservative outward radius is needed for an entire
+                    // rigid source, even when its wall has a smaller sweep.
+                    real norm = 0;
+                    for (int axis = 0; axis < 3; ++axis)
+                        norm = std::nextafter(std::hypot(norm, xyz(axis, j)), std::numeric_limits<real>::infinity());
+                    radius = std::max(radius, norm);
+                    Mix(hash, mesh.OriginalEntityId(EntityKind::Node, view.CellNodes(i)[j]));
+                    for (int k = 0; k < 3; ++k)
+                        Mix(hash, SizeDetail::Bits(xyz(k, j)));
+                }
+                revision += hash;
+            }
+        }
+    };
+
+    std::vector<ssp<PreparedMeshSizing>> PreparedMeshSizing::PrepareBatch(
+        const ssp<Runtime::CommunicationContext> &context, const std::vector<std::optional<Input>> &inputs)
+    {
+        DNDS_check_throw_info(context, "missing passive sizing control");
+        const MPIInfo mpi(context->Communicator());
+        MPI::LocalStage(mpi, [&]
+                        {
+            for(const auto &in:inputs)
+                if(in) DNDS_check_throw_info(in->context,"missing passive sizing membership"); });
+        Setup::MeshGroup<Member> batch(mpi, context, inputs);
+        const auto lengths = batch.Maxima([](const Member &m)
+                                          {
+            const auto n=m.request.settings.meshSizeSources.size();
+            DNDS_check_throw_info(n<=size_t(INT_MAX),"too many passive size sources");
+            return int(n); });
+        std::vector<ssp<PreparedMeshSizing>> results;
+        std::vector<std::optional<SerialMeshInput>> files;
+        std::vector<std::optional<NativeOwnedMeshData>> owned;
+        struct Archive
+        {
+            size_t slot;
+            MPIInfo mpi;
+            const CartesianInput::CartesianMeshSourceSettings &source;
+        };
+        std::vector<Archive> archives;
+        const std::string suffix = ".dnds.h5";
+        size_t count = 0;
+        std::array<int, 2> kinds{};
+        MPI::LocalStage(mpi, [&]
+                        {
+            std::vector<size_t> offsets;
+            for(int n:lengths)
+            {
+                offsets.push_back(count);
+                count=CheckedSize::Add(count,size_t(n));
+            }
+            DNDS_check_throw_info(count<=size_t(INT_MAX),"too many passive sizing slots");
+            results.resize(inputs.size());
+            files.resize(count);
+            owned.resize(count);
+            for(Member &m:batch.members)
+            {
+                m.offset=offsets.at(m.slot);
+                auto &owner=results[m.slot];
+                owner=ssp<PreparedMeshSizing>(new PreparedMeshSizing);
+                const auto &sources=m.request.settings.meshSizeSources;
+                owner->_entries.resize(sources.size());
+                for(size_t j=0;j<sources.size();++j)
+                {
+                    auto &source=owner->_entries[j].settings;
+                    source=sources[j];
+                    const auto &file=source.file;
+                    const auto slot=m.offset+j;
+                    if (source.averageMinPasses) kinds[1]=1;
+                    if(file.size()>=suffix.size() && file.compare(file.size()-suffix.size(),suffix.size(),suffix)==0)
+                    {
+                        archives.push_back({slot,m.mpi,source});
+                        continue;
+                    }
+                    kinds[0]=1;
+                    auto mapper=[&source](const std::string &name)
+                    {
+                        if(source.boundaryIds.empty()) return 2;
+                        auto it=source.boundaryIds.find(name);
+                        DNDS_check_throw_info(it!=source.boundaryIds.end(),"unknown passive mesh boundary "+name);
+                        return it->second;
+                    };
+                    files[slot].emplace(SerialMeshInput{m.mpi,m.request.dimension,0,{1,true,{},m.request.context},{},
+                        NativeSerialDistribution::ReaderOwned,CGNSFileInput{file,mapper}});
+                }
+            } });
+        MPI::AllreduceInPlace<MPI::Reduction::Max>(kinds, mpi.comm);
+        if (kinds[0])
+        {
+            auto read = ReadSerialMeshesOwned(mpi, context, std::move(files));
+            std::vector<std::optional<MeshDerivationInput>> requests;
+            MPI::LocalStage(mpi, [&]
+                            {
+                requests.resize(count);
+                for(Member &m:batch.members)
+                    for(size_t j=m.offset;j<m.offset+results[m.slot]->_entries.size();++j)
+                        if(read[j]) requests[j].emplace(MeshDerivationInput{m.mpi,std::move(*read[j]),{}}); });
+            owned = DeriveAndPartitionNativeMeshesOwned(mpi, context, std::move(requests));
+        }
+        Setup::PrepareGroups(mpi, archives, [&](const Archive &a)
+                             {
+            const auto &file=a.source.file;
+            owned[a.slot].emplace(ReadNativeMeshFromArchiveOwned(a.mpi,Serializer::SerializerFactory("H5"),
+                file.substr(0,file.size()-suffix.size()),a.source.repartition,{},1,true,true)); }, "passive volume archive import failed");
+
+        // Only smoothed sources require face incidence. Join all source
+        // slots in a single final ghost assembly with the original recipes.
+        if (kinds[1])
+        {
+            std::vector<std::optional<NativeMeshTopology::Input>> topology;
+            MPI::LocalStage(mpi, [&]
+                            {
+                topology.resize(count);
+                for(Member &m:batch.members)
+                    for(size_t j=0;j<results[m.slot]->_entries.size();++j)
+                        if(results[m.slot]->_entries[j].settings.averageMinPasses)
+                            topology[m.offset+j].emplace(NativeMeshTopology::Input{m.mpi,std::move(owned[m.offset+j].value()),true,false,{}}); });
+            auto built = NativeMeshTopology::BuildBatch(mpi, context, std::move(topology));
+            for (size_t i = 0; i < count; ++i)
+                if (built[i])
+                    owned[i] = std::move(built[i]);
+        }
+        std::vector<std::optional<NativeMeshAssembler::Input>> ghosts;
+        MPI::LocalStage(mpi, [&]
+                        {
+            ghosts.resize(count);
+            for(Member &m:batch.members)
+                for(size_t j=0;j<results[m.slot]->_entries.size();++j)
+                {
+                    const auto i=m.offset+j;
+                    auto &primary=owned[i].value();
+                    std::optional<GhostSpec> recipe;
+                    if(results[m.slot]->_entries[j].settings.averageMinPasses)
+                    {
+                        recipe=DefaultNativeMeshGhostSpec(primary,1,true);
+                        if(primary.ghostSpec) recipe->chains.insert(recipe->chains.end(),primary.ghostSpec->chains.begin(),primary.ghostSpec->chains.end());
+                        primary.ghostSpec=recipe;
+                    }
+                    ghosts[i].emplace(NativeMeshAssembler::Input{m.mpi,std::move(primary),recipe?0:1,std::move(recipe)});
+                } });
+        auto states = NativeMeshAssembler::BuildBatch(mpi, context, std::move(ghosts));
         std::vector<std::optional<MaterialSizeInput>> requests;
         std::vector<real> radii;
         std::vector<uint64_t> hashes;
         MPI::LocalStage(mpi, [&]
                         {
-            requests.resize(_entries.size());
-            radii.resize(_entries.size());
-            hashes.resize(_entries.size());
-            for (size_t i = 0; i < _entries.size(); ++i)
-            {
-                auto &entry = _entries[i];
-                requests[i].emplace(MaterialSizeInput{*entry.mesh, entry.settings.metric, entry.settings.averageMinPasses});
-            } });
+            requests.resize(count);
+            radii.resize(count);
+            hashes.resize(count);
+            for(Member &m:batch.members)
+                for(size_t j=0;j<results[m.slot]->_entries.size();++j)
+                {
+                    auto &entry=results[m.slot]->_entries[j];
+                    entry.mesh=UnstructuredMesh::FromNative(m.mpi,std::move(states[m.offset+j]));
+                    entry.state=entry.mesh->CurrentNativeState();
+                    requests[m.offset+j].emplace(MaterialSizeInput{*entry.mesh,entry.settings.metric,entry.settings.averageMinPasses});
+                } });
         auto prepared = PrepareMaterialSizes(context, requests);
         MPI::LocalStage(mpi, [&]
                         {
-            for (size_t iSource = 0; iSource < _entries.size(); ++iSource)
-            {
-                auto &entry = _entries[iSource];
-                auto &mesh = *entry.mesh;
-                const auto cells = mesh.Entities(EntityKind::Cell);
-                auto &revision = hashes[iSource];
-                entry.sizes = std::move(prepared[iSource]);
-                const auto scope=mesh.AcquireRead(MeshReadRequirements::Primary());
-                const auto view=scope.HostView();
-                DNDS_check_throw_info(view.Dimension()==dim,"wrong passive source dimension");
-                auto field=entry.sizes->Read(cells);
-                tSmallCoords xyz;
-                for(index i=0;i<cells.NumOwned();++i)
+            for(Member &m:batch.members)
+                for(size_t j=0;j<results[m.slot]->_entries.size();++j)
                 {
-                    view.GetCoordsOnCell(i,xyz);
-                    uint64_t hash=14695981039346656037ULL;
-                    Mix(hash,mesh.OriginalEntityId(EntityKind::Cell,i));
-                    Mix(hash,uint64_t(view.GetCellElement(i).type));
-                    Mix(hash,SizeDetail::Bits(field.BorrowRow(i)[0]));
-                    for(index j=0;j<xyz.cols();++j)
-                    {
-                        // A conservative outward radius is needed for an entire
-                        // rigid source, even when its wall has a smaller sweep.
-                        real norm=0;
-                        for(int axis=0;axis<3;++axis)
-                            norm=std::nextafter(std::hypot(norm,xyz(axis,j)),std::numeric_limits<real>::infinity());
-                        radii[iSource]=std::max(radii[iSource],norm);
-                        Mix(hash,mesh.OriginalEntityId(EntityKind::Node,view.CellNodes(i)[j]));
-                        for(int k=0;k<3;++k)Mix(hash,SizeDetail::Bits(xyz(k,j)));
-                    }
-                    revision+=hash;
-                }
-            } });
-        if (!_entries.empty())
+                    auto &entry=results[m.slot]->_entries[j];
+                    const auto i=m.offset+j;
+                    entry.sizes=std::move(prepared[i]);
+                    Member::Measure(entry,m.request.dimension,radii[i],hashes[i]);
+                } });
+        if (count)
         {
             MPI::AllreduceInPlace<MPI::Reduction::Max>(MPI::ContiguousView<real>{radii.data(), radii.size()}, mpi.comm);
             MPI::AllreduceInPlace<MPI::Reduction::Sum>(MPI::ContiguousView<uint64_t>{hashes.data(), hashes.size()}, mpi.comm);
         }
-        for (size_t i = 0; i < _entries.size(); ++i)
-        {
-            auto &entry = _entries[i];
-            entry.radius = radii[i];
-            const auto &source = entry.settings;
-            const auto revision = hashes[i];
-            revisions.push_back({{"revision", revision}, {"metric", source.metric}, {"passes", source.averageMinPasses}, {"multiplier", source.multiplier}, {"padding", source.padding}, {"motion", source.motion}});
-        }
-        _revision = revisions.dump();
+        MPI::LocalStage(mpi, [&]
+                        {
+            for(Member &m:batch.members)
+            {
+                auto &owner=*results[m.slot];
+                nlohmann::json revisions=nlohmann::json::array();
+                for(size_t j=0;j<owner._entries.size();++j)
+                {
+                    auto &entry=owner._entries[j];
+                    entry.radius=radii[m.offset+j];
+                    const auto &source=entry.settings;
+                    const auto revision=hashes[m.offset+j];
+                    revisions.push_back({{"revision",revision},{"metric",source.metric},{"passes",source.averageMinPasses},{"multiplier",source.multiplier},{"padding",source.padding},{"motion",source.motion}});
+                }
+                owner._revision=revisions.dump();
+            } });
+        return results;
+    }
+
+    PreparedMeshSizing::PreparedMeshSizing(int dim, const CartesianInput::CartesianMeshSettings &settings,
+                                           const ssp<Runtime::CommunicationContext> &context)
+    {
+        auto results = PrepareBatch(context, {Input{dim, settings, context}});
+        *this = std::move(*results.front());
     }
 
     std::vector<SizeContribution> PreparedMeshSizing::Contributions(const SourceMotion &motion) const
@@ -365,21 +504,36 @@ namespace DNDS::Geom::Cartesian
         return result;
     }
 
-    DNDS_LOCAL_OPERATOR std::vector<SizeContribution> PreparedMeshSizing::LocalContributions(const SourceMotion &motion) const
+    std::vector<SizeContribution> PreparedMeshSizing::LocalContributions(const SourceMotion &motion) const
     {
+        return PosedContributions(ResolvePoses(motion));
+    }
+
+    std::vector<SourcePose> PreparedMeshSizing::ResolvePoses(const SourceMotion &motion) const
+    {
+        std::vector<SourcePose> poses(_entries.size());
+        for (size_t i = 0; i < _entries.size(); ++i)
+        {
+            const auto &entry = _entries[i];
+            if (entry.settings.motion.empty())
+                continue;
+            DNDS_check_throw_info(bool(motion), "motion binding unavailable for " + entry.settings.motion);
+            poses[i] = motion(entry.settings.motion, entry.radius);
+        }
+        return poses;
+    }
+
+    DNDS_LOCAL_OPERATOR std::vector<SizeContribution> PreparedMeshSizing::PosedContributions(const std::vector<SourcePose> &poses) const
+    {
+        DNDS_check_throw_info(poses.size() == _entries.size(), "incomplete passive sizing poses");
         std::vector<SizeContribution> result;
         for (size_t i = 0; i < _entries.size(); ++i)
         {
             const auto &entry = _entries[i];
             const auto &settings = entry.settings;
-            SourcePose binding;
+            const auto &binding = poses[i];
             DNDS_check_throw_info(entry.mesh->CurrentNativeState() == entry.state, "stale passive material mesh");
-            if (!settings.motion.empty())
-            {
-                DNDS_check_throw_info(bool(motion), "motion binding unavailable for " + settings.motion);
-                binding = motion(settings.motion, entry.radius);
-                DNDS_check_throw_info(std::isfinite(binding.travel) && binding.travel >= 0, "invalid passive support travel");
-            }
+            DNDS_check_throw_info(std::isfinite(binding.travel) && binding.travel >= 0, "invalid passive support travel");
             const auto begin = result.size();
             AppendLocalSizeContributions(result, *entry.mesh, {binding.pose, settings.multiplier, ElementsGeometry::NonnegativeSumUpper(settings.padding, binding.travel), entry.sizes.get()});
             for (auto j = begin; j < result.size(); ++j)
