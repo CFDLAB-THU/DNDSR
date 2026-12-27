@@ -1,5 +1,5 @@
-#include "Cauchy/Discretization/BoundaryFluxInput.hpp"
 #include "Cauchy/Discretization/FiniteVolumeWorkspaceInternal.hpp"
+#include "Cauchy/Discretization/PreparedFluxInput.hpp"
 
 namespace DNDS::Cauchy
 {
@@ -61,12 +61,7 @@ namespace DNDS::Cauchy
             ValidateAuxValues(state, *auxiliary, time);
             DNDS_check_throw_info(AuxiliaryBoundaryCurrent(*auxiliary, *work), "prepared flux auxiliary values belong to another receiver packet");
         }
-        OptionalRef<const R::Array<real>> incoming;
-        if (work->incoming)
-        {
-            ValidateBoundaryInputs(*work->incoming, time);
-            incoming.Emplace(FiniteVolumeDetail::BoundaryFluxInput(_data->stencil, *work->incoming));
-        }
+        const auto incoming = FiniteVolumeDetail::PreparedFluxInput(*this, FiniteVolumeDetail::PublishedFaceRows(*work), time);
         if (sourceDerivative)
             work->ValidateSourceDerivative(*sourceDerivative, state, residual, *reconstruction, engine);
         for (index f = 0; f < residual.PhysicalFieldNumber(); ++f)

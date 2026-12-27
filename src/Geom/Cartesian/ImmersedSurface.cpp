@@ -601,6 +601,24 @@ namespace DNDS::Geom::Cartesian
         return result;
     }
 
+    void ImmersedSurface::VisitAngularPatches(const RigidPose &pose,
+                                              const std::function<void(const PhysicalWallCell &, const tPoint &, int)> &visit) const
+    {
+        pose.Validate();
+        DNDS_check_throw_info(!_data->boundary, "expected an analytical sphere or circle");
+        const auto &a = _data->angular;
+        const int ranks = MPIInfo(_data->context->Communicator()).size;
+        for (int i = 0; i < a.nPhi * a.nZ; ++i)
+        {
+            PhysicalWallCell cell;
+            cell.body = Body();
+            cell.zone = Zone();
+            cell.parent = cell.primitive = cell.site = i;
+            a.Corners(cell, _data->center, _data->radius, pose);
+            visit(cell, pose.rotation * a.Direction(i % a.nPhi + .5, i / a.nPhi + .5), i % ranks);
+        }
+    }
+
     std::vector<PhysicalWallCell> ImmersedSurface::OutputCells(const RigidPose &pose) const
     {
         pose.Validate();

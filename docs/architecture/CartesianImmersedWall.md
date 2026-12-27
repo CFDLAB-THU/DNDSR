@@ -44,8 +44,8 @@ For [stationary CUDA](../guides/cauchy_multidomain.md#stationary-cuda-execution)
 use `reconstruction` or `auto`. Setup places the same owner rows, wall
 sites, projection, basis and station routes as on CPU. The direct gradient
 or VR kernel applies the wall contribution. The flux kernel evaluates the
-shifted trace at the face. Equilibrium columns exchange candidate states
-on the chosen transport. Force and heat diagnostics evaluate the physical
+shifted trace at the face. Equilibrium columns pull donor means and share the resulting wall
+loads through the configured transport. Force and heat diagnostics evaluate the physical
 surface sites on device and return a reduced record per rank. An optional
 wall dump also returns a compact row for each locally evaluated site.
 
@@ -220,7 +220,13 @@ preserves the one-sided pressure at $F$. At adiabatic walls the temperature
 gradient loses its component along the physical normal. All fluxes use
 Cartesian subface measure. The physical quadrature rule serves loads.
 
-### Equilibrium wall columns
+The mean pair for Riemann wave speeds and low-order backup fluxes uses
+the constant reconstruction at **both** points. In particular a stationary
+isothermal no-slip wall gives $u_R=-u_0$ and $p_R/\rho_R=RT_w$ for that
+pair. Slip reflects the mean velocity about the physical normal at $B$.
+Only the reconstructed pair uses nonconstant $P(B)$.
+
+### Equilibrium and mixed wall columns
 
 For stationary isothermal perfect gas, enable
 `numerics.wallModel.search.enabled` and set `wallModel.eta` and
@@ -231,10 +237,19 @@ eligible stationary immersed wall. Search lengths use
 `wallModel.referenceLength`. Each regional override applies to physical
 quadrature sites within its bounds.
 
-Setup clips each normal ray to actual leaves in root coordinates.
-Only positive-length visits count toward `skipLayers`. A center must have
-positive projected height within its interval and satisfy the transverse
-offset limit. Each candidate needs two unobstructed segments, one on the
+The default `search.sampling` is `cellCenters`. Setup clips each normal ray
+to actual leaves in root coordinates.
+Only positive-length visits count toward `skipLayers`. A center must project
+inside its interval and satisfy the transverse offset limit. Both matching
+and molecular fallback require a projected height of at least half the
+donor leaf side. This is the inscribed radius of the cell. It keeps a wall
+passing arbitrarily close to a fluid center from dividing a finite
+cell-average temperature or velocity error by a vanishing distance.
+Rejected visits retain their position in the ray so that separated donors
+cannot form an adjacent pair. If no suitable donor remains, the affected
+share keeps its resolved flux.
+
+Each candidate needs two unobstructed segments, one on the
 normal starting at the physical wall and one from the wall to the center.
 The full prefix is checked even for a positive minimum matching height.
 The station budget uses the same adjacent-pair selection as the fitted
@@ -244,14 +259,155 @@ Each residual uses current cell means, including remote rows transferred
 through the prepared route. Equilibrium selection prefers the lowest
 eligible height in the wall-unit band. The first visible fluid station
 can provide the molecular fallback outside the requested matching band.
-Without a valid match the resolved flux remains. A physical site has
-one assigned Cartesian receiver. Its area contributes once to integrated
-shear and heat. Only the modeled fraction of the resolved shear and heat
-is replaced. The normal viscous stress, pressure and corresponding work
-remain in the numerical flux. The same correction enters both members of
-the positivity pair. Physical loads report equilibrium, molecular and
-resolved site counts separately. Treat instantaneous startup and shock
-interactions as separate accuracy checks for a chosen wall model.
+
+To enable instantaneous adaptive $\eta$, keep `wallModel.lambda` at zero
+and omit `wallModel.eta`. A numeric value in $(0,1]$ fixes the requested
+forced weight. Both choices require direct P1 or active LVR. Each
+residual also gathers conservative gradients through the prepared
+donor route. Direct P1 follows the viscous gradient selection. LVR
+uses the limited P1 target. Both use the same short-column
+and adjacent-station tests as fitted walls. A fixed zero $\eta$ keeps
+the single-station equilibrium selection and skips the gradient pull.
+
+For a credible adjacent pair, adaptive $\eta$ rises smoothly from zero
+to one as the larger of directional turning and estimated departure
+rises from 0.10 to 0.45. Without a pair it is one. The forced contribution
+has weight $\eta C$ where $C$ accounts for short-column height and the
+agreement of two forcing profiles. The first visible molecular station
+supplies any remaining weight after equilibrium and forced contributions.
+The forcing uses spatial pressure, acceleration and enthalpy gradients.
+It omits temporal storage, so unsteady compression can still bias heating.
+A diagnostic requested without a current spatial publication uses a
+mean-only equilibrium refresh and reports state fallbacks. It never
+uses gradients from an earlier solver state.
+
+### Fixed wall-normal stations
+
+For stationary reconstructed Cartesian IBM, specify a strictly increasing
+list of positive distances in units of `referenceLength`. For example,
+the following `numerics.wallModel` block requests points at 8, 16 and 32
+mesh units when a solver length of 9.765625 spans 10,000 mesh units.
+
+```json
+{
+  "eta": 0,
+  "lambda": 0,
+  "referenceLength": 9.765625,
+  "search": {
+    "enabled": true,
+    "sampling": "fixedReconstruction",
+    "heights": [0.0008, 0.0016, 0.0032],
+    "maxHeight": 0.0075,
+    "maxThirdDistance": 0.0024
+  }
+}
+```
+
+Both fixed modes require explicit zero weights for the forced and molecular
+blends. A list replaces the `stations` budget. The global or first matching
+regional height window clips that list. A target must be visible from the
+physical surface and lie in a fluid interval past the skipped layers.
+Local changes of tree level leave the requested distances unchanged.
+
+- `fixedReconstruction` uses variational P2/Q3. At each residual, the cell
+  owner evaluates the finalized conservative polynomial after limiting and
+  positivity correction at the physical point. The existing CFV functional
+  determines weights, including `HQM_OPT` when selected. A sparse exchange
+  returns the five values to the physical wall owner. A cold or invalidated
+  observation lacks the corresponding coefficients and reports state
+  fallbacks and unavailable wall heating and shear until a spatial
+  evaluation publishes them.
+- `fixedRay` uses projected center means along the same normal. It interpolates
+  pressure over density, velocity and pressure, clipping each component to
+  its bracket. The isothermal no-slip trace uses pressure from the nearest
+  eligible donor. The nearest distinct third support adds a quadratic
+  correction within `maxThirdDistance` of the target (default one reference
+  length). A missing third point or a zero setting gives linear interpolation.
+  Allow extra reach in `maxHeight` to bracket the outer station. Unbracketed
+  stations are skipped.
+
+For each valid candidate compute $y^*=d\sqrt{\rho_d|\tau_w|}/\mu(T_d)$
+from its equilibrium solution. If **all** valid candidates exceed 120,
+use the nearest valid station. Otherwise choose the minimum distance to
+the inclusive band [30, 120], breaking ties by smaller physical height.
+A single entry fixes the matching height whenever available. If no match
+succeeds, the same protected molecular backup and resolved fallback apply.
+The half-side minimum protects cell-center inputs, including the molecular
+backup. Point samples use their actual prescribed distance. The instantaneous
+choice of height is independent of closure blending.
+
+The physical wall VTKHDF field `StationHeight` gives the selected distance
+in solver coordinates. Zero indicates that no station supplied the load.
+Use the equilibrium, molecular, mixed and availability fields to distinguish
+an ordinary match, a backup and a missing observation.
+
+### Projecting wall loads to Cartesian quadrature
+
+The physical quadrature owner solves each selected column once. For an
+imported surface this is the owner of the leaf containing the facet
+centroid, including when that leaf lies in solid. The polynomial used to
+observe the physical wall can belong to another rank. During setup, the
+active fluid owner intersects the footprints of its Cartesian subfaces
+with the retained local wall support. Local and ghost geometry are read
+only. A direct P1 face has one footprint. Variational reconstruction
+partitions the face along each tangential coordinate using cumulative
+tensor-product weights, including on 2:1 subfaces.
+
+Let $m$ point out of the fluid, $n$ from the physical wall into the
+fluid, and $w_i$ be the dimensional Cartesian area weight. Clip each
+physical facet by the extrusion of the footprint along its normal.
+Projected overlaps are nonnegative. On a fully covered plane their
+sum at a receiver is $w_i\max(0,-m\cdot n)$. Across ranks, sum the
+raw overlaps at each site owner and scale them to recover that site's
+physical quadrature measure. Store the result $a_{is}/w_i$ per entry.
+With physical tangential traction $t_s$ on the body and heat $q_s$
+into the wall, the complete modeled diffusion densities are
+
+$$
+G_i=\sum_s \frac{a_{is}}{w_i}(t_s,q_s),\quad r_i=n_i^T\tau_{F_i}m_i,\qquad
+D_{m,i}=r_i n_i-G_i^t,\quad D_{E,i}=r_i(n_i\cdot u_i)-G_i^q .
+$$
+
+Here $\tau_{F_i}$ includes the existing gradient penalty and $u_i$
+is the shifted viscous face velocity. The face kernel applies $w_i$
+once. Keep the normal projection of resolved traction and its work,
+the shifted inviscid flux and both members of the positivity pair.
+Transport the imposed shear in global coordinates. Physical pressure
+and normal viscous stress in diagnostics still come from the
+polynomial evaluation at the physical wall.
+
+This prescription conserves the modeled loads. Its Cartesian tangential
+traction omits the action of the resolved tangent-plane stress block
+on the tangential part of $m$. In particular, for a smooth no-slip wall
+with Stokes' hypothesis and normal stress $\sigma$, that block at the
+physical wall is $-\sigma I/2$ in tangent coordinates. Its contribution
+can be significant on individual oblique faces during compression or
+expansion even when the signed integral nearly cancels. The normal
+projection retained in the residual comes from the surrogate gradient.
+It is independent of the normal stress reported at the physical wall.
+
+- Curved and faceted surfaces can leave gaps or overlap. Prefer the
+  physical area constraint. A positive empty tile takes its projected
+  share from the visible reference facet. An isolated site with at most
+  $10^{-12}$ of its physical area covered instead uses its unique
+  observation face with that face's quadrature weights. A true grazing
+  tile has zero modeled shear and heat. The setup log reports local
+  repair counts, the largest raw relative site-area defect and the
+  largest absolute deviation of the final row sum from the reference
+  cosine. Curved surfaces need not satisfy both area constraints.
+- A failed equilibrium match tries a molecular station. If both fail,
+  retain the resolved contribution on that fraction of the row. Physical
+  diagnostics count pure equilibrium, pure molecular and resolved sites
+  separately. MixedSites counts a nonzero forced contribution or a blend
+  of equilibrium and molecular contributions.
+  Unselected wall zones keep the ordinary resolved path.
+- After matching, pull one six-scalar result per required remote site
+  and requesting rank. This includes remote observation dependencies.
+  Skip this result transfer when the entire plan is local. The same
+  owner and ghost slots serve accepted-state refresh and observation.
+  No overlap search, communication per overlap edge or stress-tensor
+  exchange occurs in the face kernels. Rebuilding the stationary
+  discretization rebuilds the map and transfer bindings.
 
 ### Reference projected fit
 
@@ -430,7 +586,9 @@ Set `output.immersedWall=true` to add a separate `_ibm.vtkhdf` artifact to
 accepted visualizations. Set `output.implicit.immersedWallInterval` to a
 positive iteration interval for wall-only internal output. Both are off
 by default. An internal dump samples the observed iterate and its current
-pose. DITR selects coupled stage 1, the endpoint. The trial, attempt,
+pose. When a moving DIRK stage changes the active mask, its stage solver
+supplies the attempt and iteration recorded in both the manifest and
+the wall file. DITR selects coupled stage 1, the endpoint. The trial, attempt,
 stage, iteration and observation sequence distinguish retries. The
 `ObservationProvenance` and `EvaluationTime` fields follow the detached
 snapshot through asynchronous output. No internal checkpoint is created.
@@ -465,10 +623,13 @@ start, after a means-only restart, or after a state change without a
 new spatial evaluation. In this case `stateFallbacks == sites`.
 Resolved shear and conductive heat based on those slopes are zero.
 Do not interpret those initial values as resolved wall stresses.
-Enabled wall-model stations still use the current means. An input
-write must finish before measurement.
+Cell-center and fixed-ray stations can use the current means with
+equilibrium matching. Fixed-reconstruction samples require a matching
+polynomial publication. Their shear and isothermal heating remain
+unavailable without it. An input write must finish before measurement.
 
-Each physical site belongs to one visible same-patch Cartesian receiver.
+One visible same-patch fluid cell evaluates each physical observation.
+Several surrogate faces can receive load from that same site.
 The diagnostics include integrated heat
 into the wall, unsigned normal velocity before shifting, pressure extrema
 and inadmissible site fallbacks. The ACM normal momentum defect uses a

@@ -118,14 +118,10 @@ namespace DNDS::Cauchy
                 for (index field = 0; field < state.PhysicalFieldNumber(); ++field)
                     reconstruction.meanHalo[field].RequireCurrent(state.PhysicalField(field), reconstruction.meanEpoch);
         }
-        if (_data->geometry.Immersed() && !_data->shiftedWallSites)
-        {
-            compute.Record().WaitHost();
-            auto sampling = reconstruction.PrepareImmersed(*this, time);
-            sampling->transfer->Begin().Wait();
-            reconstruction.immersedSampling = std::move(sampling);
-            incoming.Emplace(reconstruction.immersedSampling->trace.ApplyReady(_data->geometry.Immersed()->viscosity, work.immersed));
-        }
+        // The only RANS IBM path has prepared shifted wall sites. A
+        // projected ACM trace cannot require a turbulence source gradient.
+        DNDS_check_throw_info(!_data->geometry.Immersed() || _data->shiftedWallSites,
+                              "immersed RANS requires a reconstructed wall");
         EnsureMeanGradientWorkspace(state, work);
         auto &gradients = *work.meanGradients;
         OperatorSchedule schedule(engine, compute, communication, false);
@@ -343,7 +339,6 @@ namespace DNDS::Cauchy
         OptionalRef<SpatialPublication> publication;
         bool seedSweep;
         SpatialPurpose purpose;
-        std::shared_ptr<const ReconstructionState::ImmersedSampling> traceSampling{};
 
         const std::shared_ptr<const Data> &_data = plan._data;
         const NumericsSettings &numerics = _data->settings.numerics;
@@ -831,8 +826,13 @@ namespace DNDS::Cauchy
         }
         void SubmitOwnedFluxInputs()
         {
-            if (work.immersedColumns)
-                incoming.Emplace(work.immersedColumns->EvaluateReady(engine, stream));
+            if (const auto &columns = work.immersedColumns)
+            {
+                const auto &samples = columns->Polynomial() ? columns->local.polynomialSamples
+                                                            : reconstruction.stationMeans.value().samples;
+                columns->local.MatchReady({engine, stream}, samples, bool(columns->GradientBinding()));
+                incoming.Emplace(columns->Traces());
+            }
             else if (_data->shiftedWallSites)
                 incoming.Emplace(*_data->shiftedWallSites);
             work.SubmitDirectGradients(engine, stream, state, false);
@@ -1033,6 +1033,7 @@ namespace DNDS::Cauchy
         // callbacks before releasing any workspace ticket.
         OperatorSchedule schedule(engine, compute, communication, true);
         SpatialHalos halos;
+        OptionalRef<Frame> projected;
         halos.Local([&]
                     {
             for (const auto &r : requests)
@@ -1042,10 +1043,16 @@ namespace DNDS::Cauchy
                     in.plan, in.state, in.reconstruction, in.work, in.time, engine, compute, communication,
                     r.residual, r.auxiliary, r.dependency, r.sourceDerivative, r.publication, r.seedSweep, r.purpose}));
                 f.Validate(samplingOnly);
+                if (!samplingOnly && f.NeedsHostTrace())
+                {
+                    DNDS_check_throw_info(requests.size() == 1 && (!batch || batch->SlotCount() == 1),
+                                          "projected IBM requires a single spatial slot");
+                    projected.Emplace(f);
+                }
             } });
         // Moving ACM prepares geometry once per new pose. Its repeated
         // donor pulls share the mean layer with native IBM and fitted FV.
-        bool hasTraces = false;
+        std::shared_ptr<const FiniteVolume::ReconstructionState::ImmersedSampling> trace;
         if (!samplingOnly)
         {
             // The stage controller already agreed the stage and its clock.
@@ -1078,26 +1085,20 @@ namespace DNDS::Cauchy
             // standalone bind. Coordinated sweeps use packed sums only.
             if (!batch && sweepCount > 0)
                 SpatialPreparation::BindStandaloneNorm(frames.front()->work);
-            for (auto &f : frames)
-                if (f->NeedsHostTrace())
-                {
-                    f->traceSampling = f->reconstruction.PrepareImmersed(f->plan, f->time);
-                    hasTraces = true;
-                }
+            if (projected)
+                trace = projected->reconstruction.PrepareImmersed(projected->plan, projected->time);
         }
         halos.Local([&]
                     {
-            if (hasTraces)
-                for (const auto &f : frames)
-                    if (f->traceSampling)
-                        halos.Add(*f->traceSampling->transfer);
+            if (trace)
+                halos.Add(*trace->transfer);
             for (auto &f : frames)
             {
                 if (!samplingOnly)
                 {
                     f->Prepare();
-                    if (f->work.immersedColumns)
-                        halos.Add(f->work.immersedColumns->Binding());
+                    if (const auto &columns = f->work.immersedColumns; columns && !columns->Polynomial())
+                        halos.Add(f->reconstruction.stationMeans.value().pull.value());
                 }
                 auto &rec = f->reconstruction;
                 ++rec.meanEpoch;
@@ -1111,10 +1112,8 @@ namespace DNDS::Cauchy
         halos.Post(admission, engine, compute, communication);
         // Reuse the mean round's existing admission for all pending poses.
         // No member publishes a new cache before the whole round succeeds.
-        if (hasTraces)
-            for (auto &f : frames)
-                if (f->traceSampling)
-                    f->reconstruction.immersedSampling = std::move(f->traceSampling);
+        if (projected)
+            projected->reconstruction.immersedSampling = std::move(trace);
         halos.Local([&]
                     {
             if (!samplingOnly)
@@ -1124,17 +1123,13 @@ namespace DNDS::Cauchy
         halos.Consume(schedule, compute);
         halos.Local([&]
                     {
-            if (hasTraces)
+            if (projected)
             {
                 // The CPU fit reads its payload synchronously. This local fence
                 // is after every independent post and core submission.
                 compute.Record().WaitHost();
-                for (auto &f : frames)
-                    if (f->NeedsHostTrace())
-                    {
-                        f->ApplyTrace();
-                        f->SubmitCore(schedule);
-                    }
+                projected->ApplyTrace();
+                projected->SubmitCore(schedule);
             } });
         if (samplingOnly)
         {
@@ -1375,12 +1370,46 @@ namespace DNDS::Cauchy
                     } });
         }
 
+        // Center samples rode the mean halo. Polynomial stations must see
+        // the post-limiter/PP modes. A mixed column reads the direct or LVR
+        // gradient before any subsequent reuse of its workspace.
+        const bool lateStations = batch ? batch->_lateStations : LateStations(requests.front().input.plan.Settings());
         halos.Local([&]
                     {
             for (auto &f : frames)
             {
                 f->PrepareFlux();
+                if (const auto &columns = f->work.immersedColumns)
+                {
+                    if (columns->Polynomial())
+                    {
+                        columns->local.PackPolynomial({engine, compute}, f->state.PhysicalField(0).Owned(),
+                                                f->reconstruction.FinalizedValues().PhysicalField(0).Owned());
+                        halos.Add(columns->PolynomialBinding());
+                    }
+                    if (const auto &binding = columns->GradientBinding())
+                        halos.Add(*binding);
+                }
+            } });
+        if (lateStations)
+        {
+            halos.Post(admission, engine, compute, communication);
+            halos.Consume(schedule, compute);
+        }
+        // Physical wall owners publish their matches in the final halo
+        // round. Only the dependent Cartesian faces need the second edge.
+        halos.Local([&]
+                    {
+            for (auto &f : frames)
+            {
                 f->SubmitOwnedFluxInputs();
+                if (const auto &columns = f->work.immersedColumns)
+                {
+                    if (const auto &binding = columns->FluxBinding())
+                        halos.Add(*binding);
+                    else
+                        columns->local.ProjectReady({engine, compute});
+                }
                 if (f->residual)
                     if (const auto binding = f->work.WallBinding())
                         halos.Add(*binding);
@@ -1397,13 +1426,21 @@ namespace DNDS::Cauchy
         halos.Local([&]
                     {
             for (auto &f : frames)
-                f->SubmitFluxCore(); });
+                if (!f->work.immersedColumns || !f->work.immersedColumns->FluxBinding())
+                    f->SubmitFluxCore(); });
         halos.Consume(schedule, compute);
         control.LocalStage([&]
                            {
             halos.Check();
             for (auto &f : frames)
+            {
+                if (const auto &columns = f->work.immersedColumns; columns && columns->FluxBinding())
+                {
+                    columns->local.ProjectReady({engine, compute});
+                    f->SubmitFluxCore();
+                }
                 f->CompleteFlux();
+            }
             for (const auto &request : requests)
                 if (request.submitResidualConsumer)
                     request.submitResidualConsumer();

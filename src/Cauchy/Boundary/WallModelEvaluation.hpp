@@ -6,7 +6,7 @@ namespace DNDS::Cauchy::WallModel
 {
     template <int SharedThreads = 0, class Points, class Means, class Gradients>
     DNDS_DEVICE_CALLABLE MixedSegment ReduceMixed(MixedControls controls, const PerfectGas &gas, WallReference wall,
-                                                  int begin, int end, Points points, Means means, Gradients gradient)
+                                                  index begin, index end, Points points, Means means, Gradients gradient)
     {
         const auto column = ColumnGas(gas);
         const auto shortAt = [&](index j, const CellState &state, real pressure, real height, StationFlux equilibrium)

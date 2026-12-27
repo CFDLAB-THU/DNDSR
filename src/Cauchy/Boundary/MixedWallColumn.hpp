@@ -126,18 +126,31 @@ namespace DNDS::Cauchy::WallModel
 
     template <int SharedThreads = 0, class PointAt, class StateAt, class PressureOf>
     DNDS_WM_MIXED_CALLABLE MixedStation EvaluateEquilibriumSegment(int count, const GasProperties &gas, WallReference wall,
-                                                                   PointAt pointAt, StateAt stateAt, PressureOf pressureOf)
+                                                                   PointAt pointAt, StateAt stateAt, PressureOf pressureOf,
+                                                                   bool nearestIfAllHigh = false)
     {
-        MixedStation best;
+        MixedStation best, first;
         for (int i = 0; i < count; ++i)
         {
             const auto point = pointAt(i);
             const auto state = stateAt(point.slot);
-            PreferBand(best, EvaluateStation<false, SharedThreads>(gas, wall, point, state, pressureOf(state)));
+            const auto candidate = EvaluateStation<false, SharedThreads>(gas, wall, point, state, pressureOf(state));
+            if (!(candidate.equilibrium.height > 0) || !std::isfinite(candidate.wallUnits))
+                continue;
+            // Fixed stations are ordered by physical distance. A lower y*
+            // farther out can otherwise select a different thermal layer.
+            if (nearestIfAllHigh)
+            {
+                if (candidate.wallUnits <= 120.)
+                    nearestIfAllHigh = false;
+                else if (!(first.equilibrium.height > 0))
+                    first = candidate;
+            }
+            PreferBand(best, candidate);
             if (best.equilibrium.height > 0 && BandDistance(best.wallUnits) == 0)
                 break;
         }
-        return best;
+        return nearestIfAllHigh ? first : best;
     }
 
     template <int SharedThreads = 0, class PointAt, class StateAt, class PressureOf, class ShortAt>
@@ -261,9 +274,15 @@ namespace DNDS::Cauchy::WallModel
         VectorFlux forcedMolecular{};
     };
 
+    /// Optional diagnostics for a stationary column with lambda fixed to zero.
+    struct ColumnWeights
+    {
+        double equilibrium = 0, forced = 0;
+    };
+
     DNDS_WM_MIXED_CALLABLE inline StationFlux BlendWall(const MixedSegment &selected, StationFlux molecular,
                                                         const ShortColumn &first, const MixedWallState &state,
-                                                        MixedControls controls = {})
+                                                        MixedControls controls, ColumnWeights &weights)
     {
         if (!(molecular.height > 0))
             return {};
@@ -282,6 +301,7 @@ namespace DNDS::Cauchy::WallModel
         const double wt = (1 - laminar) * eta * n.confidence;
         const double wm = laminar * eta * state.forcedMolecularConfidence;
         const double wl = 1 - we - wt - wm;
+        weights = {we, wt};
         const auto low = AsVector(molecular), near = AsVector(selected.nearest.equilibrium), band = AsVector(selected.band.equilibrium);
         const double wb = hasEquilibrium ? 1 - Smooth(selected.band.equilibrium.height / selected.nearest.equilibrium.height, 1.5, 4.) : 0.;
         VectorFlux flux;
@@ -294,6 +314,14 @@ namespace DNDS::Cauchy::WallModel
             for (auto &v : flux.traction)
                 v /= magnitude;
         return {molecular.height, magnitude, flux.heat, flux.traction};
+    }
+
+    DNDS_WM_MIXED_CALLABLE inline StationFlux BlendWall(const MixedSegment &selected, StationFlux molecular,
+                                                        const ShortColumn &first, const MixedWallState &state,
+                                                        MixedControls controls = {})
+    {
+        ColumnWeights unused;
+        return BlendWall(selected, molecular, first, state, controls, unused);
     }
 
     inline constexpr int EquilibriumSegmentWidth = 7;

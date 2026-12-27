@@ -30,7 +30,7 @@ namespace DNDS::Cauchy
         /// velocity defect before applying the shifted boundary trace.
         real heatIntoWall = 0, leakage = 0, pressureGradientDefect = 0;
         index sites = 0, unresolvedCurvature = 0, stateFallbacks = 0;
-        index equilibriumSites = 0, molecularSites = 0, resolvedSites = 0, remoteStations = 0;
+        index equilibriumSites = 0, molecularSites = 0, mixedSites = 0, resolvedSites = 0, remoteStations = 0;
         real maximumStationHeight = 0;
     };
 

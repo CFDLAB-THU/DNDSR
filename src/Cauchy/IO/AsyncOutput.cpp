@@ -173,7 +173,7 @@ namespace DNDS::Cauchy
             if (wallSequence)
             {
                 files.visualizationPrefix = plan.VisualizationPrefix(iDomain, token);
-                files.wall = std::make_shared<PreparedImmersedWall>(domain.CaptureImmersedWall(true, wallSequence));
+                files.wall = std::make_shared<PreparedImmersedWall>(HistoryBatch::CaptureImmersedWall(domain, true, wallSequence));
                 files.wallSettings = ImmersedOutputSettings(plan.Settings());
             }
             if (visualization)

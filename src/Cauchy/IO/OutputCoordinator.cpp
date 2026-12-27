@@ -123,6 +123,8 @@ namespace DNDS::Cauchy
     struct OutputCoordinator::Data
     {
         Simulation &simulation;
+        // The CLI counts time.steps from launch, while Step() includes the restored checkpoint.
+        const uint64_t launchStep = simulation.Step();
         const SimulationConfig &config;
         MPIInfo mpi;
         real started;
@@ -256,6 +258,7 @@ namespace DNDS::Cauchy
             Json status{
                 {"state", runState},
                 {"step", simulation.Step()},
+                {"launchStep", launchStep},
                 {"stage", lastObservedStage},
                 {"iteration", lastObservedIteration},
                 {"time", simulation.Time()},
@@ -840,35 +843,42 @@ namespace DNDS::Cauchy
                 } });
 
             auto controller = checkpoint && output.implicit.exactCheckpoint ? CaptureState() : Json();
-            if (asynchronous)
-            {
-                if (checkpoint || wall)
-                {
-                    // The singleton provider also supports mixed checkpoint,
-                    // wall and visualization requests on one detached frame.
-                    Geom::Setup::PrepareGroups(mpi, writers, [&](index id)
-                                               { asynchronous->SubmitInternalPrepared(simulation, currentConfigJson, plan, id, token, Cursor(id),
-                                                                                      checkpoint, visualization, std::move(controller), std::move(manifests[id]), sequence); }, "another rank could not stage its internal output");
-                }
-                else
-                    asynchronous->SubmitPrepared(simulation, currentConfigJson, plan, token, false, true, {}, {}, {}, std::move(manifests));
-            }
-            else
+            if (!asynchronous && visualization)
             {
                 OutputStaging staging;
-                if (visualization)
+                auto snapshots = HistoryBatch::CaptureVisualization(simulation, output.hdfDeflateLevel, staging, true);
+                PreparedVisualization::WriteBatch(simulation.Placement(), snapshots, prefixes);
+            }
+            if (checkpoint || wall)
+            {
+                // Already admitted as one domain. A checkpoint-only group
+                // can omit ranks. They still join the final control vote.
+                Geom::Setup::PreparationFailures failure;
+                try
                 {
-                    auto snapshots = HistoryBatch::CaptureVisualization(simulation, output.hdfDeflateLevel, staging, true);
-                    PreparedVisualization::WriteBatch(simulation.Placement(), snapshots, prefixes);
-                }
-                if (wall || checkpoint)
-                    Geom::Setup::PrepareGroups(mpi, writers, [&](index id)
-                                               {
-                        auto &domain = simulation.GetDomain(id);
+                    if (!writers.empty() && asynchronous)
+                        asynchronous->SubmitInternalPrepared(simulation, currentConfigJson, plan, 0, token, Cursor(0),
+                                                             checkpoint, visualization, std::move(controller), std::move(manifests.front()), sequence);
+                    else if (!writers.empty())
+                    {
+                        auto &domain = simulation.GetDomain(0);
                         if (wall)
-                            domain.CaptureImmersedWall(true, sequence).Write(prefixes[id], domain.Discretization().Metrics().Communication(), ImmersedOutputSettings(output));
+                            HistoryBatch::CaptureImmersedWall(domain, true, sequence).Write(prefixes.front(), domain.Discretization().Metrics().Communication(), ImmersedOutputSettings(output));
                         if (checkpoint)
-                            domain.WriteInternalCheckpoint(plan.InternalCheckpointPath(id, token), currentConfigJson, Cursor(id), controller); }, "another domain could not write its internal output");
+                            domain.WriteInternalCheckpoint(plan.InternalCheckpointPath(0, token), currentConfigJson, Cursor(0), controller);
+                    }
+                }
+                catch (...)
+                {
+                    MPI::AbortIfSolverFailure("internal output failed");
+                    failure.Record();
+                }
+                failure.Agree(mpi, "another rank could not prepare its internal output");
+            }
+            else if (asynchronous)
+                asynchronous->SubmitPrepared(simulation, currentConfigJson, plan, token, false, true, {}, {}, {}, std::move(manifests));
+            if (!asynchronous)
+            {
                 MPI::LocalStage(mpi, [&]
                                 {
                     for (auto id : writers)
@@ -1023,7 +1033,7 @@ namespace DNDS::Cauchy
             // samples first so step history can reuse the same reductions.
             auto &domain = simulation.GetDomain(0);
             domain.PrepareEndpointOutput();
-            return std::make_shared<PreparedImmersedWall>(domain.CaptureImmersedWall(false, ++wallSequence));
+            return std::make_shared<PreparedImmersedWall>(HistoryBatch::CaptureImmersedWall(domain, false, ++wallSequence));
         }
 
         void WriteSnapshot(const std::string &token, bool checkpoint, bool visualization,

@@ -114,16 +114,21 @@ namespace DNDS::Cauchy
             DNDS_check_throw_info(local.stage == group.stage && local.coupledStages == group.coupledStages &&
                                       local.implicit == group.implicit && local.times == group.times,
                                   "domain time-group descriptions differ"); });
-        // All local time groups have the agreed shape. Geometry-dependent
-        // stage providers can now bind changed storage. No solver is created
-        // during a local domain visit or from a correction callback.
-        Visit([](size_t, Domain &domain)
-              { DomainInitialization::BindStage(domain); });
+        // Only the full-membership moving IBM tree can change stage
+        // support. Its provider can bind new halos and a new solver.
+        if (auto tree = At(0); Size() == 1 && tree)
+        {
+            const auto &wall = tree->Discretization().Settings().immersedWall;
+            if (wall.enabled && !wall.Stationary())
+                DomainInitialization::BindMovingStage(*tree);
+        }
         // A DITR midpoint can copy a finalized polynomial. Its local
         // validation must finish for every slot before the next exchange.
         Spatial().AdmitLocal([&]
                              { Visit([&](size_t i, Domain &d)
-                                     { d.SeedStage(prepared[i]); }); },
+                                     {
+                                         DomainInitialization::CheckStage(d);
+                                         d.SeedStage(prepared[i]); }); },
                              "another rank could not seed its stage");
         return group;
     }

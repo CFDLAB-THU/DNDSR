@@ -37,8 +37,8 @@ namespace DNDS::Cauchy
                                                        real time, int dimension, bool acm, ImmersedObservationMetadata metadata)
     {
         const MPIInfo mpi(context->Communicator());
-        std::vector<std::array<index, 12>> keys;
-        std::vector<std::array<real, 23>> values;
+        std::vector<std::array<index, 13>> keys;
+        std::vector<std::array<real, 24>> values;
         std::vector<std::vector<index>> send(size_t(mpi.size));
         context->LocalStage([&]
                             {
@@ -49,8 +49,8 @@ namespace DNDS::Cauchy
                 send[size_t(row.ownerRank)].push_back(index(keys.size()));
                 keys.push_back({row.ownerRow, row.body, row.primitive, row.site, index(row.heatAvailable), index(row.powerAvailable),
                                 row.loads.stateFallbacks, row.loads.equilibriumSites, row.loads.molecularSites, row.loads.resolvedSites,
-                                index(row.shearAvailable), index(row.leakageAvailable)});
-                std::array<real, 23> v{};
+                                index(row.shearAvailable), index(row.leakageAvailable), row.loads.mixedSites});
+                std::array<real, 24> v{};
                 v[0] = row.loads.area; v[1] = row.loads.minimumPressure * row.loads.area;
                 for (int d = 0; d < 3; ++d)
                 {
@@ -63,6 +63,7 @@ namespace DNDS::Cauchy
                 }
                 v[17] = row.loads.heatIntoWall;
                 v[18] = row.mechanicalPower; v[19] = row.loads.leakage;
+                v[23] = row.loads.maximumStationHeight;
                 values.push_back(v);
             } });
         const auto receivedKeys = Geom::Setup::ExchangeRecords(context, keys, send);
@@ -100,12 +101,14 @@ namespace DNDS::Cauchy
                 }
                 row.loads.heatIntoWall += v[17]; ++row.loads.sites;
                 row.mechanicalPower += v[18]; row.loads.leakage += v[19];
+                row.loads.maximumStationHeight = v[23];
                 row.heatAvailable = row.loads.sites == 1 ? bool(ids.View()(i,4)) : row.heatAvailable && bool(ids.View()(i,4));
                 row.powerAvailable = row.loads.sites == 1 ? bool(ids.View()(i,5)) : row.powerAvailable && bool(ids.View()(i,5));
                 row.shearAvailable = row.loads.sites == 1 ? bool(ids.View()(i,10)) : row.shearAvailable && bool(ids.View()(i,10));
                 row.leakageAvailable = row.loads.sites == 1 ? bool(ids.View()(i,11)) : row.leakageAvailable && bool(ids.View()(i,11));
                 row.loads.stateFallbacks += ids.View()(i,6); row.loads.equilibriumSites += ids.View()(i,7);
                 row.loads.molecularSites += ids.View()(i,8); row.loads.resolvedSites += ids.View()(i,9);
+                row.loads.mixedSites += ids.View()(i,12);
             }
             for (size_t i = 0; i < data->cells.size(); ++i)
             {
@@ -190,11 +193,11 @@ namespace DNDS::Cauchy
         extra.fieldStrings.push_back({"ObservationProvenance", {m.internal ? "internal" : "accepted", std::to_string(m.acceptedStep), std::to_string(m.trial), std::to_string(m.attempt), std::to_string(m.stage), std::to_string(m.coupledStage), std::to_string(m.iteration), std::to_string(m.sequence)}});
         extra.fieldStrings.push_back({"ObservationProvenanceFields", {"kind", "accepted_step", "trial", "attempt", "stage", "coupled_stage", "iteration", "sequence"}});
         extra.fieldReals.push_back({"EvaluationTime", {_data->time}});
-        const std::array<std::string, 28> scalars{
+        const std::array<std::string, 30> scalars{
             "Area", "Pressure", "HeatIntoWall", "HeatAvailable", "MechanicalPower", "PowerAvailable", "UnsignedLeakage",
             "StateFallbacks", "ResolvedSites", "EquilibriumSites", "MolecularSites", "Zone",
             "BodyIdHigh32", "BodyIdLow32", "PrimitiveIdHigh32", "PrimitiveIdLow32", "SiteIdHigh32", "SiteIdLow32",
-            "PatchIdHigh32", "PatchIdLow32", "ParentIdHigh32", "ParentIdLow32", "SourceIdHigh32", "SourceIdLow32", "ShearAvailable", "MomentAvailable", "LeakageAvailable", "PressureAvailable"};
+            "PatchIdHigh32", "PatchIdLow32", "ParentIdHigh32", "ParentIdLow32", "SourceIdHigh32", "SourceIdLow32", "ShearAvailable", "MomentAvailable", "LeakageAvailable", "PressureAvailable", "MixedSites", "StationHeight"};
         const std::array<std::string, 7> vectors{"Normal", "EvaluationPoint", "PressureForce", "ViscousForce", "Moment", "TangentialTraction", "MomentPivot"};
         const auto &rows = _data->rows;
         Geom::WriteVTKHDF(mesh, mpi, 0, prefix + "_ibm", "", _data->time, settings, extra, int(scalars.size()), int(vectors.size()), 2, 0, [&](int i)
@@ -217,6 +220,8 @@ namespace DNDS::Cauchy
                               if (i == 25) return real(r.shearAvailable);
                               if (i == 26) return real(r.leakageAvailable);
                               if (i == 27) return 1;
+                              if (i == 28) return real(r.loads.mixedSites);
+                              if (i == 29) return r.loads.maximumStationHeight;
                               const index ids[] = {cell.body, cell.primitive, cell.site, cell.patch, cell.parent, cell.source};
                               const int id = (i - 12) / 2;
                               const auto bits = uint64_t(ids[id]);

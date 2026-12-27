@@ -440,9 +440,10 @@ TEST_CASE("Station routes admit native rays and rank archives together and recov
         out.close();
         REQUIRE(out.good());
     };
+    auto archiveSearch = search;
     std::vector<std::optional<W::WallRayInput>> inputs(3);
     inputs[0].emplace(W::WallRayInput{*mesh, metrics, boundary, search, 1});
-    inputs[2].emplace(W::WallRayInput{*mesh, metrics, boundary, search, 1, {}, root});
+    inputs[2].emplace(W::WallRayInput{*mesh, metrics, boundary, archiveSearch, 1, {}, root});
     if (mpi.rank != 0)
         write(5);
     CHECK_THROWS(W::BuildWallRayBatch(mpi, inputs));
@@ -453,6 +454,20 @@ TEST_CASE("Station routes admit native rays and rank archives together and recov
         CHECK_THROWS(W::BuildWallRayBatch(mpi, inputs));
     }
     write(6);
+    // Both routes now have valid inputs. Reject fixed heights independently
+    // so a native-ray error cannot mask an archive silently ignoring them.
+    search.sampling = "fixedRay";
+    search.heights = {.25};
+    CHECK_THROWS_WITH(W::BuildWallRayBatch(mpi, inputs), doctest::Contains("fitted wall rays require cell-center sampling"));
+    search = archiveSearch;
+    archiveSearch.sampling = "fixedReconstruction";
+    archiveSearch.heights = {.25};
+    CHECK_THROWS_WITH(W::BuildWallRayBatch(mpi, inputs), doctest::Contains("fitted wall rays require cell-center sampling"));
+    archiveSearch = search;
+    if (!mpi.rank)
+        archiveSearch.heights = {.25};
+    CHECK_THROWS(W::BuildWallRayBatch(mpi, inputs));
+    archiveSearch = search;
     const auto tables = W::BuildWallRayBatch(mpi, inputs);
     REQUIRE(tables[0]);
     CHECK_FALSE(tables[1]);

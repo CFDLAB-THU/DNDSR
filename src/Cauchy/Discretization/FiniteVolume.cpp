@@ -2,6 +2,7 @@
 #include "CFV/Detail/CartesianMetricPreparation.hpp"
 #include "CFV/Detail/CartesianOperatorPreparation.hpp"
 #include "Cauchy/Config/BuildFeatures.hpp"
+#include "Cauchy/Config/WallSampling.hpp"
 #include "ImmersedColumns.hpp"
 #include "Cauchy/Discretization/FiniteVolume.hpp"
 #include "Cauchy/Discretization/FiniteVolumePreparation.hpp"
@@ -165,6 +166,17 @@ namespace DNDS::Cauchy
             const auto &settings = input.settings;
             const auto &equation = input.equation;
             geometry.Validate();
+            ValidateWallSampling(settings);
+            const auto &model = settings.numerics.wallModel;
+            if (model.search.enabled || !model.archive.empty())
+                DNDS_check_throw_info(!equation.IsACM() && !equation.HasMixture() && !equation.HasRANS() && equation.Viscous(),
+                                      "wall sampling requires a viscous perfect-gas equation");
+            DNDS_check_throw_info(settings.immersedWall.enabled == bool(geometry.Immersed()) &&
+                                      (!geometry.Immersed() || (geometry.IsCartesian() && !geometry.Activity())),
+                                  "immersed settings require the matching single-tree geometry");
+            DNDS_check_throw_info(!geometry.Immersed() || settings.immersedWall.Reconstructed() ||
+                                      (equation.IsACM() && !equation.HasRANS()),
+                                  "projected IBM requires laminar ACM");
             if (const auto &metrics = input.preparedMetrics)
             {
                 metrics->Validate();
@@ -251,17 +263,22 @@ namespace DNDS::Cauchy
             const auto &settings = input.settings;
             const auto &n = settings.numerics;
             const auto move = input.redistribution;
-            const auto description = Json::array({MPI::ControlRanks(group.comm, group.size, control.comm),
-                                                  geometry.IsCartesian(), geometry.Dimension(), bool(geometry.Activity()),
-                                                  bool(input.preparedMetrics),
-                                                  move ? int(move->policy) : -1, move ? int(move->context.device.space) : -1,
-                                                  settings.implicit.collectiveChecks, settings.implicit.nIterCellSmoothScale,
-                                                  input.equation.IsACM(), input.equation.HasRANS(), input.equation.HasMixture(),
-                                                  settings.equation.source == "chemical", settings.execution.device == "cpu",
-                                                  settings.execution.communication, settings.execution.nonlinearReduction,
-                                                  n.reconstruction == "variational", n.limiter == "LVR" && n.limitedVR.Active(),
-                                                  n.resolvedCellOmega, n.firstLayerCenterWallDistance, n.wallModel.search.enabled,
-                                                  !n.wallModel.archive.empty(), settings.immersedWall.Reconstructed(), settings.immersedWall.Stationary()});
+            auto description = Json::array({MPI::ControlRanks(group.comm, group.size, control.comm),
+                                            geometry.IsCartesian(), geometry.Dimension(), bool(geometry.Activity()),
+                                            bool(input.preparedMetrics),
+                                            move ? int(move->policy) : -1, move ? int(move->context.device.space) : -1,
+                                            settings.implicit.collectiveChecks, settings.implicit.nIterCellSmoothScale,
+                                            input.equation.IsACM(), input.equation.HasRANS(), input.equation.HasMixture(),
+                                            settings.equation.source == "chemical", settings.execution.device == "cpu",
+                                            settings.execution.communication, settings.execution.nonlinearReduction,
+                                            n.reconstruction == "variational", n.limiter == "LVR" && n.limitedVR.Active(),
+                                            n.resolvedCellOmega, n.firstLayerCenterWallDistance, n.wallModel.search.enabled,
+                                            !n.wallModel.archive.empty(), settings.immersedWall.enabled, settings.immersedWall.Reconstructed(),
+                                            settings.immersedWall.Stationary()});
+            // A rank choosing fixedReconstruction enters a different
+            // visibility and donor protocol from fixedRay or cellCenters.
+            if (settings.immersedWall.Reconstructed() && n.wallModel.search.enabled)
+                description.push_back(n.wallModel);
             return {group.size, group.rank == 0, description.dump()};
         }
 
@@ -419,33 +436,6 @@ namespace DNDS::Cauchy
                                   "choose either native wall-ray search or a legacy archive");
             return {*geometry.UnstructuredOwner(), data->metrics, data->boundary, wall.search, wall.referenceLength, {}, wall.archive};
         }
-
-        /// Immersed columns use a distinct single-tree search. A fitted
-        /// update cannot use that provider.
-        void PrepareImmersedProvider()
-        {
-            const auto &settings = data->settings;
-            const auto &equation = data->equation;
-            const auto &progress = input.progress;
-            if (settings.immersedWall.Reconstructed())
-            {
-                auto stage = progress.Stage("FV/immersed-reconstruction");
-                data->shiftedWallSites.emplace(ImmersedWall::PrepareFaceSites(FiniteVolume(data), *immersed.constraints));
-                if (equation.HasRANS())
-                    data->shiftedWallCenters.emplace(settings.numerics.reconstruction == "variational"
-                                                         ? ImmersedWall::PrepareFaceSites(FiniteVolume(data), *immersed.constraints, true)
-                                                         : *data->shiftedWallSites);
-                if (immersed.cache)
-                {
-                    const auto [evaluated, reused] = immersed.Counts();
-                    auto projections = progress.Stage("FV/IBM-projection-reuse", fmt::format("local evaluated {}, reused {}", evaluated, reused));
-                    immersed.cache.reset();
-                }
-                data->immersedObservations = std::make_shared<ImmersedObservations>(FiniteVolume(data));
-                if (settings.numerics.wallModel.search.enabled)
-                    data->immersedColumns = std::make_shared<ImmersedColumnPlan>(ImmersedColumnPlan::Prepare(FiniteVolume(data)));
-            }
-        }
     };
 
     std::vector<std::optional<FiniteVolume>> FiniteVolumePreparation::Build(
@@ -478,7 +468,7 @@ namespace DNDS::Cauchy
             return wall.search.enabled || !wall.archive.empty();
         };
         const bool immersed = std::any_of(inputs.begin(), inputs.end(), [](const auto &input)
-                                          { return input && input->settings.immersedWall.Reconstructed(); });
+                                          { return input && input->settings.immersedWall.enabled; });
         const auto needsNCCL = [&](const auto &input)
         {
             if (!input || (!execution && !input->redistribution))
@@ -508,12 +498,18 @@ namespace DNDS::Cauchy
         std::vector<std::optional<Candidate>> slots;
         std::vector<std::optional<CFV::Detail::CellSmoothScalePreparation>> scales;
         std::vector<CFV::Detail::ParentColumns> volumeColumns;
-        std::vector<size_t> members, immersedMembers, stationMembers, ncclMembers;
+        std::vector<size_t> members, stationMembers, ncclMembers;
         std::vector<std::optional<WallModel::WallRayInput>> wallInputs;
         std::vector<std::optional<BoundaryUsage>> usage;
         std::vector<std::optional<FiniteVolume>> plans;
         MPI::LocalStage(control, [&]
                         {
+            // SimulationConfig admits a single, full-membership tree for
+            // IBM. Enforce the same contract for direct FV construction
+            // before any rank can enter the single-tree search provider.
+            if (!extent[NoImmersed])
+                DNDS_check_throw_info(inputs.size() == 1 && immersed && MPIInfo(inputs.front()->geometry.Communicator()).size == control.size,
+                                      "immersed preparation requires one Cartesian domain on the control group");
             descriptions.resize(inputs.size());
             slots.resize(inputs.size());
             if (!extent[NoImports]) volumeColumns.resize(inputs.size());
@@ -528,7 +524,6 @@ namespace DNDS::Cauchy
                     input->settings = ResolveSweepOrdering(std::move(input->settings));
                     descriptions[i] = candidate.Schedule(control);
                     members.push_back(i);
-                    if (input->settings.immersedWall.Reconstructed()) immersedMembers.push_back(i);
                     if (stations(input)) stationMembers.push_back(i);
                     if (needsNCCL(input)) ncclMembers.push_back(i);
                 } }, "invalid finite-volume setup on another rank");
@@ -617,12 +612,52 @@ namespace DNDS::Cauchy
         std::vector<std::optional<WallModel::WallTables>> stationTables;
         if (!extent[NoStations])
             stationTables = WallModel::BuildWallRayBatch(control, wallInputs);
-        if (!extent[NoImmersed])
-            Geom::Setup::PrepareGroups(control, immersedMembers, [&](size_t i)
-                                       {
-                const auto started = MPI_Wtime();
-                slots[i]->PrepareImmersedProvider();
-                if (auto elapsed = inputs[i]->seconds) *elapsed += MPI_Wtime() - started; }, "wall provider preparation failed on another group");
+        // Single-tree geometry provider. There is no per-slot callback
+        // here. Wall assignment and station search exchange sparse records
+        // once per geometry epoch, before any numerical bindings are built.
+        // AdoptOperators moved each input's controls into its candidate.
+        if (immersed && slots.front()->data->settings.immersedWall.Reconstructed())
+        {
+            const auto started = MPI_Wtime();
+            auto &candidate = slots.front().value();
+            auto &data = candidate.data;
+            const auto &settings = data->settings;
+            const auto &equation = data->equation;
+            const auto &progress = candidate.input.progress;
+            auto &projection = candidate.immersed;
+            auto stage = progress.Stage("FV/immersed-reconstruction");
+            data->shiftedWallSites.emplace(ImmersedWall::PrepareFaceSites(FiniteVolume(data), *projection.constraints));
+            if (equation.HasRANS())
+                data->shiftedWallCenters.emplace(settings.numerics.reconstruction == "variational"
+                                                     ? ImmersedWall::PrepareFaceSites(FiniteVolume(data), *projection.constraints, true)
+                                                     : *data->shiftedWallSites);
+            if (projection.cache)
+            {
+                const auto [evaluated, reused] = projection.Counts();
+                auto projections = progress.Stage("FV/IBM-projection-reuse", fmt::format("local evaluated {}, reused {}", evaluated, reused));
+                projection.cache.reset();
+            }
+            data->immersedObservations = std::make_shared<ImmersedObservations>(FiniteVolume(data));
+            if (settings.numerics.wallModel.search.enabled)
+            {
+                data->immersedColumns = std::make_shared<ImmersedColumnPlan>(ImmersedColumnPlan::Prepare(FiniteVolume(data)));
+                const auto &sampling = data->immersedColumns->sampling;
+                if (sampling.fixed)
+                {
+                    auto stations = progress.Stage("FV/IBM-fixed-stations", fmt::format(
+                                                                                "{} local rays {}, targets {}, clipped rays {}, unsupported rays {}, remote samples {}",
+                                                                                settings.numerics.wallModel.search.sampling, data->immersedColumns->columns.RowCount(),
+                                                                                data->immersedColumns->stations.RowCount(), sampling.clipped, sampling.unsupported, data->immersedColumns->remote));
+                }
+                const auto &p = data->immersedColumns->projection;
+                auto report = progress.Stage("FV/IBM-load-transfer", fmt::format(
+                                                                         "local sites {}, ghosts {}, points {}, entries {}, repaired sites/points {}/{}, max raw source / final receiver defects {:.3g}/{:.3g}",
+                                                                         data->immersedColumns->samples, p.ghosts, p.rows.RowCount(), p.weights.RowCount(), p.repairedSites, p.repairedRows,
+                                                                         p.maxSourceDefect, p.maxRowDefect));
+            }
+            if (auto elapsed = inputs.front()->seconds)
+                *elapsed += MPI_Wtime() - started;
+        }
 
         // Retain the source communicator through the detached candidate.
         // Membership and peer order survive a recut. The new rows, field

@@ -81,7 +81,7 @@ code, pre, .kpi-value { font-family: var(--font-mono); }
 .shell {
   display: grid;
   grid-template-columns: 290px minmax(0, 1fr);
-  min-height: calc(100vh - 54px);
+  min-height: calc(100vh - var(--topbar-height, 60px));
 }
 
 .sidebar {
@@ -90,16 +90,28 @@ code, pre, .kpi-value { font-family: var(--font-mono); }
   background: var(--surface);
   border-right: 1px solid var(--border);
   min-height: 0;
+  position: sticky;
+  top: var(--topbar-height, 60px);
+  align-self: start;
+  height: calc(100vh - var(--topbar-height, 60px));
+  height: calc(100dvh - var(--topbar-height, 60px));
 }
 .sidebar-head {
   display: flex; align-items: center; justify-content: space-between;
   padding: 12px 14px; border-bottom: 1px solid var(--border);
 }
 .sidebar-title { font-weight: 600; display: flex; align-items: center; gap: 6px; }
-.run-list { flex: 1; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 6px; }
+.run-filters { display: grid; gap: 8px; padding: 10px 12px; border-bottom: 1px solid var(--border); }
+.run-filters .select-sm { flex: 1; min-width: 0; }
+.run-filters input::placeholder { color: var(--muted); }
+.run-list {
+  flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
+  padding: 8px; display: flex; flex-direction: column; gap: 6px;
+}
 .sidebar-foot { padding: 10px 14px; border-top: 1px solid var(--border); }
 
 .run-item {
+  flex: none;
   width: 100%; text-align: left; cursor: pointer;
   background: var(--surface-2); border: 1px solid var(--border);
   border-radius: 10px; padding: 10px 12px; color: var(--text);
@@ -149,6 +161,8 @@ code, pre, .kpi-value { font-family: var(--font-mono); }
 }
 .kpi-label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
 .kpi-value { font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#kpi-step, #kpi-time { overflow-wrap: anywhere; white-space: normal; }
+#run-path-line { overflow-wrap: anywhere; }
 
 .tabbar {
   display: flex; gap: 6px; overflow-x: auto; padding-bottom: 2px;
@@ -312,7 +326,8 @@ code, pre, .kpi-value { font-family: var(--font-mono); }
   .brand-sub { display: none; }
   .shell { grid-template-columns: 1fr; }
   .sidebar {
-    position: fixed; top: 54px; left: 0; bottom: 0; width: min(310px, 86vw);
+    position: fixed; top: 0; left: 0; width: min(310px, 86vw);
+    height: 100vh; height: 100dvh;
     z-index: 50; transform: translateX(-105%); transition: transform 0.2s ease;
   }
   .sidebar.open { transform: translateX(0); }

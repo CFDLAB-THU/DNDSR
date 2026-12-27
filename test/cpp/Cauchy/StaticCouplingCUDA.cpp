@@ -128,11 +128,14 @@ namespace
                 CHECK(sim.MeasureImmersedLoads().pressureForce == load.pressureForce);
                 CHECK(load.sites > 0);
                 CHECK(load.stateFallbacks == 0);
+                const auto &model = resolved.Domains().front().settings.numerics.wallModel;
+                if (model.search.enabled && !model.eta)
+                    CHECK(load.mixedSites > 0);
                 for (const auto &v : {load.pressureForce, load.viscousForce, load.moment})
                     r.values.insert(r.values.end(), v.begin(), v.end());
                 r.values.insert(r.values.end(), {load.area, load.maximumSpeed, load.minimumPressure, load.maximumPressure,
                                                  load.leakage, load.heatIntoWall, load.pressureGradientDefect, double(load.unresolvedCurvature),
-                                                 double(load.equilibriumSites), double(load.molecularSites), load.maximumStationHeight});
+                                                 double(load.equilibriumSites), double(load.molecularSites), double(load.mixedSites), load.maximumStationHeight});
             }
         }
         r.work = sim.RankLinearWork();
@@ -515,13 +518,16 @@ TEST_CASE("Resident AmgX keeps directed combined rows and remote correction halo
 
 TEST_CASE("Resident stationary wall traces and physical loads agree with CPU")
 {
-    bool gas = false, model = false, lvr = false;
+    bool gas = false, model = false, lvr = false, adaptive = false, roe = false;
     int order = 0, notch = 0;
     SUBCASE("ACM direct") {}
     SUBCASE("ACM P1") { order = 1; }
     SUBCASE("ACM P2") { order = 2; }
     SUBCASE("ACM P3") { order = 3; }
     SUBCASE("gas isothermal") { gas = true; }
+    // A mean-dependent solver exercises the exterior mean as well as the
+    // two face traces. A face-only Rusanov comparison misses mixed-order means.
+    SUBCASE("gas isothermal Roe mean pair") { gas = roe = true; }
     SUBCASE("gas slip")
     {
         gas = true;
@@ -543,6 +549,11 @@ TEST_CASE("Resident stationary wall traces and physical loads agree with CPU")
         order = 3;
     }
     SUBCASE("equilibrium columns") { gas = model = true; }
+    SUBCASE("adaptive columns with LVR")
+    {
+        gas = model = adaptive = lvr = roe = true;
+        order = 2;
+    }
     SUBCASE("reentrant slot") { notch = 2; }
     SUBCASE("reentrant extrusion") { notch = 3; }
     C::DomainSettings s;
@@ -578,6 +589,8 @@ TEST_CASE("Resident stationary wall traces and physical loads agree with CPU")
     s.immersedWall.enabled = true;
     s.boundaries["2"].kind = "noSlipWall";
     s.numerics.reconstruction = order ? "variational" : "gradient";
+    if (roe)
+        s.numerics.flux = "Roe_M9";
     s.numerics.limiter = s.numerics.p1Limiter = "none";
     s.numerics.positivity = s.numerics.faceFallback = false;
     s.numerics.viscousGradient = "polynomial";
@@ -623,7 +636,7 @@ TEST_CASE("Resident stationary wall traces and physical loads agree with CPU")
         {
             s.equation.transport = "NewtonianFourier";
             s.equation.viscosity = .0001;
-            if (order != 2)
+            if (order != 2 || adaptive)
             {
                 s.boundaries["2"].thermal = "isothermal";
                 s.boundaries["2"].temperature = .95;
@@ -638,6 +651,14 @@ TEST_CASE("Resident stationary wall traces and physical loads agree with CPU")
             wall.search.maxHeight = .68;
             wall.search.stations = 5;
             wall.search.zones = {2};
+            if (adaptive)
+            {
+                wall.eta.reset();
+                wall.referenceLength = 40;
+                wall.search.minHeight /= wall.referenceLength;
+                wall.search.maxHeight /= wall.referenceLength;
+                wall.search.maxCenterOffset = .2 / wall.referenceLength;
+            }
         }
     }
     C::Json input = {{"defaults", s}, {"time", {{"method", "bdf1"}}}};

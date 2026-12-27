@@ -149,10 +149,12 @@ the routes for that membership.
    communicator while binding fresh tables for the new epoch. The
    standalone host API can defer provider creation until device placement.
 6. [SpatialPreparation](../../src/Cauchy/Discretization/FiniteVolume_WorkspaceFactory.cpp)
-   adds each distributed fitted station field to its slot's halo requests
-   before the common binding call. Single-domain immersed columns have a
-   separate provider. Neither wall-column provider runs on a moving fitted
-   FG/BG update.
+   includes fitted station fields and immersed station, gradient and
+   physical-site result routes in the same binding batch as cell halos.
+   Immersed geometry preparation requires one tree spanning the control
+   group. The controller admits the sampling mode and heights before
+   entering its sparse receiver search once. Neither wall-column provider
+   runs on a moving fitted FG/BG update.
 
 During initial admission of independent Cartesian ACM domains,
 [FindActiveComponentsBatch](../../src/Geom/Cartesian/CartesianActiveComponents.cpp)
@@ -279,8 +281,9 @@ accepted state, solver residual and reconstruction diagnostics. A warm-only
 restart can require detached reconstruction buffers. All ranks enter their
 preparation together, including those with no warm slot of their own.
 The controller copies the warm guess and finalizes it for observation.
-Physical IBM loads have
-their own quadrature and single-domain cache.
+Physical IBM loads use [physical wall quadrature](CartesianImmersedWall.md)
+and a single-domain cache. A request for both force history and wall output
+captures the site values once and reuses their integrated loads.
 
 [Observation controller](../../src/Cauchy/Core/HistoryBatch.cpp) · [Output coordinator](../../src/Cauchy/IO/OutputCoordinator.cpp).
 
@@ -436,6 +439,12 @@ surface support also permits reuse across times. A new reconstruction
 or a time change outside that exception requires collective preparation.
 The first use can therefore include projection, donor search and binding.
 
+When a moving IBM stage needs different support, the stage controller
+calls `BindMovingStage` directly for the single full-membership tree.
+The new workspace and reconstruction use one binding batch. The domain
+visit and the migration publication only check that the DITR midpoint
+owns the expected mean storage.
+
 For spatial residuals the controller posts the donor pull with the
 mean halos. A replacement binding becomes current only after the
 round is admitted. After the transfers and a local compute fence,
@@ -444,6 +453,40 @@ before the dependent core work. Midpoint and endpoint can share that
 workspace while retaining separate bindings. The standalone trace
 evaluator still prepares, posts and waits synchronously. Stationary
 reconstruction uses its own shifted wall sites.
+
+### Stationary immersed wall columns
+
+Both direct FV construction and resolved configurations use the same
+[sampling checks](../../src/Cauchy/Config/WallSampling.hpp). Fixed heights
+apply only to equilibrium sampling on a single stationary reconstructed
+IBM tree. Fitted rays and their archives accept cell centers only.
+
+The [spatial controller](../../src/Cauchy/Discretization/FiniteVolume_Evaluation.cpp)
+owns each exchange. The [local operators](../../src/Cauchy/Discretization/ImmersedColumns.hpp)
+borrow a compute lane and the station fields. They have no transfer bindings.
+
+1. Cell-center and fixed-ray samples share the ordinary mean halo round.
+   Each reconstruction state binds its own mean allocation and compact
+   receive rows, including a detached observer or DITR midpoint. The
+   workspace shared by two stages holds only the gradient and projection
+   scratch and the packed polynomial route if selected.
+2. After limiting and positivity enforcement, fixed-reconstruction samples
+   are packed from the finalized P2 modes. Mixed columns use the current
+   direct P1 or LVR target gradients. The controller imports these late
+   inputs before matching. Equilibrium center and fixed-ray sampling skip
+   this round.
+3. Each physical owner evaluates its sites once. The final spatial halo
+   round also delivers remote results to Cartesian faces and observers.
+   Local-only projections can run immediately. Remote projections follow
+   completion and precede every dependent face flux.
+4. A cold [load observation](../../src/Cauchy/Core/Simulation_Immersed.cpp)
+   imports the requested accepted or trial means through a prebound
+   route. Equilibrium matches and any remote site results use separate
+   output arrays so a diagnostic during a trial preserves its terminal
+   mixed loads. A missing polynomial publication makes polynomial
+   matches unavailable. Both paths leave the accepted mean and
+   reconstruction untouched. The observer combines site counts,
+   including mixed sites, across bodies in one integer reduction.
 
 ## Interface refresh inside a stage
 

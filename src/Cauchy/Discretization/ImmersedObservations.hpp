@@ -24,12 +24,12 @@ namespace DNDS::Cauchy
         struct Plan;
     }
     class FiniteVolume;
-    class ImmersedColumnWorkspace;
+    struct ImmersedColumnFields;
     class EquationSystem;
     struct BoundarySettings;
 
-    /// A physical quadrature site is assigned to a single visible immersed
-    /// face. One-hot weights preserve its integral even across MPI cuts.
+    /// One visible fluid cell evaluates the polynomial for each physical
+    /// observation. The load transfer to the residual has its own stencil.
     /// Receiver ordinals refer to the stationary FV boundary registry.
     struct ImmersedReceiver
     {
@@ -68,7 +68,7 @@ namespace DNDS::Cauchy
         /// Local output rows are appended in quadrature order.
         DNDS_LOCAL_OPERATOR ImmersedLoads MeasureLocal(
             const EquationSystem &, const std::map<std::string, BoundarySettings> &,
-            const CFV::DonorInputs &, std::optional<index>, OptionalRef<const Runtime::Array<real>> stations,
+            const CFV::DonorInputs &, std::optional<index>, OptionalRef<const ImmersedColumnFields> columns,
             Runtime::ExecutionContext, OptionalRef<std::vector<ImmersedSiteObservation>>) const;
         void Pack(const FiniteVolume &, const std::map<index, ImmersedCurvature> &);
 
@@ -77,7 +77,7 @@ namespace DNDS::Cauchy
         ImmersedObservations Placed(Runtime::ExecutionContext context) const;
         const std::vector<ImmersedReceiver> &Sites() const { return _sites; }
         ImmersedLoads Measure(const FiniteVolume &, const CFV::DonorInputs &, std::optional<index>,
-                              const ImmersedColumnWorkspace *columns, Runtime::ExecutionContext context,
+                              OptionalRef<const ImmersedColumnFields> columns, Runtime::ExecutionContext context,
                               OptionalRef<std::vector<ImmersedSiteObservation>> rows = {}) const;
         static const ImmersedObservations &Of(const FiniteVolume &);
     };

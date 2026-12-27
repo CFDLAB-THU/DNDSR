@@ -7,6 +7,9 @@
 
 namespace DNDS::Geom::Cartesian
 {
+    struct WallFootprint;
+    struct WallOverlap;
+
     struct StationaryWallCounters
     {
         uint64_t ownedFacets = 0, retainedFacets = 0, bandCenters = 0;
@@ -107,6 +110,11 @@ namespace DNDS::Geom::Cartesian
         /// segment to every intersected tree rank and combine their answers.
         /// Exclude the emitting simplex to allow a rounded centroid origin.
         bool ClearLocalSegment(const tPoint &start, const tPoint &end, index emittingPrimitive) const;
+        /// Append projected areas from retained physical simplices, including
+        /// ghosts. The footprint belongs to an owned face. Use the projection
+        /// of that face as sheet reference. No communication or ownership change.
+        void Overlaps(const WallFootprint &part, const WallIntercept &reference,
+                      const tPoint &owner, real h, std::vector<WallOverlap> &out) const;
         /// One sample on the rank owning the containing leaf per primitive.
         std::vector<WallIntercept> Quadrature() const;
         std::vector<PhysicalWallCell> OutputCells() const;

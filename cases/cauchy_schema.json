@@ -438,7 +438,7 @@
         "rankLocal"
       ],
       "default": "auto",
-      "description": "Auto selects rankLocal for compatible implicit CPU interface systems, including DITR, and perDomain otherwise"
+      "description": "Implicit domains share the linear solver and polynomial cycle schedule. Auto selects rankLocal for supported connected systems and perDomain for separate matrices."
     },
     "profiles": {
       "type": "object",
@@ -1002,7 +1002,7 @@
               "transferPreflight": {
                 "type": "string",
                 "default": "collective",
-                "description": "MPI launch validation: collective (default) or abortOnFailure (local checks, fatal MPI abort, no per-launch global agreement); setup remains collective"
+                "description": "Batch admission with the master enabled. An explicit collective request enables the master when omitted. abortOnFailure uses local checks and fatal abort. Setup remains collective"
               },
               "hostThreads": {
                 "type": "integer",
@@ -2274,6 +2274,21 @@
                         "type": "integer",
                         "default": 5,
                         "description": "Maximum retained stations per ray, keeping up to three nearest, then separated adjacent pairs in log height. Zero retains all."
+                      },
+                      "sampling": {
+                        "type": "string",
+                        "default": "cellCenters",
+                        "description": "cellCenters (default), fixedReconstruction (finalized P2/Q3) or fixedRay (bounded interpolation). Fixed modes require stationary Cartesian IBM with eta=lambda=0."
+                      },
+                      "heights": {
+                        "type": "array",
+                        "default": [],
+                        "description": "Strictly increasing fixed normal distances divided by referenceLength. Replaces the stations budget in fixed modes."
+                      },
+                      "maxThirdDistance": {
+                        "type": "number",
+                        "default": 1.0,
+                        "description": "Maximum distance from a fixedRay target to the third support point divided by referenceLength. Zero selects linear interpolation."
                       }
                     }
                   },
@@ -3120,8 +3135,8 @@
               },
               "collectiveChecks": {
                 "type": "boolean",
-                "default": true,
-                "description": "Optional solver and Runtime halo safety agreements, default on; false also disables extra halo freshness audits. Routing/protocol and numerical collectives remain. Runtime local launch failure then aborts instead of rank-asymmetric recovery"
+                "default": false,
+                "description": "Optional solver and halo agreements. Simulation defaults to local checks. Explicit false overrides halo audit and collective transfer requests. Required protocol and numerical decisions remain collective"
               },
               "immediateNumericalChecks": {
                 "type": "boolean",
@@ -4972,7 +4987,7 @@
             "transferPreflight": {
               "type": "string",
               "default": "collective",
-              "description": "MPI launch validation: collective (default) or abortOnFailure (local checks, fatal MPI abort, no per-launch global agreement); setup remains collective"
+              "description": "Batch admission with the master enabled. An explicit collective request enables the master when omitted. abortOnFailure uses local checks and fatal abort. Setup remains collective"
             },
             "hostThreads": {
               "type": "integer",
@@ -6244,6 +6259,21 @@
                       "type": "integer",
                       "default": 5,
                       "description": "Maximum retained stations per ray, keeping up to three nearest, then separated adjacent pairs in log height. Zero retains all."
+                    },
+                    "sampling": {
+                      "type": "string",
+                      "default": "cellCenters",
+                      "description": "cellCenters (default), fixedReconstruction (finalized P2/Q3) or fixedRay (bounded interpolation). Fixed modes require stationary Cartesian IBM with eta=lambda=0."
+                    },
+                    "heights": {
+                      "type": "array",
+                      "default": [],
+                      "description": "Strictly increasing fixed normal distances divided by referenceLength. Replaces the stations budget in fixed modes."
+                    },
+                    "maxThirdDistance": {
+                      "type": "number",
+                      "default": 1.0,
+                      "description": "Maximum distance from a fixedRay target to the third support point divided by referenceLength. Zero selects linear interpolation."
                     }
                   }
                 },
@@ -7090,8 +7120,8 @@
             },
             "collectiveChecks": {
               "type": "boolean",
-              "default": true,
-              "description": "Optional solver and Runtime halo safety agreements, default on; false also disables extra halo freshness audits. Routing/protocol and numerical collectives remain. Runtime local launch failure then aborts instead of rank-asymmetric recovery"
+              "default": false,
+              "description": "Optional solver and halo agreements. Simulation defaults to local checks. Explicit false overrides halo audit and collective transfer requests. Required protocol and numerical decisions remain collective"
             },
             "immediateNumericalChecks": {
               "type": "boolean",
@@ -8967,7 +8997,7 @@
                   "transferPreflight": {
                     "type": "string",
                     "default": "collective",
-                    "description": "MPI launch validation: collective (default) or abortOnFailure (local checks, fatal MPI abort, no per-launch global agreement); setup remains collective"
+                    "description": "Batch admission with the master enabled. An explicit collective request enables the master when omitted. abortOnFailure uses local checks and fatal abort. Setup remains collective"
                   },
                   "hostThreads": {
                     "type": "integer",
@@ -10239,6 +10269,21 @@
                             "type": "integer",
                             "default": 5,
                             "description": "Maximum retained stations per ray, keeping up to three nearest, then separated adjacent pairs in log height. Zero retains all."
+                          },
+                          "sampling": {
+                            "type": "string",
+                            "default": "cellCenters",
+                            "description": "cellCenters (default), fixedReconstruction (finalized P2/Q3) or fixedRay (bounded interpolation). Fixed modes require stationary Cartesian IBM with eta=lambda=0."
+                          },
+                          "heights": {
+                            "type": "array",
+                            "default": [],
+                            "description": "Strictly increasing fixed normal distances divided by referenceLength. Replaces the stations budget in fixed modes."
+                          },
+                          "maxThirdDistance": {
+                            "type": "number",
+                            "default": 1.0,
+                            "description": "Maximum distance from a fixedRay target to the third support point divided by referenceLength. Zero selects linear interpolation."
                           }
                         }
                       },
@@ -11085,8 +11130,8 @@
                   },
                   "collectiveChecks": {
                     "type": "boolean",
-                    "default": true,
-                    "description": "Optional solver and Runtime halo safety agreements, default on; false also disables extra halo freshness audits. Routing/protocol and numerical collectives remain. Runtime local launch failure then aborts instead of rank-asymmetric recovery"
+                    "default": false,
+                    "description": "Optional solver and halo agreements. Simulation defaults to local checks. Explicit false overrides halo audit and collective transfer requests. Required protocol and numerical decisions remain collective"
                   },
                   "immediateNumericalChecks": {
                     "type": "boolean",

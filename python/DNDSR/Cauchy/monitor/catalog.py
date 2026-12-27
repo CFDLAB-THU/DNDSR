@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import threading
@@ -485,6 +486,7 @@ class RunCatalog:
             "pid": rec.get("pid"),
             "startedAt": rec.get("startedAt", ""),
             "step": step,
+            "launchStep": (live_status or {}).get("launchStep"),
             "stage": stage,
             "iteration": iteration,
             "time": phys_time,
@@ -564,6 +566,7 @@ class RunCatalog:
             if data.get('reset'):
                 for rows in cache['rows'].values():
                     rows.clear()
+                cache.pop('launchStep', None)
                 cache['reset_count'] += 1
             cache['header'] = data['header']
             cache['rows']['all'].extend(data['rows'])
@@ -585,6 +588,42 @@ class RunCatalog:
                 break
         return 'http', 'Catching up with archived history.'
 
+    def _infer_launch_step(self, cache, rec):
+        """Verify the start of a legacy single-domain run before sampling its history."""
+        rows = cache['rows']['all']
+        if 'launchStep' in cache or not rows:
+            return
+        first = rows[0]
+        if first.get('status') != 2 or first.get('dt') != 0 or first.get('step_wall') != 0:
+            cache['launchStep'] = None
+            return
+        status = self._live_status(rec)
+        if not status:
+            return
+        if 'launchStep' in status or status.get('steady') or status.get('domains') != 1 or status.get('readOnly'):
+            cache['launchStep'] = status.get('launchStep')
+            return
+        # The CSV may include a previous launch with the same prefix. The
+        # in-memory sequence restarts at one, and can lead the buffered CSV.
+        code, ring = self._query_live(
+            rec, 'GET', '/api/v1/history', params={'limit': 64})
+        if code in (404, 405):
+            cache['launchStep'] = None
+        if code != 200 or not isinstance(ring, dict) or not isinstance(ring.get('records'), list):
+            return
+        for entry in reversed(ring['records']):
+            if not isinstance(entry, dict) or not isinstance(entry.get('values'), dict):
+                continue
+            seq = entry.get('seq')
+            if not isinstance(seq, int) or not 1 <= seq <= len(rows):
+                continue
+            row, live = rows[seq - 1], entry['values']
+            same = (all(row.get(k) == live.get(k) for k in ('step', 'stage', 'iteration', 'status'))
+                    and all(isinstance(r.get('wall'), (int, float)) for r in (row, live))
+                    and math.isclose(row['wall'], live['wall'], rel_tol=1e-5))
+            cache['launchStep'] = first.get('step') if same else None
+            return
+
     def _history_series(self, rec, domain, max_points, sampling, revision, *, kind='all', boundary=None):
         key = (rec['runId'], rec.get('url'), domain, boundary)
         with self._history_lock:
@@ -597,14 +636,18 @@ class RunCatalog:
         with cache['lock']:
             source, warning = self._append_history(
                 cache, rec, domain, boundary)
+            if domain == 0 and boundary is None and source == 'http' and not warning:
+                self._infer_launch_step(cache, rec)
             header = cache['header']
             rows = cache['rows'].get(kind, cache['rows']['all'])
             signature = (key, kind, max_points, sampling, cache['generation'], cache['reset_count'],
-                         header, len(rows), source, warning)
+                         header, len(rows), source, warning, cache.get('launchStep'))
             current = hashlib.sha256(repr(signature).encode()).hexdigest()[:24]
             if revision == current:
                 return {'unchanged': True, 'revision': current}
             result = _rows_to_columns(header, rows, max_points, sampling)
+            if cache.get('launchStep') is not None:
+                result['launchStep'] = cache['launchStep']
             result.update(header=header, source=source,
                           warning=warning, revision=current)
             return result

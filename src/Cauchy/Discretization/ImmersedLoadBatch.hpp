@@ -24,7 +24,7 @@ namespace DNDS::Cauchy
         ImmersedLoadBatch(const std::shared_ptr<Runtime::CommunicationContext> &context,
                           const std::vector<std::optional<index>> &bodies, OptionalRef<std::vector<ImmersedSiteObservation>> rows);
         std::vector<ImmersedLoads> Reconstructed(const ImmersedObservations &, const FiniteVolume &, const CFV::DonorInputs &,
-                                                 const ImmersedColumnWorkspace *, Runtime::ExecutionContext) const;
+                                                 OptionalRef<const ImmersedColumnFields>, Runtime::ExecutionContext) const;
         std::vector<ImmersedLoads> Projected(const ImmersedWall &, const PreparedDomainGeometry &,
                                              const Runtime::Array<real> &state, real time) const;
     };

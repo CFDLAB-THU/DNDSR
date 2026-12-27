@@ -108,6 +108,8 @@ namespace DNDS::Cauchy
         int _sweeps = 0, _orders = 0;
         int _limiterLayers = -1;
         static int LimiterLayers(const NumericsSettings &);
+        bool _lateStations = false;
+        static bool LateStations(const DomainSettings &);
         std::vector<bool> _measureSweeps;
         std::unique_ptr<PackedSums> _sweepSums, _residualSums, _rateSums;
         void Combine(PackedSums *, const std::vector<LocalNormSlots> &, size_t width, bool required, std::exception_ptr failure = {});

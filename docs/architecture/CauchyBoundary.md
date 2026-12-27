@@ -102,7 +102,9 @@ stationary body-fitted 3-D perfect-gas
 Navier–Stokes on linear unstructured cells, with conservative viscous
 reconstruction, the isothermal inviscid mirror, and overlap and polynomial
 FAS disabled. The mixed closure with variational reconstruction uses the
-physical P1 target gradient published by LVR. The Fu closure uses cell means.
+physical P1 target gradient published by LVR. Fitted Fu columns use cell means.
+Stationary Cartesian IBM also supports [fixed wall-normal stations](CartesianImmersedWall.md#fixed-wall-normal-stations)
+with bounded interpolation or finalized variational polynomials.
 
 For example, the following section selects two wall zones and gives zone 23
 a shorter reach. Lengths and region coordinates in `search` are fractions

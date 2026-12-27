@@ -86,7 +86,7 @@ namespace DNDS::Cauchy
         const MPIInfo control(_placement.Control());
         std::vector<std::optional<DomainMeshInput>> inputs(_domains.size());
         std::vector<std::optional<Diagnostics::SetupProgress::Scope>> complete(_domains.size());
-        std::vector<index> providers, immersed;
+        std::vector<index> providers;
         std::optional<DomainConfig> posed;
         MPI::LocalStage(control, [&]
                         {
@@ -137,7 +137,6 @@ namespace DNDS::Cauchy
                 inputs[iDomain].emplace(DomainMeshInput{background ? *posed : domain, _placement.Context(iDomain),
                                                         _setupTimings[iDomain], progress});
             }
-            if(domain.settings.immersedWall.enabled) immersed.push_back(iDomain);
             } });
         // A tagged checkpoint exposes its file and geometry phases. Only
         // external factories retain the per-membership provider contract.
@@ -154,10 +153,24 @@ namespace DNDS::Cauchy
         else
             sources = ReadDomainGeometries(_placement.ControlContext(), inputs);
 
+        // A factory can supply the passive sizing publication or leave
+        // it for the tree builder. All owners must enter the same provider
+        // before the first mesh collective, including on restart.
+        const bool immersed = _domains.size() == 1 && _config.Domains().front().settings.immersedWall.enabled;
+        if (_domains.size() == 1)
+        {
+            const bool supplied = immersed && sources.size() == 1 && sources.front() && sources.front()->PassiveSizing();
+            const int route = int(immersed) + int(supplied);
+            std::array<int, 2> routes{route, -route};
+            MPI::AllreduceInPlace<MPI::Reduction::Min>(routes, control.comm);
+            DNDS_check_throw_info(routes.front() == -routes.back(), "inconsistent immersed wall or passive sizing providers");
+        }
+        std::optional<Diagnostics::SetupProgress::Scope> immersedProgress;
         // One admission boundary across all returned local results. Do not
         // let a failed geometry enter another provider on just some ranks.
         MPI::LocalStage(control, [&]
                         {
+            DNDS_check_throw_info(sources.size() == _domains.size(), "invalid domain geometry slot count");
             for(auto id:members)
             {
                 auto &geometry=sources[id].value();
@@ -167,18 +180,35 @@ namespace DNDS::Cauchy
                     MPI_Comm_compare(_placement.Context(id)->Communicator(),geometry.Communicator(),&relation)==MPI_SUCCESS &&
                     (relation==MPI_IDENT || relation==MPI_CONGRUENT),
                     "factory geometry communicator differs from its assigned domain");
+            }
+            if (immersed)
+            {
+                const auto &settings = _config.Domains().front().settings;
+                DNDS_check_throw_info(settings.immersedWall.enabled && members.size() == 1 && progressByDomain.front(),
+                                      "immersed wall requires one domain on the full control group");
+                const auto &geometry = sources.front().value();
+                DNDS_check_throw_info(geometry.IsCartesian() && !geometry.Activity() && geometry.Dimension() == settings.mesh.dimension,
+                                      "immersed wall requires bare Cartesian geometry of the configured dimension");
+                immersedProgress.emplace(progressByDomain.front()->Stage(settings.immersedWall.Reconstructed() ? "IBM/reconstruction" : "IBM/projected"));
             } }, "invalid domain factory geometry on another rank");
-        if (std::any_of(_config.Domains().begin(), _config.Domains().end(),
-                        [](const auto &d)
-                        { return d.settings.immersedWall.enabled; }))
-            Geom::Setup::PrepareGroups(control, immersed, [&](index iDomain)
-                                       {
-                const auto &domain=_config.Domains()[iDomain];
-                auto &geometry=*sources[iDomain];
-                auto &progress=*progressByDomain[iDomain];
-                auto stage=progress.Stage(domain.settings.immersedWall.Reconstructed()?"IBM/reconstruction":"IBM/projected");
-                geometry=ImmersedWall::Initialize(geometry,domain.settings,_time,_immersedUpdate,
-                                                   !checkpoint || domain.settings.mesh.repartition); }, "another rank rejected immersed wall initialization");
+        if (immersed)
+        {
+            Geom::Setup::PreparationFailures failure;
+            try
+            {
+                const auto &settings = _config.Domains().front().settings;
+                auto &geometry = sources.front().value();
+                geometry = ImmersedWall::Initialize(geometry, settings, _time, _immersedUpdate,
+                                                    !checkpoint || settings.mesh.repartition);
+            }
+            catch (...)
+            {
+                MPI::AbortIfSolverFailure("immersed wall initialization failed");
+                failure.Record();
+            }
+            failure.Agree(control, "another rank rejected immersed wall initialization");
+            immersedProgress.reset();
+        }
         complete.clear();
         auto volume = PrepareStaticTreeOverset(_config, _placement, sources, _overset, _tree, checkpoint ? checkpoint->resume.get() : nullptr);
         _domains = DomainInitialization::Build(_config, _placement, _rank, std::move(sources), progressByDomain, std::ref(_setupTimings));

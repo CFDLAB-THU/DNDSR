@@ -17,7 +17,7 @@ namespace DNDS::Cauchy::CUDA::Detail
                                                    const Fields &fields, const FiniteVolumeDetail::SampleRecord &sample,
                                                    const PerfectGasKernelPoint<Components> &left, PerfectGasKernelPoint<Components> &face) noexcept
     {
-        const auto wall = BoundaryFlow(geometry, parameters, controls, fields, sample, left.Flow(), false);
+        const auto wall = BoundaryFlow<false>(geometry, parameters, controls, fields, sample, left.Flow(), false);
         if (!wall)
             return wall.status;
         face.values = left.values;
@@ -53,7 +53,7 @@ namespace DNDS::Cauchy::CUDA::Detail
         }
         else
         {
-            const auto boundary = BoundaryFlow(geometry, parameters, controls, fields, sample, mean.Flow(), false);
+            const auto boundary = BoundaryFlow<true>(geometry, parameters, controls, fields, sample, mean.Flow(), false);
             if (!boundary)
                 return boundary.status;
             otherFlow = boundary.value;
@@ -245,7 +245,7 @@ namespace DNDS::Cauchy::CUDA::Detail
             }
             else
             {
-                const auto result = BoundaryFlow(geometry, parameters, controls, fields, sample, leftMean, true);
+                const auto result = BoundaryFlow<true>(geometry, parameters, controls, fields, sample, leftMean, true);
                 if (!result)
                     return result.status.At(sample.cell, sample.point);
                 rightMean = result.value;

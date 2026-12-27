@@ -65,7 +65,7 @@ namespace DNDS::Cauchy
     }
 
     ImmersedLoads ImmersedObservations::Measure(const FiniteVolume &fv, const CFV::DonorInputs &fields,
-                                                std::optional<index> body, const ImmersedColumnWorkspace *columns,
+                                                std::optional<index> body, OptionalRef<const ImmersedColumnFields> columns,
                                                 Runtime::ExecutionContext where, OptionalRef<std::vector<ImmersedSiteObservation>> rows) const
     {
         return ImmersedLoadBatch(fv.Metrics().Communication(), {body}, rows).Reconstructed(*this, fv, fields, columns, where).front();
@@ -113,7 +113,7 @@ namespace DNDS::Cauchy
                 for (auto *x : {&v.area, &v.leakage, &v.heatIntoWall, &v.pressureGradientDefect})
                     field(sums[i++], *x);
                 for (auto *x : {&v.sites, &v.unresolvedCurvature, &v.stateFallbacks, &v.remoteDonors,
-                                &v.equilibriumSites, &v.molecularSites, &v.resolvedSites, &v.remoteStations})
+                                &v.equilibriumSites, &v.molecularSites, &v.mixedSites, &v.resolvedSites, &v.remoteStations})
                     field(counts[j++], *x);
                 real negativePressure = -v.minimumPressure;
                 for (auto *x : {&v.maximumSpeed, &v.maximumStationHeight, &negativePressure, &v.maximumPressure,
@@ -127,7 +127,7 @@ namespace DNDS::Cauchy
                              {
             DNDS_check_throw_info(_bodies.size() == loads.size(), "immersed load count differs from request");
             sums.resize(13 * loads.size());
-            counts.resize(8 * loads.size());
+            counts.resize(9 * loads.size());
             maxima.resize(6 * loads.size());
             visit(false); });
         const auto comm = _context->Communicator();
@@ -138,7 +138,7 @@ namespace DNDS::Cauchy
     }
 
     std::vector<ImmersedLoads> ImmersedLoadBatch::Reconstructed(const ImmersedObservations &plan, const FiniteVolume &fv,
-                                                                const CFV::DonorInputs &fields, const ImmersedColumnWorkspace *columns,
+                                                                const CFV::DonorInputs &fields, OptionalRef<const ImmersedColumnFields> columns,
                                                                 Runtime::ExecutionContext where) const
     {
         std::vector<ImmersedLoads> result;
@@ -148,9 +148,9 @@ namespace DNDS::Cauchy
             for (auto body : _bodies)
             {
                 auto loads = plan.MeasureLocal(fv.Equation(), fv.Settings().boundaries, fields, body,
-                                               columns ? OptionalRef<const Runtime::Array<real>>(columns->values) : nullptr, where, _rows);
+                                               columns, where, _rows);
                 if (columns)
-                    loads.remoteStations = columns->RemoteStations();
+                    loads.remoteStations = columns->remote;
                 result.push_back(loads);
             } });
         Combine(result);
@@ -160,7 +160,7 @@ namespace DNDS::Cauchy
     }
 
     ImmersedLoads ImmersedObservations::MeasureLocal(const EquationSystem &equation, const std::map<std::string, BoundarySettings> &boundaries,
-                                                     const CFV::DonorInputs &fields, std::optional<index> body, OptionalRef<const Runtime::Array<real>> stations,
+                                                     const CFV::DonorInputs &fields, std::optional<index> body, OptionalRef<const ImmersedColumnFields> columns,
                                                      Runtime::ExecutionContext where, OptionalRef<std::vector<ImmersedSiteObservation>> rows) const
     {
         ImmersedLoads loads;
@@ -177,19 +177,24 @@ namespace DNDS::Cauchy
                               "invalid immersed load publication");
         using Rows = Runtime::UniformTableRows;
         const auto means = fields.mean.Owned().Read(where);
-        std::optional<Runtime::Array<real>::ReadLease> owned, ghost, matches;
+        std::optional<Runtime::Array<real>::ReadLease> owned, ghost, matches, ghostMatches;
         if (!constant)
         {
             owned.emplace(fields.reconstructed->Owned().Read(where));
             ghost.emplace(fields.reconstructed->Ghost().Read(where));
         }
-        if (stations)
-            matches.emplace(stations->Read(where));
+        if (columns)
+        {
+            matches.emplace(columns->values.Read(where));
+            ghostMatches.emplace(columns->ghostValues.Read(where));
+        }
         const WallLoad::Input input{_plan->parameters.View(where.device), _plan->sites.View(where.device),
                                     _plan->neighbors.View(where.device), means.View<Rows>(),
                                     owned ? owned->View<Rows>() : WallLoad::Read{},
                                     ghost ? ghost->View<Rows>() : WallLoad::Read{},
                                     matches ? matches->View<Rows>() : WallLoad::Read{},
+                                    ghostMatches ? ghostMatches->View<Rows>() : WallLoad::Read{},
+                                    columns ? columns->observers.View(where.device) : SpanView<const index>{},
                                     direct, constant, bool(body), body.value_or(0)};
         WallLoad::Partial total;
         std::vector<WallLoad::Partial> captured;
@@ -253,7 +258,7 @@ namespace DNDS::Cauchy
                 const bool prescribedZero = !equation.Viscous() || bc.kind == "slipWall";
                 row.shearAvailable = prescribedZero || (!constant && !row.loads.stateFallbacks);
                 row.heatAvailable = !equation.IsACM() && (row.shearAvailable || bc.thermal != "isothermal" ||
-                                                          row.loads.equilibriumSites || row.loads.molecularSites);
+                                                          row.loads.equilibriumSites || row.loads.molecularSites || row.loads.mixedSites);
                 row.leakageAvailable = true;
                 row.powerAvailable = true; // stationary wall
                 rows->push_back(row);

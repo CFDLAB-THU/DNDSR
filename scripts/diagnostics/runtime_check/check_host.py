@@ -45,6 +45,21 @@ def check_group_callbacks(args, commands):
         directory / 'FiniteVolume.cpp': ns + 'FiniteVolumePreparation::BuildImpl',
         directory / 'FiniteVolume_Placement.cpp': ns + 'FiniteVolume::Placed',
         directory / 'FiniteVolume_WorkspaceFactory.cpp': ns + 'SpatialPreparation::Prepare',
+        directory / 'FiniteVolume_Evaluation.cpp': ns + 'SpatialBatch::Run',
+        directory / 'FiniteVolume_Flux.cpp': ns + 'FiniteVolume::EvaluateFlux',
+        directory / 'FiniteVolume_PreparedResidual.cpp': ns + 'FiniteVolume::SubmitPreparedResidual',
+        Path('src/Cauchy/Core/HistoryBatch.cpp'): ns + 'HistoryBatch::Measure',
+        Path('src/Cauchy/Core/StageCoordinator.cpp'): ns + 'StageCoordinator::PrepareGroup',
+        Path('src/Cauchy/Core/Domain_ImplicitStep.cpp'): ns + 'DomainInitialization::BindMovingStage',
+        Path('src/Cauchy/Core/Simulation_Immersed.cpp'): ns + 'HistoryBatch::ObserveImmersed',
+        Path('src/Cauchy/IO/OutputCoordinator.cpp'): ns + 'OutputCoordinator::Data::InternalSnapshot',
+        Path('src/Cauchy/IO/AsyncOutput.cpp'): ns + 'AsyncOutput::SubmitInternalPrepared',
+        directory / 'ImmersedWall.cpp': ns + 'ImmersedTrace::Prepare',
+        directory / 'ImmersedColumnSearch.cpp': ns + 'ImmersedColumnPlan::Prepare',
+        directory / 'ImmersedFluxProjection.cpp': ns + 'PrepareFluxProjection',
+        directory / 'ImmersedReceivers.cpp': ns + 'ImmersedObservations::ImmersedObservations',
+        directory / 'ImmersedColumns.cpp': ns + 'ImmersedColumnFields::MatchReady',
+        directory / 'ImmersedObservations.cpp': ns + 'ImmersedObservations::MeasureLocal',
         directory / 'FiniteVolume_HostWallColumns.cpp': ns + 'FiniteVolume::Workspace::PrepareHostWallColumns',
         directory / 'FiniteVolume_RHSQueued.cpp': ns + 'FiniteVolume::Workspace::PrepareWallBuffers',
         Path('src/Cauchy/Boundary/WallRaySearch.cpp'): ns + 'WallModel::BuildWallRayBatch',
@@ -52,14 +67,25 @@ def check_group_callbacks(args, commands):
         Path('src/DNDS/Runtime/Communication/RowTransfer_Route.cpp'): 'DNDS::Runtime::RowTransferPlan::KnownGroups',
     }
     wall_files = {
-        directory / 'FiniteVolume_HostWallColumns.cpp': '::HostWallColumns::HostWallColumns',
-        Path('src/Cauchy/Boundary/WallRaySearch.cpp'): '::Rays::March',
+        directory / 'FiniteVolume_HostWallColumns.cpp': ('::HostWallColumns::HostWallColumns',),
+        Path('src/Cauchy/Boundary/WallRaySearch.cpp'): ('::Rays::March',),
+        directory / 'ImmersedColumns.cpp': tuple('::ImmersedColumnFields::' + method for method in
+                                                 ('PackPolynomial', 'MatchReady', 'ProjectReady')),
+        directory / 'ImmersedObservations.cpp': ('::ImmersedObservations::MeasureLocal',),
+        directory / 'PreparedFluxInput.hpp': ('::FiniteVolumeDetail::PreparedFluxInput',),
     }
     sources = [str(checked_source(commands, path)) for path in providers]
     # A coordinator may wait after posting the entire batch. Restrict the
     # prohibition to the loop. Phase records check definition coverage only.
-    result = subprocess.run([str(args.checker.resolve()), '--annotated-only', '--jobs=2',
+    compile_halos = ns + 'SpatialPreparation::CompileHalos'
+    result = subprocess.run([str(args.checker.resolve()), '--annotated-only', '--jobs=3',
                              '--forbid-loop-waits=DNDS::Geom::Setup::PrepareGroups',
+                             '--forbid-loop-waits=' + ns + 'FiniteVolumePreparation::BuildImpl',
+                             '--forbid-loop-waits=' + ns + 'HistoryBatch::Measure',
+                             '--forbid-loop-waits=' + ns + 'StageCoordinator::Visit',
+                             '--forbid-loop-waits=' + ns + 'OutputCoordinator::Data::InternalSnapshot',
+                             '--forbid-loop-waits=' + compile_halos,
+                             '--phase-owner=' + compile_halos,
                              *('--root-file=' + str(path.resolve()) for path in wall_files),
                              *('--phase-owner=' + name for name in providers.values()),
                              '-p', str(args.database.resolve()), *sources], text=True, stdout=subprocess.PIPE)
@@ -75,7 +101,7 @@ def check_group_callbacks(args, commands):
                    for line in lines):
             raise ValueError(f'missing provider definition for {name} in {path}')
     if 'LOOP-GATE rejected=0 unmatched=0' not in lines:
-        raise ValueError('missing PrepareGroups callback check')
+        raise ValueError('missing per-slot wall setup checks')
 
     # A helper can accidentally take a provider even without using it.
     # Also inspect the annotated local wall operators, including constructors
@@ -83,8 +109,9 @@ def check_group_callbacks(args, commands):
     local = set()
     for path, required in wall_files.items():
         roots = {line.split(' ', 2)[2] for line in lines if line.startswith(f'ROOT {path.resolve()}:')}
-        if not any(name.endswith(required) for name in roots):
-            raise ValueError(f'missing local operator {required} in {path}')
+        for suffix in required:
+            if not any(name.endswith(suffix) for name in roots):
+                raise ValueError(f'missing local operator {suffix} in {path}')
         local.update(roots)
     # The graph is seeded solely by the wall operators. A shared helper can
     # have just one shortest witness, irrespective of how many roots use it.

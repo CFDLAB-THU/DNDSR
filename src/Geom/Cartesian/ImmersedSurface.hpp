@@ -83,6 +83,10 @@ namespace DNDS::Geom::Cartesian
         std::vector<WallIntercept> Project(const RigidPose &pose, const std::vector<tPoint> &points,
                                            const std::vector<real> &ranges) const;
         std::vector<WallIntercept> Quadrature(const RigidPose &pose) const;
+        /// Iterate the fixed analytic angular rule without gathering remote
+        /// geometry. The visitor can retain just the patches in its support.
+        void VisitAngularPatches(const RigidPose &pose,
+                                 const std::function<void(const PhysicalWallCell &, const tPoint &, int)> &visit) const;
         /// Only materialized on request, in local Quadrature order.
         std::vector<PhysicalWallCell> OutputCells(const RigidPose &pose) const;
         template <int dim>

@@ -55,7 +55,26 @@ telemetry ring and presents it as full history.
 ## Display labels and plot history
 
 Use **Rename** in the run header to save a display label in this hub's
-catalog.
+catalog. The Runs list scrolls independently. Search by label, run ID, output
+prefix or status. The default order puts live runs first. Sorting or filtering
+keeps the selected run open.
+
+### Restart progress and steering
+
+**Accepted step** counts from the start of the simulation. **Steps this launch**
+edits `/time/steps`, the budget for the current process including steps already
+accepted since launch. For example, resuming at step 1,642 with a budget of
+3,358 ends at step 5,000. Steering previews the resulting absolute step before
+you apply a change. A positive `tEnd` takes precedence over the step budget.
+
+The solver status reports the absolute `step`, the fixed `launchStep` and the
+editable `targetSteps` budget. Older single-domain solvers can supply the start
+through their initial zero-duration history row. The hub checks that the process
+history sequence matches the CSV before using that row, since a reused prefix
+may contain older steps. If the start cannot be verified, the hub omits the
+absolute target.
+
+### Chart sampling
 
 The first Charts toolbar has **History** and **Max rows** controls.
 **Sample full history** spreads rows across the selected cadence, while

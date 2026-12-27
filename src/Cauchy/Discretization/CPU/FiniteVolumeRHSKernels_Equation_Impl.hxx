@@ -610,6 +610,11 @@ namespace DNDS::Cauchy::CPU
                         Gather(request.meanBlocks, sample.other, cellMean);
                         meanRight = sample.changesFrame ? FiniteVolumeDetail::RotateState(cellMean.Flow(request.flowFirst), sample.rotation) : cellMean.Flow(request.flowFirst);
                     }
+                    else if (shifted)
+                    {
+                        if (!ShiftedWall::ApplyMean(request.incoming[sample.boundaryPoint], meanRight, true))
+                            return NumericalStatus{NumericalError::InvalidState, 6262, iCell, sample.point};
+                    }
                     else
                     {
                         // The shared boundary dispatch also handles interface
@@ -716,6 +721,12 @@ namespace DNDS::Cauchy::CPU
                             rightMean = sample.changesFrame
                                             ? FiniteVolumeDetail::RotateState(cellMean.Flow(request.flowFirst), sample.rotation)
                                             : cellMean.Flow(request.flowFirst);
+                        }
+                        else if (shifted)
+                        {
+                            rightMean = ownMean;
+                            if (!ShiftedWall::ApplyMean(request.incoming[sample.boundaryPoint], rightMean, false))
+                                return NumericalStatus{NumericalError::InvalidState, 6262, iCell, sample.point};
                         }
                         else
                         {

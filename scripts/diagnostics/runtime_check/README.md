@@ -333,7 +333,15 @@ station search, Runtime binding and grouped route construction. It verifies comp
 provider definitions, since an unparsed helper can otherwise break a
 witness chain. The same scan checks the annotated local station operators
 for recognized effects and capabilities. It requires both the host column
-constructor and ray march to remain visible. Unknown calls in this larger
+constructor and ray march to remain visible. For immersed walls the
+same gate checks polynomial sampling, matching, projection, published
+flux selection and local load observation. It rejects a blocking provider
+inside the slot loops of `FiniteVolumePreparation::BuildImpl`,
+`SpatialPreparation::CompileHalos`, `StageCoordinator::Visit`,
+`HistoryBatch::Measure` and `OutputCoordinator::Data::InternalSnapshot`.
+The spatial controller also iterates over dependent sweeps, so a ban on
+every loop in that controller would reject valid halo dependencies.
+Unknown calls in this larger
 graph need manual review. Update the production list in `check_host.py`
 when splitting a provider. Indirect calls, erased callbacks, device-only
 branches and code outside that graph still need review. MPI ordering

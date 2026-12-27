@@ -9,6 +9,7 @@
 #include "Cauchy/State/EquationDofAlgebra.hpp"
 #include "Cauchy/Discretization/ImmersedObservations.hpp"
 #include "Cauchy/Discretization/ImmersedColumns.hpp"
+#include "Cauchy/Discretization/SpatialPreparation.hpp"
 #include "Cauchy/Discretization/FiniteVolumeWorkspaceInternal.hpp"
 #include "Cauchy/IO/PreparedImmersedWall.hpp"
 
@@ -16,20 +17,58 @@ namespace DNDS::Cauchy
 {
     namespace
     {
-        /// Single-tree observation has a different mean binding from the
-        /// stage residual. Retire the trace producer before the host reader.
-        void RefreshStations(const DomainExecutionContext &context, FiniteVolume::Workspace &work,
-                             const Runtime::Array<real> &owned)
+        /// Pin a cold observation through consumption. The accepted and trial
+        /// pulls are bound at setup to distinct sources, with shared receive
+        /// scratch. Keep cold results separate from the trial publication.
+        struct ObservationStations
         {
-            auto lease = work.session.Acquire();
-            auto &engine = context.Engine();
-            const auto &compute = context.ComputeStream();
-            const auto binding = work.immersedColumns->BindAccepted(owned, work.owner->HaloTransferOptions("immersed-stations"));
-            auto exchange = binding.SubmitAfter(engine, context.CommunicationStream(), compute.Record());
-            exchange.EnqueueWait(compute);
-            work.immersedColumns->EvaluateReady(engine, compute);
-            compute.Record().WaitHost();
-        }
+            Runtime::SessionAccess::Lease workspaceLease, stateLease;
+            OptionalRef<const ImmersedColumnFields> fields;
+
+            enum class Source
+            {
+                Accepted,
+                Trial
+            };
+            ObservationStations(const DomainExecutionContext &context, FiniteVolume::Workspace &work,
+                                FiniteVolume::ReconstructionState &reconstruction,
+                                const Runtime::Array<real> &owned, bool spatial, Source source)
+            {
+                const auto &columns = work.immersedColumns;
+                if (!columns || (!spatial && columns->Polynomial()))
+                    return;
+                if (spatial)
+                {
+                    fields.Emplace(columns->local);
+                    return;
+                }
+                const MPIInfo control(work.owner->metrics.Communicator());
+                OptionalRef<const Runtime::TransferBinding> pull;
+                MPI::LocalStage(control, [&]
+                                {
+                    workspaceLease = work.session.Acquire();
+                    stateLease = reconstruction.session.Acquire();
+                    const auto &stage = reconstruction.stationMeans.value();
+                    const auto &observer = columns->observation.value();
+                    pull.Emplace(source == Source::Accepted ? observer.accepted.value() : stage.pull.value());
+                    DNDS_check_throw_info(pull->Matches(work.owner->immersedColumns->route, owned, stage.samples),
+                                          "immersed observation source changed after setup"); });
+                auto &observer = *columns->observation;
+                auto &engine = context.Engine();
+                const auto &compute = context.ComputeStream();
+                const auto import = [&](const Runtime::TransferBinding &binding)
+                {
+                    auto exchange = binding.SubmitAfter(engine, context.CommunicationStream(), compute.Record());
+                    exchange.EnqueueWait(compute);
+                };
+                import(*pull);
+                observer.fields.MatchReady({engine, compute}, reconstruction.stationMeans->samples, false);
+                if (observer.results)
+                    import(*observer.results);
+                compute.Record().WaitHost();
+                fields.Emplace(observer.fields);
+            }
+        };
     }
 
     Simulation::ImmersedTrial::ImmersedTrial(Simulation &simulation, real dt, real end)
@@ -161,9 +200,11 @@ namespace DNDS::Cauchy
         auto &state = domain._state.timeStepper->GroupState(group, domain._state.trial, 0);
         const auto &settings = domain._problem.finiteVolume.Settings();
         auto fv = domain._problem.finiteVolume.WithImmersedStage(*binding.geometry);
-        auto workspace = fv.BuildWorkspace(state, domain._execution.ChemicalWorkers(),
-                                           FiniteVolume::WorkspaceOptions{FiniteVolume::RHSKernelPolicy::Auto, true, true});
-        auto reconstruction = fv.BuildReconstructionState(state);
+        auto prepared = SpatialPreparation::Build(MPIInfo(fv.Metrics().Communicator()),
+                                                  {SpatialPreparation::Input{fv, state, domain._execution.ChemicalWorkers(),
+                                                                             FiniteVolume::WorkspaceOptions{FiniteVolume::RHSKernelPolicy::Auto, true, true}}});
+        auto &workspace = prepared.front().workspace;
+        auto &reconstruction = prepared.front().reconstruction;
         auto solver = std::make_shared<NonlinearSolver>(fv, state, reconstruction, workspace,
                                                         domain._execution.Context(), settings,
                                                         Algebra::ComponentSelection(state.ComponentNumber(), domain._ditrComponents),
@@ -265,12 +306,9 @@ namespace DNDS::Cauchy
             if (spatial)
                 inputs = fv.PublishInterfaceDonor(domain._state.trial, reconstruction, work, true).SamplingInputs(0); });
 
-        // Without a spatial publication the only known solution is the mean.
-        // Fu still needs station values at those means, on the same wall plan.
-        if (!spatial && work.immersedColumns)
-            RefreshStations(domain._execution.Context(), work, owned);
+        const ObservationStations columns(domain._execution.Context(), work, reconstruction, owned, spatial, ObservationStations::Source::Accepted);
         next->loads = projected ? batch.Projected(*geometry.Immersed(), geometry, owned, domain._state.time)
-                                : batch.Reconstructed(ImmersedObservations::Of(fv), fv, inputs, work.immersedColumns.get(),
+                                : batch.Reconstructed(ImmersedObservations::Of(fv), fv, inputs, columns.fields,
                                                       domain._execution.ComputeStream().Context());
         cache = std::move(next);
         return cache->loads;
@@ -299,7 +337,9 @@ namespace DNDS::Cauchy
             const int coupled = group.coupledStages == 2 ? 1 : 0;
             metadata.stage = group.stage;
             metadata.coupledStage = group.coupledStages == 2 ? coupled : -1;
-            const auto &solve = group.coupledStages == 2 ? *domain._state.coupledNonlinear : domain._execution.implicit->State();
+            // A moving DIRK stage may use a different mask and solver.
+            // Read the same cursor as the internal snapshot manifest.
+            const auto &solve = group.coupledStages == 2 ? *domain._state.coupledNonlinear : domain.StageSolver(group.stage).State();
             metadata.attempt = solve.attempt;
             // Match the completed correction in the internal snapshot key.
             metadata.iteration = group.coupledStages == 2 || solve.terminal ? solve.iteration : solve.iteration + 1;
@@ -345,10 +385,10 @@ namespace DNDS::Cauchy
                 const int spatial = fv->Reductions().Value<Runtime::Reduction::Min>(int(prepared));
                 CFV::DonorInputs inputs(mean);
                 if (spatial)
-                    inputs = fv->PublishInterfaceDonor(*state, *reconstruction, *work, true).SamplingInputs(0);
-                else if (work->immersedColumns)
-                    RefreshStations(domain._execution.Context(), *work, mean.Owned());
-                ImmersedObservations::Of(*fv).Measure(*fv, inputs, {}, work->immersedColumns.get(),
+                    context->LocalStage([&]
+                                        { inputs = fv->PublishInterfaceDonor(*state, *reconstruction, *work, true).SamplingInputs(0); });
+                const ObservationStations columns(domain._execution.Context(), *work, *reconstruction, mean.Owned(), spatial, ObservationStations::Source::Trial);
+                ImmersedObservations::Of(*fv).Measure(*fv, inputs, {}, columns.fields,
                                                       domain._execution.ComputeStream().Context(), std::ref(rows));
             }
         }

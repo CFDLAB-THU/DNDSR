@@ -6,6 +6,13 @@ namespace DNDS::Cauchy
 {
     namespace R = Runtime;
 
+    bool SpatialBatch::LateStations(const DomainSettings &settings)
+    {
+        const auto &m = settings.numerics.wallModel;
+        return settings.immersedWall.Reconstructed() && m.search.enabled &&
+               (m.search.sampling == "fixedReconstruction" || m.eta != 0);
+    }
+
     int SpatialBatch::LimiterLayers(const NumericsSettings &numerics)
     {
         if (numerics.limiter != "LVR")
@@ -30,6 +37,7 @@ namespace DNDS::Cauchy
         for (size_t id = 0; id < components.size(); ++id)
         {
             const auto &settings = config.Domains()[id].settings;
+            _lateStations |= LateStations(settings);
             const auto &n = settings.numerics;
             const index members = index(placement.Group(id).ranks.size());
             DNDS_check_throw_info(components[id] > 0, "absent numerical domain");
@@ -75,6 +83,7 @@ namespace DNDS::Cauchy
         : _control(plan.Metrics().Communication()), _transfers(_control->WithPreflight(plan.Settings().CheckTransferBatch())), _rank(rank), _domains{0}, _ditr(false)
     {
         const auto &n = plan.Settings().numerics;
+        _lateStations = LateStations(plan.Settings());
         if (n.reconstruction == "variational" && n.limiter == "WBAP")
             _orders = n.cfv.maxOrder;
     }

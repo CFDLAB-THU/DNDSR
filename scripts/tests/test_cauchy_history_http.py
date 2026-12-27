@@ -154,6 +154,49 @@ class HistoryTests(unittest.TestCase):
                 **query, label='M2 pilot')['label'], 'M2 pilot')
             self.assertEqual(hub.attach(**query)['label'], 'M2 pilot')
 
+    def test_launch_step_matches_process_even_when_history_is_filtered(self):
+        hub = catalog.RunCatalog(
+            registry_dir=self.root / 'registry', state_file=self.root / 'hub.json')
+        hub._upsert_from_control({'runId': 'resume', 'url': 'http://localhost',
+                                  'token': 'test-token'}, 'registry')
+        self.csv.write_text(
+            'step,stage,iteration,status,dt,step_wall,wall\n'
+            '1642,-1,-1,2,0,0,13\n1643,1,1,0,.005,,15.123456\n')
+        status = {'step': 1642, 'targetSteps': 3358, 'domains': 1}
+        live = {'step': 1643, 'stage': 1, 'iteration': 1,
+                'status': 0, 'wall': 15.1234561}
+        ring = [{'seq': 2, 'values': live}, {'seq': 3, 'values': {}}]
+        probes = []
+
+        def query(rec, method, path, params=None, **kwargs):
+            if path == '/api/v1/history/query':
+                return 200, self.index.query(self.csv, params)
+            if path == '/api/v1/status':
+                return 200, status
+            self.assertEqual(path, '/api/v1/history')
+            probes.append(params)
+            return 200, {'records': ring}
+
+        with patch.object(hub, '_query_live', side_effect=query):
+            first = hub.get_history(
+                'resume', kind='nonlinear', max_points=1, sampling='tail')
+            self.assertEqual(first['columns']['step'], [1643])
+            self.assertEqual(first['launchStep'] + status['targetSteps'], 5000)
+            self.assertTrue(hub.get_history('resume', kind='nonlinear', max_points=1,
+                                            sampling='tail', revision=first['revision'])['unchanged'])
+            self.assertEqual(len(probes), 1)
+
+            # A resumed process can append to a previous launch's history.
+            # Reject the old zero-dt row if process-local sequences disagree.
+            self.csv.write_text(
+                'step,stage,iteration,status,dt,step_wall,wall\n0,-1,-1,2,0,0,2\n')
+            ring[:] = [{'seq': 1, 'values': live}]
+            self.assertNotIn('launchStep', hub.get_history('resume'))
+            status['launchStep'] = 1642
+            summary = hub.summarize_run('resume', status_only=True)
+            self.assertEqual(summary['launchStep'], 1642)
+            self.assertEqual(summary['targetSteps'], 3358)
+
     def test_sidebar_status_and_active_history_cursors(self):
         manifest = self.root / 'run-run-manifest.json'
         manifest.write_text(json.dumps({

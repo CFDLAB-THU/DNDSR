@@ -234,7 +234,7 @@ namespace DNDS::Cauchy
                 }
                 if (source._coupledMiddle && state.stageGroup)
                 {
-                    BindStage(domain);
+                    CheckStage(domain);
                     fv.PublishReconstructionTransfer(*domain._coupledMiddle->state, *source._coupledMiddle->state);
                     domain._execution.coupledPreparedTrial = source._execution.coupledPreparedTrial;
                 }

@@ -45,9 +45,12 @@ namespace DNDS::Cauchy
                              const std::vector<Input> &, const std::vector<index> &membership, bool gauges, bool nccl);
 
     public:
-        /// The moving IBM provider is the only stage-dependent geometry.
-        /// Fixed-support stages validate the identity prepared at setup.
-        static void BindStage(Domain &);
+        /// The admitted moving IBM tree may require collective preparation
+        /// of a new operator. Only its stage controller may enter this path.
+        static void BindMovingStage(Domain &);
+        /// Local identity check shared by stage admission and migration.
+        /// Never allocate or bind a replacement while visiting domains.
+        static void CheckStage(Domain &);
         static void Standalone(Domain &, const Diagnostics::SetupProgress &);
         /// Migrate a set of detached, already placed domain candidates.
         /// All control ranks participate, including ranks with no candidates.

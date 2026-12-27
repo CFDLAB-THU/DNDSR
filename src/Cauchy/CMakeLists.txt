@@ -119,7 +119,7 @@ set(CPPS
     Discretization/FiniteVolume_WorkspaceFactory.cpp
     Discretization/ImmersedWall.cpp Discretization/ImmersedStages.cpp Discretization/ImmersedReconstruction.cpp
     Discretization/ImmersedObservations.cpp Discretization/ImmersedReceivers.cpp
-    Discretization/ImmersedColumns.cpp Discretization/ImmersedColumnSearch.cpp
+    Discretization/ImmersedColumns.cpp Discretization/ImmersedColumnSearch.cpp Discretization/ImmersedFluxProjection.cpp
     Discretization/FiniteVolume_Evaluation.cpp
     Discretization/FiniteVolume_Profiling.cpp
     Discretization/FiniteVolume_ReconstructionState.cpp

@@ -1,5 +1,6 @@
 #include "StationaryWallSupport.hpp"
 #include "BoundaryTreeContacts.hpp"
+#include "WallFootprint.hpp"
 #include "DNDS/Core/OMP.hpp"
 #include "Geom/Boundary/NearestCandidates.hpp"
 #include "Geom/Quadratures/Quadrature.hpp"
@@ -22,6 +23,7 @@ namespace DNDS::Geom::Cartesian
         struct Facet
         {
             BoundaryPrimitive id;
+            int ownerRank = -1;
             real error;
             Q::PreparedBoundarySimplex geometry;
             tSmallCoords nodes;
@@ -240,6 +242,7 @@ namespace DNDS::Geom::Cartesian
             const auto &id = data->facets[i].id;
             WallIntercept site{point.Approximate().value, normal, area};
             site.primitive = id.id;
+            site.ownerRank = data->facets[i].ownerRank;
             site.patch = id.boundaryLabel >= 0 ? id.boundaryLabel : id.sectionLabel;
             site.visible = [data, i, point = std::move(point)](const tPoint &target)
             { return data->Clear(point, Q::GeometryPoint::FromCoordinates(target), i); };
@@ -495,7 +498,8 @@ namespace DNDS::Geom::Cartesian
                 DNDS_check_throw_info(q[axis] >= 0 && q[axis] < 1, "wall quadrature outside root");
                 location[axis] = uint32_t(q[axis] * tree.Topology().LatticeSize());
             }
-            if (tree.Directory().Owner(tree.Codec().Encode(location)) == tree.Rank())
+            data->facets[slot].ownerRank = tree.Directory().Owner(tree.Codec().Encode(location));
+            if (data->facets[slot].ownerRank == tree.Rank())
                 data->quadrature.push_back(slot);
         }
 
@@ -863,6 +867,33 @@ namespace DNDS::Geom::Cartesian
                 clear = facet.geometry.Segment(exact->first, exact->second) == Hit::None;
             } });
         return clear;
+    }
+
+    void StationaryWallSupport::Overlaps(const WallFootprint &part, const WallIntercept &reference,
+                                         const tPoint &owner, real h, std::vector<WallOverlap> &out) const
+    {
+        // At most two cell widths of normal extension plus a subface radius.
+        // The complete query and the owner segment lie inside the retained halo.
+        const real radius = part.span[0] + part.span[1];
+        const real reach = std::min(2 * h, (part.center - reference.point).norm() + radius);
+        const tPoint pad = tPoint::Constant(reach + radius);
+        _data->boxes->QueryBox({part.center - pad, part.center + pad}, [&](index i)
+                               {
+            const auto &f = _data->facets[i];
+            const auto label = f.id.boundaryLabel >= 0 ? f.id.boundaryLabel : f.id.sectionLabel;
+            if (label != reference.patch || f.physicalNormal.dot(reference.normal) <= 0)
+                return;
+            const auto &n = f.physicalNormal;
+            if (n.dot(owner - f.nodes.col(0)) <= 0 || std::abs(n.dot(part.center - f.nodes.col(0))) > 2 * h)
+                return;
+            std::array<tPoint, 3> vertices;
+            for (int j = 0; j < part.dimension; ++j)
+                vertices[j] = f.nodes.col(j);
+            tPoint witness;
+            const real area = part.Overlap({vertices.data(), part.dimension}, n, witness);
+            if (area > 0 && (part.center - witness).norm() <= reach + radius &&
+                (reference.primitive == f.id.id || ClearLocalSegment(witness, owner, f.id.id)))
+                out.push_back({f.id.id, f.ownerRank, area}); });
     }
 
     std::vector<WallIntercept> StationaryWallSupport::Quadrature() const

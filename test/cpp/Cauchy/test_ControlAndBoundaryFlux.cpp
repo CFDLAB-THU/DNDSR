@@ -742,6 +742,13 @@ TEST_CASE("Per-boundary flux and tangential force CSV matches Euler sign, MPI in
         REQUIRE(resumed.Advance(0.001).accepted);
         outputs.FlushPending();
         outputs.CompleteAcceptedStep(0.001, 0, {}, false, false);
+        if (mpi.rank == 0)
+        {
+            const auto status = control.CurrentStatus();
+            CHECK(status.at("launchStep") == 1);
+            CHECK(status.at("step") == 2);
+            CHECK(status.at("targetSteps") == 2);
+        }
         CHECK(outputs.Finalize(C::RunStop::None, false) == 0);
     }
 
@@ -749,6 +756,10 @@ TEST_CASE("Per-boundary flux and tangential force CSV matches Euler sign, MPI in
     {
         checkHistory(noslipCsv, 2, 5);
         checkHistory(slipCsv, 2, 1);
+        C::HistoryQuery query;
+        const auto accepted = query.Query(noslipCsv, {{"kind", "step"}, {"columns", "step"}});
+        CHECK(accepted.at("indices") == C::Json::array({0, 4, 8}));
+        CHECK(accepted.at("rows").back().at("step") == 2);
     }
     RemoveDir(dir);
 }

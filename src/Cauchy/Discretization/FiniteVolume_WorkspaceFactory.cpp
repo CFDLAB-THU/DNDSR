@@ -2,7 +2,6 @@
 #include "DNDS/Runtime/Communication/FixedBindingBatch.hpp"
 #include "DNDS/MPI/GroupDescriptions.hpp"
 #include "DNDS/MPI/ControlRanks.hpp"
-#include "Geom/Setup/PreparationBatch.hpp"
 #include "ImmersedColumns.hpp"
 #include "Cauchy/Discretization/FiniteVolumeWorkspaceInternal.hpp"
 #include "Cauchy/State/CPU/FieldKernels.hpp"
@@ -168,7 +167,7 @@ namespace DNDS::Cauchy
     }
 
     std::vector<std::vector<R::TransferBinding>> SpatialPreparation::CompileHalos(
-        const MPIInfo &control, const std::vector<std::vector<Halo>> &slots, OptionalRef<std::vector<Result>> workspaces)
+        const MPIInfo &control, const std::vector<std::vector<Halo>> &slots, std::optional<WallSetup> walls)
     {
         R::FixedBindingBatch::Requests requests;
         MPI::LocalStage(control, [&]
@@ -185,13 +184,69 @@ namespace DNDS::Cauchy
                     const auto transport = options.provider ? R::TransferTransport::DevicePacked : R::TransferTransport::Direct;
                     requests[k].emplace_back(metrics.HaloRoute(), halo.field.Owned(), halo.field.Ghost(), transport, std::move(options));
                 }
-                if (!workspaces) continue;
-                const auto &work = workspaces->at(k).workspace;
-                if (!work || work->meanOnly || !work->owner->wallTables) continue;
+                if (!walls || !walls->inputs.at(k)) continue;
+                const auto &input = *walls->inputs.at(k);
+                auto &result = walls->results.at(k);
+                const auto &work = result.workspace;
+                const auto &data = *input.plan._data;
+                if (work && work->meanOnly) continue;
+                if (data.immersedColumns)
+                {
+                    const auto &plan = *data.immersedColumns;
+                    const auto &mean = input.state.PhysicalField(0).Owned();
+                    const auto transport = mean.GetDevice() == R::Device::Host()
+                                               ? R::TransferTransport::Direct : R::TransferTransport::DevicePacked;
+                    // Even a detached midpoint or observation state must
+                    // pull from its own means when it borrows a workspace.
+                    if (result.reconstruction && !plan.sampling.polynomial)
+                    {
+                        auto &stage = result.reconstruction->stationMeans.emplace();
+                        stage.samples = R::Array<real>(R::RowLayout::Dense(plan.route.DestinationRows(), 5), mean.GetDevice());
+                        stage.samples.SetName("Cauchy/WallModel/IBM/donorMeans", DNDS_ALLOCATION_SITE());
+                        requests[k].emplace_back(plan.route, mean, stage.samples, transport,
+                                                 data.HaloTransferOptions("immersed-stations"));
+                    }
+                    if (!work) continue;
+                    // LVR provides its target before modal differentiation.
+                    // Direct P1 follows the viscous gradient selection.
+                    const auto &fields = work->nativeDirectGradient && !work->directViscousGradients.empty()
+                                            ? work->directViscousGradients : work->directGradients;
+                    OptionalRef<const R::Array<real>> gradient;
+                    if (data.immersedColumns->controls.NeedsShortColumn())
+                    {
+                        DNDS_check_throw_info(work->prepareP1 && fields.size() == 1,
+                                              "mixed immersed columns require direct P1 or the LVR target gradient");
+                        gradient.Emplace(fields.front().Owned());
+                    }
+                    work->immersedColumns = std::make_shared<ImmersedColumnWorkspace>(
+                        plan, data.equation.Gas(), mean, *data.shiftedWallSites, gradient, bool(input.accepted));
+                    const auto &local = work->immersedColumns->local;
+                    if (plan.sampling.polynomial)
+                        requests[k].emplace_back(plan.route, local.packed, local.polynomialSamples, transport,
+                                                 data.HaloTransferOptions("immersed-stations"));
+                    if (gradient)
+                        requests[k].emplace_back(plan.route, *gradient, local.gradients, transport,
+                                                 data.HaloTransferOptions("immersed-stations-gradients"));
+                    if (plan.projection.route)
+                        requests[k].emplace_back(*plan.projection.route, local.values, local.ghostValues, transport,
+                                                 data.HaloTransferOptions("immersed-stations-wall-results"));
+                    if (const auto &observation = work->immersedColumns->observation)
+                    {
+                        input.state.RequireCompatible(*input.accepted);
+                        const auto &stage = result.reconstruction->stationMeans.value();
+                        requests[k].emplace_back(plan.route, input.accepted->PhysicalField(0).Owned(), stage.samples,
+                                                 transport, data.HaloTransferOptions("immersed-accepted"));
+                        if (plan.projection.route)
+                            requests[k].emplace_back(*plan.projection.route, observation->fields.values,
+                                                     observation->fields.ghostValues, transport,
+                                                     data.HaloTransferOptions("immersed-observation-results"));
+                    }
+                    continue;
+                }
+                if (!work || !data.wallTables) continue;
                 // The station route has its own row order but shares the
                 // admitted mesh namespace. Every member contributes a field,
                 // including ranks without donor tasks or receiving wall rows.
-                const auto &data = *work->owner;
                 const auto &route = data.wallTables->route;
                 DNDS_check_throw_info(route && route->Valid() && route->Context()->SharesResource(*data.metrics.Communication()),
                                       "wall station route differs from the admitted FV namespace");
@@ -250,21 +305,13 @@ namespace DNDS::Cauchy
         std::vector<MPI::GroupDescription> descriptions;
         std::vector<Result> results;
         std::vector<std::vector<Halo>> halos;
-        std::vector<size_t> members, immersed;
+        std::vector<size_t> members;
         // A malformed standalone batch must fail before the first
         // slot-sized collective, even on a rank with no input slots.
         const int count = inputs.size() <= size_t(std::numeric_limits<int>::max() / 4) ? int(inputs.size()) : -1;
-        const bool hasImmersed = withWorkspace && !meanOnly && std::any_of(inputs.begin(), inputs.end(), [](const auto &input)
-                                                                           { return input && input->plan._data && input->plan._data->immersedColumns; });
-        enum
-        {
-            Count,
-            NegativeCount,
-            NoImmersed
-        };
-        std::array<int, 3> range{count, -count, int(!hasImmersed)};
+        std::array<int, 2> range{count, -count};
         MPI::AllreduceInPlace<MPI::Reduction::Min>(range, control.comm);
-        DNDS_check_throw_info(count >= 0 && range[Count] == -range[NegativeCount], "invalid or inconsistent spatial slot count");
+        DNDS_check_throw_info(count >= 0 && range[0] == -range[1], "invalid or inconsistent spatial slot count");
         // Slot order is the admitted simulation order. Prove identical
         // operation controls before any conditional provider can be entered.
         MPI::LocalStage(control, [&]
@@ -285,7 +332,9 @@ namespace DNDS::Cauchy
                     const MPIInfo group(plan.Metrics().Communicator());
                     const auto controls=withWorkspace ? WorkspaceControls(input,meanOnly) : std::string{};
                     const auto ranks=MPI::ControlRanks(group.comm,group.size,control.comm);
-                    descriptions[k]={group.size,group.rank==0,Json{ranks,int(parts),EquationBindingDescriptor(state,controls)}.dump()};
+                    const bool stationMeans = data.immersedColumns && !data.immersedColumns->sampling.polynomial && !meanOnly;
+                    descriptions[k]={group.size,group.rank==0,Json{ranks,int(parts),stationMeans,stationMeans && bool(input.accepted),
+                                                                    EquationBindingDescriptor(state,controls)}.dump()};
                     members.push_back(k);
                 } }, "invalid spatial setup on another rank");
         const auto canonical = MPI::PublishGroupDescriptions(control, descriptions);
@@ -342,10 +391,8 @@ namespace DNDS::Cauchy
                 CollectWorkspaceHalos(plan,*result,fields);
                 if(!meanOnly && _data->reconstruction && n.reconstructionTolerance>0)
                     result->PrepareReconstructionNorm();
-                if (!meanOnly && _data->immersedColumns)
-                    immersed.push_back(k);
             } }, "spatial allocation failed on another rank");
-        auto bindings = CompileHalos(control, halos, std::ref(results));
+        auto bindings = CompileHalos(control, halos, WallSetup{inputs, results});
         MPI::LocalStage(control, [&]
                         {
             for(auto k:members)
@@ -354,7 +401,15 @@ namespace DNDS::Cauchy
                 auto &out=results[k];
                 auto &state=inputs[k]->state;
                 const auto &route=inputs[k]->plan.Metrics().HaloRoute();
-                if (slot.size() > halos[k].size())
+                if (out.reconstruction && out.reconstruction->stationMeans)
+                {
+                    const auto first = halos[k].size();
+                    out.reconstruction->stationMeans->pull.emplace(std::move(slot.at(first)));
+                    slot.erase(slot.begin() + first);
+                }
+                if (out.workspace && out.workspace->immersedColumns)
+                    out.workspace->immersedColumns->Install(slot, halos[k].size());
+                else if (slot.size() > halos[k].size())
                 {
                     DNDS_check_throw_info(out.workspace && slot.size() == halos[k].size() + 1,
                                           "unexpected spatial wall binding count");
@@ -375,16 +430,6 @@ namespace DNDS::Cauchy
                 else DNDS_check_throw_info(slot.empty(),"spatial preparation left unclaimed halos");
             } }, "spatial binding installation failed on another rank");
 
-        // The standalone immersed model samples state rows on its own
-        // station plan. Fitted columns were admitted with the cell halos.
-        if (!range[NoImmersed])
-            Geom::Setup::PrepareGroups(control, immersed, [&](size_t k)
-                                       {
-                const auto &input = *inputs[k];
-                const auto &data = *input.plan._data;
-                results[k].workspace->immersedColumns = std::make_shared<ImmersedColumnWorkspace>(
-                    data.immersedColumns, data.equation.Gas(), input.state.PhysicalField(0).Owned(),
-                    *data.shiftedWallSites, data.HaloTransferOptions("immersed-stations")); }, "immersed station provider failed on another rank");
         return results;
     }
 }

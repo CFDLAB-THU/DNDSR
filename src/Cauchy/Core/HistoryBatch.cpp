@@ -17,6 +17,7 @@ namespace DNDS::Cauchy
         std::vector<int> fitted;
         std::vector<std::optional<index>> bodies;
         bool endpoint = false;
+        bool captureWall = false;
         Slot() = default;
         explicit Slot(Domain &d) : domain(d), endpoint(true) {}
         Slot(Domain &d, const DomainSettings &s, const std::vector<int> &zones, OptionalRef<const std::vector<int>> integrals)
@@ -42,7 +43,16 @@ namespace DNDS::Cauchy
         // One member with a stale cache requires all owners of that slot to
         // refresh. Nonmembers leave both requests clear. The second flag
         // selects the warm-only restart path consistently across the group.
-        std::vector<int> flags(2 * slots.size());
+        // A single IBM slot can request site output, force history or both.
+        // Agree presence here, even when no endpoint needs refreshing.
+        // ImmersedLoadBatch checks the ordered body IDs on entry.
+        const size_t request = 2 * slots.size();
+        std::vector<int> flags(request + (slots.size() == 1 ? 2 : 0));
+        if (slots.size() == 1)
+        {
+            flags[request] = int(slots.front().captureWall) + 2 * int(!slots.front().bodies.empty());
+            flags[request + 1] = -flags[request];
+        }
         control.LocalStage([&]
                            {
             bool joined = false;
@@ -65,6 +75,8 @@ namespace DNDS::Cauchy
                 flags[2*i+1] = !d._state.reconstruction->FinalizedCurrent();
             } });
         control.Reduce<R::Reduction::Max>(SpanView<int>{flags.data(), index(flags.size())});
+        if (slots.size() == 1)
+            DNDS_check_throw_info(flags[request] == -flags[request + 1], "inconsistent immersed observation requests");
         bool refresh = false, prepareWarm = false;
         for (size_t i = 0; i < slots.size(); ++i)
         {
@@ -282,8 +294,17 @@ namespace DNDS::Cauchy
         std::vector<HistorySample> rows(slots.size());
         control.LocalStage([&]
                            {
+            if (observation && observation->wallSequence)
+            {
+                DNDS_check_throw_info(slots.size() == 1 && slots.front().domain &&
+                                      slots.front().domain->Discretization().PreparedGeometry().Immersed(),
+                                      "immersed output needs its owning domain");
+                slots.front().captureWall = true;
+            }
             for (size_t i = 0; i < slots.size(); ++i)
             {
+                DNDS_check_throw_info(slots[i].bodies.empty() || (slots.size() == 1 && slots[i].domain),
+                                      "immersed loads require a single owning domain");
                 if (!slots[i].domain)
                     continue;
                 const auto &slot = slots[i];
@@ -293,11 +314,8 @@ namespace DNDS::Cauchy
         // All endpoint consumers now see the same trace. Capture IBM sites
         // first so force history can reuse their integrated loads.
         if (observation && observation->wallSequence)
-        {
-            DNDS_check_throw_info(slots.size() == 1 && slots.front().domain, "immersed output needs its owning domain");
             observation->wall = std::make_shared<PreparedImmersedWall>(
                 CaptureImmersedWall(*slots.front().domain, false, observation->wallSequence));
-        }
         control.LocalStage([&]
                            {
             for (size_t i = 0; i < slots.size(); ++i)
@@ -339,14 +357,16 @@ namespace DNDS::Cauchy
                 v[10] /= volume;
                 v[11] = std::sqrt(v[11] / volume);
             }
-            // Physical IBM loads already include the sole domain's integral.
-            if (!slots[i].bodies.empty())
-            {
-                DNDS_check_throw_info(slots.size() == 1, "immersed loads require a single domain");
-                for (const auto &loads : ObserveImmersed(d, slots[i].bodies))
-                    for (int k = 0; k < 3; ++k)
-                        v[5 + k] += loads.pressureForce[k] + loads.viscousForce[k];
-            }
+        }
+        // The single-tree controller returns integrated physical loads.
+        // Add them once, after combining the local fitted contributions.
+        if (slots.size() == 1 && !slots.front().bodies.empty())
+        {
+            const auto &slot = slots.front();
+            const auto loads = ObserveImmersed(*slot.domain, slot.bodies);
+            for (const auto &body : loads)
+                for (int k = 0; k < 3; ++k)
+                    rows.front().diagnostics[5 + k] += body.pressureForce[k] + body.viscousForce[k];
         }
         return rows;
     }

@@ -30,9 +30,15 @@ namespace DNDS::Cauchy
             return result;
         }
 
-        /// The caller subtracts diffusion from the outward flux. Keep its
-        /// normal stress and associated work, and replace only shear and
-        /// heat. The contribution from each physical site is signed outward.
+        /// Project physical shear and heat directly (traction distribution A).
+        /// For Cartesian outward m and physical unit normal n into the fluid,
+        /// keep the resolved n dot (tau m) and its work. On the modeled share
+        /// we omit P tau P m, P = I - n n^T. At a smooth stationary no-slip
+        /// wall with Stokes' hypothesis this is -tau_nn P m / 2. It can be
+        /// locally important in compressive flow on oblique stair steps.
+        /// For constant stress it cancels only with discrete vector-area
+        /// balance. Conserving integrated physical loads alone does not imply
+        /// that balance. The caller subtracts diffusion from the outward flux.
         template <class Site>
         DNDS_DEVICE_CALLABLE static void ReplaceShearHeat(const Site &site, const State &face, State &diffusion)
         {
@@ -45,6 +51,8 @@ namespace DNDS::Cauchy
                 normal += diffusion[1 + d] * site[Normal + d];
                 work += face[1 + d] / face[0] * site[Normal + d];
             }
+            // Model entries already include physical-to-Cartesian area weights.
+            // Do not project again or add a tangent-plane stress here.
             for (int d = 0; d < 3; ++d)
                 diffusion[1 + d] -= fraction * (diffusion[1 + d] - normal * site[Normal + d]) + site[Model + d];
             diffusion[4] -= fraction * (diffusion[4] - normal * work) + site[Model + 3];
@@ -74,20 +82,21 @@ namespace DNDS::Cauchy
         // The face sample is both input and output. All velocity shifts are
         // primitive. The convective exterior is reflected about the target,
         // whereas the viscous penalty uses the shifted trace itself.
-        template <class Site>
+        template <bool Constant = false, class Site>
         DNDS_DEVICE_CALLABLE static bool Apply(const Site &site, const State &wall, State &face, bool exterior)
         {
             const bool gas = site[Gamma] > 0;
             const int offset = int(gas);
             const real pressure = gas ? Pressure(face, site[Gamma]) : 0;
-            const real wallPressure = gas ? Pressure(wall, site[Gamma]) : 0;
+            const real wallPressure = Constant ? pressure : gas ? Pressure(wall, site[Gamma])
+                                                                : 0;
             if (gas && (!(pressure > 0) || !(wallPressure > 0)))
                 return false;
             const real density = gas ? face[0] : 1;
             real shifted = density;
             if (int(site[Law]) == Isothermal)
             {
-                const real rt = pressure / density + site[RT] - wallPressure / wall[0];
+                const real rt = Constant ? site[RT] : pressure / density + site[RT] - wallPressure / wall[0];
                 if (!(rt > 0))
                     return false;
                 shifted = pressure / rt;
@@ -112,6 +121,16 @@ namespace DNDS::Cauchy
                 return std::isfinite(face[4]) && shifted > 0;
             }
             return std::isfinite(face[3]);
+        }
+
+        /// Mean eigenvalues and the low-order flux require the same constant
+        /// polynomial at F and B. Mixing the mean with reconstructed P(B)
+        /// changes the wave speeds even when the face traces agree.
+        template <class Site>
+        DNDS_DEVICE_CALLABLE static bool ApplyMean(const Site &site, State &mean, bool exterior)
+        {
+            const State wall = mean;
+            return Apply<true>(site, wall, mean, exterior);
         }
     };
 }

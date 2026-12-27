@@ -244,7 +244,7 @@ namespace DNDS::Cauchy
                 stages.emplace_back(input.progress.Stage("state/workspace", "reconstruction and workspace halos"));
                 const auto &fv=d.Discretization();
                 slot.emplace(SpatialPreparation::Input{fv, d._state.trial, d.ChemicalWorkers(),
-                                                       DomainExecution::WorkspaceSettings(fv.Settings())});
+                                                       DomainExecution::WorkspaceSettings(fv.Settings()), std::cref(d._state.accepted)});
             } }, "invalid domain spatial setup on another rank");
         auto ready = SpatialPreparation::Build(control, slots);
         // Shared setup time is charged once per rank. A domain's

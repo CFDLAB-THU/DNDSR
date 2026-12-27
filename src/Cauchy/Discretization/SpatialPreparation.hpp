@@ -30,6 +30,9 @@ namespace DNDS::Cauchy
             EquationDofs &state;
             std::optional<Physics::Chemistry::ChemicalWorkerPool> workers{};
             FiniteVolume::WorkspaceOptions options = FiniteVolume::WorkspaceOptions();
+            /// The endpoint controller can sample accepted means while a
+            /// trial still owns the terminal spatial publication.
+            OptionalRef<const EquationDofs> accepted{};
         };
         struct Result
         {
@@ -71,10 +74,15 @@ namespace DNDS::Cauchy
             Workspace,
             Reconstruction
         };
-        /// Cell fields and any fitted wall payloads share a single
-        /// admission. The wall payload follows the cell fields in its slot.
+        struct WallSetup
+        {
+            const std::vector<std::optional<Input>> &inputs;
+            std::vector<Result> &results;
+        };
+        /// Cell fields and fitted or immersed wall payloads share a single
+        /// admission. The wall payloads follow the cell fields in each slot.
         static std::vector<std::vector<Runtime::TransferBinding>> CompileHalos(
-            const MPIInfo &control, const std::vector<std::vector<Halo>> &slots, OptionalRef<std::vector<Result>> workspaces);
+            const MPIInfo &control, const std::vector<std::vector<Halo>> &slots, std::optional<WallSetup> walls);
         static std::vector<Result> Prepare(const MPIInfo &, const std::vector<std::optional<Input>> &, Parts);
         static std::string WorkspaceControls(const Input &, bool meanOnly);
         static void CollectWorkspaceHalos(const FiniteVolume &, FiniteVolume::Workspace &, std::vector<Halo> &);

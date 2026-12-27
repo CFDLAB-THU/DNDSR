@@ -46,7 +46,20 @@
         <span class="sidebar-title">Runs <span id="run-count" class="pill">0</span></span>
         <button id="btn-rescan" class="btn btn-ghost btn-xs" title="Rescan registry and watch directories">Refresh</button>
       </div>
-      <div id="run-list" class="run-list">
+      <div class="run-filters">
+        <input type="search" id="run-search" class="select-sm" placeholder="Search runs" aria-label="Search runs by name, ID, path or status" aria-controls="run-list">
+        <label class="field-inline">Sort by
+          <select id="run-sort" class="select-sm" aria-controls="run-list">
+            <option value="live">Live first</option>
+            <option value="newest">Newest first</option>
+            <option value="oldest">Oldest first</option>
+            <option value="name">Name (A–Z)</option>
+            <option value="step">Highest step</option>
+            <option value="wall">Longest wall time</option>
+          </select>
+        </label>
+      </div>
+      <div id="run-list" class="run-list" aria-label="Matching runs" role="group">
         <div class="empty-hint">No runs discovered yet.<br>Start <code>cauchy.exe</code> or click <strong>+ Attach</strong>.</div>
       </div>
       <div class="sidebar-foot">
@@ -82,8 +95,9 @@
           </div>
           <div class="kpi-grid">
             <div class="kpi">
-              <span class="kpi-label">Step / Iter</span>
+              <span class="kpi-label">Accepted step</span>
               <span id="kpi-step" class="kpi-value">—</span>
+              <span id="kpi-iteration" class="muted-xs" hidden></span>
             </div>
             <div class="kpi">
               <span class="kpi-label">Physical Time</span>

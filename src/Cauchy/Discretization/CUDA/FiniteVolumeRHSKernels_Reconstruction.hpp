@@ -330,7 +330,7 @@ namespace DNDS::Cauchy::CUDA::Detail
         }
         return result;
     }
-    template <class Fields, class Geometry>
+    template <bool Mean, class Fields, class Geometry>
     DNDS_DEVICE_CALLABLE inline NumericalResult<FlowState> BoundaryFlow(const Geometry &geometry, const RHSKernelParameters &parameters,
                                                                         const RHSKernelControls &controls,
                                                                         const Fields &fields, const FiniteVolumeDetail::SampleRecord &sample,
@@ -340,9 +340,22 @@ namespace DNDS::Cauchy::CUDA::Detail
         if (IsShifted(fields, sample))
         {
             auto result = inside;
-            const auto status = ShiftTrace(controls, fields, sample, result, exterior);
-            if (!status)
-                return status;
+            if constexpr (Mean)
+            {
+                if (!ShiftedWall::ApplyMean(fields.boundaryData[sample.boundaryPoint], result, exterior))
+                {
+                    NumericalStatus status;
+                    status.code = NumericalError::InvalidState;
+                    status.detail = 6262;
+                    return status;
+                }
+            }
+            else
+            {
+                const auto status = ShiftTrace(controls, fields, sample, result, exterior);
+                if (!status)
+                    return status;
+            }
             return result;
         }
         if (condition.kind == BoundaryKind::Interface)

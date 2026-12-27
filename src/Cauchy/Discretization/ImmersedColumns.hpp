@@ -2,7 +2,11 @@
 
 #include "Cauchy/Boundary/WallModelExchange.hpp"
 #include "Cauchy/Boundary/ShiftedWall.hpp"
-#include "DNDS/Runtime/Execution/EagerEngine.hpp"
+#include "DNDS/Core/CommunicationAnnotations.hpp"
+#include "DNDS/Core/OptionalRef.hpp"
+#include "DNDS/Runtime/Communication/RowTransfer.hpp"
+#include "DNDS/Runtime/Execution/LocalCompute.hpp"
+#include "DNDS/Runtime/Storage/Metadata.hpp"
 
 namespace DNDS::Cauchy
 {
@@ -14,45 +18,119 @@ namespace DNDS::Cauchy
     {
         WallModel::WallReference wall{};
         index first = 0, end = 0, site = -1, molecular = -1;
-        real area = 0, height = 0;
+        real height = 0;
     };
-    struct ImmersedFaceColumns
+    /// Each active subface quadrature point owns one row. Coefficients
+    /// already include the conversion from physical to Cartesian area.
+    struct ImmersedFluxRow
     {
-        index first = 0, end = 0, point = 0, count = 0;
-        real area = 0;
+        index first, end, point;
+    };
+    struct ImmersedFluxWeight
+    {
+        index slot;
+        real coefficient;
+    };
+
+    struct ImmersedFluxProjection
+    {
+        Runtime::Array<ImmersedFluxRow> rows;
+        Runtime::Array<ImmersedFluxWeight> weights;
+        Runtime::MetadataBuffer<index> observers;
+        std::optional<Runtime::RowTransferPlan> route;
+        index ghosts = 0, repairedSites = 0, repairedRows = 0;
+        real maxSourceDefect = 0, maxRowDefect = 0;
+        ImmersedFluxProjection Placed(Runtime::ExecutionContext context) const;
+    };
+
+    /// The cell owner packs one state per query. Zero modes denotes the
+    /// unmodified center used only for a molecular fallback.
+    struct ImmersedPolynomialPoint
+    {
+        int cell, modes;
+        real shape[9]{};
+    };
+
+    /// Slots in the center pull. A negative endpoint denotes the wall
+    /// trace. A zero third weight selects linear interpolation.
+    struct ImmersedRayBracket
+    {
+        int lower, upper, third, anchor;
+        real fraction, rightCorrection, thirdWeight;
+    };
+
+    struct ImmersedSampling
+    {
+        bool fixed = false, polynomial = false;
+        Runtime::MetadataBuffer<ImmersedPolynomialPoint> queries;
+        Runtime::MetadataBuffer<ImmersedRayBracket> brackets;
+        index clipped = 0, unsupported = 0;
     };
 
     struct ImmersedColumnPlan
     {
         Runtime::Array<ImmersedColumn> columns;
         Runtime::Array<WallModel::PointRow> stations;
-        Runtime::Array<ImmersedFaceColumns> faces;
+        ImmersedFluxProjection projection;
         Runtime::RowTransferPlan route;
         index samples = 0, remote = 0;
+        WallModel::MixedControls controls{1, 1e-5, 0, 0};
+        ImmersedSampling sampling;
         static ImmersedColumnPlan Prepare(const FiniteVolume &volume);
         ImmersedColumnPlan Placed(Runtime::ExecutionContext context) const;
     };
 
+    /// Local station operands. Array and metadata handles share immutable
+    /// plan storage. No route, provider, binding or engine is reachable here.
+    struct ImmersedColumnFields
+    {
+        Runtime::Array<ImmersedColumn> columns;
+        Runtime::Array<WallModel::PointRow> stations;
+        Runtime::Array<ImmersedFluxRow> rows;
+        Runtime::Array<ImmersedFluxWeight> weights;
+        Runtime::MetadataBuffer<index> observers;
+        ImmersedSampling sampling;
+        WallModel::MixedControls controls;
+        PerfectGas gas;
+        index remote;
+        Runtime::Array<real> polynomialSamples, gradients, traces, packed;
+        /// Physical traction, heating, selection kind and height per site.
+        Runtime::Array<real> values, ghostValues;
+
+        DNDS_LOCAL_OPERATOR void PackPolynomial(const Runtime::LocalCompute &, const Runtime::Array<real> &state,
+                                                const Runtime::Array<real> &finalized);
+        DNDS_LOCAL_OPERATOR void MatchReady(const Runtime::LocalCompute &, const Runtime::Array<real> &samples,
+                                            bool withGradients);
+        DNDS_LOCAL_OPERATOR void ProjectReady(const Runtime::LocalCompute &);
+    };
+
+    /// The spatial controller retains workspace-backed routes through
+    /// publication. Direct pulls of a stage's means belong to its
+    /// ReconstructionState. Only local operands enter the kernels.
     class ImmersedColumnWorkspace
     {
-        std::shared_ptr<const ImmersedColumnPlan> _plan;
-        Runtime::Array<real> _means, _traces;
-        std::optional<Runtime::TransferBinding> _binding;
-        PerfectGas _gas;
+        bool _hasResults;
+        std::optional<Runtime::TransferBinding> _polynomialBinding, _gradientBinding, _fluxBinding;
 
     public:
-        /// Packed physical traction, heating, selection kind and height per site.
-        Runtime::Array<real> values;
-        ImmersedColumnWorkspace(std::shared_ptr<const ImmersedColumnPlan>, const PerfectGas &,
+        ImmersedColumnFields local;
+        /// A mean-only observation can run between the terminal residual
+        /// and commit. Share the immutable tables and reuse the receive
+        /// scratch under lease, but never overwrite published site results.
+        struct Observation
+        {
+            ImmersedColumnFields fields;
+            std::optional<Runtime::TransferBinding> accepted, results;
+        };
+        std::optional<Observation> observation;
+        ImmersedColumnWorkspace(const ImmersedColumnPlan &, const PerfectGas &,
                                 const Runtime::Array<real> &state, const Runtime::Array<real> &traces,
-                                Runtime::TransferOptions options = {});
-        index RemoteStations() const { return _plan->remote; }
-        const Runtime::TransferBinding &Binding() const { return *_binding; }
-        /// Endpoint observation may use accepted state rather than the trial
-        /// buffer. Its coordinator owns this transient binding.
-        Runtime::TransferBinding BindAccepted(const Runtime::Array<real> &, Runtime::TransferOptions);
-        /// Evaluate the local station rows after the controller imports means.
-        const Runtime::Array<real> &EvaluateReady(Runtime::EagerEngine &, const Runtime::ExecutionStream &);
-        const Runtime::Array<real> &Traces() const { return _traces; }
+                                OptionalRef<const Runtime::Array<real>> gradient, bool observe);
+        void Install(std::vector<Runtime::TransferBinding> &slot, size_t first);
+        bool Polynomial() const { return local.sampling.polynomial; }
+        const Runtime::TransferBinding &PolynomialBinding() const { return _polynomialBinding.value(); }
+        const std::optional<Runtime::TransferBinding> &GradientBinding() const { return _gradientBinding; }
+        const std::optional<Runtime::TransferBinding> &FluxBinding() const { return _fluxBinding; }
+        const Runtime::Array<real> &Traces() const { return local.traces; }
     };
 }

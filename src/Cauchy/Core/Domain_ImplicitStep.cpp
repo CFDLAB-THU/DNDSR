@@ -352,7 +352,7 @@ namespace DNDS::Cauchy
                                           std::move(reconstruction), std::move(solver), std::move(hierarchy)};
     }
 
-    void DomainInitialization::BindStage(Domain &domain)
+    void DomainInitialization::BindMovingStage(Domain &domain)
     {
         auto &state = domain._state;
         if (!state.stageGroup)
@@ -366,11 +366,19 @@ namespace DNDS::Cauchy
         // In that case there is no replacement geometry or ImmersedExecution.
         // Bind the ordinary midpoint once and reuse it until support changes.
         const auto &settings = domain.Discretization().Settings();
-        if (!domain._coupledMiddle && settings.immersedWall.enabled && !settings.immersedWall.Stationary())
+        if (!domain._coupledMiddle)
         {
             domain._coupledMiddle = BuildMiddle(domain, middle, settings);
             domain._execution.coupledPreparedTrial = std::numeric_limits<uint64_t>::max();
         }
+    }
+
+    void DomainInitialization::CheckStage(Domain &domain)
+    {
+        auto &state = domain._state;
+        if (!state.stageGroup || state.stageGroup->coupledStages != 2)
+            return;
+        auto &middle = state.timeStepper->GroupState(*state.stageGroup, state.trial, 0);
         DNDS_check_throw_info(domain._coupledMiddle && domain._coupledMiddle->owner == middle.PhysicalField(0).Owned().SharedStorage(),
                               "time group refers to an unbound DITR midpoint");
     }
