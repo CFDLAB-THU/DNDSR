@@ -276,6 +276,36 @@ observed call path from a call site in that loop to a recognized blocking
 MPI call or Runtime wait. A nonblocking start by itself is permitted.
 A reachable internal agreement can still appear in the report.
 
+The loop and phase inventories keep separate shortest paths for three
+kinds of observation. A nearby readiness check must not hide a more distant
+blocking call in the same helper.
+
+| Record suffix | Interpretation |
+| --- | --- |
+| `-WAIT` | Potential distributed wait. This includes blocking subgroup creation such as `MPI_Comm_create_group`, destination-only transfer waits, MPI progress drains, recognized retry loops and host waits on known distributed events. Only these paths count toward `candidates` and the optional loop gate. |
+| `-POLL` | Request or event test, including a single `MPI_Test*` or `StreamEvent::Ready`. Check whether a caller repeats it until completion before issuing independent work. |
+| `-FENCE` | `StreamEvent::WaitHost` without a recognized distributed producer. Check the stream prefix for incoming dependencies, including dependencies installed before a local compute operation. |
+
+For example, [WaitallLazy](../../../src/DNDS/MPI/MPI.cpp) repeatedly
+passes the flag from `while (!flag)` to `MPI_Testall` by address.
+The checker recognizes this pattern in the innermost loop, as well as
+`while (!operation.Test())` on a transfer. A single progress pass over
+many requests is legal in a controller. Aliased flags, compound exit
+conditions and indirect polling through a helper need review. Even
+conditional waits can be reported. Inspect the condition and any
+early exits before concluding that the call actually waits.
+
+For stream events, `GlobalReductionBinding::Submit`,
+`TransferOperation::CompletionEvent` and `MPIProgress::Import` identify
+distributed producers. The checker follows the immediate result or one
+local initialized from that result when Clang sees no possible mutation.
+It classifies a host wait or a direct `while (!event.Ready())` on such
+an event as a wait. Reassignment, fields and aliases can lose producer
+identity. The separate local-operator check reports even one MPI or
+transfer poll as an effect and treats an unclassified raw event observation
+as unknown. The restricted `LocalCompute::Prefix` can still observe its
+own event. Calls through that facade remain in the graph.
+
 For example, compare `--loop-owner=::Assemble` with
 `--loop-owner=::PrepareMaterialSize` on the same build. An independent
 foreground loop calling a complete exchange can serialize ranks. Waiting
@@ -336,6 +366,32 @@ destruction edges. Source order does not establish execution order or
 which ranks participate. The phase report is advisory and leaves the
 local-root exit policy unchanged.
 
+### Migration order
+
+Pass `--phase-calls` with `--phase-owner` to include direct calls such as
+nonblocking starts. [check_host.py](check_host.py) requires selected call
+sequences at both the Cauchy and Geom boundaries. The selected source files
+must have compilation commands, and the named definitions and loops must
+exist in the resulting graph. The two paths have different dependencies.
+
+1. `Simulation::ApplyPendingRedistribution` prepares a mixed transition.
+   For changed cuts, post the tree keys, prepare native transitions, then
+   consume the keys to assemble the destination spaces. Check both sets
+   of parent rows together before field migration.
+2. `Simulation::UpdateTreeOverset` calls a virtual interface. Check both
+   concrete `RuntimeOwner` overrides and both tree manager instantiations.
+   In `UnifiedMigration`, require foreground request preparation between
+   count submission and completion. Require both alternative foreground
+   transition calls between payload submission and completion.
+
+Moving a join above the independent work can fail this check even when
+there is no enclosing loop. Only direct, selected calls on separate
+statements establish the expected order. A new wrapper, another virtual
+implementation or a change to control flow needs review. A new blocking
+helper outside a guarded loop can escape this check. Review the phase
+witnesses and use the [PMPI test](../../../test/cpp/Cauchy/CartesianTreeMigrationCases.cpp)
+to check actual starts, waits, failed preparation and retry.
+
 Direct calls, constructors and local-object destructors are traversed, including template instances and
 reachable non-system header definitions. It reports shortest discovered paths
 to recognized distributed operations, indirect and virtual calls, and calls
@@ -383,7 +439,7 @@ order and completion separately from the local call graph.
 
 The hosted full-test CI lane (level 2) runs the communication fixtures
 and checks an annotated Geom entry and six Cauchy helpers in the
-configured CPU build. The
+configured CPU build, plus the fitted wall and migration checks above. The
 [assembler support predicate](../../../src/Geom/Transition/NativeMeshAssembler.cpp)
 decides whether each mesh needs a node relation. The
 [coordinator](../../../src/Geom/Transition/NodeSupports.hpp) owns the

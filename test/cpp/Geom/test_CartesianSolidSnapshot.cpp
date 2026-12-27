@@ -461,6 +461,78 @@ TEST_CASE("Periodic face balance certifies only face-level checkpoint captures")
     }
 }
 
+TEST_CASE("Independent active components share rounds across permuted memberships")
+{
+    const auto control = R::CommunicationContext::Duplicate(mpi.comm);
+    MPI_Comm reversed = MPI_COMM_NULL, subset = MPI_COMM_NULL;
+    MPI_Comm_split(mpi.comm, 0, -mpi.rank, &reversed);
+    MPI_Comm_split(mpi.comm, mpi.rank % 2, -mpi.rank, &subset);
+    {
+        const auto space = Space<2>(D::SfcOrdering::Morton, 3, false, false, false, reversed);
+        const auto split = C::CartesianSolidMask<2>::Prepare(space, {Slab<2>(.375, .625)});
+        const auto fluid = C::CartesianSolidMask<2>::Prepare(space, {});
+        const auto single = Space<3>(D::SfcOrdering::Hilbert, 0, true, false, false, subset);
+        const auto tiny = C::CartesianSolidMask<3>::Prepare(single, {});
+        const auto hole = C::CartesianSolidMask<2>::Prepare(space, {Slab<2>(0, 1)});
+        std::vector<uint8_t> anchors(size_t(space.Cells().NumOwned()), 1);
+        const auto baseline = C::FindActiveComponents(space, split, anchors);
+        const auto other = C::FindActiveComponents(space, fluid);
+        const auto slot = size_t(mpi.rank % 2);
+        std::vector<std::optional<C::ActiveComponentInput>> inputs(6);
+        inputs[slot].emplace(C::ActiveComponentInput{tiny.Faces(), {}, 1});
+        inputs[2].emplace(C::ActiveComponentInput{split.Faces(), anchors});
+        inputs[3].emplace(C::ActiveComponentInput{fluid.Faces()});
+        inputs[4].emplace(C::ActiveComponentInput{hole.Faces(), anchors});
+
+        // A malformed request on one subset must also reject on nonmembers.
+        if (!mpi.rank)
+            inputs[slot]->ownedAnchors = {2};
+        CHECK_THROWS(C::FindActiveComponentsBatch(control, inputs));
+        inputs[slot]->ownedAnchors.clear();
+        if (mpi.size > 1)
+        {
+            inputs[3]->maximumRounds = 1;
+            CHECK_THROWS(C::FindActiveComponentsBatch(control, inputs));
+            inputs[3]->maximumRounds = 0;
+        }
+        const auto before = memberCollectives;
+        observeMembers = true;
+        const auto result = C::FindActiveComponentsBatch(control, inputs);
+        observeMembers = false;
+        CHECK(memberCollectives == before);
+        REQUIRE(result[slot]);
+        CHECK(result[slot]->rounds == 1);
+        CHECK(result[slot]->components == 1);
+        CHECK(result[slot]->localComponents == uint64_t(single.Cells().NumOwned()));
+        CHECK_FALSE(result[1 - slot]);
+        CHECK_FALSE(result[5]);
+        REQUIRE(result[2]);
+        REQUIRE(result[3]);
+        REQUIRE(result[4]);
+        CHECK(result[2]->components == 2);
+        CHECK(result[2]->anchoredComponents == 2);
+        CHECK(result[2]->rounds == baseline.rounds);
+        CHECK(result[2]->localRemoteComponents == baseline.localRemoteComponents);
+        CHECK(result[3]->components == 1);
+        CHECK(result[3]->anchoredComponents == 0);
+        CHECK(result[3]->rounds == other.rounds);
+        CHECK(result[4]->components == 0);
+        CHECK(result[4]->rounds == 0);
+
+        // Odd ranks now participate only in control decisions.
+        inputs.clear();
+        inputs.resize(1);
+        if (!slot)
+            inputs[0].emplace(C::ActiveComponentInput{tiny.Faces()});
+        const auto sparse = C::FindActiveComponentsBatch(control, inputs);
+        CHECK(bool(sparse[0]) == !slot);
+        if (!slot)
+            CHECK(sparse[0]->components == 1);
+    }
+    MPI_Comm_free(&subset);
+    MPI_Comm_free(&reversed);
+}
+
 TEST_CASE("Cartesian active components use collapsed halo propagation and optional anchors")
 {
     for (const auto order : {D::SfcOrdering::Morton, D::SfcOrdering::Hilbert})

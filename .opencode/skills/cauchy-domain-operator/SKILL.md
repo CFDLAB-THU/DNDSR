@@ -46,6 +46,8 @@ Follow [FiniteVolumePreparation::BuildImpl](../../../src/Cauchy/Discretization/F
 
 Read [mesh connectivity](../../../docs/architecture/MeshConnectivity.md) before changing ownership or ghost closure. Keep persistent IDs separate from local row numbers. When migrating, reuse existing transition routes via [PreparedGeometryRedistribution::PrepareBatch](../../../src/Cauchy/Geometry/GeometryRedistribution.cpp) and `PrepareParentRows`. For unknown source owners, [BuildIdRows](../../../src/Geom/Setup/IdRowBatch.hpp) resolves IDs through a distributed directory. Direct sparse requests need a known destination peer.
 
+For an independent recut see [MixedMeshTransition](../../../src/Geom/Cartesian/CartesianRecut.cpp). For fitted placement see [UnifiedMigration](../../../src/Geom/TreeOverset/NativeMigration.cpp). Keep posted tree transfers alive across native work, including the failure path. Exercise the [MPI ordering and retry probe](../../../test/cpp/Cauchy/CartesianTreeMigrationCases.cpp) and update the required call sequences in [check_host.py](../../../scripts/diagnostics/runtime_check/check_host.py) when changing a provider. Confirm each branch and virtual override manually.
+
 For a fixed sequence use [MeshGroup](../../../src/Geom/Setup/MeshGroup.hpp) and [MeshPhase](../../../src/Geom/Setup/MeshPhases.hpp). For example, with a lane that prepares remote keys, answers incoming queries and consumes replies, the controller can use this typed sequence.
 
 ```cpp

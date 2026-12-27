@@ -37,6 +37,7 @@ namespace DNDS::Geom
         friend class NativeMeshTransition;
         friend class NativeMeshAssembler;
         friend struct SerialMeshIngress;
+        friend struct RefinedSpaces;
         friend struct NativeMeshOutput;
         friend struct NativeMeshSerialOutput;
         friend class AdjacencyRegistry;

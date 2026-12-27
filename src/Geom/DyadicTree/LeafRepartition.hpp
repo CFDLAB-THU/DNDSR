@@ -30,6 +30,24 @@ namespace DNDS::Geom::DyadicTree
         };
         using Output = std::variant<Result<2>, Result<3>>;
 
+        /// Begin the control-wide key transfer. The coordinator retains the
+        /// source trees and cuts until Wait. Members need no peer handshake
+        /// to send keys because the agreed SFC offsets determine both ends.
+        class Round
+        {
+            struct State;
+            std::unique_ptr<State> _state;
+
+        public:
+            Round(const MPIInfo &control, const std::shared_ptr<Runtime::CommunicationContext> &context,
+                  const std::vector<std::optional<Input>> &inputs);
+            Round(const Round &) = delete;
+            Round &operator=(const Round &) = delete;
+            ~Round();
+            void Submit();
+            std::vector<std::optional<Output>> Wait();
+        };
+
         /// Caller retains source trees and cuts until the batch returns.
         /// Supply nullopt for unchanged slots and absent memberships.
         /// A member with no local leaves still supplies the request.

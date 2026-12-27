@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CartesianSolid.hpp"
+#include "DNDS/MPI/CollectiveStage.hpp"
 
 namespace DNDS::Geom::Cartesian
 {
@@ -11,11 +12,23 @@ namespace DNDS::Geom::Cartesian
         uint64_t localComponents = 0, localBoundaryIncidences = 0, localRemoteComponents = 0;
     };
 
-    namespace ComponentDetail
+    struct ActiveComponentInput
     {
-        ActiveComponentSummary Analyze(const TreeOverset::ActiveCellFaces &faces,
-                                       const std::vector<uint8_t> &ownedAnchors, uint64_t maximumRounds);
-    }
+        const TreeOverset::ActiveCellFaces &faces;
+        std::vector<uint8_t> ownedAnchors{};
+        uint64_t maximumRounds = 0;
+    };
+
+    /// Independent face graphs in agreed slot order. Borrow the immutable
+    /// host projections until return. Nonmembers supply nullopt, including on
+    /// a control-only rank. A member with no rows still supplies its faces.
+    /// One cell halo discovers remote fragments for every mesh. A second,
+    /// compressed route serves all label rounds. The controller owns both
+    /// buffers until each round completes. Convergence, caps and totals are
+    /// independent per slot. A rejected member rejects the entire batch.
+    std::vector<std::optional<ActiveComponentSummary>> FindActiveComponentsBatch(
+        const std::shared_ptr<Runtime::CommunicationContext> &control,
+        const std::vector<std::optional<ActiveComponentInput>> &inputs);
 
     /// Collective CPU setup on the mesh domain. Face-connected active cells
     /// include periodic self/repeated incidences. Optional binary owned flags
@@ -34,11 +47,13 @@ namespace DNDS::Geom::Cartesian
                                                 uint64_t maximumRounds = 0)
     {
         const auto context = space.Mesh().Topology().Context();
-        context->LocalStage([&]
-                            {
+        std::vector<std::optional<ActiveComponentInput>> inputs;
+        MPI::LocalStage(MPIInfo(context->Communicator()), [&]
+                        {
             mask.ValidateFor(space);
             DNDS_check_throw_info(mask.GetDevice() == Runtime::Device::Host(),
-                                  "active-component setup requires host solid metadata"); });
-        return ComponentDetail::Analyze(mask.Faces(), ownedAnchors, maximumRounds);
+                                  "active-component setup requires host solid metadata");
+            inputs.emplace_back(ActiveComponentInput{mask.Faces(), ownedAnchors, maximumRounds}); });
+        return FindActiveComponentsBatch(context, inputs).front().value();
     }
 }

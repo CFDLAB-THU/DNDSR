@@ -5,6 +5,16 @@
 
 namespace DNDS::Geom::Setup
 {
+    /// Pin the source numbering for request construction. Local row
+    /// discovery only needs the extent and owner lookup, never a route.
+    struct PullSource
+    {
+        const index owned;
+        EntitySpace::NumberingRead numbering;
+        explicit PullSource(const EntitySpace &space)
+            : owned(space.NumOwned()), numbering(space.ReadNumbering()) {}
+    };
+
     /// A local setup stage requests arbitrary rows from one or more mesh
     /// families. The membership description must agree on the ordered list
     /// of sources and columns, including on ranks with no requests. Global
@@ -26,7 +36,7 @@ namespace DNDS::Geom::Setup
         std::vector<MeshRecord> outgoing, received;
         std::tuple<std::vector<PartitionColumn<T>>> payloads;
 
-        DNDS_LOCAL_OPERATOR void Pull(const EntitySpace &space, const std::vector<index> &globals,
+        DNDS_LOCAL_OPERATOR void Pull(const PullSource &source, const std::vector<index> &globals,
                                       std::vector<Field> fields)
         {
             const auto key = index(_routes.size());
@@ -34,13 +44,11 @@ namespace DNDS::Geom::Setup
             route.incoming.assign(size_t(mpi.size) + 1, 0);
             route.sendOffsets.assign(route.incoming.size(), 0);
             for (const auto &field : fields)
-                DNDS_check_throw_info(index(field.values.RowCount()) == space.NumOwned(), "mesh pull requires owned source rows");
-            const auto numbering = space.ReadNumbering();
+                DNDS_check_throw_info(index(field.values.RowCount()) == source.owned, "mesh pull requires owned source rows");
             const auto base = outgoing.size();
             for (auto global : globals)
             {
-                DNDS_check_throw_info(0 <= global && global < space.NumGlobal(), "mesh pull references an unavailable row");
-                const auto [peer, row] = numbering.OwnerRow(global);
+                const auto [peer, row] = source.numbering.OwnerRow(global);
                 ++route.incoming.at(size_t(peer) + 1);
                 outgoing.push_back({peer, key, row});
             }

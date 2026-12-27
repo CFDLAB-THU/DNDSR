@@ -39,6 +39,7 @@ namespace DNDS::Runtime
         std::vector<MPI_Comm> _active;
         std::vector<Copy> _pending;
         size_t _next = 0;
+        size_t _completed = 0;
         int _posted = 0;
 
         // Keep a fixed request slot for every active parent. Congruent
@@ -103,6 +104,16 @@ namespace DNDS::Runtime
                 _pending.push_back({group, slot});
         }
 
+        /// Borrow a result of an earlier Wait as a source in this batch.
+        /// The batch retains both handles through the new Wait. Never read a
+        /// pending destination, an absent slot or a result already taken.
+        void PostFromCompleted(size_t slot, size_t source) noexcept
+        {
+            if (source >= _completed || _copies[source] == MPI_COMM_NULL)
+                MPI::Abort(_control, "communicator duplication needs a completed source");
+            Post(slot, _copies[source]);
+        }
+
         void Wait() noexcept
         {
             while (_posted)
@@ -118,6 +129,7 @@ namespace DNDS::Runtime
                         _pending[remaining++] = copy;
                 _pending.resize(remaining);
             }
+            _completed = _next;
         }
 
         /// Local ownership handoff only after the whole round completes.

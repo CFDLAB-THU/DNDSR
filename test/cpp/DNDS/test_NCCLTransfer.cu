@@ -432,6 +432,85 @@ __global__ void AddRankBias(R::ArrayView<double> values, int rank)
         values(idx / values.Width(), idx % values.Width()) += double(rank + 1);
 }
 
+TEST_CASE("NCCL setup admits all lanes before publication and rebinds retained providers to new tables")
+{
+    using Provider = R::NCCLTransferProvider;
+    using Binding = std::shared_ptr<const R::GlobalReductionBinding>;
+    MPI_Comm reversed = MPI_COMM_NULL;
+    MPI_Comm_split(mpi.comm, 0, mpi.size - 1 - mpi.rank, &reversed);
+    const auto group = R::CommunicationContext::Adopt(reversed);
+    const auto other = R::CommunicationContext::Duplicate(group->Communicator());
+    const auto self = R::CommunicationContext::Duplicate(MPI_COMM_SELF);
+    R::Array<double> first(Shape(0, 1, 2), device), next(first.Layout(), device);
+    Binding sum, maximum;
+    std::vector<Provider::Setup> requests(3);
+    requests[0].context = group;
+    requests[0].reductions.emplace_back(first, R::Reduction::Sum, sum);
+    requests[1].context = group;
+    if (!mpi.rank)
+        requests[2].context = self;
+    CHECK_THROWS(Provider::CreateBatch(mpi, mpi.rank ? device : R::Device::Host(), requests));
+    CHECK_FALSE(sum);
+    if (mpi.size > 1)
+    {
+        if (mpi.rank)
+            requests[0].reductions.front().op = R::Reduction::Max;
+        CHECK_THROWS(Provider::CreateBatch(mpi, device, requests));
+        CHECK_FALSE(sum);
+        requests[0].reductions.front().op = R::Reduction::Sum;
+    }
+    auto initial = Provider::CreateBatch(mpi, device, requests);
+    REQUIRE(sum);
+    REQUIRE(initial[0]);
+    REQUIRE(initial[1]);
+    CHECK(initial[0] != initial[1]);
+    CHECK(initial[0]->ControlContext() == group);
+    CHECK(bool(initial[2]) == (mpi.rank == 0));
+
+    // Simulate a detached replacement with the same rank order. Reject
+    // inconsistent identities even when MPI considers the groups congruent.
+    std::vector<Provider::Setup> retained(1);
+    retained[0].context = other;
+    retained[0].reductions.emplace_back(next, R::Reduction::Max, maximum);
+    if (mpi.size > 1)
+    {
+        retained[0].reuse = initial[mpi.rank ? 0 : 1];
+        CHECK_THROWS(Provider::CreateBatch(mpi, device, retained));
+        CHECK_FALSE(maximum);
+    }
+    retained[0].reuse = initial[0];
+    auto replacement = Provider::CreateBatch(mpi, device, retained);
+    REQUIRE(maximum);
+    CHECK(replacement[0] == initial[0]);
+    R::EagerEngine engine(0, std::make_shared<R::AccessTrackingContext>());
+    auto stream = engine.CreateStream(std::make_shared<R::CUDALauncher>(0));
+    for (int pass : {1, 2})
+    {
+        Fill(first, mpi.rank, pass);
+        Fill(next, mpi.rank, pass + 1);
+        sum->Submit(engine, stream);
+        maximum->Submit(engine, stream).WaitHost();
+        const auto a = first.To(R::Device::Host()), b = next.To(R::Device::Host());
+        for (I j = 0; j < 2; ++j)
+        {
+            double expected = 0;
+            for (int r = 0; r < mpi.size; ++r)
+                expected += Value(r, 0, j, pass);
+            CHECK(a.Read().At(0, j) == expected);
+            CHECK(b.Read().At(0, j) == Value(mpi.size - 1, 0, j, pass + 1));
+        }
+    }
+    engine.Close();
+
+    // Every nonmember has a host-only placement for this batch and sends
+    // no payload. Rank zero still creates a real one-member communicator.
+    std::vector<Provider::Setup> sparse(1);
+    if (!mpi.rank)
+        sparse[0].context = self;
+    auto isolated = Provider::CreateBatch(mpi, mpi.rank ? R::Device::Host() : device, sparse);
+    CHECK(bool(isolated.front()) == (mpi.rank == 0));
+}
+
 TEST_CASE("NCCL global Array reduction orders producer and consumer across streams")
 {
     auto local = R::NCCLTransferProvider::Create(mpi.comm, device);

@@ -195,20 +195,24 @@ namespace DNDS::Cauchy
                 if (timings) input.seconds = std::ref(timings->at(id).domainSetup);
             } });
         auto plans = FiniteVolumePreparation::Build(*control, *rank, std::move(pending));
-        // Component detection and device providers have their own protocols.
-        // Host state evaluation in between uses only the shared control group.
-        Geom::Setup::PrepareGroups(control, members, [&](index id)
-                                   {
-            const auto started=MPI_Wtime();
-            ValidateIndependentGeometry(plans[id].value(),prepared[id]->resources.equation);
-            if(timings) timings->at(id).domainSetup+=MPI_Wtime()-started; }, "geometry validation failed on another rank");
+        // Independent Cartesian ACM masks share the component rounds across
+        // all participating domain groups. Charge shared setup once per rank.
+        const auto startedAdmission = MPI_Wtime();
+        std::vector<std::optional<IndependentGeometryInput>> admission;
+        MPI::LocalStage(group, [&]
+                        {
+            admission.resize(plans.size());
+            for (auto id : members)
+                admission[id].emplace(IndependentGeometryInput{plans[id].value(), prepared[id]->resources.equation}); });
+        ValidateIndependentGeometries(control, admission);
+        const real admissionShare = members.empty() ? 0 : (MPI_Wtime() - startedAdmission) / members.size();
         MPI::LocalStage(group, [&]
                         {
             for(auto id:members)
             {
                 const auto started=MPI_Wtime();
                 prepared[id]->Initialize(config.Domains()[id].placement.name,std::move(plans[id].value()),observer(id));
-                if(timings) timings->at(id).domainSetup+=MPI_Wtime()-started;
+                if(timings) timings->at(id).domainSetup+=admissionShare+MPI_Wtime()-started;
             } }, "a domain failed to initialize its fields");
         Geom::Setup::PrepareGroups(control, members, [&](index id)
                                    {

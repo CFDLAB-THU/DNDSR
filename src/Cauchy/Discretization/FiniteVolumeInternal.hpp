@@ -90,7 +90,16 @@ namespace DNDS::Cauchy
         PreparedDomainGeometry geometry;
         DomainSettings settings;
         std::shared_ptr<Runtime::CommunicationWorker> communicationWorker;
-        std::shared_ptr<Runtime::TransferProvider> haloProvider;
+        std::shared_ptr<Runtime::NCCLTransferProvider> haloProvider;
+        /// Prepared together across domains. Host initialization must still
+        /// use the original MPI routes until device placement consumes this.
+        struct DeviceProviders
+        {
+            Runtime::Device device;
+            std::shared_ptr<Runtime::NCCLTransferProvider> halo;
+            std::optional<NumericalReductions> reductions;
+        };
+        std::optional<DeviceProviders> preparedProviders;
         EquationSystem equation;
         BoundaryPointOperator boundaryPoint;
         RigidMotion motion;

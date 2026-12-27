@@ -13,12 +13,16 @@ namespace DNDS::Geom
         MeshAdjacency cellNodes;
         Runtime::ArrayPair<ElemInfo> cellInfo;
         std::optional<Runtime::ArrayPair<NodePeriodicBits>> cellNodesPbi;
+        /// Optional elevation inputs reuse the resolved node route.
+        std::optional<Runtime::ArrayPair<real>> coordinates;
+        std::optional<Runtime::ArrayPair<index>> nodeIds;
     };
 
     struct CellClosureInput
     {
         const NativeOwnedMeshData &source;
         MPIInfo mpi;
+        bool includeNodeData = false;
     };
 
     /// Build independent temporary node stars on the supplied control group.

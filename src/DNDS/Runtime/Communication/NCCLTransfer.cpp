@@ -6,6 +6,8 @@
 #include "DNDS/Runtime/Communication/DevicePacking.hpp"
 #include "DNDS/Runtime/Communication/TransferAccess.hpp"
 #include "DNDS/Runtime/Execution/EagerEngine.hpp"
+#include "DNDS/MPI/ControlRanks.hpp"
+#include "DNDS/MPI/GroupDescriptions.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -569,7 +571,8 @@ namespace DNDS::Runtime
     };
 
     std::shared_ptr<const GlobalReductionBinding> NCCLTransferProvider::BindAllreduceBuffers(
-        Buffer src, Buffer dst, const RowLayout &in, const RowLayout &out, ElementScalar scalar, Reduction op) const
+        Buffer src, Buffer dst, const RowLayout &in, const RowLayout &out, ElementScalar scalar, Reduction op,
+        OptionalRef<std::string> description) const
     {
         auto result = std::make_shared<State::Allreduce>();
         result->owner = _state;
@@ -590,12 +593,23 @@ namespace DNDS::Runtime
                            (Detail::IndependentBuffers(src, dst) || Detail::SameBufferOperand(src, dst)) &&
                            (op == Reduction::Sum || op == Reduction::Min || op == Reduction::Max);
         std::array<uint64_t, 4> descriptor{uint64_t(scalar), uint64_t(op), uint64_t(in.Rows()), uint64_t(in.Width())};
-        auto reference = descriptor;
-        auto identity = _state->identity;
-        MPI_Bcast(reference.data(), int(reference.size()), MPI_UINT64_T, 0, comm);
-        MPI_Bcast(&identity, sizeof(identity), MPI_BYTE, 0, comm);
-        CommunicationDetail::RequireAll(valid && reference == descriptor && !std::memcmp(&identity, &_state->identity, sizeof(identity)),
-                                        comm, "NCCL allreduce requires matching scalar, operation, compact table shapes and provider");
+        if (description)
+        {
+            // CreateBatch agrees all slots, including retained communicator
+            // identities, together before publishing any bindings.
+            DNDS_check_throw_info(valid, "invalid compact NCCL reduction table");
+            for (auto value : descriptor)
+                *description += std::to_string(value) + ",";
+        }
+        else
+        {
+            auto reference = descriptor;
+            auto identity = _state->identity;
+            MPI_Bcast(reference.data(), int(reference.size()), MPI_UINT64_T, 0, comm);
+            MPI_Bcast(&identity, sizeof(identity), MPI_BYTE, 0, comm);
+            CommunicationDetail::RequireAll(valid && reference == descriptor && !std::memcmp(&identity, &_state->identity, sizeof(identity)),
+                                            comm, "NCCL allreduce requires matching scalar, operation, compact table shapes and provider");
+        }
         result->source = std::move(src);
         result->destination = std::move(dst);
         result->count = in.Elements();
@@ -633,27 +647,128 @@ namespace DNDS::Runtime
     std::shared_ptr<NCCLTransferProvider> NCCLTransferProvider::Create(std::shared_ptr<CommunicationContext> context, Runtime::Device device)
     {
         DNDS_check_throw_info(context, "NCCL setup needs a communication context");
-        const auto comm = context->Communicator();
-        DNDS_check_throw_info(comm != MPI_COMM_NULL, "NCCL setup needs an MPI communicator");
-        int count = 0;
-        const auto status = cudaGetDeviceCount(&count);
-        CommunicationDetail::RequireAll(status == cudaSuccess && device.space == MemorySpace::CUDA && device.ordinal >= 0 && device.ordinal < count,
-                                        comm, "NCCL setup needs a valid rank-local CUDA device");
-        auto state = std::make_shared<State>();
-        state->device = device;
-        ::DNDS::Device::CUDADeviceScope deviceScope(device.ordinal);
-        state->controlOwner = std::move(context);
-        state->control = comm;
-        int rank = 0, size = 0;
-        MPI_Comm_rank(comm, &rank);
-        MPI_Comm_size(comm, &size);
-        ncclUniqueId identifier;
-        const auto unique = rank ? ncclSuccess : ncclGetUniqueId(&identifier);
-        CommunicationDetail::RequireAll(unique == ncclSuccess, comm, "NCCL communicator identifier failed");
-        MPI_Bcast(&identifier, sizeof(identifier), MPI_BYTE, 0, comm);
-        state->identity = identifier;
-        CheckNCCL(ncclCommInitRank(&state->comm, size, identifier, rank));
-        return std::shared_ptr<NCCLTransferProvider>(new NCCLTransferProvider(std::move(state)));
+        const MPIInfo control(context->Communicator());
+        return CreateBatch(control, device, {{std::move(context), {}, {}}}).front();
+    }
+    std::vector<std::shared_ptr<NCCLTransferProvider>> NCCLTransferProvider::CreateBatch(
+        const MPIInfo &control, Runtime::Device device, const std::vector<Setup> &requests)
+    {
+        const auto n = requests.size();
+        const int count = n <= INT_MAX / sizeof(ncclUniqueId) ? int(n) : -1;
+        const bool initialize = std::any_of(requests.begin(), requests.end(), [](const Setup &r)
+                                            { return r.context && !r.reuse; });
+        std::array<int, 3> range{count, -count, !initialize};
+        MPI::AllreduceInPlace<MPI::Reduction::Min>(range, control.comm);
+        DNDS_check_throw_info(range[0] >= 0 && range[0] == -range[1], "inconsistent NCCL setup slot count");
+        std::vector<std::shared_ptr<NCCLTransferProvider>> providers;
+        std::vector<std::shared_ptr<const GlobalReductionBinding>> bindings;
+        std::vector<MPI::GroupDescription> descriptions;
+        std::vector<MPIInfo> members;
+        std::vector<unsigned char> ids;
+        std::optional<::DNDS::Device::CUDADeviceScope> active;
+        MPI::LocalStage(control, [&]
+                        {
+            providers.resize(n);
+            members.resize(n);
+            descriptions.resize(n);
+            if (!range[2])
+                ids.resize(n * sizeof(ncclUniqueId));
+            for (size_t i = 0; i < n; ++i)
+            {
+                const auto &r = requests[i];
+                if (!r.context)
+                {
+                    DNDS_check_throw_info(!r.reuse && r.reductions.empty(), "nonmember supplied NCCL resources");
+                    continue;
+                }
+                if (!active)
+                {
+                    int devices = 0;
+                    DNDS_check_throw_info(device.space == MemorySpace::CUDA && device.ordinal >= 0 &&
+                                              cudaGetDeviceCount(&devices) == cudaSuccess && device.ordinal < devices,
+                                          "NCCL setup needs a valid rank-local CUDA device");
+                    active.emplace(device.ordinal);
+                }
+                const auto comm = r.context->Communicator();
+                int inter = 0;
+                DNDS_check_throw_info(comm != MPI_COMM_NULL && MPI_Comm_test_inter(comm, &inter) == MPI_SUCCESS && !inter,
+                                      "NCCL setup needs an intracommunicator");
+                const auto &group = members[i] = MPIInfo(comm);
+                auto &d = descriptions[i];
+                d.members = group.size;
+                d.leader = group.rank == 0;
+                for (int rank : MPI::ControlRanks(comm, group.size, control.comm))
+                    d.bytes += std::to_string(rank) + ",";
+                if (r.reuse)
+                {
+                    const auto &state = *r.reuse->_state;
+                    int relation = MPI_UNEQUAL;
+                    DNDS_check_throw_info(state.device == device && state.controller == std::this_thread::get_id() &&
+                                              MPI_Comm_compare(state.control, comm, &relation) == MPI_SUCCESS &&
+                                              (relation == MPI_IDENT || relation == MPI_CONGRUENT),
+                                          "retained NCCL provider has a different device, controller or rank order");
+                    state.Check();
+                    providers[i] = r.reuse;
+                    d.bytes += "retained," + r.reuse->BatchIdentity();
+                }
+                else
+                {
+                    auto state = std::make_shared<State>();
+                    state->controlOwner = r.context;
+                    state->control = comm;
+                    state->device = device;
+                    providers[i].reset(new NCCLTransferProvider(std::move(state)));
+                    d.bytes += "new,";
+                }
+                for (const auto &field : r.reductions)
+                {
+                    DNDS_check_throw_info(field.table && field.table->IsValid(), "missing NCCL reduction table");
+                    const auto &layout = field.table->Layout();
+                    const auto data = field.table->Values();
+                    bindings.push_back(providers[i]->BindAllreduceBuffers(data, data, layout, layout,
+                                                                          field.scalar, field.op, std::ref(d.bytes)));
+                }
+            } }, "invalid NCCL setup request on another rank");
+        MPI::AgreeGroupDescriptions(control, descriptions);
+        if (!ids.empty())
+        {
+            // Each lane has exactly one leader. Publish their binary IDs in
+            // one control round, including for disjoint and permuted groups.
+            MPI::LocalStage(control, [&]
+                            {
+                for (size_t i = 0; i < n; ++i)
+                    if (descriptions[i].leader && !requests[i].reuse)
+                    {
+                        auto &id = providers[i]->_state->identity;
+                        CheckNCCL(ncclGetUniqueId(&id));
+                        std::memcpy(ids.data() + i * sizeof(id), &id, sizeof(id));
+                    } }, "NCCL communicator identifier failed on another rank");
+            MPI::AllreduceInPlace<MPI::Reduction::Max>(MPI::ContiguousView<unsigned char>{ids.data(), ids.size()}, control.comm);
+        }
+        if (initialize)
+        {
+            // InitRank can synchronize peers. Queue every independent lane
+            // before the external join. No allocation, MPI or binding occurs
+            // inside the group. A failed post can strand a peer in GroupEnd.
+            if (const auto status = ncclGroupStart(); status != ncclSuccess)
+                MPI::Abort(control.comm, "NCCL setup group failed", ncclGetErrorString(status));
+            for (size_t i = 0; i < n; ++i)
+                if (providers[i] && !requests[i].reuse)
+                {
+                    auto &s = *providers[i]->_state;
+                    std::memcpy(&s.identity, ids.data() + i * sizeof(s.identity), sizeof(s.identity));
+                    const auto status = ncclCommInitRank(&s.comm, members[i].size, s.identity, members[i].rank);
+                    if (status != ncclSuccess)
+                        MPI::Abort(control.comm, "NCCL communicator setup failed", ncclGetErrorString(status));
+                }
+            if (const auto status = ncclGroupEnd(); status != ncclSuccess)
+                MPI::Abort(control.comm, "NCCL setup join failed", ncclGetErrorString(status));
+        }
+        size_t next = 0;
+        for (const auto &r : requests)
+            for (const auto &field : r.reductions)
+                field.binding = std::move(bindings[next++]);
+        return providers;
     }
     std::string NCCLTransferProvider::BatchIdentity() const
     {
@@ -700,12 +815,18 @@ namespace DNDS::Runtime
     {
     };
     std::shared_ptr<const GlobalReductionBinding> NCCLTransferProvider::BindAllreduceBuffers(
-        Buffer, Buffer, const RowLayout &, const RowLayout &, ElementScalar, Reduction) const
+        Buffer, Buffer, const RowLayout &, const RowLayout &, ElementScalar, Reduction, OptionalRef<std::string>) const
     {
         DNDS_check_throw_info(false, "NCCL provider is unavailable");
         return {};
     }
     bool NCCLTransferProvider::Available() { return false; }
+    std::vector<std::shared_ptr<NCCLTransferProvider>> NCCLTransferProvider::CreateBatch(
+        const MPIInfo &, Runtime::Device, const std::vector<Setup> &)
+    {
+        DNDS_check_throw_info(false, "NCCL provider is unavailable; configure DNDS_USE_CUDA and DNDS_USE_NCCL");
+        return {};
+    }
     void NCCLTransferProvider::CheckAsyncError() const { DNDS_check_throw_info(false, "NCCL provider is unavailable"); }
     void NCCLTransferProvider::Abort() const noexcept {}
     std::shared_ptr<NCCLTransferProvider> NCCLTransferProvider::Create(MPI_Comm, Runtime::Device)

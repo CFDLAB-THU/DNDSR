@@ -77,11 +77,26 @@ exchanges and evolving field halos retain their respective roles.
 
 ## Live Cauchy handoff
 
-`Simulation::QueueRedistribution(inputs, afterIteration, ghostLayers)` is a
-collective request on the simulation control communicator. Supply one
-`Geom::ReorderInput` per configured domain, including on ranks outside that
-domain. Rank-local maps are interpreted on each domain communicator. Only one
-request may be pending. No automatic load-balancing policy is installed.
+`Simulation::QueueRedistribution(request, afterIteration, ghostLayers)` is a
+collective request on the simulation control communicator. Supply a
+`GeometryRedistributionRequest` with one slot per configured domain, including
+on ranks outside that domain. Use `Geom::ReorderInput` for unstructured meshes
+and `CartesianSfcRedistribution` with explicit cuts or owned weights for a
+Cartesian recut. Rank numbers follow the domain communicator. Cartesian
+recuts require one ghost layer. An all-unstructured call can still pass a
+vector of reorder inputs. Only one request may be pending.
+
+This queue applies to independent linear systems at steady or implicit
+iteration boundaries. A `rankLocal` graph retains its placement. TreeOverset
+and immersed ownership changes use their own accepted-step protocols.
+See [Cartesian placement and motion](MeshConnectivity.md#cartesian-placement-and-motion).
+
+[MixedMeshTransition](../../src/Geom/Transition/MixedMeshTransition.hpp)
+starts changed Cartesian leaf transfers before the unstructured transition.
+The key buffers, tags and requests remain live through that transition.
+Once the new spaces exist, a single admission checks native and compact
+parent routes. If the native transition rejects its input, the pending
+tree round drains its matched traffic before the caller can retry.
 
 The request is honored after a complete finest nonlinear iteration group has
 been published. All participating domains, pMG work, DITR stage corrections,

@@ -1,7 +1,6 @@
 #include "Cauchy/Geometry/GeometryRedistribution.hpp"
 #include "DNDS/MPI/GroupDescriptions.hpp"
-#include "Geom/Cartesian/CartesianRecut.hpp"
-#include <array>
+#include "Geom/Transition/MixedMeshTransition.hpp"
 
 namespace DNDS::Cauchy
 {
@@ -40,7 +39,6 @@ namespace DNDS::Cauchy
         const std::vector<Geom::CompanionEntry> fields;
         using Recut = Geom::Cartesian::CartesianRecut;
         std::vector<std::optional<Recut::Input>> trees;
-        std::array<int, 2> needed{}; // unstructured, Cartesian
         control->LocalStage([&]
                             {
             DNDS_check_throw_info(index(count)==width && width>0,"geometry redistribution slot counts differ");
@@ -67,7 +65,6 @@ namespace DNDS::Cauchy
                 descriptions[k]={group.size,group.rank==0,label+"/"+std::to_string(ghostLayers)};
                 if(tree)
                 {
-                    needed[1]=1;
                     DNDS_check_throw_info(ghostLayers == 1, "Cartesian redistribution uses one numerical query closure");
                     DNDS_check_throw_info((tree->mode == CartesianSfcRedistribution::Mode::Cuts && tree->ownedWeights.empty()) ||
                                           (tree->mode == CartesianSfcRedistribution::Mode::Weighted && tree->cuts.empty()),
@@ -88,34 +85,22 @@ namespace DNDS::Cauchy
                     });
                     continue;
                 }
-                needed[0]=1;
                 meshDomains[k]=domain;
                 auto &handle=result->handles[k];
                 handle=std::make_unique<Geom::MeshTransitionHandle>(source.UnstructuredOwner());
                 meshRequests[k].emplace(Transition::Request{*handle,std::get<Geom::ReorderInput>(input),fields,ghostLayers});
             } });
         MPI::AgreeGroupDescriptions(mpi, descriptions);
-        MPI::AllreduceInPlace<MPI::Reduction::Max>(needed, mpi.comm);
-        if (needed[0])
-        {
-            result->unstructured.emplace(Transition::PrepareBatch(control, meshRequests));
-            result->unstructured->PrepareParentRows(mpi, meshDomains);
-            control->LocalStage([&]
-                                {
-                for (size_t k = 0; k < count; ++k)
-                    if (meshDomains[k])
-                        result->transfers[k] = std::make_unique<CFV::DerivedDataTransfer>(*result->unstructured, k); });
-        }
-
-        if (needed[1])
-        {
-            auto plans = Recut::PrepareBatch(mpi, control, trees);
-            control->LocalStage([&]
-                                {
-                for (size_t k = 0; k < count; ++k)
-                    if (plans[k])
-                        result->transfers[k] = std::make_unique<CFV::DerivedDataTransfer>(std::move(*plans[k])); });
-        }
+        auto moved = Geom::MixedMeshTransition::PrepareBatch(control, meshRequests, meshDomains, trees);
+        if (moved.unstructured)
+            result->unstructured.emplace(std::move(*moved.unstructured));
+        control->LocalStage([&]
+                            {
+            for (size_t k = 0; k < count; ++k)
+                if (meshDomains[k])
+                    result->transfers[k] = std::make_unique<CFV::DerivedDataTransfer>(*result->unstructured, k);
+                else if (trees[k])
+                    result->transfers[k] = std::make_unique<CFV::DerivedDataTransfer>(std::move(moved.trees.at(k).value())); });
         return std::unique_ptr<PreparedGeometryRedistribution>(new PreparedGeometryRedistribution(std::move(result)));
     }
 

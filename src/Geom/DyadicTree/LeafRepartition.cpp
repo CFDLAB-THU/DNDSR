@@ -1,6 +1,6 @@
 #include "Geom/DyadicTree/LeafRepartition.hpp"
 #include "Geom/Setup/MeshGroup.hpp"
-#include "Geom/Setup/PartitionOrder.hpp"
+#include "Geom/Setup/PartitionRows.hpp"
 #include "DNDS/Core/CommunicationAnnotations.hpp"
 #include <numeric>
 
@@ -11,20 +11,15 @@ namespace DNDS::Geom::DyadicTree
         using Route = Runtime::RowTransferPlan;
         using Routes = std::vector<std::vector<Route>>;
 
-        /// Rows of this rank in one partition that also belong to each
-        /// peer in the other. A pure recut preserves global leaf ordinals.
-        std::vector<std::vector<index>> Intersections(index begin, index end, const std::vector<index> &other)
+        /// Expand the same peer offsets used to ship the keys. Row
+        /// numbers refer to the complete local interval in each order.
+        std::vector<std::vector<index>> Intersections(const std::vector<index> &offsets)
         {
-            std::vector<std::vector<index>> rows(other.size() - 1);
+            std::vector<std::vector<index>> rows(offsets.size() - 1);
             for (size_t peer = 0; peer < rows.size(); ++peer)
             {
-                const auto first = std::max(begin, other[peer]);
-                const auto last = std::min(end, other[peer + 1]);
-                if (first < last)
-                {
-                    rows[peer].resize(size_t(last - first));
-                    std::iota(rows[peer].begin(), rows[peer].end(), first - begin);
-                }
+                rows[peer].resize(size_t(offsets[peer + 1] - offsets[peer]));
+                std::iota(rows[peer].begin(), rows[peer].end(), offsets[peer]);
             }
             return rows;
         }
@@ -32,9 +27,9 @@ namespace DNDS::Geom::DyadicTree
 
     struct LeafRepartition::Member : Setup::MeshMember
     {
-        const Input &input;
+        const Input input;
         std::vector<index> source, destination;
-        Setup::PartitionOrder order;
+        std::vector<index> sendOffsets, sendRows, incoming;
         std::tuple<std::vector<Setup::PartitionColumn<uint32_t>>> payloads;
         Runtime::Array<uint32_t> received;
         std::optional<Output> result;
@@ -89,7 +84,11 @@ namespace DNDS::Geom::DyadicTree
                 } }, input);
         }
 
-        DNDS_LOCAL_OPERATOR void MakeRoute(Route::KnownRows &rows, const std::vector<index> &offsets, size_t stride)
+        /// Each peer receives a contiguous slice. Concatenating slices in
+        /// member order gives the exact destination order, even for empty
+        /// intervals and reversed subcommunicators. The provider translates
+        /// the peers to control ranks only after these columns are formed.
+        DNDS_LOCAL_OPERATOR void Pack(const std::vector<index> &offsets, size_t stride)
         {
             const auto first = offsets.begin() + slot * stride;
             destination.assign(first, first + source.size());
@@ -97,17 +96,23 @@ namespace DNDS::Geom::DyadicTree
                                       std::is_sorted(destination.begin(), destination.end()),
                                   "incomplete recut leaf offsets");
             const auto rank = mpi.rank;
-            rows.sourceRows = source[rank + 1] - source[rank];
-            rows.destinationRows = destination[rank + 1] - destination[rank];
-            rows.send = Intersections(source[rank], source[rank + 1], destination);
-            rows.receive = Intersections(destination[rank], destination[rank + 1], source);
+            for (size_t i = 0; i < source.size(); ++i)
+            {
+                sendOffsets.push_back(std::clamp(destination[i], source[rank], source[rank + 1]) - source[rank]);
+                incoming.push_back(std::clamp(source[i], destination[rank], destination[rank + 1]) - destination[rank]);
+            }
+            sendRows.resize(size_t(sendOffsets.back()));
+            std::iota(sendRows.begin(), sendRows.end(), index(0));
+            std::visit([&](const auto &r)
+                       { std::get<0>(payloads).push_back({r.tree.OwnedKeys(), received, sendOffsets, sendRows, incoming}); }, input);
         }
 
-        DNDS_LOCAL_OPERATOR void Pack(const Routes &plans)
+        DNDS_LOCAL_OPERATOR void MakeRoute(Route::KnownRows &rows) const
         {
-            order.Assign(plans.at(slot).at(0), true);
-            std::visit([&](const auto &r)
-                       { std::get<0>(payloads).push_back(order.Column(r.tree.OwnedKeys(), received)); }, input);
+            rows.sourceRows = sendOffsets.back();
+            rows.destinationRows = incoming.back();
+            rows.send = Intersections(sendOffsets);
+            rows.receive = Intersections(incoming);
         }
 
         /// Reconstruct metadata from the agreed offsets and cuts. The same
@@ -132,39 +137,94 @@ namespace DNDS::Geom::DyadicTree
         }
     };
 
-    std::vector<std::optional<LeafRepartition::Output>> LeafRepartition::PrepareBatch(
-        const MPIInfo &control, const std::shared_ptr<Runtime::CommunicationContext> &context,
-        const std::vector<std::optional<Input>> &inputs)
+    struct LeafRepartition::Round::State
     {
-        Setup::MeshGroup<Member> batch(control, context, inputs);
-        if (inputs.empty())
-            return {};
+        const MPIInfo control;
+        Setup::MeshGroup<Member> batch;
+        std::optional<Setup::PayloadRound<uint32_t>> keys;
+
+        State(const MPIInfo &mpi, const std::shared_ptr<Runtime::CommunicationContext> &context,
+              const std::vector<std::optional<Input>> &inputs)
+            : control(mpi), batch(control, context, inputs) {}
+
+        ~State()
+        {
+            if (!keys || keys->pending.empty())
+                return;
+            // All sends have matching receives after Submit. A checked
+            // rejection in a sibling batch must drain without unpacking or
+            // entering another agreement. Fatal solver failures abort first.
+            if (std::uncaught_exceptions())
+                MPI::AbortIfSolverFailure("mesh transition failed with outstanding leaf keys");
+            for (auto &operation : keys->pending)
+                operation.Wait();
+        }
+    };
+
+    LeafRepartition::Round::Round(const MPIInfo &control, const std::shared_ptr<Runtime::CommunicationContext> &context,
+                                  const std::vector<std::optional<Input>> &inputs)
+        : _state(std::make_unique<State>(control, context, inputs)) {}
+
+    LeafRepartition::Round::~Round() = default;
+
+    void LeafRepartition::Round::Submit()
+    {
+        DNDS_check_throw_info(_state && !_state->keys, "leaf transfer already submitted");
+        auto &batch = _state->batch;
+        const auto &control = batch.control;
         const size_t stride = size_t(control.size) + 1;
         std::vector<index> offsets;
+        MPI::LocalStage(control, [&]
+                        {
+            offsets.assign(CheckedSize::Multiply(batch.slots.size(), stride), -1);
+            for (Member &member : batch.members)
+                member.Contribute(offsets, stride); });
+        if (!offsets.empty())
+            MPI::AllreduceInPlace<MPI::Reduction::Max>(MPI::ContiguousView<index>{offsets.data(), offsets.size()}, control.comm);
+        MPI::LocalStage(control, [&]
+                        {
+            for (Member &member : batch.members)
+                member.Pack(offsets, stride); });
+        _state->keys.emplace(Setup::PayloadRound<uint32_t>::Submit(batch));
+    }
+
+    std::vector<std::optional<LeafRepartition::Output>> LeafRepartition::Round::Wait()
+    {
+        DNDS_check_throw_info(_state && _state->keys, "no submitted leaf transfer");
+        auto state = std::move(_state);
+        auto &batch = state->batch;
+        const auto &control = batch.control;
+        state->keys->Wait();
+        state->keys.reset();
         std::vector<Route::KnownGroup> groups;
         std::vector<std::optional<Output>> results;
         MPI::LocalStage(control, [&]
                         {
-            offsets.assign(CheckedSize::Multiply(inputs.size(), stride), -1);
-            groups.resize(inputs.size());
-            results.resize(inputs.size());
+            groups.resize(batch.slots.size());
+            results.resize(batch.slots.size());
             for (Member &member : batch.members)
-                member.Contribute(offsets, stride); });
-        MPI::AllreduceInPlace<MPI::Reduction::Max>(MPI::ContiguousView<index>{offsets.data(), offsets.size()}, control.comm);
+            {
+                auto &group = groups[member.slot];
+                group.context = std::visit([](const auto &r) { return r.tree.Context(); }, member.input);
+                member.MakeRoute(group.rows.emplace_back());
+            } });
+        auto plans = Route::KnownGroups(control, std::move(groups));
         MPI::LocalStage(control, [&]
                         {
             for (Member &member : batch.members)
             {
-                auto &group = groups[member.slot];
-                group.context = std::visit([](const auto &r)
-                                           { return r.tree.Context(); }, member.input);
-                member.MakeRoute(group.rows.emplace_back(), offsets, stride);
+                member.Publish(plans);
+                results[member.slot] = std::move(member.result);
             } });
-        auto plans = Route::KnownGroups(control, std::move(groups));
-        using Keys = Setup::MeshPhase<&Member::Pack, Setup::PayloadRound<uint32_t>, &Member::Publish>;
-        Setup::RunMeshPhases<Keys>(batch, plans);
-        for (Member &member : batch.members)
-            results[member.slot] = std::move(member.result);
         return results;
+    }
+
+    std::vector<std::optional<LeafRepartition::Output>> LeafRepartition::PrepareBatch(
+        const MPIInfo &control, const std::shared_ptr<Runtime::CommunicationContext> &context,
+        const std::vector<std::optional<Input>> &inputs)
+    {
+        Round round(control, context, inputs);
+        round.Submit();
+        return round.Wait();
     }
 }

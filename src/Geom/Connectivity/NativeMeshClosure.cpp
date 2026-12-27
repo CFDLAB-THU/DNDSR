@@ -12,6 +12,7 @@ namespace DNDS::Geom
         struct Closure : Setup::MeshMember
         {
             const NativeOwnedMeshData &source;
+            bool includeNodeData;
             Registry registry;
             std::optional<MeshAdjacency> cone, support;
             std::optional<MeshAdjacencyRead> inverseRead;
@@ -20,10 +21,10 @@ namespace DNDS::Geom
             std::optional<NativeCellClosure> result;
             template <class T>
             using Columns = std::vector<Setup::PartitionColumn<T>>;
-            std::tuple<Columns<ElemInfo>, Columns<NodePeriodicBits>> payloads;
+            std::tuple<Columns<ElemInfo>, Columns<NodePeriodicBits>, Columns<real>, Columns<index>> payloads;
 
             explicit Closure(const CellClosureInput &in)
-                : MeshMember(in.mpi), source(in.source), registry(in.mpi) {}
+                : MeshMember(in.mpi), source(in.source), includeNodeData(in.includeNodeData), registry(in.mpi) {}
 
             DNDS_LOCAL_OPERATOR std::string Describe()
             {
@@ -38,6 +39,8 @@ namespace DNDS::Geom
                 const auto &neighbors = source.relations[size_t(MeshRelation::CellCells)];
                 const auto &stars = source.relations[size_t(MeshRelation::NodeCells)];
                 std::string description = source.periodic ? "periodic/" : "regular/";
+                if (includeNodeData)
+                    description += "nodes/";
                 if (source.cellCellsComplete && neighbors)
                 {
                     support.emplace(Adj::Cell2Cell, cells, cells, *neighbors);
@@ -82,6 +85,12 @@ namespace DNDS::Geom
                 Append(result->cellInfo, *source.cellInfo);
                 if (source.periodic)
                     Append(result->cellNodesPbi.emplace(), *source.cellNodesPbi);
+                if (includeNodeData)
+                {
+                    const auto &nodes = routes.at(size_t(EntityKind::Node));
+                    nodes.Append(result->coordinates.emplace(), source.coords.value(), payloads);
+                    nodes.Append(result->nodeIds.emplace(), source.ids.at(EntityKind::Node), payloads);
+                }
             }
         };
     }
@@ -127,9 +136,9 @@ namespace DNDS::Geom
         MPI::LocalStage(control, [&]
                         {
             for(Closure &mesh : batch.members)
-                mesh.result.emplace(NativeCellClosure{std::move(prepared[mesh.slot].relations.at(Adj::Cell2Node)),{},{}});
+                mesh.result.emplace(NativeCellClosure{std::move(prepared[mesh.slot].relations.at(Adj::Cell2Node)),{},{},{},{}});
             prepared.clear(); });
-        using Payloads = Setup::PayloadRound<ElemInfo, NodePeriodicBits>;
+        using Payloads = Setup::PayloadRound<ElemInfo, NodePeriodicBits, real, index>;
         using Companions = Setup::MeshPhase<&Closure::PrepareColumns, Payloads>;
         Setup::RunMeshPhases<Companions>(batch);
         std::vector<std::optional<NativeCellClosure>> result;

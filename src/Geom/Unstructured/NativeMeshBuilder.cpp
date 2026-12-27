@@ -140,7 +140,7 @@ namespace DNDS::Geom
                                 out[j] = uint8_t(labels[j]); });
                     fields.push_back({bits, frames});
                 }
-                round.Pull(input.cells, candidateCells, std::move(fields));
+                round.Pull(Setup::PullSource(input.cells), candidateCells, std::move(fields));
             }
 
             std::pair<MeshAdjacency, MeshAdjacency> PeriodicBoundaryRelations(

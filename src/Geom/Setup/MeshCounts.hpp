@@ -35,6 +35,12 @@ namespace DNDS::Geom::Setup
                                   "cannot gather mesh counts");
         }
 
+        /// Retrieve a member's contribution in mesh rank order.
+        const Counts &Peer(const MeshMember &lane, int peer) const
+        {
+            return _counts.at(size_t(lane.controlRanks.at(peer)) * _stride + lane.slot);
+        }
+
         std::pair<Counts, Counts> Prefix(const MeshMember &lane) const
         {
             Counts base{}, total{};
@@ -42,7 +48,7 @@ namespace DNDS::Geom::Setup
             {
                 if (peer == lane.mpi.rank)
                     base = total;
-                const auto &row = _counts.at(size_t(lane.controlRanks.at(peer)) * _stride + lane.slot);
+                const auto &row = Peer(lane, peer);
                 for (size_t j = 0; j < width; ++j)
                     total[j] = CheckedSize::Add(total[j], row[j]);
             }

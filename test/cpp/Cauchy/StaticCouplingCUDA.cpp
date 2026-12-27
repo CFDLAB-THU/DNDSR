@@ -2,6 +2,7 @@
 #include "FittedWallFixture.hpp"
 #include "../CFV/ReconstructionFixture.hpp"
 #include "Cauchy/Core/DomainExecutionContext.hpp"
+#include "Cauchy/Geometry/TreeOversetRuntime.hpp"
 #include "Cauchy/Discretization/FiniteVolumeWorkspaceInternal.hpp"
 #include "Cauchy/State/EquationDofAlgebra.hpp"
 #include "CUDATestStream.hpp"
@@ -374,6 +375,7 @@ TEST_CASE("Resident connected pressure survives a fitted checkpoint")
     Backend(input, "mpi");
     const auto resolved = C::SimulationConfig::ResolveCollective(input, mpi.comm);
     C::Simulation original(resolved, mpi.comm, T::Geometry);
+    CHECK_THROWS_WITH(original.UpdateTreeOverset({}), doctest::Contains("reassembly requires CPU"));
     REQUIRE(original.Advance(1.e-4).accepted);
     int pid = getpid();
     MPI_Bcast(&pid, 1, MPI_INT, 0, mpi.comm);

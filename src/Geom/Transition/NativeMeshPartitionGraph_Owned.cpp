@@ -287,12 +287,12 @@ namespace DNDS::Geom::detail
                     return;
                 auto cone = closure->cellNodes.Read();
                 const auto &nodes = cone.Target();
-                const auto numbering = nodes.ReadNumbering();
+                const Setup::PullSource coordinates(nodes);
                 std::vector<index> globals;
                 globals.reserve(size_t(nodes.NumGhost()));
                 for (index row = nodes.NumOwned(); row < nodes.NumLocal(); ++row)
-                    globals.push_back(numbering.LocalToGlobal(row));
-                Pull(nodes, globals, {{*source.coords, remoteCoordinates}});
+                    globals.push_back(coordinates.numbering.LocalToGlobal(row));
+                Pull(coordinates, globals, {{*source.coords, remoteCoordinates}});
             }
 
             DNDS_LOCAL_OPERATOR void Enumerate()

@@ -1,5 +1,6 @@
 #include "DomainGeometryAdmission.hpp"
 #include "DNDS/MPI/CollectiveStage.hpp"
+#include "DNDS/Core/CommunicationAnnotations.hpp"
 #include <climits>
 #include "PreparedDomainGeometry.hpp"
 #include "Cauchy/Discretization/FiniteVolume.hpp"
@@ -67,46 +68,78 @@ namespace DNDS::Cauchy
         ValidateIndependentGeometry(finiteVolume, equation);
     }
 
-    void ValidateIndependentGeometry(const FiniteVolume &finiteVolume, const EquationSystem &equation)
+    namespace
     {
-        if (finiteVolume.PreparedGeometry().Activity())
-            return;
-        finiteVolume.PreparedGeometry().VisitSource([&](const auto &source)
-                                                    {
-            using Source = std::decay_t<decltype(source)>;
-            if constexpr (!std::is_same_v<Source, ssp<Geom::UnstructuredMesh>>)
-            {
-                const auto context = source.space.Mesh().Topology().Context();
-                std::vector<uint8_t> anchors;
-                context->LocalStage([&]
+        namespace CT = Geom::Cartesian;
+
+        DNDS_LOCAL_OPERATOR std::optional<CT::ActiveComponentInput> ComponentInput(const IndependentGeometryInput &input)
+        {
+            const auto &geometry = input.volume.PreparedGeometry();
+            if (geometry.Activity() || !geometry.IsCartesian())
+                return {};
+            std::optional<CT::ActiveComponentInput> request;
+            geometry.VisitSource([&](const auto &source)
+                                 {
+                using Source = std::decay_t<decltype(source)>;
+                if constexpr (!std::is_same_v<Source, ssp<Geom::UnstructuredMesh>>)
                 {
                     const auto &summary = source.solid.Summary();
-                    const auto holes = size_t(Geom::Cartesian::SolidCellKind::Hole);
+                    const auto holes = size_t(CT::SolidCellKind::Hole);
                     DNDS_check_throw_info(summary.volumeUnits[holes] < summary.rootVolumeUnits,
                                           "Cartesian domain has no positive active volume");
-                    if (!equation.IsACM())
+                    if (!input.equation.IsACM())
                         return;
-                    anchors.resize(size_t(source.space.Cells().NumOwned()), 0);
-                    const auto read = source.solid.Faces().AcquireRead();
+                    source.solid.ValidateFor(source.space);
+                    DNDS_check_throw_info(source.solid.GetDevice() == Runtime::Device::Host(),
+                                          "active-component setup requires host solid metadata");
+                    auto &slot = request.emplace(CT::ActiveComponentInput{source.solid.Faces()});
+                    slot.ownedAnchors.resize(size_t(source.space.Cells().NumOwned()), 0);
+                    const auto read = slot.faces.AcquireRead();
                     const auto faces = read.HostView();
                     for (index cell = 0; cell < faces.ownedCells; ++cell)
                         for (const auto &face : faces.CellFaces(cell))
                             if (face.kind != Geom::TreeOverset::ActiveFaceKind::Neighbor &&
-                                finiteVolume.IsPressureAnchorZone(face.zone))
-                                anchors[size_t(cell)] = 1;
-                });
-                if (!equation.IsACM())
-                    return;
-                const auto components = Geom::Cartesian::FindActiveComponents(source.space, source.solid, anchors);
-                context->LocalStage([&]
+                                input.volume.IsPressureAnchorZone(face.zone))
+                                slot.ownedAnchors[size_t(cell)] = 1;
+                } });
+            return request;
+        }
+    }
+
+    void ValidateIndependentGeometries(const std::shared_ptr<Runtime::CommunicationContext> &control,
+                                       const std::vector<std::optional<IndependentGeometryInput>> &inputs)
+    {
+        DNDS_check_throw_info(control, "geometry admission needs a control communicator");
+        const MPIInfo mpi(control->Communicator());
+        std::vector<std::optional<CT::ActiveComponentInput>> requests;
+        int needed = 0;
+        MPI::LocalStage(mpi, [&]
+                        {
+            requests.reserve(inputs.size());
+            for (const auto &input : inputs)
+            {
+                requests.push_back(input ? ComponentInput(*input) : std::nullopt);
+                needed |= int(bool(requests.back()));
+            } }, "geometry validation failed on another rank");
+        if (!MPI::AllreduceValue<MPI::Reduction::Max>(needed, mpi.comm))
+            return;
+        const auto summaries = CT::FindActiveComponentsBatch(control, requests);
+        MPI::LocalStage(mpi, [&]
+                        {
+            for (size_t i = 0; i < summaries.size(); ++i)
+                if (const auto &components = summaries[i])
                 {
-                    DNDS_check_throw_info(components.components > 0 &&
-                        (components.anchoredComponents == components.components ||
-                         (components.components == 1 && components.anchoredComponents == 0)),
+                    DNDS_check_throw_info(components->components > 0 &&
+                        (components->anchoredComponents == components->components ||
+                         (components->components == 1 && components->anchoredComponents == 0)),
                         "Cartesian ACM domain has multiple pressure nullspaces; each disconnected component needs a pressure boundary");
-                    DNDS_check_throw_info(finiteVolume.HasPressureBoundary() == (components.anchoredComponents > 0),
+                    DNDS_check_throw_info(inputs[i]->volume.HasPressureBoundary() == (components->anchoredComponents > 0),
                                           "Cartesian component pressure anchors disagree with boundary admission");
-                });
-            } });
+                } }, "component pressure admission failed on another rank");
+    }
+
+    void ValidateIndependentGeometry(const FiniteVolume &finiteVolume, const EquationSystem &equation)
+    {
+        ValidateIndependentGeometries(finiteVolume.Metrics().Communication(), {IndependentGeometryInput{finiteVolume, equation}});
     }
 }

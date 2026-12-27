@@ -3,7 +3,14 @@
 #include "DNDS/Core/OptionalRef.hpp"
 
 #include "DNDS/MPI/MPI.hpp"
+#include <memory>
+#include <optional>
 #include <vector>
+
+namespace DNDS::Runtime
+{
+    class CommunicationContext;
+}
 
 namespace DNDS::Cauchy
 {
@@ -26,8 +33,21 @@ namespace DNDS::Cauchy
     /// preparation phase. Fitted fields were already checked in this vote.
     bool AdmitDomainActivity(const MPIInfo &control, const std::vector<DomainActivityInput> &inputs);
 
-    /// For a tree outside overset, validate the physical mask and ACM
-    /// connected components. The overset controller checks its own graph.
+    struct IndependentGeometryInput
+    {
+        const FiniteVolume &volume;
+        const EquationSystem &equation;
+    };
+
+    /// Borrow the complete prepared slot list before initial state allocation.
+    /// All control ranks participate, with nullopt for nonmembers. Only
+    /// independent Cartesian domains have solid-mask admission. The shared
+    /// interface graph owns fitted pressure connectivity. Return only when
+    /// all component counts and the physical pressure references agree.
+    void ValidateIndependentGeometries(const std::shared_ptr<Runtime::CommunicationContext> &control,
+                                       const std::vector<std::optional<IndependentGeometryInput>> &inputs);
+
+    /// One-slot adapter for standalone domain construction.
     void ValidateIndependentGeometry(const FiniteVolume &, const EquationSystem &);
 
     /// Domain-level admission, before numerical state allocation. Standalone

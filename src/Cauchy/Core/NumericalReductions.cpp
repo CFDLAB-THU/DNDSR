@@ -5,6 +5,7 @@
 #include "DNDS/Runtime/Storage/BufferAlias.hpp"
 #include "DNDS/Runtime/Communication/CollectiveValidation.hpp"
 #include "DNDS/Runtime/Communication/MPIProgress.hpp"
+#include "DNDS/MPI/CollectiveStage.hpp"
 
 namespace DNDS::Cauchy
 {
@@ -116,53 +117,73 @@ namespace DNDS::Cauchy
             static constexpr size_t width = 16;
             R::Array<T> host, device;
             std::array<std::shared_ptr<const R::GlobalReductionBinding>, 3> bindings;
-            ObservedSlot(R::Device where, const R::NCCLTransferProvider &provider)
+            ObservedSlot(R::Device where, R::NCCLTransferProvider::Setup &request)
                 : host(R::RowLayout::Dense(1, width)), device(host.Layout(), where)
             {
                 size_t i = 0;
                 for (auto op : {R::Reduction::Sum, R::Reduction::Min, R::Reduction::Max})
-                    bindings[i++] = provider.BindAllreduce(device, device, op);
+                    request.reductions.emplace_back(device, op, bindings[i++]);
             }
-            void Reduce(T *data, size_t count, R::Reduction op, R::EagerEngine &engine, const R::ExecutionStream &stream)
+            void Reduce(SpanView<T> values, R::Reduction op, R::EagerEngine &engine, const R::ExecutionStream &stream)
             {
                 const auto &binding = bindings[op == R::Reduction::Sum ? 0 : op == R::Reduction::Min ? 1
                                                                                                      : 2];
-                while (count)
+                while (!values.empty())
                 {
-                    const size_t n = std::min(count, width);
+                    const index n = std::min<index>(values.size(), width);
                     {
                         auto out = host.Write();
                         auto *dst = out.BorrowData();
-                        std::copy_n(data, n, dst);
+                        std::copy_n(values.begin(), n, dst);
                         std::fill(dst + n, dst + width, T{});
                     }
                     device.CopyFrom(host, stream.Context()).Wait();
                     binding->Submit(engine, stream).WaitHost();
                     host.CopyFrom(device, stream.Context()).Wait();
                     auto read = host.Read();
-                    std::copy_n(read.View().data, n, data);
-                    data += n;
-                    count -= n;
+                    std::copy_n(read.View().data, n, values.begin());
+                    values = values.Subspan(n, values.size() - n);
                 }
             }
         };
     }
     struct NumericalReductions::DeviceState
     {
-        std::shared_ptr<RankExecution> rank;
-        R::ExecutionStream lane;
         std::shared_ptr<R::NCCLTransferProvider> provider;
         ObservedSlot<int> integers;
         ObservedSlot<int64_t> indices;
         ObservedSlot<double> reals;
-        DeviceState(std::shared_ptr<R::NCCLTransferProvider> selected, R::Device where, std::shared_ptr<RankExecution> execution)
-            : rank(execution ? std::move(execution) : std::make_shared<RankExecution>(where, 0, false)),
-              lane(rank->Communication()),
-              provider(std::move(selected)),
-              integers(where, *provider), indices(where, *provider), reals(where, *provider) {}
+        DeviceState(R::Device where, R::NCCLTransferProvider::Setup &request)
+            : integers(where, request), indices(where, request), reals(where, request) {}
     };
+    void NumericalReductions::DescribeNCCL(R::Device device, R::NCCLTransferProvider::Setup &request, OptionalRef<const NumericalReductions> source)
+    {
+        request.context = _context;
+        if (source && source->_device)
+            request.reuse = source->_device->provider;
+        _device = std::make_shared<DeviceState>(device, request);
+    }
+    void NumericalReductions::AdoptNCCL(std::shared_ptr<R::NCCLTransferProvider> provider)
+    {
+        _device->provider = std::move(provider);
+    }
+    void NumericalReductions::AttachRank(R::Device device, std::shared_ptr<RankExecution> rank)
+    {
+        DNDS_check_throw_info(_device && _device->provider && _device->integers.device.GetDevice() == device &&
+                                  (!rank || rank->Device() == device),
+                              "NCCL reduction placement differs from preparation");
+        _rank = rank ? std::move(rank) : std::make_shared<RankExecution>(device, 0, false);
+    }
     NumericalReductions::NumericalReductions(const std::shared_ptr<R::CommunicationContext> &comm, R::Device device, std::shared_ptr<RankExecution> rank)
-        : _comm(comm->Communicator()), _context(comm), _device(std::make_shared<DeviceState>(R::NCCLTransferProvider::Create(comm, device), device, std::move(rank))) {}
+        : NumericalReductions(comm)
+    {
+        const MPIInfo control(_comm);
+        std::vector<R::NCCLTransferProvider::Setup> requests;
+        MPI::LocalStage(control, [&]
+                        { DescribeNCCL(device, requests.emplace_back()); });
+        AdoptNCCL(R::NCCLTransferProvider::CreateBatch(control, device, requests).front());
+        AttachRank(device, std::move(rank));
+    }
     template <class T>
     std::shared_ptr<const R::GlobalReductionBinding> NumericalReductions::Bind(const R::Array<T> &source, R::Array<T> &destination, R::Reduction op) const
     {
@@ -193,7 +214,7 @@ namespace DNDS::Cauchy
     template std::shared_ptr<const R::GlobalReductionBinding> NumericalReductions::Bind(const R::Array<real> &, R::Array<real> &, R::Reduction) const;
     template std::shared_ptr<const R::GlobalReductionBinding> NumericalReductions::Bind(const R::Array<index> &, R::Array<index> &, R::Reduction) const;
     template std::shared_ptr<const R::GlobalReductionBinding> NumericalReductions::Bind(const R::Array<int> &, R::Array<int> &, R::Reduction) const;
-    void NumericalReductions::ReduceHost(int *p, size_t n, R::Reduction op) const { _device->integers.Reduce(p, n, op, _device->rank->Engine(), _device->lane); }
-    void NumericalReductions::ReduceHost(int64_t *p, size_t n, R::Reduction op) const { _device->indices.Reduce(p, n, op, _device->rank->Engine(), _device->lane); }
-    void NumericalReductions::ReduceHost(double *p, size_t n, R::Reduction op) const { _device->reals.Reduce(p, n, op, _device->rank->Engine(), _device->lane); }
+    void NumericalReductions::ReduceHost(SpanView<int> values, R::Reduction op) const { _device->integers.Reduce(values, op, _rank->Engine(), _rank->Communication()); }
+    void NumericalReductions::ReduceHost(SpanView<int64_t> values, R::Reduction op) const { _device->indices.Reduce(values, op, _rank->Engine(), _rank->Communication()); }
+    void NumericalReductions::ReduceHost(SpanView<double> values, R::Reduction op) const { _device->reals.Reduce(values, op, _rank->Engine(), _rank->Communication()); }
 }

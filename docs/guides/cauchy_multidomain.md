@@ -115,7 +115,7 @@ Policy A makes staircase decisions and is limited to stationary assembly.
 optional BG deactivation. Loss of a hole certificate activates a BG cell
 immediately. See the [geometric rules](../architecture/TreeOverset.md).
 
-At an idle accepted boundary, every control rank can call
+On CPU at an idle accepted boundary, every control rank can call
 `Simulation::UpdateTreeOverset` with an `OversetUpdateRequest` from
 `Cauchy/Geometry/TreeOversetRuntime.hpp`. A size update supplies additional
 caps, version and refinement limits. Use `replaceSizing` for a complete
@@ -123,6 +123,8 @@ native replacement. Only joint
 placement permits new joint partition controls. Distributed refinement
 redistribution requires every rank to participate in the BG. Reacquire
 domain references after publication. The accepted clock does not advance.
+Static CUDA runs support initial assembly and resident updates. A manual
+reassembly request on CUDA is rejected before accepted fields are read.
 
 Old active means are copied on equal cells and volume-weighted on complete
 coarsening pieces. Strict children and activations sample the old accepted

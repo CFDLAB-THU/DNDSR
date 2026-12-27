@@ -47,6 +47,14 @@ flowchart TD
 
 [Simulation](../../src/Cauchy/Core/Simulation.hpp) · [Domain owners](../../src/Cauchy/Core/DomainComponents.hpp) · [Solve resources](../../src/Cauchy/Implicit/NonlinearSolver.cpp).
 
+[DomainPlacement](../../src/Cauchy/Core/DomainPlacement.cpp) creates a
+separate communication context for each local domain. These contexts
+isolate message matching. The domains share the rank engine. One blocking
+`MPI_Comm_create_group` establishes each distinct ordered membership at
+startup. Repeated memberships obtain private contexts in doubling rounds.
+Each available parent issues at most one `MPI_Comm_idup` in a round.
+All independent parents post before the wait.
+
 ### Reduction lifetimes
 
 For nonlinear observations, the domain fills `LocalNorm::_partial` on
@@ -99,11 +107,24 @@ the routes for that membership.
    donor requests. Local archive readers contribute to the same route
    admission. Each rank enters every control round even if its local
    ray queue is empty. CUDA placement reuses those tables and routes.
-5. [SpatialPreparation](../../src/Cauchy/Discretization/FiniteVolume_WorkspaceFactory.cpp)
+5. For NCCL, the rank controller [admits the requested providers](../../src/DNDS/Runtime/Communication/NCCLTransfer.cpp)
+   and fixed reduction tables as one batch. Newly required communicators
+   initialize inside one NCCL group. A recut can retain a compatible
+   communicator while binding fresh tables for the new epoch. The
+   standalone host API can defer provider creation until device placement.
+6. [SpatialPreparation](../../src/Cauchy/Discretization/FiniteVolume_WorkspaceFactory.cpp)
    adds each distributed fitted station field to its slot's halo requests
    before the common binding call. Single-domain immersed columns have a
    separate provider. Neither wall-column provider runs on a moving fitted
    FG/BG update.
+
+During initial admission of independent Cartesian ACM domains,
+[FindActiveComponentsBatch](../../src/Geom/Cartesian/CartesianActiveComponents.cpp)
+contracts local regions and exchanges their labels over a common sparse
+route. Each round combines progress flags across slots. A settled mesh
+retains its labels until the last participating mesh has settled.
+Component counts and pressure anchors are checked separately per domain.
+Fitted interfaces have a separate connected-pressure analysis.
 
 The solver lends its rank engine and communication stream. Standalone
 construction uses the same metric batch and creates a temporary CPU

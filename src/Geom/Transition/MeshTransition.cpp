@@ -557,12 +557,19 @@ namespace DNDS::Geom
     void PreparedMeshTransition::Batch::PrepareParentRows(
         const MPIInfo &control, const std::vector<std::shared_ptr<Runtime::CommunicationContext>> &domains)
     {
+        (void)PrepareParentRows(control, domains, {});
+    }
+
+    std::vector<std::vector<Runtime::RowTransferPlan>> PreparedMeshTransition::Batch::PrepareParentRows(
+        const MPIInfo &control, const std::vector<std::shared_ptr<Runtime::CommunicationContext>> &domains,
+        std::vector<Runtime::RowTransferPlan::KnownGroup> groups)
+    {
         using Plan = Runtime::RowTransferPlan;
-        std::vector<Plan::KnownGroup> groups;
         MPI::LocalStage(control, [&]
                         {
-            DNDS_check_throw_info(domains.size() == _slots.size(), "parent route slot count differs");
-            groups.resize(_slots.size());
+            DNDS_check_throw_info(domains.size() == _slots.size() && (groups.empty() || groups.size() == _slots.size()),
+                                  "parent route slot count differs");
+            if (groups.empty()) groups.resize(_slots.size());
             for (size_t k = 0; k < _slots.size(); ++k)
             {
                 const auto &mesh = _slots[k];
@@ -575,6 +582,7 @@ namespace DNDS::Geom
                                           (order == MPI_IDENT || order == MPI_CONGRUENT),
                                       "parent routes already prepared or communicator order differs");
                 auto &group = groups[k];
+                DNDS_check_throw_info(!group.context && group.rows.empty(), "two sets of parent routes occupy the same mesh slot");
                 group.context = domains[k];
                 for (auto kind : {EntityKind::Cell, EntityKind::Bnd})
                     group.rows.push_back(mesh->DescribeParentRows(kind));
@@ -585,7 +593,9 @@ namespace DNDS::Geom
             {
                 mesh->_cellRows.emplace(std::move(routes[k][0]));
                 mesh->_boundaryRows.emplace(std::move(routes[k][1]));
+                routes[k].clear();
             }
+        return routes;
     }
 
     const Runtime::RowTransferPlan &PreparedMeshTransition::Batch::CellRows(size_t slot) const

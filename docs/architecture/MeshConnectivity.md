@@ -561,6 +561,23 @@ are rank-offset addresses. Persistent `(namespace, kind, ID)` identity is
 separate and is never used as an adjacency subscript. Maps must be refreshed
 when numbering changes; equal counts do not prove the same order.
 
+## Coordinated owned refinement
+
+The solver's [owned derivation](../../src/Geom/Unstructured/SolverMeshPreparation.cpp)
+collects all inputs requiring the same refinement round. At a given depth
+it runs [ElevateOwnedBatch and BisectOwnedBatch](../../src/Geom/Refinement/OwnedRefinement.hpp)
+in dependency order. Bisection consumes elevated cones. Ranks outside a
+mesh supply empty slots. Empty owners inside the mesh participate in
+numbering and can still serve neighboring rows. The scalar interfaces
+drive these same operations for one mesh.
+
+Elevation uses the temporary cell closure for shared spans, nodal
+coordinates and original IDs. The local ownership resolver picks the
+lowest incident mesh rank. A grouped sparse pull supplies remote boundary
+parents. Node, cell and boundary prefixes follow each mesh's own rank
+order. `BuildPrimaryMeshes` builds the owned relations before final ghost
+assembly. Scratch span IDs never become published mesh edges.
+
 ## Coordinated placement and remapping
 
 Single-mesh callers keep the synchronous transition APIs. Cauchy submits
@@ -654,6 +671,20 @@ builder. Incidence slots distinguish the two images of a self-periodic
 face. A separate sparse request round publishes the new halo. Solid
 snapshot routing and numerical support numbering use the resulting
 spaces. Adaptation can change the leaf set and needs new contacts.
+
+Two controllers schedule the work around these dependencies.
+
+1. During [queued redistribution](DerivedDataMigration.md#live-cauchy-handoff),
+   `MixedMeshTransition` posts the changed tree keys before starting the
+   independent native remap. The first consumer is `AssembleSpaces`.
+   Both mesh kinds submit their parent routes together.
+2. During joint fitted placement, [UnifiedMigration](../../src/Geom/TreeOverset/NativeMigration.cpp)
+   posts the BG counts while preparing all FG requests. Once counts
+   arrive it posts solid records and any changed leaf keys, runs the
+   batched FG transition, then joins the payloads. The tree manager
+   reassembles activity and checks the motion interval on the candidate
+   partition before publication. Retained placement skips this recut.
+   All domains in a weighted SFC cut share the same ordered ranks.
 
 A fitted overset epoch uses the BG owners as an ordered prefix of the
 coupling communicator. The numerical BG can share the epoch's immutable

@@ -133,7 +133,7 @@ namespace DNDS::Geom
                             globals.push_back(global);
                 }
                 SortUnique(globals);
-                Pull(previous.spaces.at(EntityKind::Node), globals, {{previous.ids.at(EntityKind::Node), fetched}});
+                Pull(Setup::PullSource(previous.spaces.at(EntityKind::Node)), globals, {{previous.ids.at(EntityKind::Node), fetched}});
             }
 
             DNDS_LOCAL_OPERATOR std::vector<std::vector<index>> IdentityKeys(const NativeOwnedMeshData &mesh) const
@@ -459,7 +459,8 @@ namespace DNDS::Geom
                 if (!buildFaces)
                     return;
                 const auto &faces = families[0].value();
-                const auto faceNumbering = faces.entities.ReadNumbering();
+                const Setup::PullSource faceRows(faces.entities);
+                const auto &faceNumbering = faceRows.numbering;
                 const auto &boundaries = data.spaces.at(EntityKind::Bnd);
                 const auto &cells = data.spaces.at(EntityKind::Cell);
                 const auto cellTypes = metadata->View();
@@ -511,7 +512,7 @@ namespace DNDS::Geom
                     fields.push_back({BitRows(data.cellNodesPbi.value()), candidateBits.emplace()});
                     fields.push_back({BitRows(faces.parent2entityPbi.value()), candidateFaceFrames.emplace()});
                 }
-                Pull(cells, requests, std::move(fields));
+                Pull(Setup::PullSource(cells), requests, std::move(fields));
 
                 // Face-to-cell pairs are already authoritative. Their remote
                 // rows can travel with the boundary-parent requests.
@@ -542,7 +543,7 @@ namespace DNDS::Geom
                             remote[size_t(output++)] = face; });
                 std::sort(remote.begin(), remote.end());
                 remote.erase(std::unique(remote.begin(), remote.end()), remote.end());
-                Pull(faces.entities, remote, {{physical, remotePhysical}});
+                Pull(faceRows, remote, {{physical, remotePhysical}});
             }
 
             DNDS_LOCAL_OPERATOR void MatchBoundaries()
@@ -802,7 +803,7 @@ namespace DNDS::Geom
                     DNDS_check_throw_info(global != UnInitIndex, "new topology rows have no inferable named-relation or ancestry payload");
                     globals.push_back(global);
                 }
-                Pull(mapping.oldSpace, globals, {{values, values}});
+                Pull(Setup::PullSource(mapping.oldSpace), globals, {{values, values}});
             }
 
             DNDS_LOCAL_OPERATOR void Sources()
@@ -872,7 +873,7 @@ namespace DNDS::Geom
                                 globals.push_back(global);
                     std::sort(globals.begin(), globals.end());
                     globals.erase(std::unique(globals.begin(), globals.end()), globals.end());
-                    Pull(target.mapping.oldSpace, globals, {{target.mapping.oldToNew, target.fetched}});
+                    Pull(Setup::PullSource(target.mapping.oldSpace), globals, {{target.mapping.oldToNew, target.fetched}});
                 }
             }
 

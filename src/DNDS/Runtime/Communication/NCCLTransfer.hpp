@@ -2,6 +2,7 @@
 
 #include "DNDS/Runtime/Communication/GlobalReduction.hpp"
 #include "DNDS/Runtime/Communication/RowTransfer.hpp"
+#include "DNDS/Core/OptionalRef.hpp"
 
 namespace DNDS::Runtime
 {
@@ -19,7 +20,7 @@ namespace DNDS::Runtime
         std::shared_ptr<State> _state;
         explicit NCCLTransferProvider(std::shared_ptr<State>);
         std::shared_ptr<const GlobalReductionBinding> BindAllreduceBuffers(
-            Buffer, Buffer, const RowLayout &, const RowLayout &, ElementScalar, Reduction) const;
+            Buffer, Buffer, const RowLayout &, const RowLayout &, ElementScalar, Reduction, OptionalRef<std::string> description = {}) const;
 
     public:
         /// Build capability only; Create validates runtime device availability.
@@ -30,6 +31,33 @@ namespace DNDS::Runtime
         /// Share the actual bootstrap/control owner without duplicating MPI.
         /// Raw-communicator Create is the compatibility isolated-namespace path.
         static std::shared_ptr<NCCLTransferProvider> Create(std::shared_ptr<CommunicationContext> context, Runtime::Device device);
+        /// One entry per independent communication lane, in the same order
+        /// on every control rank. A null context means nonmembership. A
+        /// retained provider is valid only with the same device, membership,
+        /// peer order and controller. Each new entry gets a distinct NCCL ID.
+        struct Setup
+        {
+            std::shared_ptr<CommunicationContext> context;
+            std::shared_ptr<NCCLTransferProvider> reuse;
+            /// Fixed in-place collectives can be admitted with their provider.
+            /// Keep output handles alive and stationary through CreateBatch.
+            struct InPlace
+            {
+                ArrayStorage::Shared table;
+                ElementScalar scalar;
+                Reduction op;
+                std::shared_ptr<const GlobalReductionBinding> &binding;
+                template <class T>
+                InPlace(Array<T> &array, Reduction op, std::shared_ptr<const GlobalReductionBinding> &binding)
+                    : table(array.SharedStorage()), scalar(ElementSchema::Arithmetic<T>().Fields().front().scalar), op(op), binding(binding) {}
+            };
+            std::vector<InPlace> reductions;
+        };
+        /// Prepare all buffers and admit every group before creating any
+        /// communicator. Control-only ranks need no CUDA device. The group
+        /// join precedes publication of all providers and reduction bindings.
+        static std::vector<std::shared_ptr<NCCLTransferProvider>> CreateBatch(
+            const MPIInfo &control, Runtime::Device device, const std::vector<Setup> &requests);
         std::shared_ptr<const CommunicationContext> ControlContext() const;
         /// Nonblocking error observation for manual progress. Managed runtime
         /// progress polls this too and aborts on asynchronous transport failure;

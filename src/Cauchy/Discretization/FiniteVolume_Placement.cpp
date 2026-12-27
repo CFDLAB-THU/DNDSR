@@ -67,10 +67,25 @@ namespace DNDS::Cauchy
         placed->preparedRANSWallTargets = _data->preparedRANSWallTargets.To(device, context);
         if (!_data->wallFunctionConstraintMasks.empty())
             placed->wallFunctionConstraintMasks = _data->wallFunctionConstraintMasks.CopyTo(device, context);
-        if (placed->settings.execution.nonlinearReduction == "nccl")
-            placed->reductions = NumericalReductions(placed->metrics.Communication(), device, std::move(rank));
-        if (placed->settings.execution.communication == "nccl")
-            placed->haloProvider = R::NCCLTransferProvider::Create(placed->metrics.Communication(), device);
+        if (auto &pending = placed->preparedProviders)
+        {
+            DNDS_check_throw_info(pending->device == device, "NCCL placement differs from prepared device");
+            placed->haloProvider = std::move(pending->halo);
+            if (pending->reductions)
+            {
+                placed->reductions = std::move(*pending->reductions);
+                placed->reductions.AttachRank(device, std::move(rank));
+            }
+            pending.reset();
+        }
+        else
+        {
+            // Only standalone host plans defer their choice of CUDA device.
+            if (placed->settings.execution.nonlinearReduction == "nccl")
+                placed->reductions = NumericalReductions(placed->metrics.Communication(), device, std::move(rank));
+            if (placed->settings.execution.communication == "nccl")
+                placed->haloProvider = R::NCCLTransferProvider::Create(placed->metrics.Communication(), device);
+        }
         placed->gradient = _data->gradient.Placed(placed->metrics, context);
         if (_data->reconstruction)
         {

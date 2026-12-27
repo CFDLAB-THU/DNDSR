@@ -175,6 +175,12 @@ namespace DNDS::Geom
         /// Membership and peer order must match the source mesh communicator.
         void PrepareParentRows(const MPIInfo &control,
                                const std::vector<std::shared_ptr<Runtime::CommunicationContext>> &domains);
+        /// Admit additional routes in the unused slots of this batch.
+        /// Keep the original slot indices and return the additional plans
+        /// there. Every member route posts before the first count wait.
+        std::vector<std::vector<Runtime::RowTransferPlan>> PrepareParentRows(
+            const MPIInfo &control, const std::vector<std::shared_ptr<Runtime::CommunicationContext>> &domains,
+            std::vector<Runtime::RowTransferPlan::KnownGroup> additional);
         /// Local-only access for the numerical setup phase. No fallback to
         /// per-mesh communication if admission has not occurred.
         const Runtime::RowTransferPlan &CellRows(size_t slot) const;

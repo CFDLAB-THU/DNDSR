@@ -161,6 +161,10 @@ namespace DNDS::Cauchy
                         {
             DNDS_check_throw_info(_tree && !_awaitingOversetRestart && !_activeSessions && !_pendingRedistribution && _interfaces,
                                   "overset reassembly requires an idle TreeOverset simulation");
+            // Static CUDA placement supports initial assembly and resident
+            // updates. Accepted-boundary remapping reads host fields.
+            DNDS_check_throw_info(_config.Domains().front().settings.execution.device == "cpu",
+                                  "TreeOverset reassembly requires CPU execution");
             DNDS_check_throw_info(!_config.TreeOverset()->motionInterval ||
                                   std::abs(_tree->EndTime() - _time) <= 32 * std::numeric_limits<real>::epsilon() * std::max(real(1), std::abs(_time)),
                                   "moving overset updates require an accepted interval endpoint");

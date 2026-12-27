@@ -2,6 +2,9 @@ import pathlib
 import subprocess
 import sys
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+from check_host import check_phase_order
+
 if not __debug__:
     raise RuntimeError('communication checker fixtures need Python assertions enabled')
 
@@ -149,6 +152,30 @@ r = check_sequence('--phase-owner=absent')
 assert r.returncode == 0 and 'PHASE-UNMATCHED absent' in r.stdout, (r.stdout, r.stderr)
 assert 'PHASE-SUMMARY owners=0 candidates=0 unmatched=1' in r.stdout, r.stdout
 assert 'PHASE-' not in check_sequence().stdout
+r = check_sequence('--phase-owner=split_batches', '--phase-calls')
+assert r.returncode == 0, r.stderr
+assert [line for line in r.stdout.splitlines() if line.startswith('PHASE-CALL ')] == [
+    f'PHASE-CALL {sequence}:{line}:5 {callee}' for line, callee in
+    [(9, 'Setup::tree'), (10, 'MPI_Iallreduce'), (11, 'Setup::volume'), (12, 'Setup::tree')]], r.stdout
+assert 'PHASE-CALL ' not in parallel.stdout
+
+# The controller may post between independent calls. The policy must
+# reject an early join, a missing call, a moved start and partial output.
+expected = {'Setup::split_batches': (pathlib.Path(sequence), [
+    'Setup::tree', 'MPI_Iallreduce', 'Setup::volume', 'Setup::tree'])}
+lines = r.stdout.splitlines()
+check_phase_order(lines, expected, {'MPI_Wait'})
+start = next(i for i, row in enumerate(lines) if row.startswith('PHASE-CALL ') and row.endswith(' MPI_Iallreduce'))
+end = next(i for i, row in enumerate(lines) if row.startswith('PHASE-SUMMARY '))
+for broken in (lines[:start] + lines[start + 1:],
+               lines[:start] + [f'PHASE-CALL {sequence}:9:7 MPI_Wait'] + lines[start:],
+               lines[:start] + lines[start + 1:end] + [lines[start]] + lines[end:],
+               lines[:end]):
+    try:
+        check_phase_order(broken, expected, {'MPI_Wait'})
+    except ValueError:
+        continue
+    raise AssertionError('broken phase sequence passed')
 
 # Looking inside an actual system header is opt-in. An effect inside a
 # definition and a declaration without a body must still fail strict mode.
@@ -203,3 +230,55 @@ r = group_callbacks(gate, '--forbid-loop-waits=Setup::missing')
 assert r.returncode == 2 and 'NO-LOOP-MATCH Setup::missing' in r.stderr, (r.stdout, r.stderr)
 r = group_callbacks('--loop-owner=PrepareGroups', flags=bad)
 assert r.returncode == 0 and 'LOOP-WAIT ' in r.stdout and 'LOOP-GATE ' not in r.stdout
+
+# A readiness test, a stream fence and a distributed wait can all be
+# reached through one call. The shortest poll must not hide the wait.
+observations = str(pathlib.Path(root) / 'observations.cpp')
+
+
+def observe(*options):
+    return subprocess.run([exe, '--annotated-only', *options, observations,
+                           '--', '-std=c++17'], text=True, capture_output=True)
+
+
+r = observe('--forbid-loop-waits=create_communicators', '--forbid-loop-waits=prepare',
+            '--forbid-loop-waits=visit', '--phase-owner=observe')
+assert r.returncode == 1 and 'LOOP-GATE rejected=3 unmatched=0' in r.stdout, (r.stdout, r.stderr)
+for line, name in [(22, 'MPI_Comm_create_group'), (26, 'MPI_Testall')]:
+    assert any(f'via {observations}:{line}:' in row and row.endswith(name)
+               for row in r.stdout.splitlines()), r.stdout
+for label in ('FORBIDDEN-LOOP-WAIT', 'LOOP-POLL', 'LOOP-FENCE'):
+    assert f'{label} {observations}:54:33 visit' in r.stdout, r.stdout
+assert [row for row in r.stdout.splitlines() if row.startswith('PHASE-WAIT ')] == [
+    f'PHASE-WAIT {observations}:{site} observe' for site in ('42:15', '43:33', '44:22', '45:23')], r.stdout
+
+# Nonblocking communicator creation is not a wait. One-shot progress,
+# unrelated flags and unproven event provenance remain reviewable.
+r = observe('--forbid-loop-waits=progress', '--forbid-loop-waits=independent_flags', '--phase-owner=progress')
+assert r.returncode == 0 and 'LOOP-GATE rejected=0 unmatched=0' in r.stdout, (r.stdout, r.stderr)
+assert 'LOOP-SUMMARY loops=3 candidates=0 polls=4 fences=1' in r.stdout, r.stdout
+assert 'PHASE-SUMMARY owners=1 candidates=0 unmatched=0 polls=2 fences=1' in r.stdout, r.stdout
+assert f'PHASE-FENCE {observations}:37:15 progress' in r.stdout, r.stdout
+assert f'PHASE-POLL {observations}:35:9 progress' in r.stdout, r.stdout
+assert f'PHASE-POLL {observations}:36:19 progress' in r.stdout, r.stdout
+
+# A local variable preserves the producer only until it may be rebound.
+r = observe('--phase-owner=saved_events')
+assert r.returncode == 0 and 'candidates=2 unmatched=0 polls=0 fences=1' in r.stdout, (r.stdout, r.stderr)
+assert f'PHASE-WAIT {observations}:74:9 saved_events' in r.stdout, r.stdout
+assert f'PHASE-WAIT {observations}:75:25 saved_events' in r.stdout, r.stdout
+assert f'PHASE-FENCE {observations}:78:12 saved_events' in r.stdout, r.stdout
+
+r = observe('--forbid-loop-waits=inside_callback')
+assert r.returncode == 1 and 'LOOP-GATE rejected=1 unmatched=0' in r.stdout, (r.stdout, r.stderr)
+assert 'inside_callback::lambda@' in r.stdout and 'MPI_Testall' in r.stdout
+r = observe('--forbid-loop-waits=inside_call')
+assert r.returncode == 2 and 'NO-LOOP-MATCH inside_call' in r.stderr
+
+r = observe('--fail-on-findings', '--root-filter=local_fence')
+assert r.returncode == 0 and 'findings=0' in r.stdout, (r.stdout, r.stderr)
+for name, site, diagnostic in [('unchecked', '56:63', 'stream event producer requires review'),
+                               ('local_poll', '57:55', 'MPI/NCCL: MPI_Test'),
+                               ('distributed_join', '58:81', 'distributed wait: DNDS::Runtime::StreamEvent::WaitHost')]:
+    r = observe('--fail-on-findings', '--root-filter=' + name)
+    assert r.returncode == 1 and f'{observations}:{site} {diagnostic}' in r.stdout, (r.stdout, r.stderr)

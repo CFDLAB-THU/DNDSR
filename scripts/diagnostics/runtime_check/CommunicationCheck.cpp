@@ -1,12 +1,14 @@
 // Offline, conservative call/effect inventory. This is not a proof of locality.
 #include <clang/AST/ASTConsumer.h>
 #include <clang/AST/RecursiveASTVisitor.h>
+#include <clang/Analysis/Analyses/ExprMutationAnalyzer.h>
 #include <clang/Frontend/FrontendActions.h>
 #include <clang/Index/USRGeneration.h>
 #include <clang/Tooling/CommonOptionsParser.h>
 #include <clang/Tooling/Tooling.h>
 #include <llvm/Support/CommandLine.h>
 #include <llvm/Support/Path.h>
+#include <llvm/Support/SaveAndRestore.h>
 #include <llvm/Support/VirtualFileSystem.h>
 #include <algorithm>
 #include <future>
@@ -29,14 +31,23 @@ static llvm::cl::list<std::string> additionalRoots("additional-root", llvm::cl::
 static llvm::cl::opt<std::string> filter("root-filter", llvm::cl::desc("Only seed functions whose qualified name contains this string"), llvm::cl::init(""), llvm::cl::cat(category));
 static llvm::cl::list<std::string> rootFiles("root-file", llvm::cl::desc("Only seed definitions in this exact source path (repeatable)"), llvm::cl::ZeroOrMore, llvm::cl::cat(category));
 static llvm::cl::list<std::string> loopOwners("loop-owner", llvm::cl::desc("Review loops in matching coordinator functions for paths to blocking calls"), llvm::cl::ZeroOrMore, llvm::cl::cat(category));
-static llvm::cl::list<std::string> forbiddenLoops("forbid-loop-waits", llvm::cl::desc("Reject paths from a loop in this exact qualified function to a known wait (repeatable)"), llvm::cl::ZeroOrMore, llvm::cl::cat(category));
+static llvm::cl::list<std::string> forbiddenLoops("forbid-loop-waits", llvm::cl::desc("Reject waits in loops of this exact qualified function and its lexical lambdas (repeatable)"), llvm::cl::ZeroOrMore, llvm::cl::cat(category));
+static llvm::cl::opt<bool> phaseCalls("phase-calls", llvm::cl::desc("Include direct call sites in each selected phase, including nonblocking starts"), llvm::cl::cat(category));
 static llvm::cl::list<std::string> phaseOwners("phase-owner", llvm::cl::desc("Review direct calls in a coordinator by qualified name or name suffix (repeatable)"), llvm::cl::ZeroOrMore, llvm::cl::cat(category));
+enum class Observation
+{
+    None,
+    Wait,
+    Poll,
+    Fence
+};
 struct Edge
 {
     std::string target, site, detail;
+    Observation observation = Observation::None;
     bool operator<(const Edge &other) const
     {
-        return std::tie(site, target, detail) < std::tie(other.site, other.target, other.detail);
+        return std::tie(site, target, detail, observation) < std::tie(other.site, other.target, other.detail, other.observation);
     }
 };
 struct Node
@@ -80,6 +91,93 @@ static std::string location(SourceLocation loc, const SourceManager &sm)
         return "<unknown>";
     return std::string(p.getFilename()) + ":" + std::to_string(p.getLine()) + ":" + std::to_string(p.getColumn());
 }
+// MPI_Test and friends can make progress without waiting. A common exception
+// is a loop controlled by the same flag passed to the poll, e.g. WaitallLazy.
+// Follow only the direct !flag and &flag spelling in the same function.
+static const Expr *retryCondition(const Expr *condition)
+{
+    const auto *op = condition ? dyn_cast<UnaryOperator>(condition->IgnoreParenImpCasts()) : nullptr;
+    return op && op->getOpcode() == UO_LNot ? op->getSubExpr()->IgnoreParenImpCasts() : nullptr;
+}
+
+static bool pollsFlag(const Expr *retry, const CallExpr &call, unsigned flag)
+{
+    const auto *test = dyn_cast_or_null<DeclRefExpr>(retry);
+    if (!test || call.getNumArgs() <= flag)
+        return false;
+    const auto *address = dyn_cast<UnaryOperator>(call.getArg(flag)->IgnoreParenImpCasts());
+    if (!address || address->getOpcode() != UO_AddrOf)
+        return false;
+    const auto *value = dyn_cast<DeclRefExpr>(address->getSubExpr()->IgnoreParenImpCasts());
+    return value && value->getDecl() == test->getDecl();
+}
+
+// A stream event can also describe purely local work. Follow direct results
+// and a single unchanged local initialized from a distributed producer.
+static bool distributedEvent(const CallExpr &call, const FunctionDecl &owner)
+{
+    const auto *method = dyn_cast<CXXMemberCallExpr>(&call);
+    const auto *object = method ? method->getImplicitObjectArgument() : nullptr;
+    if (!object)
+        return false;
+    const auto *origin = object->IgnoreUnlessSpelledInSource();
+    const VarDecl *variable = nullptr;
+    if (const auto *ref = dyn_cast<DeclRefExpr>(origin))
+    {
+        variable = dyn_cast<VarDecl>(ref->getDecl());
+        if (!variable || !variable->hasLocalStorage() || !variable->getInit() ||
+            variable->getDeclContext() != &owner || variable->getType()->isReferenceType())
+            return false;
+        origin = variable->getInit()->IgnoreUnlessSpelledInSource();
+    }
+    const auto *source = dyn_cast<CallExpr>(origin);
+    if (!source || !source->getDirectCallee())
+        return false;
+    const auto producer = source->getDirectCallee()->getQualifiedNameAsString();
+    for (auto suffix : {"::GlobalReductionBinding::Submit", "::TransferOperation::CompletionEvent", "::MPIProgress::Import"})
+        if (llvm::StringRef(producer).ends_with(suffix))
+            return !variable || variable->getType().isConstQualified() ||
+                   !ExprMutationAnalyzer(*owner.getBody(), owner.getASTContext()).isMutated(variable);
+    return false;
+}
+
+static Observation observation(llvm::StringRef name, const CallExpr &call, const FunctionDecl &owner, const Expr *retry)
+{
+    // Nonblocking starts alone are legal. A reachable preflight can still wait.
+    for (auto direct : {"MPI_Allreduce", "MPI_Allgather", "MPI_Allgatherv", "MPI_Alltoall", "MPI_Alltoallv",
+                        "MPI_Alltoallw", "MPI_Reduce", "MPI_Reduce_scatter", "MPI_Bcast", "MPI_Gather",
+                        "MPI_Gatherv", "MPI_Scatter", "MPI_Scatterv", "MPI_Barrier", "MPI_Scan", "MPI_Exscan",
+                        "MPI_Send", "MPI_Ssend", "MPI_Recv", "MPI_Sendrecv", "MPI_Wait", "MPI_Waitall",
+                        "MPI_Waitany", "MPI_Waitsome", "MPI_Comm_dup", "MPI_Comm_split", "MPI_Comm_create",
+                        "MPI_Comm_create_group", "MPI_Comm_split_type", "MPI_Probe", "MPI_Mprobe"})
+        if (name == direct)
+            return Observation::Wait;
+    for (auto suffix : {"::TransferOperation::Wait", "::TransferOperation::WaitDestinationReady",
+                        "::TransferProviderOperation::Wait", "::TransferProviderOperation::WaitDestinationReady",
+                        "::TransferBatch::Wait", "::GlobalReductionOperation::Wait",
+                        "::MPIProgress::Drain", "::MPIProgress::ProgressForConsumer",
+                        "::MPI::AllreduceValue", "::MPI::AllreduceInPlace", "::MPI::WaitallLazy",
+                        "::MPI::WaitallAuto", "::MPI::BarrierLazy"})
+        if (name.ends_with(suffix))
+            return Observation::Wait;
+    if (name == "MPI_Test" || name == "MPI_Request_get_status" || name == "MPI_Testall" ||
+        name == "MPI_Testany" || name == "MPI_Iprobe" || name == "MPI_Improbe")
+    {
+        const unsigned flag = name == "MPI_Test" || name == "MPI_Request_get_status" ? 1 : name == "MPI_Testall" ? 2
+                                                                                                                 : 3;
+        return pollsFlag(retry, call, flag) ? Observation::Wait : Observation::Poll;
+    }
+    if (name.ends_with("::TransferOperation::Test") || name.ends_with("::TransferProviderOperation::Test"))
+        return retry == &call ? Observation::Wait : Observation::Poll;
+    if (name == "MPI_Testsome" || name.ends_with("::MPIProgress::Poll") || name.ends_with("::ExecutionProgress::Poll"))
+        return Observation::Poll;
+    if (name.ends_with("::StreamEvent::Ready"))
+        return retry == &call && distributedEvent(call, owner) ? Observation::Wait : Observation::Poll;
+    if (name.ends_with("::StreamEvent::WaitHost"))
+        return distributedEvent(call, owner) ? Observation::Wait : Observation::Fence;
+    return Observation::None;
+}
+
 static std::string effect(llvm::StringRef name)
 {
     auto n = name.lower();
@@ -133,12 +231,19 @@ static std::string capability(QualType type, ASTContext &ctx)
         return "callback type: " + spelled;
     return "";
 }
+// A lambda passed to LocalStage often contains the domain loop itself.
+// Match that loop without depending on the callback's source coordinates.
+static bool ownsLoop(llvm::StringRef owner, llvm::StringRef name)
+{
+    return owner.consume_front(name) && (owner.empty() || owner.starts_with("::lambda@"));
+}
 class Visitor : public RecursiveASTVisitor<Visitor>
 {
     Graph &graph;
     Loops &loops;
     ASTContext &ctx;
     const FunctionDecl *current = nullptr;
+    const Expr *retry = nullptr;
 
 public:
     Visitor(ASTContext &c, Inventory &out) : graph(out.graph), loops(out.loops), ctx(c) {}
@@ -161,6 +266,7 @@ public:
         }
         auto prev = current;
         current = f;
+        llvm::SaveAndRestore<const Expr *> scope(retry, nullptr);
         auto &node = graph[identity(f)];
         if (node.name.empty())
             node.name = f->getQualifiedNameAsString();
@@ -258,7 +364,8 @@ public:
         if (!current || (loopOwners.empty() && forbiddenLoops.empty()))
             return traverse();
         const auto &owner = graph[identity(current)];
-        if (std::find(forbiddenLoops.begin(), forbiddenLoops.end(), owner.name) == forbiddenLoops.end() &&
+        if (std::none_of(forbiddenLoops.begin(), forbiddenLoops.end(), [&](const auto &name)
+                         { return ownsLoop(owner.name, name); }) &&
             std::none_of(loopOwners.begin(), loopOwners.end(), [&](const auto &pattern)
                          { return pattern == "*" || (!pattern.empty() && owner.name.find(pattern) != std::string::npos); }))
             return traverse();
@@ -271,21 +378,25 @@ public:
     }
     bool TraverseForStmt(ForStmt *s)
     {
+        llvm::SaveAndRestore<const Expr *> scope(retry, retryCondition(s->getCond()));
         return withLoop(s, [&]
                         { return RecursiveASTVisitor<Visitor>::TraverseForStmt(s); });
     }
     bool TraverseCXXForRangeStmt(CXXForRangeStmt *s)
     {
+        llvm::SaveAndRestore<const Expr *> scope(retry, nullptr);
         return withLoop(s, [&]
                         { return RecursiveASTVisitor<Visitor>::TraverseCXXForRangeStmt(s); });
     }
     bool TraverseWhileStmt(WhileStmt *s)
     {
+        llvm::SaveAndRestore<const Expr *> scope(retry, retryCondition(s->getCond()));
         return withLoop(s, [&]
                         { return RecursiveASTVisitor<Visitor>::TraverseWhileStmt(s); });
     }
     bool TraverseDoStmt(DoStmt *s)
     {
+        llvm::SaveAndRestore<const Expr *> scope(retry, retryCondition(s->getCond()));
         return withLoop(s, [&]
                         { return RecursiveASTVisitor<Visitor>::TraverseDoStmt(s); });
     }
@@ -303,12 +414,23 @@ public:
         }
         auto name = callee->getQualifiedNameAsString();
         auto kind = effect(name);
+        const auto observed = observation(name, *call, *current, retry);
+        const bool eventPoll = observed == Observation::Poll && llvm::StringRef(name).ends_with("::StreamEvent::Ready");
+        if (observed == Observation::Wait && kind.empty())
+            kind = "distributed wait";
+        else if (observed == Observation::Poll && kind.empty() && !eventPoll)
+            kind = "distributed progress";
+        // A raw event can drive progress. The restricted compute prefix
+        // exposes only its local producer, though its ordering needs review.
+        if ((observed == Observation::Fence || eventPoll) &&
+            node.name != "DNDS::Runtime::LocalCompute::Prefix::WaitHost")
+            node.unknown.push_back({"", site, "stream event producer requires review: " + name});
         for (auto *a : callee->specific_attrs<AnnotateAttr>())
             if (a->getAnnotation() == "dnds_communication_effect")
                 kind = "annotated communication effect";
         if (!kind.empty())
             node.effects.push_back({"", site, kind + ": " + name});
-        node.calls.push_back({identity(callee), site, name});
+        node.calls.push_back({identity(callee), site, name, observed});
         if (auto *method = dyn_cast<CXXMethodDecl>(callee); method && method->isVirtual())
             node.unknown.push_back({"", site, "virtual dispatch: " + name});
         return true;
@@ -373,61 +495,52 @@ static void deduplicate(std::vector<Edge> &edges)
                             { return !(a < b) && !(b < a); }),
                 edges.end());
 }
-static bool blockingCall(llvm::StringRef name)
+using Paths = std::map<std::string, const Edge *>;
+struct Observations
 {
-    // Begin and MPI_I* calls alone are not waits. Follow their definitions
-    // as usual to expose any internal, possibly conditional, agreements.
-    for (auto direct : {"MPI_Allreduce", "MPI_Allgather", "MPI_Allgatherv", "MPI_Alltoall", "MPI_Alltoallv",
-                        "MPI_Alltoallw", "MPI_Reduce", "MPI_Reduce_scatter", "MPI_Bcast", "MPI_Gather",
-                        "MPI_Gatherv", "MPI_Scatter", "MPI_Scatterv", "MPI_Barrier", "MPI_Scan", "MPI_Exscan",
-                        "MPI_Send", "MPI_Ssend", "MPI_Recv", "MPI_Sendrecv", "MPI_Wait", "MPI_Waitall",
-                        "MPI_Waitany", "MPI_Waitsome", "MPI_Comm_dup", "MPI_Comm_split"})
-        if (name == direct)
-            return true;
-    for (auto suffix : {"::TransferOperation::Wait", "::TransferBatch::Wait", "::GlobalReductionOperation::Wait",
-                        "::MPI::AllreduceValue", "::MPI::AllreduceInPlace"})
-        if (name.ends_with(suffix))
-            return true;
-    return false;
-}
-
-using WaitPaths = std::map<std::string, const Edge *>;
-static WaitPaths blockingPaths(const Graph &graph)
+    Paths waits, polls, fences;
+};
+static Observations observedPaths(const Graph &graph)
 {
-    // Reverse BFS stores one shortest blocking witness per callee. Reuse
-    // those paths across coordinator call sites and loop iterations.
+    // Keep an independent shortest path for each category. A nearby poll
+    // must never hide a blocking call deeper in the same provider.
     std::map<std::string, std::vector<std::pair<std::string, const Edge *>>> callers;
-    WaitPaths witness;
-    std::queue<std::string> ready;
+    Observations result;
+    std::queue<std::pair<std::string, Paths *>> ready;
     for (const auto &[id, node] : graph)
         for (const auto &call : node.calls)
         {
-            if (blockingCall(call.detail) && witness.emplace(id, &call).second)
-                ready.push(id);
+            if (call.observation != Observation::None)
+            {
+                auto &paths = call.observation == Observation::Wait ? result.waits : call.observation == Observation::Poll ? result.polls
+                                                                                                                           : result.fences;
+                if (paths.emplace(id, &call).second)
+                    ready.emplace(id, &paths);
+            }
             callers[call.target].emplace_back(id, &call);
         }
     while (!ready.empty())
     {
-        const auto target = ready.front();
+        const auto [target, paths] = ready.front();
         ready.pop();
         for (const auto &[parent, edge] : callers[target])
-            if (witness.emplace(parent, edge).second)
-                ready.push(parent);
+            if (paths->emplace(parent, edge).second)
+                ready.emplace(parent, paths);
     }
-    return witness;
+    return result;
 }
 
-static bool reportWait(const WaitPaths &witness, llvm::StringRef label, const std::string &site,
+static bool reportPath(const Paths &witness, Observation kind, llvm::StringRef label, const std::string &site,
                        const std::string &owner, const Edge &call)
 {
-    if (!blockingCall(call.detail) && !witness.count(call.target))
+    if (call.observation != kind && !witness.count(call.target))
         return false;
     llvm::outs() << label << " " << site << " " << owner << '\n';
     const Edge *edge = &call;
     for (;;)
     {
         llvm::outs() << "  via " << edge->site << " " << edge->detail << '\n';
-        if (blockingCall(edge->detail))
+        if (edge->observation == kind)
             return true;
         edge = witness.at(edge->target);
     }
@@ -436,25 +549,34 @@ static bool reportWait(const WaitPaths &witness, llvm::StringRef label, const st
 // Only opt in loop owners whose iteration axis is known. Template
 // specializations of a group driver share a lexical location, but retain
 // distinct callback edges. A common agreement after the loop is legal.
-static int reportLoops(const WaitPaths &witness, Loops &loops)
+static int reportLoops(const Observations &paths, Loops &loops)
 {
     std::set<std::string> missing(forbiddenLoops.begin(), forbiddenLoops.end());
-    unsigned candidates = 0, rejected = 0;
+    unsigned candidates = 0, rejected = 0, polls = 0, fences = 0;
     for (auto &[owner, calls] : loops)
     {
-        const bool check = std::find(forbiddenLoops.begin(), forbiddenLoops.end(), owner.first) != forbiddenLoops.end();
-        if (check)
-            missing.erase(owner.first);
+        bool check = false;
+        for (const auto &name : forbiddenLoops)
+            if (ownsLoop(owner.first, name))
+            {
+                missing.erase(name);
+                check = true;
+            }
         deduplicate(calls);
         for (const auto &call : calls)
-            if (reportWait(witness, check ? "FORBIDDEN-LOOP-WAIT" : "LOOP-WAIT", owner.second, owner.first, call))
+        {
+            if (reportPath(paths.waits, Observation::Wait, check ? "FORBIDDEN-LOOP-WAIT" : "LOOP-WAIT", owner.second, owner.first, call))
             {
                 ++candidates;
                 if (check)
                     ++rejected;
             }
+            polls += reportPath(paths.polls, Observation::Poll, "LOOP-POLL", owner.second, owner.first, call);
+            fences += reportPath(paths.fences, Observation::Fence, "LOOP-FENCE", owner.second, owner.first, call);
+        }
     }
     llvm::outs() << "LOOP-SUMMARY loops=" << loops.size() << " candidates=" << candidates
+                 << " polls=" << polls << " fences=" << fences
                  << " (review iteration axis, membership, conditional paths and completion order)\n";
     if (!forbiddenLoops.empty())
     {
@@ -469,10 +591,10 @@ static int reportLoops(const WaitPaths &witness, Loops &loops)
 // Independent providers can also be invoked in successive statements.
 // Keep each occurrence, even when two sites share a callee or a wait.
 // Source order helps review, but says nothing about runtime control flow.
-static void reportPhases(const Graph &graph, const WaitPaths &witness)
+static void reportPhases(const Graph &graph, const Observations &paths)
 {
     std::set<std::string> unmatched(phaseOwners.begin(), phaseOwners.end());
-    size_t owners = 0, candidates = 0;
+    size_t owners = 0, candidates = 0, polls = 0, fences = 0;
     for (const auto &[id, node] : graph)
     {
         bool selected = false;
@@ -491,11 +613,18 @@ static void reportPhases(const Graph &graph, const WaitPaths &witness)
         std::stable_sort(calls.begin(), calls.end(), [](const Edge &a, const Edge &b)
                          { return llvm::StringRef(a.site).compare_numeric(b.site) < 0; });
         for (const auto &call : calls)
-            candidates += reportWait(witness, "PHASE-WAIT", call.site, node.name, call);
+        {
+            if (phaseCalls)
+                llvm::outs() << "PHASE-CALL " << call.site << " " << call.detail << '\n';
+            candidates += reportPath(paths.waits, Observation::Wait, "PHASE-WAIT", call.site, node.name, call);
+            polls += reportPath(paths.polls, Observation::Poll, "PHASE-POLL", call.site, node.name, call);
+            fences += reportPath(paths.fences, Observation::Fence, "PHASE-FENCE", call.site, node.name, call);
+        }
     }
     for (const auto &pattern : unmatched)
         llvm::outs() << "PHASE-UNMATCHED " << pattern << '\n';
     llvm::outs() << "PHASE-SUMMARY owners=" << owners << " candidates=" << candidates << " unmatched=" << unmatched.size()
+                 << " polls=" << polls << " fences=" << fences
                  << " (review dependencies, membership and conditional paths in source order)\n";
 }
 
@@ -602,7 +731,7 @@ int main(int argc, const char **argv)
     int loopStatus = 0;
     if (!loopOwners.empty() || !forbiddenLoops.empty() || !phaseOwners.empty())
     {
-        const auto witness = blockingPaths(graph);
+        const auto witness = observedPaths(graph);
         if (!loopOwners.empty() || !forbiddenLoops.empty())
             loopStatus = reportLoops(witness, result.loops);
         if (!phaseOwners.empty())

@@ -452,7 +452,7 @@ namespace DNDS::Geom
     {
         const NativeOwnedMeshData &source;
         const int nParts, nPartsInner;
-        const bool coreFirst, hasCachedFacialLocal, primary;
+        const bool coreFirst, hasCachedFacialLocal, primary, checked;
         detail::CellPermutationResult order;
         std::vector<index> remote, newGlobalValues;
         RArray remoteNewGlobals;
@@ -461,7 +461,8 @@ namespace DNDS::Geom
             : MeshPulls(input.mpi), source(input.source),
               nParts(std::max(input.nParts, 1)), nPartsInner(std::max(input.nPartsInner, 1)),
               coreFirst(input.coreFirst), hasCachedFacialLocal(source.namedRelations.count(NativeSetupFacialCellNeighborsKey())),
-              primary(!source.requirements.faces && !source.spaces.count(EntityKind::Face)) {}
+              primary(!source.requirements.faces && !source.spaces.count(EntityKind::Face)),
+              checked(!source.communication || source.communication->ChecksCollectivePreflight()) {}
 
         bool NeedsStar() const
         {
@@ -479,7 +480,7 @@ namespace DNDS::Geom
             return std::to_string(nParts) + ":" + std::to_string(nPartsInner) + ":" + std::to_string(coreFirst) + ":" +
                    std::to_string(source.dimension) + ":" + std::to_string(hasCachedFacialLocal) + ":" +
                    std::to_string(NeedsStar()) + ":" + std::to_string(primary) + ":" + std::to_string(source.requirements.faces) +
-                   (source.communication && !source.communication->ChecksCollectivePreflight() ? "/local" : "/checked");
+                   (checked ? "/checked" : "/local");
         }
 
         DNDS_LOCAL_OPERATOR void Compute(const std::optional<NativeCellClosure> &closure)
@@ -639,7 +640,7 @@ namespace DNDS::Geom
                 }
             }
 
-            Pull(oldCells, remote, {{newGlobals, remoteNewGlobals}});
+            Pull(Setup::PullSource(oldCells), remote, {{newGlobals, remoteNewGlobals}});
         }
 
         DNDS_LOCAL_OPERATOR NativeOwnedMeshTransitionResult Finish()
@@ -786,7 +787,7 @@ namespace DNDS::Geom
         struct Follow
         {
             EntityKind follower, leader;
-            const MeshAdjacencyRead *relation;
+            const MeshAdjacencyRead &relation;
         };
         std::vector<std::vector<Follow>> levels;
         std::map<EntityKind, std::vector<index>> requested, leaderRanks;
@@ -976,7 +977,7 @@ namespace DNDS::Geom
                 const size_t depth = ready.at(follow.leader);
                 if (levels.size() <= depth)
                     levels.resize(depth + 1);
-                levels[depth].push_back({follow.follower, follow.leader, &AcquireInput(found->first)});
+                levels[depth].push_back({follow.follower, follow.leader, AcquireInput(found->first)});
                 ready.emplace(follow.follower, depth + 1);
             }
         }
@@ -1007,7 +1008,7 @@ namespace DNDS::Geom
             {
                 const auto &values = placements.at(follow.leader);
                 auto &ranks = leaderRanks.try_emplace(follow.leader, values.begin(), values.end()).first->second;
-                RequestRemote(follow.leader, ranks, *follow.relation);
+                RequestRemote(follow.leader, ranks, follow.relation);
             }
         }
 
@@ -1019,7 +1020,7 @@ namespace DNDS::Geom
             for (const auto &follow : levels[depth])
             {
                 const auto &mapping = remap.at(follow.leader);
-                const auto &read = *follow.relation;
+                const auto &read = follow.relation;
                 auto &assignment = placements[follow.follower];
                 assignment.assign(size_t(read.NumOwned()), mpi.rank);
                 for (index row = 0; row < read.NumOwned(); ++row)
@@ -1177,7 +1178,7 @@ namespace DNDS::Geom
 
         // Aliases must agree on all members, including zero-row owners.
         std::vector<int> aliases;
-        DNDS_LOCAL_OPERATOR void DescribePayloads(int *packet)
+        DNDS_LOCAL_OPERATOR void DescribePayloads(SpanView<int> packet)
         {
             std::map<PayloadKey, int> ordinal;
             int cursor = 0;
@@ -1190,7 +1191,7 @@ namespace DNDS::Geom
                 ++cursor;
             }
         }
-        DNDS_LOCAL_OPERATOR void AcceptPayloads(const int *packet)
+        DNDS_LOCAL_OPERATOR void AcceptPayloads(SpanView<const int> packet)
         {
             aliases.reserve(original.size());
             for (size_t i = 0; i < original.size(); ++i)
@@ -1464,11 +1465,11 @@ namespace DNDS::Geom
         MPI::LocalStage(control, [&]
                         {
             metadata.assign(stride*moves.size(),INT_MIN);
-            for(auto k:local) moves[k]->DescribePayloads(metadata.data()+stride*k); });
+            for(auto k:local) moves[k]->DescribePayloads({metadata.data()+stride*k, index(stride)}); });
         MPI::AllreduceInPlace<MPI::Reduction::Max>(MPI::ContiguousView<int>{metadata.data(), metadata.size()}, control.comm);
         MPI::LocalStage(control, [&]
                         {
-            for(auto k:local) moves[k]->AcceptPayloads(metadata.data()+stride*k); });
+            for(auto k:local) moves[k]->AcceptPayloads({metadata.data()+stride*k, index(stride)}); });
         // Dependency depth and membership are dynamic. Protocols and
         // local call targets remain visible at compile time.
         for (int depth = 0; depth < limits[0]; ++depth)

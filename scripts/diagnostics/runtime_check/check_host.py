@@ -95,6 +95,174 @@ def check_group_callbacks(args, commands):
     return int(bool(effects))
 
 
+def check_phase_order(lines, providers, joins):
+    """Require the specified direct calls in every visible definition, including overloads."""
+    seen = set()
+    owner = None
+    calls = []
+    for line in lines:
+        if line.startswith('PHASE-UNMATCHED '):
+            raise ValueError(line)
+        if line.startswith(('PHASE-OWNER ', 'PHASE-SUMMARY ')):
+            if owner is not None:
+                expected = providers[owner][1]
+                if calls != expected:
+                    raise ValueError(f'missing or reordered calls for {owner}: {calls}, expected {expected}')
+                seen.add(owner)
+                owner = None
+            if line.startswith('PHASE-SUMMARY '):
+                break
+            _, site, owner = line.split(' ', 2)
+            if owner not in providers:
+                raise ValueError(f'unexpected phase {owner}')
+            if not site.startswith(str(providers[owner][0].resolve()) + ':'):
+                raise ValueError(f'wrong definition for {owner} at {site}')
+            calls = []
+        elif owner is not None and line.startswith('PHASE-CALL '):
+            target = line.split(' ', 2)[2]
+            if target in providers[owner][1] or target in joins:
+                calls.append(target)
+    else:
+        raise ValueError('missing phase summary')
+    if seen != providers.keys():
+        raise ValueError(f'missing phase definitions: {providers.keys() - seen}')
+
+
+def check_migrations(args, commands):
+    """Check the two independent recut controllers and their local row builders."""
+    geom = Path('src/Geom')
+    recut = geom / 'Cartesian/CartesianRecut.cpp'
+    leaves = geom / 'DyadicTree/LeafRepartition.cpp'
+    transition = geom / 'Transition/MeshTransition.cpp'
+    native = geom / 'Transition/NativeMeshTransition.cpp'
+    moving = geom / 'TreeOverset/NativeMigration.cpp'
+    cauchy = Path('src/Cauchy')
+    queued = cauchy / 'Geometry/GeometryRedistribution.cpp'
+    simulation = cauchy / 'Core/Simulation_Migration.cpp'
+    overset = cauchy / 'Core/Simulation_Overset.cpp'
+    fitted = cauchy / 'Geometry/StaticTreeOverset.cpp'
+    manager = geom / 'TreeOverset/TreeOversetManager.hpp'
+    runtime = Path('src/DNDS/Runtime/Communication')
+    sources = [checked_source(commands, file) for file in (
+        simulation, overset, fitted, queued, recut, leaves, moving, transition, native,
+        runtime / 'RowTransfer.cpp', runtime / 'RowTransfer_Route.cpp')]
+    local = {
+        leaves: ('Contribute', 'Pack', 'MakeRoute', 'Publish'),
+        recut: ('CompactRows', 'PackSupport', 'UnpackSupport'),
+        native: ('Describe', 'Compute', 'Request', 'Finish', 'NeedsSupport', 'InstallSupport',
+                 'PrepareFollows', 'DiscoverLeaders', 'AssignFollowers', 'PrepareCounts', 'BindDestination',
+                 'FinishNumbering', 'DiscoverReferences', 'CompactLookups', 'ConsumeLookups',
+                 'DescribePayloads', 'AcceptPayloads', 'PrepareRelations', 'FinishRelations',
+                 'PreparePayloads', 'PublishPayloads'),
+        geom / 'Transition/CompanionRows.hpp': ('Describe', 'Prepare', 'Finish'),
+        geom / 'Setup/MeshPulls.hpp': ('Pull', 'ResolveRequests', 'RetirePulls'),
+    }
+    # Match distinct statements. Never infer the execution order of nested
+    # expressions from the order of their source locations. Both alternative
+    # foreground checkpoint branches must lie between the same post and join.
+    g = 'DNDS::Geom::'
+    migration = g + 'TreeOverset::(anonymous namespace)::'
+    tree = g + 'Cartesian::(anonymous namespace)::'
+    step = g + 'PreparedMeshTransition::PrepareBatch'
+    keys = g + 'DyadicTree::LeafRepartition::Round::'
+    payload = g + 'Setup::PayloadRound<unsigned int>::'
+    placement = migration + 'PlacementRound::'
+    begin = 'DNDS::Runtime::TransferGroup::Begin'
+    run = g + 'Setup::RunMeshPhases'
+    rows = geom / 'Setup/PartitionRows.hpp'
+    c = 'DNDS::Cauchy::'
+    providers = {
+        c + 'Simulation::ApplyPendingRedistribution':
+            (simulation, [c + 'PreparedGeometryRedistribution::PrepareBatch',
+                          c + 'FiniteVolumePreparation::Redistribute', c + 'DomainInitialization::Migrate',
+                          c + 'PreparedGeometryRedistribution::Publish']),
+        c + 'Simulation::UpdateTreeOverset': (overset, [c + 'TreeOversetRuntime::Update']),
+        'DNDS::Cauchy::PreparedGeometryRedistribution::PrepareBatch':
+            (queued, [g + 'MixedMeshTransition::PrepareBatch']),
+        g + 'MixedMeshTransition::PrepareBatch':
+            (recut, [g + 'Cartesian::PrepareRecuts', step, g + 'PreparedMeshTransition::Batch::PrepareParentRows']),
+        g + 'Cartesian::PrepareRecuts':
+            (recut, [tree + 'SubmitLeaves', step, tree + 'AssembleSpaces',
+                     g + 'PreparedMeshTransition::Batch::PrepareParentRows']),
+        g + 'TreeOverset::UnifiedMigration::Prepare':
+            (moving, [placement + 'PostCounts', migration + 'ForegroundPlan::Prepare',
+                      placement + 'WaitCounts', placement + 'Submit', step, step, placement + 'WaitPayload']),
+        step: (transition, [step + 'Impl']),
+        step + 'Impl': (transition, [g + 'NativeMeshTransition::MoveCaptured',
+                                     g + 'NativeMeshTopology::BuildBatch', g + 'NativeMeshAssembler::BuildBatch']),
+        g + 'NativeMeshTransition::MoveCaptured': (native, [g + 'NativeMeshTransition::RunOwned']),
+        g + 'NativeMeshTransition::RunOwned':
+            (native, [g + 'MeshTransitionDetail::CompleteNodeSupports', run, run]),
+        tree + 'SubmitLeaves': (recut, [keys + 'Submit']),
+        tree + 'AssembleSpaces': (recut, [keys + 'Wait']),
+        keys + 'Submit': (leaves, [payload + 'Submit']),
+        keys + 'Wait': (leaves, [payload + 'Wait', 'DNDS::Runtime::RowTransferPlan::KnownGroups']),
+        payload + 'Submit': (rows, [payload + 'Begin']),
+        payload + 'Begin': (rows, [begin]),
+        payload + 'Wait': (rows, ['DNDS::Runtime::TransferOperation::Wait']),
+        placement + 'PostCounts': (moving, ['MPI_Ialltoall']),
+        placement + 'WaitCounts': (moving, ['MPI_Wait']),
+        placement + 'Submit': (moving, ['DNDS::Runtime::FixedBindingBatch::Prepare', begin]),
+        placement + 'WaitPayload': (moving, ['DNDS::Runtime::TransferOperation::Wait']),
+    }
+    # Virtual dispatch ends at the interface. Require each concrete override
+    # and the dimension-specific manager call sites as independent roots.
+    recut_drivers = []
+    for dim in (2, 3):
+        owner = c + f'(anonymous namespace)::RuntimeOwner<{dim}>::'
+        tree_manager = g + f'TreeOverset::TreeOversetManager<{dim}>::'
+        move = g + f'TreeOverset::UnifiedMigration<{dim}>::Prepare'
+        partition = g + f'TreeOverset::UnifiedPartition<{dim}>::'
+        admit = g + f'TreeOverset::MotionInterval<{dim}>::Admit'
+        providers[owner + 'Update'] = (fitted, [
+            tree_manager + 'PrepareNext', g + f'TreeOverset::ActiveAssembly<{dim}>::Build',
+            owner + 'Project', f'DNDS::CFV::CellAverageTransferPlan<{dim}>::Prepare', owner + 'Publish'])
+        providers[tree_manager + 'PrepareNext'] = (manager, [tree_manager + 'Prepare'])
+        providers[tree_manager + 'Prepare'] = (manager, [
+            admit, partition + 'Prepare', partition + 'Decide', move,
+            admit, partition + 'Prepare'])
+        providers[move] = providers[g + 'TreeOverset::UnifiedMigration::Prepare']
+        recut_drivers.extend([tree_manager + 'Prepare', move])
+    result = subprocess.run([str(args.checker.resolve()), '--annotated-only', '--jobs=4', '--phase-calls',
+                             *('--root-file=' + str(path.resolve()) for path in local),
+                             *('--phase-owner=' + name for name in providers),
+                             *('--forbid-loop-waits=' + name for name in recut_drivers),
+                             '--forbid-loop-waits=' + c + 'Simulation::ApplyPendingRedistribution',
+                             '--forbid-loop-waits=' + c + 'Simulation::UpdateTreeOverset',
+                             '--forbid-loop-waits=DNDS::Cauchy::PreparedGeometryRedistribution::PrepareBatch',
+                             '--forbid-loop-waits=' + g + 'Cartesian::PrepareRecuts',
+                             '--forbid-loop-waits=' + g + 'MixedMeshTransition::PrepareBatch',
+                             '--forbid-loop-waits=' + migration + 'ForegroundPlan::Prepare',
+                             '--forbid-loop-waits=' + migration + 'ForegroundPlan::Publish',
+                             '--forbid-loop-waits=' + keys + 'Submit',
+                             '--forbid-loop-waits=' + keys + 'Wait',
+                             '--forbid-loop-waits=' + g + 'NativeMeshTransition::MoveCaptured',
+                             '-p', str(args.database.resolve()), *map(str, sources)],
+                            text=True, stdout=subprocess.PIPE)
+    lines = result.stdout.splitlines()
+    if result.returncode:
+        print(result.stdout.partition('EFFECT-OWNER ')[0])
+        return result.returncode
+    if 'LOOP-GATE rejected=0 unmatched=0' not in lines:
+        raise ValueError('missing migration loop check')
+    # A premature completion must fail even in a provider where the
+    # expected sequence has no completion at all.
+    joins = {keys + 'Wait', payload + 'Wait', placement + 'WaitCounts', placement + 'WaitPayload',
+             'DNDS::Runtime::TransferOperation::Wait', 'MPI_Wait', 'MPI_Waitall'}
+    check_phase_order(lines, providers, joins)
+    roots = [line for line in lines if line.startswith('ROOT ')]
+    for path, names in local.items():
+        for name in names:
+            if not any(row.startswith(f'ROOT {path.resolve()}:') and row.endswith('::' + name) for row in roots):
+                raise ValueError(f'missing migration operator {name} in {path}')
+    effects = [line for line in lines if line.startswith('EFFECT ')]
+    for line in lines:
+        if line.startswith(('LOOP-SUMMARY ', 'LOOP-GATE ', 'PHASE-SUMMARY ', 'EFFECT ')):
+            print(line)
+    print(f'MIGRATION-OPERATORS roots={len(roots)} effects={len(effects)} sequences={len(providers)}')
+    return int(bool(effects))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--checker', type=Path, default=Path('workspace/runtime-check/dnds-communication-check'))
@@ -127,7 +295,7 @@ def main():
         result = check_unit(args, commands, directory / 'FiniteVolume_LimitedVRExecution.cpp', namespace,
                             {namespace + key: directory / 'LimitedVRInternal.hpp' for key in decisions},
                             ['--additional-root=::Pass::' + key for key in decisions])
-        return result or check_group_callbacks(args, commands)
+        return result or check_group_callbacks(args, commands) or check_migrations(args, commands)
     except (OSError, KeyError, ValueError, TypeError) as error:
         parser.error(str(error))
 

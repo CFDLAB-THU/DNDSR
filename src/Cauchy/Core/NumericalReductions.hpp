@@ -14,13 +14,22 @@ namespace DNDS::Cauchy
     /// All calls on a communicator must have matching order across ranks.
     class NumericalReductions
     {
+        friend class FiniteVolume;
+        friend class FiniteVolumePreparation;
         struct DeviceState;
         MPI_Comm _comm;
         std::shared_ptr<Runtime::CommunicationContext> _context;
         std::shared_ptr<DeviceState> _device;
-        void ReduceHost(int *, size_t, Runtime::Reduction) const;
-        void ReduceHost(int64_t *, size_t, Runtime::Reduction) const;
-        void ReduceHost(double *, size_t, Runtime::Reduction) const;
+        std::shared_ptr<RankExecution> _rank;
+        /// Detached tables for the candidate epoch. Only the NCCL
+        /// communicator may survive redistribution, never the scratch.
+        void DescribeNCCL(Runtime::Device device, Runtime::NCCLTransferProvider::Setup &request,
+                          OptionalRef<const NumericalReductions> source = {});
+        void AdoptNCCL(std::shared_ptr<Runtime::NCCLTransferProvider> provider);
+        void AttachRank(Runtime::Device device, std::shared_ptr<RankExecution> rank);
+        void ReduceHost(SpanView<int>, Runtime::Reduction) const;
+        void ReduceHost(SpanView<int64_t>, Runtime::Reduction) const;
+        void ReduceHost(SpanView<double>, Runtime::Reduction) const;
 
     public:
         explicit NumericalReductions(MPI_Comm comm) : _comm(comm) {}
@@ -76,7 +85,7 @@ namespace DNDS::Cauchy
         {
             static_assert(Op == Runtime::Reduction::Sum || Op == Runtime::Reduction::Min || Op == Runtime::Reduction::Max);
             if (_device)
-                return ReduceHost(values.data(), size_t(values.size()), Op);
+                return ReduceHost(values, Op);
             constexpr auto mpiOp = Op == Runtime::Reduction::Sum ? MPI::Reduction::Sum : Op == Runtime::Reduction::Min ? MPI::Reduction::Min
                                                                                                                        : MPI::Reduction::Max;
             MPI::AllreduceInPlace<mpiOp>(MPI::ContiguousView<T>{values.data(), size_t(values.size())}, _comm);

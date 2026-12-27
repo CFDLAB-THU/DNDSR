@@ -1,4 +1,5 @@
 #include "CartesianTreeCellFixture.hpp"
+#include "CartesianFixture.hpp"
 #include "CartesianGeometryCases.hpp"
 #include "Cauchy/Geometry/GeometryRedistribution.hpp"
 #include "Cauchy/Core/FieldMigration.hpp"
@@ -614,4 +615,142 @@ TEST_CASE("Cartesian recut preserves identity and groups mixed overlapping SFC m
         if constexpr (std::is_same_v<std::decay_t<decltype(geometry)>, C::CartesianDomainSource<2>>)
             same.cuts = geometry.space.Mesh().Topology().Directory().Cuts(); });
     CHECK_THROWS(Batch::Prepare(exhausted, same, 1, control));
+}
+
+namespace
+{
+    /// During mixed migration the first persistent payload is the leaf
+    /// permutation. Keep the actual request handles until their Waitall.
+    /// The native partition scan must occur inside that interval. Finally
+    /// both mesh kinds must enter the same parent-route admission.
+    struct MixedRecutProbe
+    {
+        bool enabled = false;
+        MPI_Request first = MPI_REQUEST_NULL;
+        bool submitted = false, scannedWhilePending = false, retired = false;
+        int parentPosts = 0, lastParents = 0;
+    };
+    thread_local MixedRecutProbe mixedRecut;
+}
+
+extern "C" int MPI_Startall(int count, MPI_Request requests[])
+{
+    const int code = PMPI_Startall(count, requests);
+    if (mixedRecut.enabled && count && !mixedRecut.submitted)
+    {
+        mixedRecut.first = requests[0];
+        mixedRecut.submitted = true;
+    }
+    return code;
+}
+
+extern "C" int MPI_Iscan(const void *input, void *out, int count, MPI_Datatype type,
+                         MPI_Op op, MPI_Comm comm, MPI_Request *request)
+{
+    if (mixedRecut.enabled && mixedRecut.submitted && !mixedRecut.retired)
+        mixedRecut.scannedWhilePending = true;
+    return PMPI_Iscan(input, out, count, type, op, comm, request);
+}
+
+extern "C" int MPI_Ialltoall(const void *in, int n, MPI_Datatype type, void *out, int m,
+                             MPI_Datatype result, MPI_Comm comm, MPI_Request *request)
+{
+    if (mixedRecut.enabled && type == MPI_INT && result == MPI_INT && (n == 1 || n == 2))
+        ++mixedRecut.parentPosts;
+    return PMPI_Ialltoall(in, n, type, out, m, result, comm, request);
+}
+
+extern "C" int MPI_Waitall(int count, MPI_Request requests[], MPI_Status statuses[])
+{
+    if (mixedRecut.enabled && count)
+    {
+        if (mixedRecut.submitted && !mixedRecut.retired)
+            for (int i = 0; i < count; ++i)
+                if (requests[i] == mixedRecut.first)
+                    mixedRecut.retired = true;
+        if (mixedRecut.parentPosts)
+        {
+            mixedRecut.lastParents = mixedRecut.parentPosts;
+            mixedRecut.parentPosts = 0;
+        }
+    }
+    return PMPI_Waitall(count, requests, statuses);
+}
+
+TEST_CASE("Mixed migration starts tree keys before native placement and admits all parent routes together")
+{
+    using Batch = C::PreparedGeometryRedistribution;
+    const DNDS::MPIInfo world(MPI_COMM_WORLD);
+    if (world.size < 2)
+        return;
+    auto control = R::CommunicationContext::Duplicate(world.comm);
+    // At four ranks test a reversed shared pair and disjoint pairs. Also
+    // include a placement with an excluded rank and a shared middle rank.
+    for (int mode = 0; mode < (world.size >= 4 ? 3 : 1); ++mode)
+    {
+        std::vector<std::optional<Batch::Request>> slots(2);
+        std::array<std::optional<C::PreparedDomainGeometry>, 2> sources;
+        std::array<C::DomainRedistributionInput, 2> inputs{DNDS::Geom::ReorderInput{}, C::CartesianSfcRedistribution{}};
+        for (size_t k = 0; k < slots.size(); ++k)
+        {
+            const int start = k ? mode : 0;
+            const bool member = world.rank == start || world.rank == start + 1;
+            MPI_Comm comm = MPI_COMM_NULL;
+            MPI_Comm_split(world.comm, member ? 0 : MPI_UNDEFINED, k ? -world.rank : world.rank, &comm);
+            if (!member)
+                continue;
+            auto context = R::CommunicationContext::Duplicate(comm);
+            MPI_Comm_free(&comm);
+            if (!k)
+            {
+                auto mesh = CauchyTest::PeriodicQuads(DNDS::MPIInfo(context->Communicator()), 4);
+                sources[k].emplace(mesh);
+                auto &request = std::get<DNDS::Geom::ReorderInput>(inputs[k]);
+                request.explicitMaps.push_back({DNDS::Geom::EntityKind::Cell, std::vector<int>(size_t(mesh->NumCell()), 1)});
+            }
+            else
+            {
+                sources[k].emplace(RecutSource<2>(context));
+                sources[k]->VisitSource([&](const auto &geometry)
+                                        {
+                    if constexpr (std::is_same_v<std::decay_t<decltype(geometry)>, C::CartesianDomainSource<2>>)
+                        inputs[k] = Cuts(geometry.space); });
+            }
+            slots[k].emplace(Batch::Request{*sources[k], inputs[k], 1, context});
+        }
+        // Reject after the tree payload posts, drain all matched requests
+        // and reuse the same tag namespace on the retry.
+        auto &targets = std::get<DNDS::Geom::ReorderInput>(inputs[0]).explicitMaps;
+        if (!world.rank)
+            targets.front().targetRanks.front() = -1;
+        mixedRecut = {true};
+        CHECK_THROWS(Batch::PrepareBatch(control, slots));
+        mixedRecut.enabled = false;
+        if (slots[1])
+        {
+            CHECK(mixedRecut.submitted);
+            CHECK(mixedRecut.retired);
+        }
+        if (!world.rank)
+            targets.front().targetRanks.front() = 1;
+        mixedRecut = {true};
+        auto plan = Batch::PrepareBatch(control, slots);
+        mixedRecut.enabled = false;
+        if (slots[0] && slots[1])
+            CHECK(mixedRecut.scannedWhilePending);
+        if (slots[1])
+            CHECK(mixedRecut.retired);
+        CHECK(mixedRecut.lastParents == int(bool(slots[0])) + int(bool(slots[1])));
+        if (slots[0])
+        {
+            const auto &transfer = plan->Transfer(0);
+            CHECK(transfer.Cells().SourceRows() == 8);
+            CHECK(transfer.Cells().DestinationRows() == (world.rank ? 16 : 0));
+            CHECK(transfer.Mesh().SourceMesh() == sources[0]->UnstructuredOwner());
+            CHECK(transfer.Mesh().DestinationMesh()->NumCell() == transfer.Cells().DestinationRows());
+        }
+        if (slots[1])
+            RequireRecut(plan->Transfer(1), std::get<C::CartesianSfcRedistribution>(inputs[1]).cuts);
+        plan->Publish();
+    }
 }

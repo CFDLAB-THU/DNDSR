@@ -1,6 +1,6 @@
 #include "Geom/Unstructured/UnstructuredMeshHelpers.hpp"
 #include "Geom/Setup/MeshGroup.hpp"
-#include "Geom/Setup/PreparationBatch.hpp"
+#include "Geom/Refinement/OwnedRefinement.hpp"
 #include "Geom/Unstructured/OwnedPartition.hpp"
 #include "DNDS/Core/CommunicationAnnotations.hpp"
 
@@ -96,15 +96,31 @@ namespace DNDS::Geom
         {
             auto elevate = batch.Maxima([&](const auto &m)
                                         { return int(m.NeedsElevation(i)); });
-            Setup::PrepareGroups(control, batch.members, [&](Derivation &m)
-                                 {
-                auto &in=m.input;
-                if(elevate[m.slot])
-                    in.owned=NativeMeshRefinement::ElevateOwned(in.owned,in.mpi,build,true).owned; }, "order elevation rejected in another mesh");
-            Setup::PrepareGroups(control, batch.members, [&](Derivation &m)
-                                 {
-                auto &in=m.input;
-                if(i<in.bisect) in.owned=NativeMeshRefinement::BisectOwned(in.owned,in.mpi,build).owned; }, "bisection rejected in another mesh");
+            // Bisection consumes the elevated cones of this round. Neither
+            // phase publishes before all participating groups have succeeded.
+            for (bool elevation : {true, false})
+            {
+                RefinementInputs requests;
+                int any = 0;
+                MPI::LocalStage(control, [&]
+                                {
+                    requests.resize(inputs.size());
+                    for (Derivation &m : batch.members)
+                        if (elevation ? bool(elevate[m.slot]) : i < m.input.bisect)
+                        {
+                            requests[m.slot].emplace(OwnedRefinementInput{m.input.owned, m.mpi, build, elevation});
+                            any = 1;
+                        } });
+                if (!MPI::AllreduceValue<MPI::Reduction::Max>(any, control.comm))
+                    continue;
+                auto results = elevation ? ElevateOwnedBatch(control, batch.Context(), requests)
+                                         : BisectOwnedBatch(control, batch.Context(), requests);
+                MPI::LocalStage(control, [&]
+                                {
+                    for (Derivation &m : batch.members)
+                        if (results[m.slot])
+                            m.input.owned = std::move(results[m.slot]->owned); });
+            }
         }
         std::vector<std::optional<NativeOwnedMeshData>> results;
         MPI::LocalStage(control, [&]

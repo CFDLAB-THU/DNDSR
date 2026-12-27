@@ -1,4 +1,4 @@
-#include "Geom/Cartesian/CartesianRecut.hpp"
+#include "Geom/Transition/MixedMeshTransition.hpp"
 #include "Geom/Cartesian/CartesianSolidSnapshot.hpp"
 #include "Geom/Cartesian/CartesianTreeArchiveData.hpp"
 #include "Geom/Setup/MeshGroup.hpp"
@@ -195,10 +195,10 @@ namespace DNDS::Geom::Cartesian
 
         /// Reuse the member's oriented face incidence through a pure SFC
         /// permutation. A supplied route already has its destination space.
-        void Repartition(Batch &batch)
+        using Leaves = DyadicTree::LeafRepartition;
+
+        void SubmitLeaves(Batch &batch, std::optional<Leaves::Round> &pending)
         {
-            using Leaves = DyadicTree::LeafRepartition;
-            using Space = CartesianSpaceBatch;
             std::vector<std::optional<Leaves::Input>> requests;
             MPI::LocalStage(batch.control, [&]
                             {
@@ -210,7 +210,14 @@ namespace DNDS::Geom::Cartesian
                             constexpr int dim = std::decay_t<decltype(request)>::dimension;
                             requests[m.slot].emplace(Leaves::Request<dim>{request.space.Mesh().Topology(), m.cuts});
                         }, m.input); });
-            auto trees = Leaves::PrepareBatch(batch.control, batch.Context(), requests);
+            pending.emplace(batch.control, batch.Context(), requests);
+            pending->Submit();
+        }
+
+        void AssembleSpaces(Batch &batch, Leaves::Round &pending)
+        {
+            using Space = CartesianSpaceBatch;
+            auto trees = pending.Wait();
             std::vector<Space::Slot> slots;
             MPI::LocalStage(batch.control, [&]
                             {
@@ -228,7 +235,7 @@ namespace DNDS::Geom::Cartesian
             MPI::LocalStage(batch.control, [&]
                             {
                 for (Member &m : batch.members)
-                    if (requests[m.slot])
+                    if (trees[m.slot])
                         std::visit([&](auto &state)
                         {
                             constexpr int dim = std::decay_t<decltype(state)>::dimension;
@@ -299,10 +306,14 @@ namespace DNDS::Geom::Cartesian
         }
     }
 
-    std::vector<std::optional<CartesianRecut::Result>> CartesianRecut::PrepareBatch(
+    static MixedMeshTransition PrepareRecuts(
         const MPIInfo &control, const std::shared_ptr<Runtime::CommunicationContext> &context,
-        const std::vector<std::optional<Input>> &inputs)
+        const std::vector<std::optional<Recut::Input>> &inputs,
+        OptionalRef<const std::vector<std::optional<PreparedMeshTransition::Request>>> meshes,
+        const std::vector<std::shared_ptr<Runtime::CommunicationContext>> &meshDomains)
     {
+        using Result = Recut::Result;
+        std::optional<PreparedMeshTransition::Batch> native;
         Batch batch(control, context, inputs);
         std::array<int, 2> needed{};
         for (Member &member : batch.members)
@@ -314,8 +325,6 @@ namespace DNDS::Geom::Cartesian
         MPI::AllreduceInPlace<MPI::Reduction::Max>(needed, control.comm);
         if (needed[0])
             WeightedCuts(batch);
-        if (needed[1])
-            Number(batch, false);
 
         std::array<int, 2> changes{};
         for (Member &member : batch.members)
@@ -324,8 +333,18 @@ namespace DNDS::Geom::Cartesian
             changes[1] |= member.cuts.empty(); // prebuilt route
         }
         MPI::AllreduceInPlace<MPI::Reduction::Max>(changes, control.comm);
+        std::optional<Leaves::Round> leaves;
         if (changes[0])
-            Repartition(batch);
+            SubmitLeaves(batch, leaves);
+        // Both builders borrow the common matching namespace. The posted
+        // key transfer keeps its own tag and leases until AssembleSpaces.
+        // Even a control-only rank participates in the same agreements.
+        if (meshes)
+            native.emplace(PreparedMeshTransition::PrepareBatch(context, *meshes));
+        if (needed[1])
+            Number(batch, false);
+        if (leaves)
+            AssembleSpaces(batch, *leaves);
         if (changes[0] || changes[1])
         {
             Replay(batch);
@@ -346,12 +365,20 @@ namespace DNDS::Geom::Cartesian
                 group.context = member.leaves ? member.leaves->Context() : TreeContext(member.input);
                 member.CompactRows(group.rows.emplace_back());
             } });
-        auto routes = Route::KnownGroups(control, std::move(groups));
+        auto routes = native ? native->PrepareParentRows(control, meshDomains, std::move(groups))
+                             : Route::KnownGroups(control, std::move(groups));
         MPI::LocalStage(control, [&]
                         {
             for (Member &member : batch.members)
                 results[member.slot].emplace(Result{std::move(member.geometry), std::move(routes[member.slot].front())}); });
-        return results;
+        return {std::move(native), std::move(results)};
+    }
+
+    std::vector<std::optional<CartesianRecut::Result>> CartesianRecut::PrepareBatch(
+        const MPIInfo &control, const std::shared_ptr<Runtime::CommunicationContext> &context,
+        const std::vector<std::optional<Input>> &inputs)
+    {
+        return PrepareRecuts(control, context, inputs, {}, {}).trees;
     }
 
     CartesianRecut::Result CartesianRecut::Prepare(const Input &input)
@@ -359,5 +386,37 @@ namespace DNDS::Geom::Cartesian
         const auto context = TreeContext(input);
         auto results = PrepareBatch(MPIInfo(context->Communicator()), context, {input});
         return std::move(*results.front());
+    }
+}
+
+namespace DNDS::Geom
+{
+    MixedMeshTransition MixedMeshTransition::PrepareBatch(
+        const std::shared_ptr<Runtime::CommunicationContext> &control,
+        const std::vector<std::optional<PreparedMeshTransition::Request>> &meshes,
+        const std::vector<std::shared_ptr<Runtime::CommunicationContext>> &meshDomains,
+        const std::vector<std::optional<Cartesian::CartesianRecut::Input>> &inputs)
+    {
+        DNDS_check_throw_info(control, "missing mesh transition control");
+        const MPIInfo mpi(control->Communicator());
+        std::array<int, 2> needed{};
+        MPI::LocalStage(mpi, [&]
+                        {
+            DNDS_check_throw_info(inputs.size() == meshes.size() && meshes.size() == meshDomains.size(),
+                                  "mixed transition slot count differs");
+            for (size_t i = 0; i < inputs.size(); ++i)
+            {
+                DNDS_check_throw_info(bool(meshes[i]) == bool(meshDomains[i]) && !(meshes[i] && inputs[i]),
+                                      "invalid mixed transition membership");
+                needed[0] |= bool(meshes[i]);
+                needed[1] |= bool(inputs[i]);
+            } });
+        MPI::AllreduceInPlace<MPI::Reduction::Max>(needed, mpi.comm);
+        if (needed[1])
+            return Cartesian::PrepareRecuts(mpi, control, inputs, needed[0] ? OptionalRef(meshes) : nullptr, meshDomains);
+
+        auto native = PreparedMeshTransition::PrepareBatch(control, meshes);
+        native.PrepareParentRows(mpi, meshDomains);
+        return {std::move(native), {}};
     }
 }

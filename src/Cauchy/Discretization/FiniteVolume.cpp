@@ -258,6 +258,7 @@ namespace DNDS::Cauchy
                                                   settings.implicit.collectiveChecks, settings.implicit.nIterCellSmoothScale,
                                                   input.equation.IsACM(), input.equation.HasRANS(), input.equation.HasMixture(),
                                                   settings.equation.source == "chemical", settings.execution.device == "cpu",
+                                                  settings.execution.communication, settings.execution.nonlinearReduction,
                                                   n.reconstruction == "variational", n.limiter == "LVR" && n.limitedVR.Active(),
                                                   n.resolvedCellOmega, n.firstLayerCenterWallDistance, n.wallModel.search.enabled,
                                                   !n.wallModel.archive.empty(), settings.immersedWall.Reconstructed(), settings.immersedWall.Stationary()});
@@ -478,6 +479,14 @@ namespace DNDS::Cauchy
         };
         const bool immersed = std::any_of(inputs.begin(), inputs.end(), [](const auto &input)
                                           { return input && input->settings.immersedWall.Reconstructed(); });
+        const auto needsNCCL = [&](const auto &input)
+        {
+            if (!input || (!execution && !input->redistribution))
+                return false; // Standalone host plans defer device selection to Placed.
+            const auto &s = input->settings.execution;
+            return (s.communication == "nccl" || s.nonlinearReduction == "nccl") &&
+                   (!input->redistribution || input->redistribution->context.device.space == R::MemorySpace::CUDA);
+        };
         enum
         {
             Count,
@@ -486,10 +495,12 @@ namespace DNDS::Cauchy
             NegativeGrouped,
             NoImmersed,
             NoImports,
-            NoStations
+            NoStations,
+            NoNCCL
         };
-        std::array<int, 7> extent{count, -count, grouped, -grouped, int(!immersed), int(!imports),
-                                  int(!std::any_of(inputs.begin(), inputs.end(), stations))};
+        std::array<int, 8> extent{count, -count, grouped, -grouped, int(!immersed), int(!imports),
+                                  int(!std::any_of(inputs.begin(), inputs.end(), stations)),
+                                  int(!std::any_of(inputs.begin(), inputs.end(), needsNCCL))};
         MPI::AllreduceInPlace<MPI::Reduction::Min>(extent, control.comm);
         DNDS_check_throw_info(extent[Count] >= 0 && extent[Count] == -extent[NegativeCount] && extent[Grouped] == -extent[NegativeGrouped],
                               "inconsistent finite-volume preparation slots or execution mode");
@@ -497,7 +508,7 @@ namespace DNDS::Cauchy
         std::vector<std::optional<Candidate>> slots;
         std::vector<std::optional<CFV::Detail::CellSmoothScalePreparation>> scales;
         std::vector<CFV::Detail::ParentColumns> volumeColumns;
-        std::vector<size_t> members, immersedMembers, stationMembers;
+        std::vector<size_t> members, immersedMembers, stationMembers, ncclMembers;
         std::vector<std::optional<WallModel::WallRayInput>> wallInputs;
         std::vector<std::optional<BoundaryUsage>> usage;
         std::vector<std::optional<FiniteVolume>> plans;
@@ -519,6 +530,7 @@ namespace DNDS::Cauchy
                     members.push_back(i);
                     if (input->settings.immersedWall.Reconstructed()) immersedMembers.push_back(i);
                     if (stations(input)) stationMembers.push_back(i);
+                    if (needsNCCL(input)) ncclMembers.push_back(i);
                 } }, "invalid finite-volume setup on another rank");
         MPI::AgreeGroupDescriptions(control, descriptions);
         descriptions.clear();
@@ -612,6 +624,54 @@ namespace DNDS::Cauchy
                 slots[i]->PrepareImmersedProvider();
                 if (auto elapsed = inputs[i]->seconds) *elapsed += MPI_Wtime() - started; }, "wall provider preparation failed on another group");
 
+        // Retain the source communicator through the detached candidate.
+        // Membership and peer order survive a recut. The new rows, field
+        // bindings and observed reduction buffers belong to the new epoch.
+        if (!extent[NoNCCL])
+        {
+            const auto started = MPI_Wtime();
+            auto device = execution ? execution->rank.Device() : R::Device::Host();
+            std::vector<R::NCCLTransferProvider::Setup> requests;
+            MPI::LocalStage(control, [&]
+                            {
+                requests.resize(2 * slots.size());
+                for (auto i : ncclMembers)
+                {
+                    auto &data = *slots[i]->data;
+                    const auto move = inputs[i]->redistribution;
+                    if (!execution)
+                        device = move->context.device;
+                    DNDS_check_throw_info(device.space == R::MemorySpace::CUDA && (!move || move->context.device == device),
+                                          "NCCL preparation requires the rank's CUDA device");
+                    auto &pending = data.preparedProviders.emplace();
+                    pending.device = device;
+                    if (data.settings.execution.communication == "nccl")
+                    {
+                        auto &halo = requests[2 * i];
+                        halo.context = data.metrics.Communication();
+                        if (move && move->source.Device() == device)
+                            halo.reuse = move->source._data->haloProvider;
+                    }
+                    if (data.settings.execution.nonlinearReduction == "nccl")
+                    {
+                        OptionalRef<const NumericalReductions> old;
+                        if (move && move->source.Device() == device)
+                            old = std::cref(move->source.Reductions());
+                        pending.reductions.emplace(data.metrics.Communication()).DescribeNCCL(device, requests[2 * i + 1], old);
+                    }
+                } }, "failed to prepare FV NCCL resources on another rank");
+            auto providers = R::NCCLTransferProvider::CreateBatch(control, device, requests);
+            const real share = ncclMembers.empty() ? 0 : (MPI_Wtime() - started) / ncclMembers.size();
+            for (auto i : ncclMembers)
+            {
+                auto &pending = *slots[i]->data->preparedProviders;
+                pending.halo = std::move(providers[2 * i]);
+                if (pending.reductions)
+                    pending.reductions->AdoptNCCL(std::move(providers[2 * i + 1]));
+                if (auto elapsed = inputs[i]->seconds)
+                    *elapsed += share;
+            }
+        }
         MPI::LocalStage(control, [&]
                         {
             for (auto i : stationMembers)
