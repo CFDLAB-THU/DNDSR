@@ -1,6 +1,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT
 #include "doctest.h"
 #include "Geom/DyadicTree/DistributedDyadicTree.hpp"
+#include "Geom/DyadicTree/LeafContacts.hpp"
 #include "Geom/DyadicTree/LeafRepartition.hpp"
 #include "DNDS/Runtime/Communication/DynamicRowTransfer.hpp"
 #include <set>
@@ -627,16 +628,17 @@ TEST_CASE("Contact balance distinguishes faces edges and corners at arbitrary lo
 
 namespace
 {
-    thread_local MPI_Comm leafGroup = MPI_COMM_NULL;
+    thread_local MPI_Comm leafGroup = MPI_COMM_NULL, secondGroup = MPI_COMM_NULL;
     thread_local int memberVotes = 0;
     struct LeafGroupProbe
     {
-        explicit LeafGroupProbe(MPI_Comm group)
+        explicit LeafGroupProbe(MPI_Comm group, MPI_Comm second = MPI_COMM_NULL)
         {
             leafGroup = group;
+            secondGroup = second;
             memberVotes = 0;
         }
-        ~LeafGroupProbe() { leafGroup = MPI_COMM_NULL; }
+        ~LeafGroupProbe() { leafGroup = secondGroup = MPI_COMM_NULL; }
     };
 
     template <int dim>
@@ -663,9 +665,131 @@ namespace
 
 extern "C" int MPI_Allreduce(const void *send, void *receive, int count, MPI_Datatype type, MPI_Op operation, MPI_Comm comm)
 {
-    if (leafGroup != MPI_COMM_NULL && leafGroup == comm)
+    if (comm == leafGroup || comm == secondGroup)
         ++memberVotes;
     return PMPI_Allreduce(send, receive, count, type, operation, comm);
+}
+
+extern "C" int MPI_Alltoall(const void *source, int send, MPI_Datatype sourceType, void *destination, int receive,
+                            MPI_Datatype destinationType, MPI_Comm comm)
+{
+    if (comm == leafGroup || comm == secondGroup)
+        ++memberVotes;
+    return PMPI_Alltoall(source, send, sourceType, destination, receive, destinationType, comm);
+}
+
+template <int dim>
+static void CompareContacts(const D::LeafContacts::Input<dim> &input)
+{
+    D::LeafFaceContacts<dim> expected;
+    D::BalanceCounters stats;
+    input.tree.Balance(input.mode, 0, &stats, false, input.periodicMask, &expected, input.budget);
+    CHECK(input.refine == std::vector<uint8_t>(size_t(input.tree.OwnedCount()), 0));
+    const auto &actual = *input.faces;
+    CHECK(actual.Matches(input.tree, input.periodicMask));
+    REQUIRE(actual.SideCount() == expected.SideCount());
+    for (size_t side = 0; side < expected.SideCount(); ++side)
+    {
+        REQUIRE(actual[side].count == expected[side].count);
+        for (unsigned i = 0; i < expected[side].count; ++i)
+        {
+            const auto &a = actual[side].neighbors[i], &b = expected[side].neighbors[i];
+            CHECK(a.key == b.key);
+            CHECK(a.owner == b.owner);
+            CHECK(a.local == b.local);
+        }
+    }
+    const auto &q = input.counters;
+    CHECK(q.probes == stats.queries.probes);
+    CHECK(q.remoteProbes == stats.queries.remoteProbes);
+    CHECK(q.servedQueries == stats.queries.servedQueries);
+    CHECK(q.peakPending <= input.budget);
+    CHECK(q.peakReceived <= input.budget);
+    CHECK(q.exchange.sentRows == stats.queries.exchange.sentRows);
+    CHECK(q.exchange.receivedRows == stats.queries.exchange.receivedRows);
+    CHECK(q.exchange.sentBytes == stats.queries.exchange.sentBytes);
+    CHECK(q.exchange.receivedBytes == stats.queries.exchange.receivedBytes);
+}
+
+TEST_CASE("Grouped leaf contacts preserve periodic incidences, refinement and bounded traffic on overlapping subsets")
+{
+    using Batch = D::LeafContacts;
+    const auto control = R::CommunicationContext::Duplicate(mpi.comm);
+    std::vector<Batch::Slot> slots(5);
+    CHECK_NOTHROW(Batch::Build(control, slots));
+    // Ranks 1,0 in reversed order and ranks 1,2 in natural order. Rank
+    // three participates only on control. At np=2 both groups are full.
+    MPI_Comm a = MPI_COMM_NULL, b = MPI_COMM_NULL;
+    MPI_Comm_split(mpi.comm, mpi.rank < 2 ? 0 : MPI_UNDEFINED, -mpi.rank, &a);
+    MPI_Comm_split(mpi.comm, mpi.size <= 2 || mpi.rank == 1 || mpi.rank == 2 ? 0 : MPI_UNDEFINED, mpi.rank, &b);
+    std::optional<D::DistributedDyadicTree<2>> plane, unbalanced;
+    std::optional<D::DistributedDyadicTree<3>> volume, root;
+    D::LeafFaceContacts<2> edges;
+    D::LeafFaceContacts<3> faces, rootFaces;
+    std::array<D::TreeQueryCounters, 5> counters;
+    std::array<std::vector<uint8_t>, 5> marks;
+    if (a != MPI_COMM_NULL)
+    {
+        const auto context = R::CommunicationContext::Adopt(a);
+        auto tree = D::DistributedDyadicTree<2>::Uniform(context, 6, 1, D::SfcOrdering::Hilbert);
+        const auto splitCorner = [](const auto &in)
+        {
+            std::vector<uint8_t> split(size_t(in.OwnedCount()));
+            for (DNDS::index i = 0; i < in.OwnedCount(); ++i)
+                split[i] = in.OwnedNode(i).anchor == std::array<uint32_t, 2>{0, 0};
+            return in.RefineOwned(split);
+        };
+        plane.emplace(splitCorner(tree));
+        unbalanced.emplace(splitCorner(*plane));
+        marks[0] = {7};
+        slots[0].emplace(Batch::Input<2>{*plane, D::BalanceMode::Full, 3, 1, counters[0], marks[0], std::ref(edges)});
+        slots[3].emplace(Batch::Input<2>{*unbalanced, D::BalanceMode::Face, 1, 2, counters[3], marks[3]});
+    }
+    if (b != MPI_COMM_NULL)
+    {
+        const auto context = R::CommunicationContext::Adopt(b);
+        volume.emplace(D::DistributedDyadicTree<3>::Uniform(context, 5, 1, D::SfcOrdering::Morton));
+        root.emplace(D::DistributedDyadicTree<3>::Uniform(context, 5, 0, D::SfcOrdering::Hilbert));
+        slots[2].emplace(Batch::Input<3>{*volume, D::BalanceMode::FaceEdge, 5, 8, counters[2], marks[2], std::ref(faces)});
+        slots[4].emplace(Batch::Input<3>{*root, D::BalanceMode::Face, 7, 1, counters[4], marks[4], std::ref(rootFaces)});
+    }
+    auto bad = slots;
+    if (!mpi.rank)
+        std::get<Batch::Input<2>>(*bad[0]).budget = 0;
+    CHECK_THROWS(Batch::Build(control, bad));
+    if (plane)
+        CHECK(marks[0] == std::vector<uint8_t>{7});
+    {
+        const LeafGroupProbe probe(plane ? plane->Context()->Communicator() : MPI_COMM_NULL,
+                                   volume ? volume->Context()->Communicator() : MPI_COMM_NULL);
+        Batch::Build(control, slots);
+        CHECK(memberVotes == 0);
+    }
+    if (plane)
+    {
+        CompareContacts(std::get<Batch::Input<2>>(*slots[0]));
+        // Only the coarse bottom right leaf touches a level-three leaf
+        // across the x seam. This slot has no face reply phase of its own.
+        REQUIRE(marks[3].size() == size_t(unbalanced->OwnedCount()));
+        for (DNDS::index i = 0; i < unbalanced->OwnedCount(); ++i)
+        {
+            const auto anchor = unbalanced->OwnedNode(i).anchor;
+            CHECK(marks[3][i] == uint8_t(anchor[0] == 32 && anchor[1] == 0));
+        }
+        CHECK(counters[3].peakReceived <= 2);
+        CHECK(counters[3].peakPending <= 2);
+    }
+    if (volume)
+    {
+        CompareContacts(std::get<Batch::Input<3>>(*slots[2]));
+        CompareContacts(std::get<Batch::Input<3>>(*slots[4]));
+    }
+    for (const auto &q : counters)
+    {
+        const auto sent = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(q.exchange.sentBytes, mpi.comm);
+        const auto received = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(q.exchange.receivedBytes, mpi.comm);
+        CHECK(sent == received);
+    }
 }
 
 TEST_CASE("Grouped leaf recuts preserve standalone key order on empty and permuted ranks")

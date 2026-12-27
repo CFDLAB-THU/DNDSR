@@ -659,6 +659,38 @@ Application-defined collective callbacks and device attachments still
 use the single-mesh API. Optional output-cache reconstruction can also
 enter a subgroup provider.
 
+### Initial Cartesian construction
+
+[ReadCartesianDomains](../../src/Cauchy/Core/DomainMesh.cpp) supplies
+one ordered table to [StaticMeshBatch](../../src/Geom/Cartesian/StaticMesh.cpp).
+Control ranks outside a membership supply empty slots. A member without
+leaves still participates in its tree's rounds. Each tree keeps its own
+dimension, root, periodic axes, ordering and refinement limits.
+
+1. [StaticTreeSizing](../../src/Geom/Cartesian/StaticTreeSizing.cpp)
+   marks local leaves. [ConstructionBatch](../../src/Geom/DyadicTree/ConstructionBatch.cpp)
+   collects the row and split counts for all participating trees. When
+   necessary, a first recut moves whole parents and their marks before
+   expansion. A second recut can place the children. A settled tree drops
+   out while others complete their dependent rounds.
+2. [LeafContacts](../../src/Geom/DyadicTree/LeafContacts.cpp) batches credit
+   offers, grants, probes and replies. The contact budget applies per tree
+   and rank. On the final balanced round, retain the oriented face contacts.
+   [BuildFresh](../../src/Geom/Cartesian/CartesianSpaceBatch.cpp) checks the
+   publication and periodic axes, builds the local faces and exchanges
+   ghost requests across the batch.
+3. [CartesianSolidBatch](../../src/Geom/Cartesian/CartesianSolidBatch.cpp)
+   sums counts and exact volume units in separate slots of one reduction.
+   One record exchange supplies both ghost activity and solid labels for
+   local face classification. Center masks and whole-box certificates use
+   different validation rules.
+
+The analytical path uses the control group throughout these rounds.
+Archive replay, imported wall queries, passive size sources and optional
+stationary wall repair still enter individual membership providers.
+`PrepareGroups` coordinates failure across those calls. It does not
+overlap their internal collectives.
+
 ### Cartesian placement and motion
 
 A pure SFC recut preserves global leaf ordinals. `CartesianRecut` first

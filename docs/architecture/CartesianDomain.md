@@ -20,9 +20,11 @@ centers at each stage and uses dependent ghost traces at full Cartesian faces.
 
 ## Generate a static mesh
 
-Both the Geom executable and Cauchy use
-`Geom::Cartesian::BuildStaticMesh<dim>`. Build the targets `cartesian_mesh`
-and `cauchy_solver`. From the build directory, the following commands write
+Cauchy passes all participating Cartesian inputs to
+[`StaticMeshBatch::Build`](../../src/Geom/Cartesian/StaticMeshBatch.hpp).
+The Geom executable calls the one-slot adapter `BuildStaticMesh<dim>`.
+Build the targets `cartesian_mesh` and `cauchy_solver`.
+From the build directory, the following commands write
 the same two geometry groups described below. The first also exports a
 VTKHDF view with cell side `h`, `Hole` and `kind` (0 fluid, 1 active forcing
 band, 2 solid hole).

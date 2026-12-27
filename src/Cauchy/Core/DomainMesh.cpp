@@ -1,7 +1,8 @@
 #include "Cauchy/Core/DomainMesh.hpp"
 #include "Cauchy/Geometry/BackgroundConstruction.hpp"
 #include "Cauchy/Discretization/ImmersedWall.hpp"
-#include "Cauchy/Geometry/PrepareCartesianDomainGeometry.hpp"
+#include "Geom/Cartesian/StaticMeshBatch.hpp"
+#include <cstdlib>
 #include "Cauchy/Core/Simulation.hpp"
 #include "Cauchy/IO/DomainGeometryArchive.hpp"
 #include "Geom/Cartesian/StaticMesh.hpp"
@@ -352,20 +353,33 @@ namespace DNDS::Cauchy
                     providers.push_back(i);
                 } });
         auto policies = Runtime::CommunicationPolicies::Prepare(control, settings);
-        // Tree refinement still owns its dependent, subgroup-specific rounds.
-        Geom::Setup::PrepareGroups(control, providers, [&](size_t i)
-                                   {
-            const auto &in=*inputs[i];
-            const auto &mesh=in.domain.settings.mesh;
-            const auto &request=requests[i];
-            const real start=MPI_Wtime();
-            results[i].emplace(PrepareCartesianDomainGeometry(mesh.dimension, request.posed?*request.posed:mesh.cartesian,
-                                  policies[i],in.progress,request.motion,request.cap));
-            in.timings.meshPreparation=MPI_Wtime()-start; }, "Cartesian mesh construction failed on another group");
+        using Batch = Geom::Cartesian::StaticMeshBatch;
+        std::vector<Batch::Slot> slots;
         MPI::LocalStage(control, [&]
                         {
-            for(auto i:providers)
-                TreeInput::Validate(inputs[i]->domain.settings,*results[i]); });
+            slots.resize(inputs.size());
+            const bool profile = std::getenv("DNDS_CAUCHY_PROFILE_CARTESIAN_SETUP") != nullptr;
+            for (auto i : providers)
+            {
+                const auto &in = *inputs[i];
+                const auto &mesh = in.domain.settings.mesh;
+                const auto &request = requests[i];
+                slots[i].emplace(Batch::Input{mesh.dimension, request.posed ? *request.posed : mesh.cartesian,
+                                              policies[i], in.progress, profile, request.motion, request.cap});
+            } });
+        const real start = MPI_Wtime();
+        auto prepared = Batch::Build(context, slots);
+        const real elapsed = MPI_Wtime() - start;
+        MPI::LocalStage(control, [&]
+                        {
+            for (auto i : providers)
+            {
+                std::visit([&](auto &tree)
+                           { results[i].emplace(std::move(tree.space), std::move(tree.solid), nullptr, nullptr,
+                                                 std::move(tree.wall), std::move(tree.passive)); }, prepared[i].value());
+                TreeInput::Validate(inputs[i]->domain.settings, *results[i]);
+                inputs[i]->timings.meshPreparation = elapsed;
+            } });
         return results;
     }
 

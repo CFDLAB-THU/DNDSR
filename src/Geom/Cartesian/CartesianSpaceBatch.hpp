@@ -11,7 +11,9 @@ namespace DNDS::Geom::Cartesian
     /// the admitted leaf permutation and its destination tree through Build.
     class CartesianSpaceBatch
     {
+        struct Common;
         struct Member;
+        struct FreshMember;
 
     public:
         template <int dim>
@@ -22,6 +24,17 @@ namespace DNDS::Geom::Cartesian
             const Runtime::RowTransferPlan &leaves;
             const DyadicTree::DistributedDyadicTree<dim> &tree;
         };
+        template <int dim>
+        struct Fresh
+        {
+            static constexpr int dimension = dim;
+            const DyadicTree::DistributedDyadicTree<dim> &tree;
+            CartesianRoot<dim> root;
+            std::array<int32_t, 2 * dim> zones;
+            PeriodicAxes<dim> periodic;
+            const DyadicTree::LeafFaceContacts<dim> &contacts;
+        };
+        using FreshSlot = std::optional<std::variant<Fresh<2>, Fresh<3>>>;
         using Slot = std::optional<std::variant<Input<2>, Input<3>>>;
         using Result = std::optional<std::variant<CartesianCellSpace<2>, CartesianCellSpace<3>>>;
 
@@ -33,6 +46,11 @@ namespace DNDS::Geom::Cartesian
         template <int dim>
         static CartesianCellSpace<dim> OwnerPrefix(
             const CartesianCellSpace<dim> &source, const std::shared_ptr<Runtime::CommunicationContext> &destination);
+
+        /// Build from final balance contacts. Inputs and their publications stay
+        /// alive through this collective; absent slots denote nonmembers.
+        static std::vector<Result> BuildFresh(const std::shared_ptr<Runtime::CommunicationContext> &control,
+                                              const std::vector<FreshSlot> &inputs);
 
         /// Exchange face neighbors in one round, then request the new ghost
         /// rows in another. Only local slots return a prepared publication.

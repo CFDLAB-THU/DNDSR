@@ -154,7 +154,11 @@ assembly. The published mesh owns its compact topology independently.
 Set `DNDS_CAUCHY_PROFILE_CARTESIAN_SETUP=1` on all ranks for a
 `CartesianSetupMax` JSON line. Each value is a separate rank maximum.
 Times cover sizing, refinement repartition, balance outside contact discovery,
-contacts across all rounds, assembly, cell space and mask preparation.
+contacts, assembly and mask preparation. During grouped construction,
+`assembly_s` includes cell numbering and halo setup, and the compatibility
+field `cell_space_s` is zero. Each participating slot reports the shared
+phase elapsed time. Do not sum it over domains. The detailed sizing
+counters describe the final sizing pass for that tree.
 The counters include locally issued and remotely routed probes, serviced
 queries, peak buffered remote rows, sent record bytes and world-box counts.
 The byte counts exclude transport overhead. Successful reuse gives zero

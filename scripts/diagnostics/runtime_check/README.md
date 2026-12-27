@@ -395,6 +395,22 @@ change to control flow needs review. Inspect the phase witnesses and use
 the [PMPI test](../../../test/cpp/Cauchy/CartesianTreeMigrationCases.cpp)
 to check actual starts, waits, failed preparation and retry.
 
+### Initial Cartesian construction
+
+`check_tree_construction` requires the path from `ReadCartesianDomains`
+through `StaticMeshBatch::Build`, sizing, balance, fresh cell spaces and
+solid masks. It checks selected local entry points and loops over independent
+slots. A loop that advances to a finer level or another credit round has
+a dependency on the previous result. Those loops are reviewed separately.
+
+The checker counts calls to `PrepareGroups` at the remaining archive,
+imported wall, passive field and repair boundaries. It cannot establish
+the behavior of an erased size callback. The analytical ingress test in
+[CartesianTreeMigrationCases.cpp](../../../test/cpp/Cauchy/CartesianTreeMigrationCases.cpp)
+intercepts blocking all-reductions and all-gathers on communicators other
+than the supplied control group. It permits shared decisions and exercises
+reversed and overlapping memberships, empty owners and rejected input.
+
 Direct calls, constructors and local-object destructors are traversed, including template instances and
 reachable non-system header definitions. It reports shortest discovered paths
 to recognized distributed operations, indirect and virtual calls, and calls

@@ -3,6 +3,8 @@
 #include "Geom/Setup/PartitionOrder.hpp"
 #include "DNDS/Core/CommunicationAnnotations.hpp"
 #include "DNDS/MPI/ControlRanks.hpp"
+#include <iomanip>
+#include <sstream>
 
 namespace DNDS::Geom::Cartesian
 {
@@ -117,7 +119,77 @@ namespace DNDS::Geom::Cartesian
     template CartesianCellSpace<3> CartesianSpaceBatch::OwnerPrefix(
         const CartesianCellSpace<3> &, const std::shared_ptr<Runtime::CommunicationContext> &);
 
-    struct CartesianSpaceBatch::Member : Setup::MeshMember
+    struct CartesianSpaceBatch::Common : Setup::MeshMember
+    {
+        std::vector<Setup::MeshRecord> outgoing, received;
+        std::vector<Setup::GhostRows> routes{1};
+        std::vector<index> ghosts;
+        std::optional<EntitySpace> owned;
+        std::variant<std::monostate, CartesianTreeMesh<2>, CartesianTreeMesh<3>> mesh;
+
+        explicit Common(MPIInfo group) : MeshMember(group) {}
+
+        template <int dim>
+        void AssembleMesh(const DyadicTree::DistributedDyadicTree<dim> &tree, CartesianRoot<dim> root,
+                          std::array<int32_t, 2 * dim> zones, PeriodicAxes<dim> periodic,
+                          const DyadicTree::LeafFaceContacts<dim> &contacts)
+        {
+            auto global = std::make_shared<GlobalOffsetsMapping>();
+            auto &offsets = global->ROffsets();
+            offsets.push_back(0);
+            for (int peer = 0; peer < mpi.size; ++peer)
+            {
+                const auto length = tree.RankLeafCount(peer);
+                global->RLengths().push_back(length);
+                offsets.push_back(CheckedSize::Add(offsets.back(), length));
+            }
+            const auto count = tree.OwnedCount();
+            auto empty = std::make_shared<OffsetAscendIndexMapping>(offsets[mpi.rank], count, OffsetAscendIndexMapping::OwnedOnly{mpi.size});
+            Runtime::VersionTracker versions;
+            EntitySpace cells(EntityKind::Cell, mpi, count, 0, std::make_shared<const uint8_t>(0), versions.Stamp(), global, empty, versions);
+            cells._publishedMaps = true;
+            cells._communication = tree.Context();
+            owned.emplace(std::move(cells));
+            using Mesh = CartesianTreeMesh<dim>;
+            mesh = Mesh(Mesh::AssembleLocal(tree, root, zones, periodic, contacts));
+            const auto geometry = std::get<Mesh>(mesh).AcquireRead();
+            const auto view = geometry.HostView();
+            ghosts.reserve(size_t(view.localCells - count));
+            for (index i = 0; i < view.localCells; ++i)
+            {
+                const auto owner = view.cellOwners(i, 0), local = view.cellOwners(i, 1);
+                DNDS_check_throw_info(owner >= 0 && owner < mpi.size && local >= 0 &&
+                                          local < global->RLengths().at(size_t(owner)),
+                                      "invalid Cartesian cell owner row");
+                if (i < count)
+                    DNDS_check_throw_info(owner == mpi.rank && local == i, "Cartesian owned order differs from tree");
+                else
+                {
+                    const auto id = offsets.at(size_t(owner)) + local;
+                    DNDS_check_throw_info(owner != mpi.rank && (ghosts.empty() || ghosts.back() < id),
+                                          "Cartesian ghost order is not canonical");
+                    ghosts.push_back(id);
+                }
+            }
+            routes.front().Request(*owned, ghosts, mpi.size, 0, outgoing);
+        }
+
+        template <class Request>
+        void Publish(std::vector<Result> &results, const Request &input)
+        {
+            Setup::GhostRows::Resolve(routes, received);
+            auto mapping = routes.front().Publish(owned->_global->ROffsets()[mpi.rank], owned->NumOwned(), std::move(ghosts));
+            auto cells = owned->WithGhostMap(std::move(mapping));
+            std::visit([&](const auto &r)
+                       {
+                constexpr int dim = std::decay_t<decltype(r)>::dimension;
+                using Space = CartesianCellSpace<dim>;
+                auto state = std::make_shared<typename Space::State>(std::move(std::get<CartesianTreeMesh<dim>>(mesh)), std::move(cells));
+                results[slot].emplace(Space(std::move(state))); }, input);
+        }
+    };
+
+    struct CartesianSpaceBatch::Member : Common
     {
         using Contact = RecutContact;
         using Request = Slot::value_type;
@@ -125,17 +197,11 @@ namespace DNDS::Geom::Cartesian
         Setup::PartitionOrder order;
         std::tuple<std::vector<Setup::PartitionColumn<Contact>>> payloads;
         Runtime::Array<Contact> incoming;
-        std::vector<Setup::MeshRecord> outgoing, received;
-        std::vector<Setup::GhostRows> routes{1};
-        std::vector<index> ghosts;
-        std::optional<EntitySpace> owned;
-        std::variant<std::monostate, CartesianTreeMesh<2>, CartesianTreeMesh<3>> mesh;
 
         explicit Member(const Request &request)
-            : MeshMember(MPIInfo(std::visit([](const auto &r)
-                                            { return r.tree.Context()->Communicator(); }, request))),
+            : Common(MPIInfo(std::visit([](const auto &r)
+                                        { return r.tree.Context()->Communicator(); }, request))),
               input(request) {}
-
         std::string Describe() const { return std::to_string(input.index()); }
 
         template <int dim>
@@ -201,13 +267,6 @@ namespace DNDS::Geom::Cartesian
             DNDS_check_throw_info(offsets.back() == r.source.Cells().NumGlobal() && index(incoming.RowCount()) == count,
                                   "Cartesian recut changed the number of leaves");
             const index first = offsets[mpi.rank];
-            auto empty = std::make_shared<OffsetAscendIndexMapping>(first, count, OffsetAscendIndexMapping::OwnedOnly{mpi.size});
-            Runtime::VersionTracker versions;
-            EntitySpace cells(EntityKind::Cell, mpi, count, 0, std::make_shared<const uint8_t>(0), versions.Stamp(), global, empty, versions);
-            cells._publishedMaps = true;
-            cells._communication = tree.Context();
-            owned.emplace(std::move(cells));
-
             DyadicTree::LeafFaceContacts<dim> contacts;
             contacts._sides.resize(CheckedSize::Multiply(size_t(count), size_t(2 * dim)));
             const auto read = incoming.Read();
@@ -232,15 +291,7 @@ namespace DNDS::Geom::Cartesian
                     side.neighbors[side.count++] = {record.template Key<dim>(), peer, local};
                 }
             }
-            using Mesh = CartesianTreeMesh<dim>;
-            auto state = Mesh::AssembleLocal(tree, previous.Root(), previous.BoundaryZones(), previous.Periodic(), contacts);
-            mesh = Mesh(std::move(state));
-            const auto geometry = std::get<Mesh>(mesh).AcquireRead();
-            const auto view = geometry.HostView();
-            ghosts.reserve(size_t(view.localCells - count));
-            for (index i = count; i < view.localCells; ++i)
-                ghosts.push_back(offsets.at(size_t(view.cellOwners(i, 0))) + view.cellOwners(i, 1));
-            routes.front().Request(*owned, ghosts, mpi.size, 0, outgoing);
+            AssembleMesh(tree, previous.Root(), previous.BoundaryZones(), previous.Periodic(), contacts);
         }
 
         DNDS_LOCAL_OPERATOR void RequestGhosts()
@@ -251,19 +302,69 @@ namespace DNDS::Geom::Cartesian
             incoming = {};
         }
 
-        DNDS_LOCAL_OPERATOR void Publish(std::vector<Result> &results)
+        DNDS_LOCAL_OPERATOR void Publish(std::vector<Result> &results) { Common::Publish(results, input); }
+    };
+
+    struct CartesianSpaceBatch::FreshMember : Common
+    {
+        using Request = FreshSlot::value_type;
+        const Request &input;
+        explicit FreshMember(const Request &request)
+            : Common(MPIInfo(std::visit([](const auto &r)
+                                        { return r.tree.Context()->Communicator(); }, request))),
+              input(request) {}
+
+        std::string Describe() const
         {
-            Setup::GhostRows::Resolve(routes, received);
-            auto mapping = routes.front().Publish(owned->_global->ROffsets()[mpi.rank], owned->NumOwned(), std::move(ghosts));
-            auto cells = owned->WithGhostMap(std::move(mapping));
+            std::ostringstream description;
+            description << input.index() << '/' << std::hexfloat;
             std::visit([&](const auto &r)
                        {
-                constexpr int dim = std::decay_t<decltype(r)>::dimension;
-                using Space = CartesianCellSpace<dim>;
-                auto state = std::make_shared<typename Space::State>(std::move(std::get<CartesianTreeMesh<dim>>(mesh)), std::move(cells));
-                results[slot].emplace(Space(std::move(state))); }, input);
+                r.root.Validate();
+                auto add = [&](double value) { description << (value == 0. ? 0. : value) << ','; };
+                for (auto value : r.root.origin) add(value);
+                for (auto row : r.root.axes) for (auto value : row) add(value);
+                add(r.root.side);
+                description << '/' << r.periodic.Mask() << '/';
+                for (auto zone : r.zones)
+                {
+                    DNDS_check_throw_info(zone >= 0, "Cartesian root boundary zones must be nonnegative");
+                    description << zone << ',';
+                } }, input);
+            return description.str();
         }
+        DNDS_LOCAL_OPERATOR void RequestGhosts()
+        {
+            std::visit([&](const auto &r)
+                       {
+                DNDS_check_throw_info(r.contacts.Matches(r.tree, r.periodic.Mask()) &&
+                                          r.contacts.SideCount() == CheckedSize::Multiply(size_t(r.tree.OwnedCount()), r.zones.size()),
+                                      "Cartesian fresh contacts do not match tree publication or periodicity");
+                auto root = r.root;
+                for (auto &value : root.origin) if (value == 0.) value = 0.;
+                for (auto &row : root.axes) for (auto &value : row) if (value == 0.) value = 0.;
+                AssembleMesh(r.tree, root, r.zones, r.periodic, r.contacts); }, input);
+        }
+        DNDS_LOCAL_OPERATOR void Publish(std::vector<Result> &results) { Common::Publish(results, input); }
     };
+
+    std::vector<CartesianSpaceBatch::Result> CartesianSpaceBatch::BuildFresh(
+        const std::shared_ptr<Runtime::CommunicationContext> &context, const std::vector<FreshSlot> &inputs)
+    {
+        DNDS_check_throw_info(context, "Cartesian fresh batch requires control context");
+        const MPIInfo control(context->Communicator());
+        Setup::MeshGroup<FreshMember> batch(control, context, inputs);
+        if (inputs.empty())
+            return {};
+        using Ghosts = Setup::MeshPhase<&FreshMember::RequestGhosts, Setup::MeshRecords<FreshMember>>;
+        Setup::RunMeshPhases<Ghosts>(batch);
+        std::vector<Result> results;
+        MPI::LocalStage(control, [&]
+                        {
+            results.resize(inputs.size());
+            for (FreshMember &member : batch.members) member.Publish(results); });
+        return results;
+    }
 
     std::vector<CartesianSpaceBatch::Result> CartesianSpaceBatch::Build(
         const MPIInfo &control, const std::vector<Slot> &inputs, std::shared_ptr<Runtime::CommunicationContext> context)

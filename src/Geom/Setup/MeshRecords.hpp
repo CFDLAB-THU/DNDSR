@@ -133,6 +133,9 @@ namespace DNDS::Geom::Setup
             return round;
         }
 
+        /// Common result of the admission vote, including receive-only ranks.
+        bool HasPayload() const { return !_offsets.empty(); }
+
         void Wait()
         {
             if (_offsets.empty())

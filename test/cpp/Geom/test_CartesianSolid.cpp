@@ -1,6 +1,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT
 #include "doctest.h"
 #include "Geom/Cartesian/CartesianSolid.hpp"
+#include "Geom/Cartesian/CartesianSolidBatch.hpp"
 #include "Geom/Cartesian/SizeField.hpp"
 #include "Geom/Cartesian/StaticMesh.hpp"
 #include "Geom/Cartesian/LogicalSymmetryPlane.hpp"
@@ -353,6 +354,102 @@ TEST_CASE("A prepared solid face resolver preserves different BC patches on one 
     { return int32_t(0); };
     body.faceZoneDefinition = "test-invalid-physical-zone";
     CHECK_THROWS(C::CartesianSolidMask<2>::Prepare(space, {body}));
+}
+
+TEST_CASE("Solid batch matches standalone across dimensions and subcommunicator membership")
+{
+    auto control = R::CommunicationContext::Duplicate(mpi.comm);
+    const auto space2 = MakeSpace<2>(D::SfcOrdering::Morton, 2);
+    const auto space3 = MakeSpace<3>(D::SfcOrdering::Hilbert, 1);
+    auto body = C::SolidBodyCertificate::Analytic(7, 4, G::AnalyticRegion::Sphere(2, {.5, .5, 0}, .3));
+    auto reference = C::CartesianSolidMask<2>::Prepare(space2, {body});
+    auto ref3 = C::CartesianSolidMask<3>::Prepare(space3, {});
+    MPI_Comm subgroup = MPI_COMM_NULL;
+    MPI_Comm_split(mpi.comm, mpi.rank % 2 == 0 ? 0 : MPI_UNDEFINED, mpi.rank, &subgroup);
+    std::optional<C::CartesianCellSpace<2>> subspace;
+    if (subgroup != MPI_COMM_NULL)
+    {
+        auto ctx = R::CommunicationContext::Duplicate(subgroup);
+        auto tree = D::DistributedDyadicTree<2>::Uniform(ctx, 6, 1, D::SfcOrdering::Morton);
+        subspace.emplace(C::CartesianCellSpace<2>::Build(C::CartesianTreeMesh<2>::Build(std::move(tree), {})));
+    }
+    using Batch = C::CartesianSolidBatch;
+    std::vector<Batch::Slot> slots(3);
+    slots[0].emplace(Batch::Input<2>{space2, {body}, {}});
+    slots[1].emplace(Batch::Input<3>{space3, {}, {}});
+    if (subspace)
+        slots[2].emplace(Batch::Input<2>{*subspace, {}, {}});
+    auto result = Batch::Build(control, std::move(slots));
+    REQUIRE(result[0]);
+    REQUIRE(result[1]);
+    CHECK(bool(result[2]) == bool(subspace));
+    const auto &actual = std::get<C::CartesianSolidMask<2>>(*result[0]);
+    const auto &actual3 = std::get<C::CartesianSolidMask<3>>(*result[1]);
+    CHECK(actual.Summary().cells == reference.Summary().cells);
+    CHECK(actual.Summary().volumeUnits == reference.Summary().volumeUnits);
+    CHECK(actual3.Summary().cells == ref3.Summary().cells);
+    const auto ar = actual.AcquireRead();
+    const auto rr = reference.AcquireRead();
+    const auto av = ar.HostView();
+    const auto rv = rr.HostView();
+    for (I row = 0; row < space2.Cells().NumLocal(); ++row)
+    {
+        CHECK(av.Record(row).kind == rv.Record(row).kind);
+        CHECK(av.Record(row).body == rv.Record(row).body);
+        CHECK(av.Record(row).zone == rv.Record(row).zone);
+        CHECK(av.faces.IsActive(row) == rv.faces.IsActive(row));
+    }
+    for (I row = 0; row < space2.Cells().NumOwned(); ++row)
+    {
+        const auto a = av.faces.CellFaces(row);
+        const auto b = rv.faces.CellFaces(row);
+        REQUIRE(a.size() == b.size());
+        for (size_t i = 0; i < a.size(); ++i)
+        {
+            CHECK(a[i].kind == b[i].kind);
+            CHECK(a[i].zone == b[i].zone);
+            CHECK(a[i].neighbor == b[i].neighbor);
+        }
+    }
+    result.clear();
+    subspace.reset();
+    if (subgroup != MPI_COMM_NULL)
+        MPI_Comm_free(&subgroup);
+}
+
+TEST_CASE("Center and certified solid rows share the batch halo with separate admission rules")
+{
+    using Batch = C::CartesianSolidBatch;
+    const auto control = R::CommunicationContext::Duplicate(mpi.comm);
+    const auto space = MakeSpace<2>(D::SfcOrdering::Morton, 2);
+    const auto &cells = space.Cells();
+    std::vector<C::SolidCellRecord> band(size_t(cells.NumOwned()), {3, 11, C::SolidCellKind::ForcingBand});
+    std::vector<C::SolidCellRecord> centers(size_t(cells.NumOwned()));
+    for (I i = 0; i < cells.NumOwned(); ++i)
+        if (cells.LocalToGlobal(i) % 2)
+            centers[i] = {7, 42, C::SolidCellKind::Hole};
+    std::vector<Batch::Slot> slots(2);
+    slots[0].emplace(Batch::Input<2>{space, {}, {}, std::cref(centers)});
+    slots[1].emplace(Batch::Input<2>{space, {}, {}, std::cref(band), true});
+    // A forcing band cannot be supplied as an immersed center decision.
+    CHECK_THROWS(C::CartesianSolidMask<2>::PrepareImmersed(space, band));
+    if (mpi.size > 1)
+    {
+        std::get<Batch::Input<2>>(*slots[0]).certifiedRows = !mpi.rank;
+        CHECK_THROWS(Batch::Build(control, slots));
+        std::get<Batch::Input<2>>(*slots[0]).certifiedRows = false;
+    }
+    const auto result = Batch::Build(control, std::move(slots));
+    const auto a = std::get<C::CartesianSolidMask<2>>(*result[0]).AcquireRead();
+    const auto b = std::get<C::CartesianSolidMask<2>>(*result[1]).AcquireRead();
+    for (I i = 0; i < cells.NumLocal(); ++i)
+    {
+        const bool hole = cells.LocalToGlobal(i) % 2;
+        CHECK(a.HostView().IsActive(i) == !hole);
+        CHECK(a.HostView().Record(i).zone == (hole ? 42 : 0));
+        CHECK(b.HostView().Record(i).kind == C::SolidCellKind::ForcingBand);
+        CHECK(b.HostView().IsActive(i));
+    }
 }
 
 int main(int argc, char **argv)

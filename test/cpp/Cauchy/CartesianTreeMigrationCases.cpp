@@ -4,6 +4,8 @@
 #include "Cauchy/Geometry/GeometryRedistribution.hpp"
 #include "Cauchy/Core/FieldMigration.hpp"
 #include "Cauchy/Core/Simulation.hpp"
+#include "Cauchy/Core/DomainMesh.hpp"
+#include "Cauchy/Geometry/PrepareCartesianDomainGeometry.hpp"
 #include <numeric>
 
 namespace
@@ -402,11 +404,13 @@ namespace
     // agreement and the explicitly grouped nonblocking route posts are legal.
     thread_local MPI_Comm recutControl = MPI_COMM_NULL;
     thread_local int recutMemberReductions = 0;
+    thread_local int recutMemberGathers = 0;
     struct RecutProbe
     {
         explicit RecutProbe(MPI_Comm control)
         {
             recutMemberReductions = 0;
+            recutMemberGathers = 0;
             recutControl = control;
         }
         ~RecutProbe() { recutControl = MPI_COMM_NULL; }
@@ -535,6 +539,122 @@ extern "C" int MPI_Allreduce(const void *in, void *out, int count, MPI_Datatype 
     if (recutControl != MPI_COMM_NULL && comm != recutControl)
         ++recutMemberReductions;
     return PMPI_Allreduce(in, out, count, type, op, comm);
+}
+
+extern "C" int MPI_Allgather(const void *in, int n, MPI_Datatype type, void *out, int m, MPI_Datatype result, MPI_Comm comm)
+{
+    if (recutControl != MPI_COMM_NULL && comm != recutControl)
+        ++recutMemberGathers;
+    return PMPI_Allgather(in, n, type, out, m, result, comm);
+}
+
+namespace
+{
+    template <int dim>
+    void CompareConstructed(const C::CartesianDomainSource<dim> &actual,
+                            const C::CartesianDomainSource<dim> &reference)
+    {
+        const auto &as = actual.space, &es = reference.space;
+        CHECK(as.Mesh().Topology().Directory().Cuts() == es.Mesh().Topology().Directory().Cuts());
+        CHECK(as.Mesh().Periodic() == es.Mesh().Periodic());
+        CHECK(as.Cells().NumOwned() == es.Cells().NumOwned());
+        REQUIRE(as.Cells().NumLocal() == es.Cells().NumLocal());
+        const auto ar = as.Mesh().AcquireRead(), er = es.Mesh().AcquireRead();
+        const auto a = ar.HostView(), e = er.HostView();
+        const auto am = actual.solid.AcquireRead(), em = reference.solid.AcquireRead();
+        CHECK(a.localFaces == e.localFaces);
+        for (I row = 0; row < a.localCells; ++row)
+        {
+            CHECK(a.CellKey(row) == e.CellKey(row));
+            CHECK(as.Cells().LocalToGlobal(row) == es.Cells().LocalToGlobal(row));
+            for (int col = 0; col < 2; ++col)
+                CHECK(a.cellOwners(row, col) == e.cellOwners(row, col));
+            const auto got = am.HostView().Record(row), want = em.HostView().Record(row);
+            CHECK(got.kind == want.kind);
+            CHECK(got.body == want.body);
+            CHECK(got.zone == want.zone);
+        }
+    }
+}
+
+TEST_CASE("Cartesian domain ingress coordinates independent analytical construction")
+{
+    const DNDS::MPIInfo world(MPI_COMM_WORLD);
+    const auto control = R::CommunicationContext::Duplicate(world.comm);
+    std::array<C::DomainConfig, 2> domains;
+    std::array<C::DomainSetupTimings, 2> timings;
+    std::array<std::shared_ptr<R::CommunicationContext>, 2> contexts;
+    std::vector<std::optional<C::DomainMeshInput>> inputs(2);
+    for (size_t slot = 0; slot < inputs.size(); ++slot)
+    {
+        auto &settings = domains[slot].settings.mesh;
+        settings.kind = "cartesian";
+        settings.dimension = slot ? 3 : 2;
+        auto &tree = settings.cartesian;
+        tree.height = 5;
+        tree.maximumLevel = slot ? 0 : 3;
+        tree.baseSize = slot ? 1. : .25;
+        tree.periodicAxes[0] = !slot;
+        if (!slot)
+        {
+            C::CartesianSolidRegionSettings solid;
+            solid.id = 7;
+            solid.zone = 17;
+            solid.region.center = {.5, .5, 0};
+            solid.region.radius = .21;
+            tree.solids.push_back(solid);
+            C::CartesianSizeRegionSettings region;
+            region.region.center = {.25, .25, 0};
+            region.region.radius = .2;
+            region.size = .125;
+            tree.sizeRegions.push_back(region);
+        }
+        // At four ranks, rank 3 is control-only, rank 1 participates in
+        // both groups, and the first group reverses its rank order. A 3D
+        // root-only mesh also leaves all but one group member empty.
+        const bool member = world.size <= 2 || (slot ? world.rank == 1 || world.rank == 2 : world.rank < 2);
+        MPI_Comm group = MPI_COMM_NULL;
+        MPI_Comm_split(world.comm, member ? 0 : MPI_UNDEFINED, slot ? world.rank : -world.rank, &group);
+        if (member)
+        {
+            contexts[slot] = R::CommunicationContext::Duplicate(group);
+            MPI_Comm_free(&group);
+            inputs[slot].emplace(C::DomainMeshInput{domains[slot], contexts[slot], timings[slot], {}});
+        }
+    }
+    // Local admission failure must reject on all control ranks, then permit
+    // retry with the same contexts and unchanged geometry inputs.
+    if (world.rank == 0)
+        domains[0].settings.mesh.kind = "bad-kind";
+    CHECK_THROWS(C::ReadCartesianDomains(control, inputs));
+    domains[0].settings.mesh.kind = "cartesian";
+    std::vector<std::optional<C::PreparedDomainGeometry>> actual;
+    {
+        RecutProbe probe(control->Communicator());
+        actual = C::ReadCartesianDomains(control, inputs);
+        CHECK(recutMemberReductions == 0);
+        CHECK(recutMemberGathers == 0);
+    }
+    for (size_t slot = 0; slot < inputs.size(); ++slot)
+    {
+        CHECK(bool(actual[slot]) == bool(inputs[slot]));
+        if (!inputs[slot])
+            continue;
+        const auto &settings = domains[slot].settings.mesh;
+        const auto expected = C::PrepareCartesianDomainGeometry(settings.dimension, settings.cartesian, contexts[slot]);
+        actual[slot]->VisitSource([&](const auto &got)
+                                  {
+            using Source = std::decay_t<decltype(got)>;
+            if constexpr (std::is_same_v<Source, C::CartesianDomainSource<2>> || std::is_same_v<Source, C::CartesianDomainSource<3>>)
+                expected.VisitSource([&](const auto &want)
+                                     {
+                    if constexpr (std::is_same_v<Source, std::decay_t<decltype(want)>>)
+                        CompareConstructed(got, want);
+                    else
+                        FAIL("Cartesian dimensions differ"); });
+            else
+                FAIL("expected Cartesian geometry"); });
+    }
 }
 
 TEST_CASE("Cartesian recut preserves identity and groups mixed overlapping SFC memberships")

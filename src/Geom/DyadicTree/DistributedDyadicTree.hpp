@@ -145,6 +145,7 @@ namespace DNDS::Geom::DyadicTree
     class LeafFaceContacts
     {
         friend class DistributedDyadicTree<dim>;
+        friend class LeafContacts;
         friend class Cartesian::CartesianSpaceBatch;
         struct Side
         {
@@ -173,6 +174,8 @@ namespace DNDS::Geom::DyadicTree
     class DistributedDyadicTree
     {
         friend class LeafRepartition;
+        friend class LeafContacts;
+        friend class ConstructionBatch;
         friend class Cartesian::CartesianSpaceBatch;
         using Key = DyadicNodeKey<dim>;
         struct State
@@ -333,7 +336,7 @@ namespace DNDS::Geom::DyadicTree
         }
 
         std::vector<uint8_t> FindContacts(BalanceMode mode, unsigned periodicMask, size_t budget,
-                                          TreeQueryCounters &counters, LeafFaceContacts<dim> *faces) const;
+                                          TreeQueryCounters &counters, OptionalRef<LeafFaceContacts<dim>> faces) const;
 
         template <class Emit>
         void VisitQuery(const LatticeBox<dim> &box, bool points, Emit &emit, TreeQueryCounters &counters) const
@@ -569,6 +572,22 @@ namespace DNDS::Geom::DyadicTree
             state.directory.emplace(std::move(cuts), state.codec.Topology().RootEnd());
         }
 
+        /// Expand marked parents in curve order. Each child retains its
+        /// parent's owner and all rank intervals remain unchanged.
+        template <class Emit>
+        void VisitRefined(const std::vector<uint8_t> &selected, Emit emit) const
+        {
+            for (index row = 0; row < OwnedCount(); ++row)
+            {
+                const auto node = OwnedNode(row);
+                if (selected[size_t(row)])
+                    for (unsigned ordinal = 0; ordinal < Topology().ChildCount; ++ordinal)
+                        emit(Topology().Child(node, Codec().GeometricChild(node, ordinal)), row);
+                else
+                    emit(node, row);
+            }
+        }
+
     public:
         static DistributedDyadicTree FromOwnedArray(std::shared_ptr<Runtime::CommunicationContext> context,
                                                     unsigned height, SfcOrdering ordering,
@@ -656,21 +675,10 @@ namespace DNDS::Geom::DyadicTree
                 std::vector<index> sources;
                 if (globalCount) owned.reserve(count);
                 if (provenance) sources.reserve(count);
-                for (index row = 0; row < OwnedCount(); ++row)
-                {
-                    const auto node = OwnedNode(row);
-                    if (selected[size_t(row)])
-                        for (unsigned ordinal = 0; ordinal < Topology().ChildCount; ++ordinal)
-                        {
-                            owned.push_back(Topology().Child(node, Codec().GeometricChild(node, ordinal)));
-                            if (provenance) sources.push_back(row);
-                        }
-                    else
-                    {
-                        if (globalCount) owned.push_back(node);
-                        if (provenance) sources.push_back(row);
-                    }
-                }
+                VisitRefined(selected, [&](const auto &node, index row)
+                             {
+                    if (globalCount) owned.push_back(node);
+                    if (provenance) sources.push_back(row); });
                 if (provenance)
                 {
                     prepared.sources = Runtime::BuildArrayRows<LeafLocation<dim>>(sources.size(), [](size_t) { return 1; },
@@ -1090,7 +1098,7 @@ namespace DNDS::Geom::DyadicTree
             for (unsigned round = 0;; ++round)
             {
                 LeafFaceContacts<dim> prepared;
-                const auto refine = current.FindContacts(mode, periodicMask, probeBudget, measured.queries, faces ? &prepared : nullptr);
+                const auto refine = current.FindContacts(mode, periodicMask, probeBudget, measured.queries, faces ? OptionalRef(prepared) : OptionalRef<LeafFaceContacts<dim>>{});
                 const auto changes = uint64_t(std::count(refine.begin(), refine.end(), uint8_t(1)));
                 const auto globalChanges = MPI::AllreduceValue<MPI::Reduction::Sum>(changes, Context()->Communicator());
                 if (!globalChanges)

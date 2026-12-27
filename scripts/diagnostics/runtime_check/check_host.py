@@ -307,6 +307,94 @@ def check_migrations(args, commands):
     return int(bool(effects))
 
 
+def check_tree_construction(args, commands):
+    """Keep independent tree creation phase-major from Cauchy into Geom."""
+    geom = Path('src/Geom')
+    cart = geom / 'Cartesian'
+    dyadic = geom / 'DyadicTree'
+    reader = Path('src/Cauchy/Core/DomainMesh.cpp')
+    mesh = cart / 'StaticMesh.cpp'
+    sizing = cart / 'StaticTreeSizing.cpp'
+    spaces = cart / 'CartesianSpaceBatch.cpp'
+    solids = cart / 'CartesianSolidBatch.cpp'
+    split = dyadic / 'ConstructionBatch.cpp'
+    contacts = dyadic / 'LeafContacts.cpp'
+    local = {
+        split: ('Predict', 'Contribute', 'RequestCut', 'Adopt', 'ReadMarks', 'Expand', 'Validate'),
+        contacts: ('Describe', 'Offer', 'Grant', 'Request', 'Answer', 'Consume', 'Publish'),
+        spaces: ('FreshMember::RequestGhosts', 'FreshMember::Publish'),
+        solids: ('Prepare', 'Publish'),
+        sizing: tuple(f'Scan<{dim}>::{name}' for dim in (2, 3) for name in ('Select', 'Evaluate', 'Accept')),
+    }
+    sources = [checked_source(commands, file) for file in (
+        reader, mesh, *local, dyadic / 'LeafRepartition.cpp', geom / 'Setup/EntityHaloBatch.cpp',
+        geom / 'TreeOverset/ActiveCellFaces.cpp')]
+    g = 'DNDS::Geom::'
+    c = g + 'Cartesian::'
+    d = g + 'DyadicTree::'
+    ingress = 'DNDS::Cauchy::ReadCartesianDomains'
+    build = c + 'StaticMeshBatch::Build'
+    construction = c + '(anonymous namespace)::Construction::'
+    rounds = c + '(anonymous namespace)::SizingRounds::'
+    branch = d + 'ConstructionBatch::'
+    run = c + 'StaticTreeSizing::Run'
+    fresh = c + 'CartesianSpaceBatch::BuildFresh'
+    mask = c + 'CartesianSolidBatch::Build'
+    groups = g + 'Setup::PrepareGroups'
+    phases = g + 'Setup::RunMeshPhases'
+    # Count even the conditional provider boundaries. A new single-tree
+    # callback anywhere in this chain requires explicit review.
+    providers = {
+        ingress: (reader, ['DNDS::Runtime::CommunicationPolicies::Prepare', build]),
+        build: (mesh, [construction + op for op in ('Import', 'Refine', 'Spaces', 'Finish', 'Report')]),
+        construction + 'Import': (mesh, [groups, groups]),
+        construction + 'Refine': (mesh, [construction + 'Size', construction + 'Spaces', groups,
+                                          construction + 'Size', groups, construction + 'Size']),
+        construction + 'Finish': (mesh, [groups, mask, groups]),
+        construction + 'Size': (mesh, [run]),
+        construction + 'Spaces': (mesh, [fresh]),
+        run: (sizing, [rounds + op for op in ('Initialize', 'EvaluateFields', 'Split', 'BeginBalance',
+                                              'FindContacts', 'Split', 'EvaluateFields')]),
+        rounds + 'EvaluateFields': (sizing, [groups]),
+        rounds + 'FindContacts': (sizing, [d + 'LeafContacts::Build']),
+        rounds + 'Split': (sizing, [branch + 'Split']),
+        branch + 'Split': (split, [branch + 'Member::' + op for op in ('PredictAll', 'Recut', 'Recut')]),
+        d + 'LeafContacts::Build': (contacts, [phases, d + 'LeafContacts::Member::Publish']),
+        fresh: (spaces, [phases]),
+        mask: (solids, [g + 'Setup::EntityHaloBatch::Compile', g + 'Setup::Transfer']),
+    }
+    # The outer refinement, balance and credit loops have real round
+    # dependencies. Only gate loops that traverse independent slots.
+    loops = [ingress, construction + 'Size', construction + 'Spaces', construction + 'Finish',
+             rounds + 'EvaluateFields', rounds + 'FindContacts', rounds + 'Split', branch + 'Split',
+             branch + 'Member::Recut', fresh, mask]
+    result = subprocess.run([str(args.checker.resolve()), '--annotated-only', '--jobs=4', '--phase-calls',
+                             *('--root-file=' + str(path.resolve()) for path in local),
+                             *('--phase-owner=' + name for name in providers),
+                             *('--forbid-loop-waits=' + name for name in loops),
+                             '-p', str(args.database.resolve()), *map(str, sources)],
+                            text=True, stdout=subprocess.PIPE)
+    lines = result.stdout.splitlines()
+    if result.returncode:
+        print(result.stdout.partition('EFFECT-OWNER ')[0])
+        return result.returncode
+    if 'LOOP-GATE rejected=0 unmatched=0' not in lines:
+        raise ValueError('missing Cartesian construction loop check')
+    check_phase_order(lines, providers, {groups, g + 'Cartesian::BuildStaticMesh',
+                                         'DNDS::Cauchy::PrepareCartesianDomainGeometry'})
+    roots = [line for line in lines if line.startswith('ROOT ')]
+    for path, names in local.items():
+        for name in names:
+            if not any(row.startswith(f'ROOT {path.resolve()}:') and row.endswith('::' + name) for row in roots):
+                raise ValueError(f'missing Cartesian construction operator {name} in {path}')
+    effects = [line for line in lines if line.startswith('EFFECT ')]
+    for line in lines:
+        if line.startswith(('LOOP-SUMMARY ', 'LOOP-GATE ', 'PHASE-SUMMARY ', 'EFFECT ')):
+            print(line)
+    print(f'TREE-OPERATORS roots={len(roots)} effects={len(effects)} sequences={len(providers)}')
+    return int(bool(effects))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--checker', type=Path, default=Path('workspace/runtime-check/dnds-communication-check'))
@@ -339,7 +427,8 @@ def main():
         result = check_unit(args, commands, directory / 'FiniteVolume_LimitedVRExecution.cpp', namespace,
                             {namespace + key: directory / 'LimitedVRInternal.hpp' for key in decisions},
                             ['--additional-root=::Pass::' + key for key in decisions])
-        return result or check_group_callbacks(args, commands) or check_migrations(args, commands)
+        return (result or check_group_callbacks(args, commands) or check_migrations(args, commands)
+                or check_tree_construction(args, commands))
     except (OSError, KeyError, ValueError, TypeError) as error:
         parser.error(str(error))
 

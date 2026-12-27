@@ -1,6 +1,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT
 #include "doctest.h"
 #include "Geom/Cartesian/CartesianSolidSnapshot.hpp"
+#include "Geom/Cartesian/CartesianSpaceBatch.hpp"
 #include "Geom/Cartesian/CartesianActiveComponents.hpp"
 #include "DNDS/MPI/GroupDescriptions.hpp"
 #include "DNDS/Serializer/SerializerJSON.hpp"
@@ -418,6 +419,56 @@ TEST_CASE("Solid migration groups 2D and 3D snapshots with permuted memberships"
     if (subset != MPI_COMM_NULL)
         MPI_Comm_free(&subset);
     MPI_Comm_free(&reversed);
+}
+
+TEST_CASE("Fresh Cartesian space batch matches standalone and rejects stale contacts")
+{
+    using Batch = C::CartesianSpaceBatch;
+    const auto control = R::CommunicationContext::Duplicate(mpi.comm);
+    auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    auto initial = D::DistributedDyadicTree<2>::Uniform(context, 5, 2, D::SfcOrdering::Hilbert);
+    C::PeriodicAxes<2> periodic;
+    periodic.enabled[0] = true;
+    D::LeafFaceContacts<2> contacts;
+    auto tree = initial.Balance(D::BalanceMode::Face, 0, nullptr, false, periodic.Mask(), &contacts);
+    C::CartesianRoot<2> root;
+    std::array<int32_t, 4> zones{1, 2, 3, 4};
+    std::vector<Batch::FreshSlot> inputs(2);
+    inputs[0].emplace(Batch::Fresh<2>{tree, root, zones, periodic, contacts});
+    const auto before = memberCollectives;
+    observeMembers = true;
+    const auto result = Batch::BuildFresh(control, inputs);
+    observeMembers = false;
+    CHECK(memberCollectives == before);
+    CHECK_FALSE(result[1]);
+    const auto &actual = std::get<C::CartesianCellSpace<2>>(*result[0]);
+    const auto expected = C::CartesianCellSpace<2>::Build(C::CartesianTreeMesh<2>::Build(tree, root, nullptr, zones, periodic, &contacts));
+    CHECK(actual.Cells().NumOwned() == expected.Cells().NumOwned());
+    CHECK(actual.Cells().NumLocal() == expected.Cells().NumLocal());
+    const auto ar = actual.Mesh().AcquireRead(), er = expected.Mesh().AcquireRead();
+    const auto a = ar.HostView(), e = er.HostView();
+    CHECK(a.localFaces == e.localFaces);
+    for (I cell = 0; cell < a.localCells; ++cell)
+    {
+        CHECK(a.CellKey(cell) == e.CellKey(cell));
+        CHECK(actual.Cells().LocalToGlobal(cell) == expected.Cells().LocalToGlobal(cell));
+        if (cell < a.ownedCells)
+        {
+            const auto af = a.CellFaces(cell), ef = e.CellFaces(cell);
+            REQUIRE(af.size() == ef.size());
+            for (I j = 0; j < I(af.size()); ++j)
+            {
+                CHECK(a.IntegrationFaceKey(af[j]) == e.IntegrationFaceKey(ef[j]));
+                CHECK(a.OtherCell(cell, af[j], j) == e.OtherCell(cell, ef[j], j));
+            }
+        }
+    }
+    // A new publication is stale even if it has the same leaf keys.
+    auto other = D::DistributedDyadicTree<2>::Uniform(context, 5, 2, D::SfcOrdering::Hilbert);
+    inputs[0].emplace(Batch::Fresh<2>{other, root, zones, periodic, contacts});
+    CHECK_THROWS(Batch::BuildFresh(control, inputs));
+    inputs[0].emplace(Batch::Fresh<2>{tree, root, zones, periodic, contacts});
+    CHECK_NOTHROW(Batch::BuildFresh(control, inputs));
 }
 
 TEST_CASE("Periodic face balance certifies only face-level checkpoint captures")
