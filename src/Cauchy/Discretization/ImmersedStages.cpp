@@ -63,7 +63,7 @@ namespace DNDS::Cauchy
         {
             std::vector<C::ImmersedGeometryBody> bodies;
             for (size_t i = 0; i < wall.bodies.size(); ++i)
-                bodies.push_back({&wall.bodies[i].surface, poses[i].pose});
+                bodies.push_back({std::cref(wall.bodies[i].surface), poses[i].pose});
             return bodies;
         }
 

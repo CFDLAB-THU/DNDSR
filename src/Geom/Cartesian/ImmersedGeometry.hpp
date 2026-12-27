@@ -1,6 +1,7 @@
 #pragma once
 
 #include "DNDS/Core/OMP.hpp"
+#include "DNDS/Core/OptionalRef.hpp"
 
 #include "Geom/Cartesian/ImmersedSurface.hpp"
 #include "Geom/Cartesian/CartesianSolid.hpp"
@@ -12,7 +13,7 @@ namespace DNDS::Geom::Cartesian
     /// owns the surfaces and provides physical poses and conservative travel.
     struct ImmersedGeometryBody
     {
-        const ImmersedSurface *surface;
+        OptionalRef<const ImmersedSurface> surface;
         RigidPose pose;
     };
 
@@ -22,93 +23,28 @@ namespace DNDS::Geom::Cartesian
         std::vector<int> owner;
     };
 
-    namespace ImmersedGeometryDetail
+    /// One classification transaction on a candidate tree. Independent
+    /// samples and bodies submit their imported point queries together.
+    /// The ordered catalog and poses must agree on all tree ranks.
+    class ImmersedClassification
     {
-        template <int dim>
-        ImmersedGeometryPhase Classify(const CartesianCellSpace<dim> &space, const std::vector<ImmersedGeometryBody> &bodies,
-                                       real travel, real support, std::vector<index> &counts)
-        {
-            const auto &tree = space.Mesh().Topology();
-            const auto &context = tree.Context();
-            const auto &root = space.Mesh().Root();
-            const size_t firstBody = counts.size();
-            ImmersedGeometryPhase phase;
-            const auto consume = [&](size_t i, const std::vector<uint8_t> &fluid)
-            {
-                const index rows = index(fluid.size());
-                const index parts = std::min(index(OMP::DistributedThreads()), std::max(rows, index(1)));
-                const index stride = rows / parts, remainder = rows % parts;
-                std::vector<index> partial(size_t(parts), 0);
-                OMP::ForSetupRows(0, parts, [&](index part)
-                                  {
-                    const index first = part * stride + std::min(part, remainder);
-                    const index last = first + stride + (part < remainder);
-                    index owned = 0;
-                    for (index k = first; k < last; ++k)
-                    {
-                        if (fluid[size_t(k)]) continue;
-                        DNDS_check_throw_info(phase.owner[size_t(k)] == -1, "overlapping immersed center masks");
-                        phase.owner[size_t(k)] = int(i);
-                        ++owned;
-                    }
-                    partial[size_t(part)] = owned; });
-                for (const auto owned : partial)
-                    counts[firstBody + i] += owned;
-            };
-            context->LocalStage([&]
-                                {
-                phase.owner.assign(size_t(tree.OwnedCount()), -1);
-                counts.resize(firstBody + bodies.size());
-                for (size_t i = 0; i < bodies.size(); ++i)
-                {
-                    DNDS_check_throw_info(bodies[i].surface, "missing immersed surface");
-                    const auto &surface = *bodies[i].surface;
-                    const auto [center, radius] = surface.BoundingBall(bodies[i].pose);
-                    Point<dim> point;
-                    std::copy_n(center.data(), dim, point.begin());
-                    const auto x = root.Normalized(point);
-                    for (int side = 0; side < 2 * dim; ++side)
-                        if (side != surface.SymmetrySide())
-                            DNDS_check_throw_info((side % 2 ? 1 - x[side / 2] : x[side / 2]) * root.side > radius + travel,
-                                                  "immersed wall travel envelope touches a Cartesian outer boundary");
-                    for (size_t j = 0; j < i; ++j)
-                    {
-                        const auto [other, r] = bodies[j].surface->BoundingBall(bodies[j].pose);
-                        DNDS_check_throw_info((center - other).norm() > radius + r + 2 * travel + support,
-                                              "insufficient clearance for the swept immersed donor neighborhood");
-                    }
-                    if (surface.Analytic())
-                        consume(i, surface.ClassifyAnalytic(space, bodies[i].pose));
-                } });
-            // Only imported surfaces need a distributed classifier. Cauchy
-            // admits one such body, standalone Geom also allows mixed lists.
-            for (size_t i = 0; i < bodies.size(); ++i)
-                if (!bodies[i].surface->Analytic())
-                {
-                    const auto fluid = bodies[i].surface->Classify(space, bodies[i].pose);
-                    context->LocalStage([&]
-                                        { consume(i, fluid); });
-                }
-            return phase;
-        }
+        struct Imported;
 
-        inline void CheckCounts(std::vector<index> &counts, MPI_Comm comm)
-        {
-            MPI::AllreduceInPlace<MPI::Reduction::Sum, index>({counts.data(), counts.size()}, comm);
-            for (index count : counts)
-                DNDS_check_throw_info(count > 0, "immersed body does not cover a cell center");
-        }
-    }
+    public:
+        template <int dim>
+        static std::vector<ImmersedGeometryPhase> Run(
+            const CartesianCellSpace<dim> &space,
+            const std::vector<std::vector<ImmersedGeometryBody>> &samples,
+            const std::vector<real> &travel, real support);
+    };
 
     template <int dim>
     ImmersedGeometryPhase ClassifyImmersedGeometry(const CartesianCellSpace<dim> &space,
                                                    const std::vector<ImmersedGeometryBody> &bodies,
                                                    real travel, real support)
     {
-        std::vector<index> counts;
-        auto phase = ImmersedGeometryDetail::Classify(space, bodies, travel, support, counts);
-        ImmersedGeometryDetail::CheckCounts(counts, space.Mesh().Topology().Context()->Communicator());
-        return phase;
+        auto phases = ImmersedClassification::Run(space, {bodies}, {travel}, support);
+        return std::move(phases.front());
     }
 
     template <int dim>
@@ -148,19 +84,15 @@ namespace DNDS::Geom::Cartesian
             : _space(std::move(space)), _bodies(std::move(bodies)),
               _support(size_t(_space.Mesh().Topology().OwnedCount()), 0)
         {
-            DNDS_check_throw_info(!_bodies.empty() && _bodies.size() == travel.size(),
-                                  "invalid immersed geometry sample list");
-            std::vector<index> counts;
-            for (size_t sample = 0; sample < _bodies.size(); ++sample)
+            _phases = ImmersedClassification::Run(_space, _bodies, travel, supportRadius);
+            for (const auto &phase : _phases)
             {
-                _phases.push_back(ImmersedGeometryDetail::Classify(_space, _bodies[sample], travel[sample], supportRadius, counts));
                 _activity.emplace_back(_support.size(), 0);
                 OMP::ForRows(0, index(_support.size()), [&](index leaf)
                              {
-                    _activity.back()[leaf] = _phases.back().owner[leaf] < 0;
+                    _activity.back()[leaf] = phase.owner[leaf] < 0;
                     _support[leaf] |= _activity.back()[leaf]; });
             }
-            ImmersedGeometryDetail::CheckCounts(counts, _space.Mesh().Topology().Context()->Communicator());
         }
 
         size_t Samples() const { return _phases.size(); }

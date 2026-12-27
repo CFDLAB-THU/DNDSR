@@ -1,4 +1,6 @@
 #include "ImmersedSurface.hpp"
+#include "ImmersedGeometry.hpp"
+#include "DNDS/Core/CommunicationAnnotations.hpp"
 #include "StaticMesh.hpp"
 #include "LogicalSymmetryPlane.hpp"
 #include "Geom/Setup/ControlRecord.hpp"
@@ -7,6 +9,7 @@
 #include "DNDS/Runtime/Array/RowBuilder.hpp"
 #include "DNDS/IO/ContentHash.hpp"
 #include <map>
+#include <numeric>
 
 namespace DNDS::Geom::Cartesian
 {
@@ -60,10 +63,38 @@ namespace DNDS::Geom::Cartesian
         };
     }
 
-    struct ImmersedSurface::Data
+    /// Rank-local predicate inputs. No directory, communicator or request state.
+    struct MaterialBounds
     {
-        int dim, zone;
+        int dim;
         index body;
+        tPoint lower, upper;
+
+        void Check(const RigidPose &pose, const tPoint &point) const
+        {
+            DNDS_check_throw_info(point.allFinite() && (dim == 3 || (point.z() == 0 && pose.translation.z() == 0 &&
+                                                                     (pose.rotation.col(2) - tPoint::UnitZ()).squaredNorm() == 0)),
+                                  "invalid immersed wall query or 2D pose");
+        }
+
+        /// A point outside the exact material bounds cannot be solid.
+        /// Preserve the original row so a sparse reply can update its owner.
+        DNDS_LOCAL_OPERATOR void AppendPoint(const RigidPose &pose, const tPoint &point, size_t row,
+                                             std::vector<BoundaryPointQuery> &queries, std::vector<size_t> &rows) const
+        {
+            Check(pose, point);
+            const tPoint x = pose.Inverse(point);
+            if ((x.array() >= lower.array()).all() && (x.array() <= upper.array()).all())
+            {
+                rows.push_back(row);
+                queries.push_back({body, PointQuery::FromCoordinates(x), 0});
+            }
+        }
+    };
+
+    struct ImmersedSurface::Data : MaterialBounds
+    {
+        int zone;
         uint64_t fingerprint = 0;
         std::shared_ptr<R::CommunicationContext> context;
         std::optional<PreparedBoundaryQueries> boundary;
@@ -72,15 +103,8 @@ namespace DNDS::Geom::Cartesian
         std::vector<WallIntercept> rule;
         AngularRule angular;
         int symmetrySide = -1;
-        tPoint lower, upper, center = tPoint::Zero();
+        tPoint center = tPoint::Zero();
         real radius = 0;
-
-        void Check(const RigidPose &pose, const tPoint &point) const
-        {
-            DNDS_check_throw_info(point.allFinite() && (dim == 3 || (point.z() == 0 && pose.translation.z() == 0 &&
-                                                                     (pose.rotation.col(2) - tPoint::UnitZ()).squaredNorm() == 0)),
-                                  "invalid immersed wall query or 2D pose");
-        }
 
         bool Outside(const RigidPose &pose, const tPoint &point) const
         {
@@ -279,15 +303,7 @@ namespace DNDS::Geom::Cartesian
                 return;
             }
             for (size_t i = 0; i < points.size(); ++i)
-            {
-                _data->Check(pose, points[i]);
-                const tPoint x = pose.Inverse(points[i]);
-                if ((x.array() >= _data->lower.array()).all() && (x.array() <= _data->upper.array()).all())
-                {
-                    slots.push_back(i);
-                    queries.push_back({Body(), PointQuery::FromCoordinates(x), 0});
-                }
-            } });
+                _data->AppendPoint(pose, points[i], i, queries, slots); });
         if (_data->boundary)
         {
             const auto result = _data->boundary->ClassifyPoints(queries);
@@ -296,6 +312,172 @@ namespace DNDS::Geom::Cartesian
         }
         return flags;
     }
+
+    /// One sparse result per imported surface and time. The row just beyond
+    /// the owned range denotes a required fluid probe, never a cell center.
+    struct ImmersedClassification::Imported
+    {
+        size_t sample, body, count;
+        std::vector<BoundaryPointQuery> queries;
+        std::vector<size_t> rows;
+        std::vector<BoundaryPointRelation> relations;
+        std::vector<std::optional<BoundaryNearestWitness>> unused;
+        BoundaryQueryCounters parity, nearest;
+
+        template <int dim>
+        DNDS_LOCAL_OPERATOR void Prepare(const CartesianCellSpace<dim> &space, const RigidPose &pose,
+                                         const MaterialBounds &data, const std::vector<tPoint> &probes)
+        {
+            const auto &tree = space.Mesh().Topology();
+            const RootQueryGeometry<dim> root(space.Mesh().Root(), tree.Topology().Height());
+            const size_t n = size_t(tree.OwnedCount());
+            for (size_t row = 0; row < n; ++row)
+                data.AppendPoint(pose, root.Sample(tree.OwnedNode(index(row)), 1u << dim), row, queries, rows);
+            for (const auto &point : probes)
+                data.AppendPoint(pose, point, n, queries, rows);
+        }
+
+        DNDS_LOCAL_OPERATOR void Consume(ImmersedGeometryPhase &phase, index &covered) const
+        {
+            DNDS_check_throw_info(rows.size() == relations.size(), "incomplete immersed center replies");
+            for (size_t i = 0; i < rows.size(); ++i)
+                if (relations[i] != BoundaryPointRelation::Outside)
+                {
+                    const auto row = rows[i];
+                    DNDS_check_throw_info(row < phase.owner.size(), "required fluid probe in immersed body");
+                    DNDS_check_throw_info(phase.owner[row] == -1, "overlapping immersed center masks");
+                    phase.owner[row] = int(body);
+                    ++covered;
+                }
+        }
+    };
+
+    namespace
+    {
+        DNDS_LOCAL_OPERATOR index AssignAnalytic(ImmersedGeometryPhase &phase, size_t body, const std::vector<uint8_t> &fluid)
+        {
+            const index rows = index(fluid.size());
+            const index parts = std::min(index(OMP::DistributedThreads()), std::max(rows, index(1)));
+            const index stride = rows / parts, remainder = rows % parts;
+            std::vector<index> partial(size_t(parts), 0);
+            OMP::ForSetupRows(0, parts, [&](index part)
+                              {
+                const index first = part * stride + std::min(part, remainder);
+                const index last = first + stride + (part < remainder);
+                index owned = 0;
+                for (index k = first; k < last; ++k)
+                {
+                    if (fluid[size_t(k)]) continue;
+                    DNDS_check_throw_info(phase.owner[size_t(k)] == -1, "overlapping immersed center masks");
+                    phase.owner[size_t(k)] = int(body);
+                    ++owned;
+                }
+                partial[size_t(part)] = owned; });
+            return std::accumulate(partial.begin(), partial.end(), index(0));
+        }
+
+        template <int dim>
+        DNDS_LOCAL_OPERATOR void CheckEnvelope(const CartesianRoot<dim> &root, const std::vector<ImmersedGeometryBody> &bodies,
+                                               size_t i, real travel, real support)
+        {
+            const auto &surface = *bodies[i].surface;
+            const auto [center, radius] = surface.BoundingBall(bodies[i].pose);
+            Point<dim> point;
+            std::copy_n(center.data(), dim, point.begin());
+            const auto x = root.Normalized(point);
+            for (int side = 0; side < 2 * dim; ++side)
+                if (side != surface.SymmetrySide())
+                    DNDS_check_throw_info((side % 2 ? 1 - x[side / 2] : x[side / 2]) * root.side > radius + travel,
+                                          "immersed wall travel envelope touches a Cartesian outer boundary");
+            for (size_t j = 0; j < i; ++j)
+            {
+                const auto [other, r] = bodies[j].surface->BoundingBall(bodies[j].pose);
+                DNDS_check_throw_info((center - other).norm() > radius + r + 2 * travel + support,
+                                      "insufficient clearance for the swept immersed donor neighborhood");
+            }
+        }
+    }
+
+    template <int dim>
+    std::vector<ImmersedGeometryPhase> ImmersedClassification::Run(
+        const CartesianCellSpace<dim> &space, const std::vector<std::vector<ImmersedGeometryBody>> &samples,
+        const std::vector<real> &travel, real support)
+    {
+        const auto &tree = space.Mesh().Topology();
+        const auto &context = tree.Context();
+        const MPIInfo control(context->Communicator());
+        std::vector<ImmersedGeometryPhase> phases;
+        std::vector<index> counts;
+        std::vector<Imported> imported;
+        const std::vector<BoundaryNearestQuery> empty;
+        std::vector<BoundaryQueryBatch::Slot> slots;
+        Setup::ControlRecord catalog;
+        MPI::LocalStage(control, [&]
+                        {
+            DNDS_check_throw_info(!samples.empty() && samples.size() == travel.size(), "invalid immersed geometry sample list");
+            phases.resize(samples.size());
+            catalog.Append(samples.size());
+            catalog.Append(SolidDetail::Bits(support));
+            for (size_t sample = 0; sample < samples.size(); ++sample)
+            {
+                const auto &bodies = samples[sample];
+                auto &phase = phases[sample];
+                phase.owner.assign(size_t(tree.OwnedCount()), -1);
+                catalog.Append(bodies.size());
+                catalog.Append(SolidDetail::Bits(travel[sample]));
+                DNDS_check_throw_info(bodies.size() <= size_t(INT_MAX), "too many immersed bodies");
+                for (size_t i = 0; i < bodies.size(); ++i)
+                {
+                    const auto &body = bodies[i];
+                    const auto &surface = *body.surface;
+                    DNDS_check_throw_info(surface.Dimension() == dim && surface._data->context == context,
+                                          "immersed geometry belongs to another tree context");
+                    body.pose.Validate();
+                    catalog.Append(std::array<uint64_t,4>{uint64_t(surface.Body()), uint64_t(surface.Zone()), surface.Analytic(), surface.Fingerprint()});
+                    for (int axis = 0; axis < 3; ++axis)
+                    {
+                        catalog.Append(SolidDetail::Bits(body.pose.translation[axis]));
+                        for (int j = 0; j < 3; ++j)
+                            catalog.Append(SolidDetail::Bits(body.pose.rotation(axis,j)));
+                    }
+                    CheckEnvelope(space.Mesh().Root(), bodies, i, travel[sample], support);
+                    counts.push_back(0);
+                    if (surface.Analytic())
+                        counts.back() = AssignAnalytic(phase, i, surface.ClassifyAnalytic(space, body.pose));
+                    else
+                    {
+                        auto &work = imported.emplace_back();
+                        work.sample = sample;
+                        work.body = i;
+                        work.count = counts.size() - 1;
+                        work.Prepare(space, body.pose, *surface._data, surface._data->guards.requiredFluidProbes);
+                    }
+                }
+            }
+            // Finish growing the backing vectors before borrowing their rows.
+            for (auto &work : imported)
+            {
+                const auto &surface = *samples[work.sample][work.body].surface;
+                slots.emplace_back(BoundaryQueryBatch::Input{*surface._data->boundary, work.queries, empty, work.relations,
+                                                            work.unused, work.parity, work.nearest});
+            } });
+        catalog.Agree(context);
+        if (!slots.empty())
+        {
+            BoundaryQueryBatch::Run(context, slots);
+            MPI::LocalStage(control, [&]
+                            { for (const auto &work : imported) work.Consume(phases[work.sample], counts[work.count]); });
+        }
+        MPI::AllreduceInPlace<MPI::Reduction::Sum, index>({counts.data(), counts.size()}, control.comm);
+        for (index count : counts)
+            DNDS_check_throw_info(count > 0, "immersed body does not cover a cell center");
+        return phases;
+    }
+
+    template std::vector<ImmersedGeometryPhase> ImmersedClassification::Run(
+        const CartesianCellSpace<2> &, const std::vector<std::vector<ImmersedGeometryBody>> &, const std::vector<real> &, real);
+    template std::vector<ImmersedGeometryPhase> ImmersedClassification::Run(
+        const CartesianCellSpace<3> &, const std::vector<std::vector<ImmersedGeometryBody>> &, const std::vector<real> &, real);
 
     std::vector<WallIntercept> ImmersedSurface::ProjectAnalytic(const RigidPose &pose, const std::vector<tPoint> &points,
                                                                 const std::vector<real> &ranges) const

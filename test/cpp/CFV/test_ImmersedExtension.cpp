@@ -1,6 +1,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT
 #include "doctest.h"
 #include "CFV/Prepare/ImmersedExtension.hpp"
+#include "Geom/Cartesian/ImmersedGeometry.hpp"
 #include "DNDS/Runtime/Array/RowBuilder.hpp"
 #include "../Geom/BoundaryWallFixture.hpp"
 
@@ -12,6 +13,19 @@ namespace F = DNDS::CFV;
 using G::tPoint;
 using I = DNDS::index;
 static DNDS::MPIInfo mpi;
+
+namespace
+{
+    thread_local bool measureCenterQueries = false;
+    thread_local int centerReductions = 0;
+}
+
+extern "C" int MPI_Allreduce(const void *in, void *out, int count, MPI_Datatype type, MPI_Op op, MPI_Comm comm)
+{
+    if (measureCenterQueries)
+        ++centerReductions;
+    return PMPI_Allreduce(in, out, count, type, op, comm);
+}
 
 template <int dim>
 static void CheckFits()
@@ -279,6 +293,69 @@ TEST_CASE("a partially submerged face between independent centers keeps its two 
             ++count;
         }
     CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(count, mpi.comm) == 2);
+}
+
+TEST_CASE("immersed centers share classification rounds across imported bodies and poses")
+{
+    const auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    const auto tree = D::DistributedDyadicTree<2>::Uniform(context, 12, 4, D::SfcOrdering::Morton);
+    const auto space = C::CartesianCellSpace<2>::Build(C::CartesianTreeMesh<2>::Build(tree, {}));
+    BoundaryWallTest::Fixture fixture(mpi, 2, {{{.15625, .40625, 0}, {.28125, .53125, 0}, 23, false}});
+    G::CartesianInput::CartesianMeshSettings settings;
+    settings.wall.file = fixture.path;
+    settings.wall.bodies.push_back({23, 7, "body", {{-1, "Box0"}}});
+    const auto box = C::ImmersedSurface::Prepare(2, context, settings);
+    G::CartesianInput::CartesianMeshSettings analytic;
+    analytic.solids.push_back({31, 8, {}});
+    analytic.solids.front().region.center = {.5, .75, 0};
+    analytic.solids.front().region.radius = .09375;
+    const auto disk = C::ImmersedSurface::Prepare(2, context, analytic);
+    G::RigidPose right, up;
+    right.translation.x() = .5;
+    up.translation.y() = .0625;
+    using Sample = std::vector<C::ImmersedGeometryBody>;
+    const Sample initial{{std::cref(box), {}}};
+    const Sample mixed{{std::cref(box), up}, {std::cref(disk), {}}, {std::cref(box), right}};
+    // All point sets fit in one credit round. A separate classifier per
+    // sample or per imported surface would repeat the control reductions.
+    centerReductions = 0;
+    measureCenterQueries = true;
+    const auto single = C::ClassifyImmersedGeometry(space, initial, 0, 0);
+    measureCenterQueries = false;
+    const auto one = centerReductions;
+    CHECK(one > 0);
+    centerReductions = 0;
+    measureCenterQueries = true;
+    const C::ImmersedGeometry<2> interval(space, {initial, mixed}, {0, 0}, 0);
+    measureCenterQueries = false;
+    CHECK(centerReductions == one);
+    CHECK(interval.Phase(0).owner == single.owner);
+    const auto first = box.Classify(space, {});
+    const auto second = box.Classify(space, up);
+    const auto third = box.Classify(space, right);
+    const auto circle = disk.Classify(space, {});
+    for (size_t i = 0; i < first.size(); ++i)
+    {
+        CHECK(interval.Activity(0)[i] == first[i]);
+        const int owner = !second[i] ? 0 : !circle[i] ? 1
+                                       : !third[i]    ? 2
+                                                      : -1;
+        CHECK(interval.Phase(1).owner[i] == owner);
+        CHECK(interval.Activity(1)[i] == (owner == -1));
+        CHECK(interval.Support()[i] == bool(first[i] || owner == -1));
+    }
+    if (mpi.size > 1)
+    {
+        auto other = mixed;
+        if (mpi.rank == 0)
+            other.pop_back();
+        CHECK_THROWS(C::ClassifyImmersedGeometry(space, other, 0, 0));
+    }
+    settings.requiredFluidProbes.push_back({.25, .5, 0});
+    const auto guarded = C::ImmersedSurface::Prepare(2, context, settings);
+    const Sample guardedSample{{std::cref(guarded), {}}};
+    CHECK_THROWS(C::ClassifyImmersedGeometry(space, guardedSample, 0, 0));
+    CHECK(C::ClassifyImmersedGeometry(space, mixed, 0, 0).owner == interval.Phase(1).owner);
 }
 
 TEST_CASE("P1 wall projection, orientation and closure, including empty ranks")

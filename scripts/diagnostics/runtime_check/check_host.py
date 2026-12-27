@@ -332,6 +332,7 @@ def check_tree_construction(args, commands):
     archive = cart / 'CartesianArchiveBatch.cpp'
     snapshots = cart / 'CartesianSolidSnapshot.cpp'
     support = cart / 'StationaryWallSupport.cpp'
+    samples = cart / 'ImmersedSurface.cpp'
     refinement = cart / 'StationaryWallRefinement.cpp'
     restart = Path('src/Cauchy/IO/RestartGeometry.cpp')
     boundary_input = geom / 'IO/BoundaryIngress.cpp'
@@ -340,6 +341,7 @@ def check_tree_construction(args, commands):
     numbering = geom / 'Setup/OwnedSpaces.cpp'
     fitted = geom / 'TreeOverset/MaterialWallDistance.cpp'
     local = {
+        samples: ('MaterialBounds::AppendPoint', 'Imported::Prepare', 'Imported::Consume', 'CheckEnvelope', 'AssignAnalytic'),
         boundary_input: ('WallLane::Describe', 'WallLane::Labels', 'WallLane::FinishLabels',
                          'WallLane::PrepareValidation', 'WallLane::FinishValidation'),
         archive_input: ('FileMember::Describe', 'FullIdentity', 'Cones'),
@@ -404,11 +406,13 @@ def check_tree_construction(args, commands):
     collect = d + 'LeafContacts::Build'
     fixed = [gather + 'PostFixed', gather + 'Wait']
     queries = g + 'BoundaryQueryBatch::Run'
+    classify = c + 'ImmersedClassification::Run'
     groups = g + 'Setup::PrepareGroups'
     phases = g + 'Setup::RunMeshPhases'
     # Count even the conditional provider boundaries. A new single-tree
     # callback anywhere in this chain requires explicit review.
     providers = {
+        classify: (samples, [queries]),
         ingress: (reader, [policies, build]),
         read_native: (reader, [policies, read_files, g + 'ReadSerialMeshesOwned',
                               g + 'DeriveAndPartitionNativeMeshesOwned', g + 'PrepareNativeMeshesForSolverOwned']),
@@ -461,7 +465,7 @@ def check_tree_construction(args, commands):
     }
     # The outer refinement, balance and credit loops have real round
     # dependencies. Only gate loops that traverse independent slots.
-    loops = [ingress, read_native, read_files, reconstruct, walls, capture_walls, fitted_fields, fitted_setup,
+    loops = [classify, ingress, read_native, read_files, reconstruct, walls, capture_walls, fitted_fields, fitted_setup,
              directories, restore, partition, replay, images + 'Capture', images + 'ReplayTargets',
              branch + 'Restore', construction + 'Import', construction + 'Refine', construction + 'Classify', grouped_walls, passive, boxes,
              construction + 'Size', construction + 'Spaces', construction + 'Finish',

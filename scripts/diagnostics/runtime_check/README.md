@@ -414,6 +414,12 @@ checks the number and order of `PrepareGroups` file boundaries but cannot
 establish the behavior of an erased callback. The imported-wall probe
 counts blocking gathers and reductions through CGNS construction and
 checks directory posts separately.
+For moving IBM, the checker requires one grouped query call in
+`ImmersedClassification::Run` and rejects waits in loops over samples
+or bodies. The [center classification regression](../../../test/cpp/CFV/test_ImmersedExtension.cpp)
+counts blocking all-reductions at fixed credit depth and compares each
+sample with standalone geometric queries. Increasing the number of credit
+rounds can increase the collective count.
 The analytical ingress test in
 [CartesianTreeMigrationCases.cpp](../../../test/cpp/Cauchy/CartesianTreeMigrationCases.cpp)
 intercepts blocking all-reductions and all-gathers on communicators other

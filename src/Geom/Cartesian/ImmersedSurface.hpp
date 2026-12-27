@@ -46,6 +46,7 @@ namespace DNDS::Geom::Cartesian
     /// state or time-integration policy belongs to this geometry publication.
     class ImmersedSurface
     {
+        friend class ImmersedClassification;
         struct Data;
         std::shared_ptr<const Data> _data;
         explicit ImmersedSurface(std::shared_ptr<const Data> data) : _data(std::move(data)) {}

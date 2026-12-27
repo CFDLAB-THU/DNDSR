@@ -316,6 +316,18 @@ on the same candidate tree. ESDIRK coefficients are consumed in tableau
 order, even when stage times go backwards. A wall can uncover and cover
 a center within one step. Only sampled roles enter the discrete equations.
 
+[ImmersedClassification](../../src/Geom/Cartesian/ImmersedGeometry.hpp)
+admits the ordered catalog and poses for the candidate tree together.
+Analytic bodies classify centers locally. For moving imported surfaces,
+Geom packs the in-bounds centers and required fluid probes for all samples
+before one call to [BoundaryQueryBatch](../../src/Geom/Boundary/PreparedBoundaryQueries.hpp).
+Each sample has a distinct reply buffer. A center on the surface is solid,
+and a required fluid probe there rejects the candidate. One packed sum
+checks that every sampled body covers a center. Credit rounds can repeat
+for large point sets. A new tree partition requires new local center rows.
+Stationary imported walls retain the prepared whole-box certificates and
+use their separate local center classification in the forcing band.
+
 Geom builds one [numerical space](CartesianDomain.md#numerical-rows-and-material-leaves)
 from the union of the required samples. A leaf outside this union needs no
 solution slot. A center exposed only at an intermediate sample keeps the
