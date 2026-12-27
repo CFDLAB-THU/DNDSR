@@ -1,4 +1,5 @@
 #include "BoundaryCGNS.hpp"
+#include "BoundaryIngress.hpp"
 #include "Geom/IO/CGNSCoordinates.hpp"
 #include "Geom/Boundary/BoundaryGeometryData.hpp"
 #include "Geom/Elements/Geometry/P1Queries.hpp"
@@ -772,12 +773,23 @@ namespace DNDS::Geom
         return input;
     }
 
+    Detail::NativeWallInput Detail::ReadWallSource(const std::string &path, const BoundaryCGNSOptions &options,
+                                                   const std::shared_ptr<BoundaryGeometryData> &data)
+    {
+        return ReadSource(path, options.physicalDimension, options.walls, data, options.checkSelfIntersections, options.symmetry);
+    }
+
+    std::string Detail::WallMetadata(const BoundaryGeometryData &data)
+    {
+        return EncodeMetadata(data).dump();
+    }
+
     BoundaryGeometry ReadBoundaryCGNSSerial(const std::string &path, int physicalDimension,
                                             const std::vector<BoundaryWallSelection> &walls, bool checkSelfIntersections)
     {
         auto data = std::make_shared<Detail::BoundaryGeometryData>();
         auto input = ReadSource(path, physicalDimension, walls, data, checkSelfIntersections);
-        return Detail::BoundaryGeometryBuilder::Build(std::move(data), std::move(input), MPIInfo(MPI_COMM_SELF), BoundaryDistribution::ReaderOwned);
+        return Detail::BoundaryGeometryBuilder::Build(std::move(data), std::move(input), MPIInfo(MPI_COMM_SELF));
     }
 
     std::string Detail::EncodeWallMetadata(const BoundaryGeometry &geometry)
@@ -844,71 +856,29 @@ namespace DNDS::Geom
         DNDS_check_throw_info(selected.size() == data.bodies.size(), "wall body selection changed, regenerate wall archive");
     }
 
-    std::shared_ptr<Runtime::CommunicationContext> Detail::WallControl(MPIInfo mpi, const std::string &path, const BoundaryCGNSOptions &options,
-                                                                       const std::shared_ptr<Runtime::CommunicationContext> &communication)
+    std::string Detail::WallDescription(MPIInfo mpi, const std::string &path, const BoundaryCGNSOptions &options)
     {
-        // File validation stays collective even when numerical checks are disabled.
-        auto context = std::make_shared<Runtime::CommunicationContext>(mpi.comm, true);
-        std::string control;
-        context->LocalStage([&]
-                            {
-            int relation = MPI_UNEQUAL;
-            DNDS_check_throw_info(MPI_Comm_compare(mpi.comm, communication ? communication->Communicator() : context->Communicator(), &relation) == MPI_SUCCESS &&
-                                      (relation == MPI_IDENT || relation == MPI_CONGRUENT), "boundary ingress context has different ranks/order");
-            DNDS_check_throw_info(options.readerRank >= 0 && options.readerRank < mpi.size &&
-                                      (options.physicalDimension == 2 || options.physicalDimension == 3) &&
-                                      (options.distribution == BoundaryDistribution::Metis || options.distribution == BoundaryDistribution::Even || options.distribution == BoundaryDistribution::ReaderOwned),
-                                  "invalid boundary ingress options");
-            Json value{{"path", path}, {"dimension", options.physicalDimension}, {"reader", options.readerRank},
-                       {"checkSelfIntersections", options.checkSelfIntersections},
-                       {"repartition", options.repartition}, {"distribution", int(options.distribution)}, {"walls", Json::array()}};
-            if (options.symmetry)
-            {
-                const auto &s = *options.symmetry;
-                DNDS_check_throw_info(s.side >= 0 && s.side < 2 * options.physicalDimension && s.point.allFinite() && s.inward.allFinite() &&
-                                          std::isfinite(s.tolerance) && s.tolerance >= 0 && std::abs(s.inward.norm() - 1) < 1e-12,
-                                      "invalid boundary symmetry plane");
-                value["symmetry"] = {s.side, s.point.x(), s.point.y(), s.point.z(), s.inward.x(), s.inward.y(), s.inward.z(), s.tolerance};
-            }
-            for (const auto &wall : options.walls)
-            {
-                Json selected = Json::array();
-                for (const auto &selector : wall.patches)
-                    selected.push_back({selector.id, selector.nameOrPath});
-                value["walls"].push_back({wall.bodyId, wall.name, selected});
-            }
-            control = value.dump(); });
-        Setup::AgreeControl(context, control);
-        return context;
+        DNDS_check_throw_info(options.readerRank >= 0 && options.readerRank < mpi.size &&
+                                  (options.physicalDimension == 2 || options.physicalDimension == 3) &&
+                                  (options.distribution == BoundaryDistribution::Metis || options.distribution == BoundaryDistribution::Even || options.distribution == BoundaryDistribution::ReaderOwned),
+                              "invalid boundary ingress options");
+        Json value{{"path", path}, {"dimension", options.physicalDimension}, {"reader", options.readerRank}, {"checkSelfIntersections", options.checkSelfIntersections}, {"repartition", options.repartition}, {"distribution", int(options.distribution)}, {"walls", Json::array()}};
+        if (options.symmetry)
+        {
+            const auto &s = *options.symmetry;
+            DNDS_check_throw_info(s.side >= 0 && s.side < 2 * options.physicalDimension && s.point.allFinite() && s.inward.allFinite() &&
+                                      std::isfinite(s.tolerance) && s.tolerance >= 0 && std::abs(s.inward.norm() - 1) < 1e-12,
+                                  "invalid boundary symmetry plane");
+            value["symmetry"] = {s.side, s.point.x(), s.point.y(), s.point.z(), s.inward.x(), s.inward.y(), s.inward.z(), s.tolerance};
+        }
+        for (const auto &wall : options.walls)
+        {
+            Json selected = Json::array();
+            for (const auto &selector : wall.patches)
+                selected.push_back({selector.id, selector.nameOrPath});
+            value["walls"].push_back({wall.bodyId, wall.name, selected});
+        }
+        return value.dump();
     }
 
-    BoundaryGeometry ReadBoundaryCGNS(MPIInfo mpi, const std::string &path, BoundaryCGNSOptions options,
-                                      std::shared_ptr<Runtime::CommunicationContext> communication)
-    {
-        auto context = Detail::WallControl(mpi, path, options, communication);
-        auto data = std::make_shared<Detail::BoundaryGeometryData>();
-        data->distribution = context;
-        Detail::NativeWallInput input;
-        std::string metadata;
-        context->LocalStage([&]
-                            {
-            if (mpi.rank == options.readerRank)
-            {
-                input=ReadSource(path,options.physicalDimension,options.walls,data,options.checkSelfIntersections,options.symmetry);
-                metadata = EncodeMetadata(*data).dump();
-            } });
-        uint64_t length = metadata.size();
-        DNDS_check_throw_info(MPI::Bcast(&length, 1, MPI_UINT64_T, options.readerRank, context->Communicator()) == MPI_SUCCESS,
-                              "boundary metadata length broadcast failed");
-        context->LocalStage([&]
-                            {
-            DNDS_check_throw_info(length <= uint64_t(INT_MAX), "boundary label metadata exceeds one MPI control message");
-            metadata.resize(size_t(length)); });
-        DNDS_check_throw_info(MPI::Bcast(metadata.data(), int(length), MPI_CHAR, options.readerRank, context->Communicator()) == MPI_SUCCESS,
-                              "boundary metadata broadcast failed");
-        context->LocalStage([&]
-                            {
-            if(mpi.rank!=options.readerRank) Detail::DecodeWallMetadata(metadata,*data,options); });
-        return Detail::BoundaryGeometryBuilder::Build(std::move(data), std::move(input), mpi, options.distribution);
-    }
 }

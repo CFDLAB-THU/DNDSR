@@ -377,7 +377,10 @@ exist in the resulting graph. The two paths have different dependencies.
 1. `Simulation::ApplyPendingRedistribution` prepares a mixed transition.
    For changed cuts, post the tree keys, prepare native transitions, then
    consume the keys to assemble the destination spaces. Check both sets
-   of parent rows together before field migration.
+   of parent rows together before field migration. Optional destination
+   output caches use `NativeMeshOutput::BuildBatch` with one point request
+   and one label reply phase. The check rejects a return to the standalone
+   output builder inside the batched transition.
 2. `Simulation::UpdateTreeOverset` calls a virtual interface. Check both
    concrete `RuntimeOwner` overrides and both tree manager instantiations.
    In `UnifiedMigration`, require foreground request preparation between
@@ -405,10 +408,12 @@ a dependency on the previous result. Those loops are reviewed separately.
 
 The checker requires grouped boundary directory posts before the join,
 contact and point rounds, passive source preparation and both sizing
-routes. It counts calls to `PrepareGroups` at the remaining file and
-stationary repair boundaries. It cannot establish the behavior of an
-erased callback. The imported-wall probe isolates directory setup from
-CGNS I/O and counts nonblocking posts, blocking gathers and reductions.
+routes. It follows the grouped native archive, boundary import, fitted
+wall-distance replay, stationary repair and Cartesian replay paths. It
+checks the number and order of `PrepareGroups` file boundaries but cannot
+establish the behavior of an erased callback. The imported-wall probe
+counts blocking gathers and reductions through CGNS construction and
+checks directory posts separately.
 The analytical ingress test in
 [CartesianTreeMigrationCases.cpp](../../../test/cpp/Cauchy/CartesianTreeMigrationCases.cpp)
 intercepts blocking all-reductions and all-gathers on communicators other

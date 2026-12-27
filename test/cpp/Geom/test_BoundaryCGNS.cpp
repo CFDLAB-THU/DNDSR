@@ -1,6 +1,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT
 #include "doctest.h"
 #include "Geom/IO/BoundaryCGNS.hpp"
+#include "Geom/IO/BoundaryIngress.hpp"
 #include "Geom/Boundary/PreparedBoundaryQueries.hpp"
 #include "Geom/Cartesian/StaticMesh.hpp"
 #include "Geom/Cartesian/CartesianSolidSnapshot.hpp"
@@ -602,6 +603,105 @@ TEST_CASE("Bare CGNS explicit selection and collective failures recover without 
         CHECK_THROWS(G::ReadBoundaryCGNS(mpi, fixture.path, invalid));
     }
     CHECK(G::ReadBoundaryCGNS(mpi, fixture.path, options).GlobalPrimitiveCount() == 5);
+}
+
+TEST_CASE("Mixed boundary ingress batches overlapping CGNS and archive groups and recovers after failure")
+{
+    const DNDS::MPIInfo control(MPI_COMM_WORLD);
+    Fixture fixture(control, Kind::Lines);
+    auto options = Options(control);
+    const auto serial = G::ReadBoundaryCGNSSerial(fixture.path, 2, options.walls);
+    const auto archive = fixture.path + ".mixed.h5";
+    G::WriteBoundaryArchive(G::ReadBoundaryCGNS(control, fixture.path, options), archive);
+
+    // The CGNS slot uses the reversed [0, size-2] subgroup. The archive slot
+    // uses [1, size-1]. Their overlap and rank order differ, while rank zero
+    // is a nonmember of the archive slot and the last rank is a nonmember of
+    // the CGNS slot. For a one-rank run both slots remain valid.
+    const bool cgnsMember = control.size == 1 || control.rank + 1 < control.size;
+    const bool archiveMember = control.size == 1 || control.rank > 0;
+    MPI_Comm cgnsComm = MPI_COMM_NULL, archiveComm = MPI_COMM_NULL;
+    DNDS_check_throw_info(MPI_Comm_split(control.comm, cgnsMember ? 0 : MPI_UNDEFINED,
+                                         cgnsMember ? control.size - 1 - control.rank : 0, &cgnsComm) == MPI_SUCCESS,
+                          "mixed boundary CGNS subgroup split failed");
+    DNDS_check_throw_info(MPI_Comm_split(control.comm, archiveMember ? 0 : MPI_UNDEFINED,
+                                         archiveMember ? control.rank : 0, &archiveComm) == MPI_SUCCESS,
+                          "mixed boundary archive subgroup split failed");
+
+    std::shared_ptr<DNDS::Runtime::CommunicationContext> cgnsContext, archiveContext;
+    std::vector<std::optional<G::BoundaryFileInput>> inputs(2);
+    if (cgnsMember)
+    {
+        cgnsContext = DNDS::Runtime::CommunicationContext::Adopt(cgnsComm);
+        DNDS::MPIInfo subgroup(cgnsContext->Communicator());
+        auto selected = Options(subgroup);
+        inputs[0] = G::BoundaryFileInput{cgnsContext, fixture.path, selected, false};
+    }
+    if (archiveMember)
+    {
+        archiveContext = DNDS::Runtime::CommunicationContext::Adopt(archiveComm);
+        DNDS::MPIInfo subgroup(archiveContext->Communicator());
+        auto selected = Options(subgroup);
+        selected.repartition = true;
+        inputs[1] = G::BoundaryFileInput{archiveContext, archive, selected, true};
+    }
+
+    for (auto distribution : {G::BoundaryDistribution::Metis, G::BoundaryDistribution::Even})
+    {
+        auto selectedInputs = inputs;
+        for (auto &input : selectedInputs)
+            if (input)
+                input->options.distribution = distribution;
+        const auto result = G::ReadBoundaryFiles(DNDS::Runtime::CommunicationContext::Duplicate(control.comm), selectedInputs);
+        REQUIRE(result.size() == 2);
+        for (size_t slot = 0; slot < result.size(); ++slot)
+        {
+            const bool member = slot == 0 ? cgnsMember : archiveMember;
+            REQUIRE(result[slot].has_value() == member);
+            if (!member)
+                continue;
+            const auto &geometry = *result[slot];
+            CHECK(geometry.GlobalPrimitiveCount() == serial.GlobalPrimitiveCount());
+            CHECK(geometry.GlobalSourceElementCount() == serial.GlobalSourceElementCount());
+            std::map<I, G::BoundaryPrimitive> expected;
+            for (I row = 0; row < serial.Size(); ++row)
+                expected.emplace(serial.Primitive(row).id, serial.Primitive(row));
+            for (I row = 0; row < geometry.Size(); ++row)
+            {
+                const auto primitive = geometry.Primitive(row);
+                REQUIRE(expected.count(primitive.id) == 1);
+                const auto &reference = expected.at(primitive.id);
+                CHECK(primitive.sourceElement == reference.sourceElement);
+                CHECK(primitive.sectionLabel == reference.sectionLabel);
+                CHECK(primitive.boundaryLabel == reference.boundaryLabel);
+                CHECK(primitive.bodyId == reference.bodyId);
+                CHECK(primitive.sourceType == reference.sourceType);
+                CHECK(primitive.piece == reference.piece);
+                CHECK(geometry.Geometry(row).Coordinates().isApprox(serial.Geometry(primitive.id).Coordinates(), 0));
+            }
+            CHECK(geometry.Labels().size() == serial.Labels().size());
+            for (size_t label = 0; label < serial.Labels().size(); ++label)
+            {
+                CHECK(geometry.Labels()[label].id == serial.Labels()[label].id);
+                CHECK(geometry.Labels()[label].path == serial.Labels()[label].path);
+            }
+        }
+    }
+
+    // A failed member file is collectively reported through the control
+    // schedule. A subsequent valid call must still complete on both groups.
+    auto failedInputs = inputs;
+    if (cgnsMember)
+        failedInputs[0]->path += ".missing";
+    CHECK_THROWS(G::ReadBoundaryFiles(DNDS::Runtime::CommunicationContext::Duplicate(control.comm), failedInputs));
+    const auto retry = G::ReadBoundaryFiles(DNDS::Runtime::CommunicationContext::Duplicate(control.comm), inputs);
+    REQUIRE(retry.size() == 2);
+    CHECK(retry[0].has_value() == cgnsMember);
+    CHECK(retry[1].has_value() == archiveMember);
+
+    MPI_Barrier(control.comm);
+    if (control.rank == 0)
+        std::filesystem::remove(archive);
 }
 
 TEST_CASE("Bare CGNS exact self-intersection sweep is opt-in")

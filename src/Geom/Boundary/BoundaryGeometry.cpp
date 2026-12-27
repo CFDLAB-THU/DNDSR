@@ -132,7 +132,7 @@ namespace DNDS::Geom
                 }
                 data->bodies.push_back(std::move(body));
             } });
-        return Detail::BoundaryGeometryBuilder::Build(std::move(data), std::move(input), mpi, BoundaryDistribution::ReaderOwned);
+        return Detail::BoundaryGeometryBuilder::Build(std::move(data), std::move(input), mpi);
     }
 
     std::pair<tPoint, real> Detail::QuadCenter(const tSmallCoords &coordinates)
@@ -146,77 +146,49 @@ namespace DNDS::Geom
         return {midpoint.value, error};
     }
 
+    NativeMeshInput Detail::PackWallInput(const std::shared_ptr<BoundaryGeometryData> &data,
+                                          const NativeWallInput &input, MPIInfo mpi,
+                                          const EntitySpace &cells, const EntitySpace &nodes, const EntitySpace &boundaries)
+    {
+        NativeMeshInput native{mpi, data->dimension - 1, cells, nodes, boundaries};
+        native.boundaryInfo = Runtime::Array<ElemInfo>(Runtime::RowLayout::Dense(0, 1));
+        native.cellInfo = Runtime::Array<ElemInfo>(Runtime::RowLayout::Dense(input.cells.size(), 1));
+        native.coordinates = Runtime::Array<real>(Runtime::RowLayout::Dense(input.points.size(), 3));
+        data->cellLabels = Runtime::Array<index>(Runtime::RowLayout::Dense(input.cells.size(), 6));
+        auto coords = native.coordinates.Write();
+        auto info = native.cellInfo.Write();
+        auto labels = data->cellLabels.Write();
+        for (size_t node = 0; node < input.points.size(); ++node)
+            for (int axis = 0; axis < 3; ++axis)
+                coords.View()(node, axis) = input.points[node][axis];
+        Runtime::RowBuilder cones(input.cells.size(), sizeof(index));
+        for (size_t i = 0; i < input.cells.size(); ++i)
+        {
+            const auto &cell = input.cells[i];
+            const auto width = Elem::Element{cell.type}.GetNumNodes();
+            cones.ResizeRow(i, width);
+            for (int j = 0; j < width; ++j)
+                cones.Row<index>(i).data[j] = nodes.LocalToGlobal(cell.nodes[j]);
+            info.View()(i, 0) = ElemInfo{cell.type, 0};
+            for (int j = 0; j < 6; ++j)
+                labels.View()(i, j) = j ? cell.labels[j] : cells.LocalToGlobal(index(i));
+        }
+        native.cellNodes = Runtime::Array<index>::FromSharedStorage(cones.Commit());
+        return native;
+    }
+
     BoundaryGeometry Detail::BoundaryGeometryBuilder::Build(std::shared_ptr<BoundaryGeometryData> data,
-                                                            NativeWallInput input, MPIInfo mpi, BoundaryDistribution placement)
+                                                            NativeWallInput input, MPIInfo mpi)
     {
         auto nodes = EntitySpace::CreateOwned(EntityKind::Node, mpi, index(input.points.size()));
         auto cells = nodes.CreateSibling(EntityKind::Cell, index(input.cells.size()));
         auto boundaries = nodes.CreateSibling(EntityKind::Bnd, 0);
-        NativeMeshInput native{mpi, data->dimension - 1, cells, nodes, boundaries};
+        std::optional<NativeMeshInput> native;
         MPI::LocalStage(mpi, [&]
-                        {
-            native.boundaryInfo = Runtime::Array<ElemInfo>(Runtime::RowLayout::Dense(0,1));
-            native.cellInfo = Runtime::Array<ElemInfo>(Runtime::RowLayout::Dense(input.cells.size(),1));
-            native.coordinates = Runtime::Array<real>(Runtime::RowLayout::Dense(input.points.size(),3));
-            data->cellLabels = Runtime::Array<index>(Runtime::RowLayout::Dense(input.cells.size(),6));
-            auto coords = native.coordinates.Write();
-            auto info = native.cellInfo.Write();
-            auto labels = data->cellLabels.Write();
-            for (size_t node=0; node<input.points.size(); ++node)
-                for(int axis=0; axis<3; ++axis)
-                    coords.View()(node,axis)=input.points[node][axis];
-            Runtime::RowBuilder cones(input.cells.size(), sizeof(index));
-            for(size_t i=0;i<input.cells.size();++i)
-            {
-                const auto &cell=input.cells[i];
-                const auto width = Elem::Element{cell.type}.GetNumNodes();
-                cones.ResizeRow(i,width);
-                for(int j=0;j<width;++j)
-                    cones.Row<index>(i).data[j]=nodes.LocalToGlobal(cell.nodes[j]);
-                info.View()(i,0)=ElemInfo{cell.type,0};
-                for(int j=0;j<6;++j)
-                    labels.View()(i,j)=j ? cell.labels[j] : cells.LocalToGlobal(index(i));
-            }
-            native.cellNodes = Runtime::Array<index>::FromSharedStorage(cones.Commit()); }, "invalid owned wall input");
+                        { native.emplace(PackWallInput(data, input, mpi, cells, nodes, boundaries)); }, "invalid owned wall input");
         NativeMeshBuildOptions options;
         options.communication = data->distribution;
-        auto owned = NativeMeshBuilder::Build(std::move(native), options);
-        return PlaceWall(std::move(data), std::move(owned), mpi, placement);
-    }
-
-    BoundaryGeometry Detail::PlaceWall(std::shared_ptr<BoundaryGeometryData> data, NativeOwnedMeshData owned,
-                                       MPIInfo mpi, BoundaryDistribution placement)
-    {
-        if (placement != BoundaryDistribution::ReaderOwned && mpi.size > 1)
-        {
-            auto move = [&]()
-            {
-                if (placement == BoundaryDistribution::Metis)
-                {
-                    NativePartitionOptions options;
-                    options.checkContiguity = true;
-                    return NativeMeshPreparation::PartitionOwned(owned, mpi, options);
-                }
-                ReorderInput input;
-                owned.LocalStage(mpi, [&]
-                                 {
-                    std::vector<MPI_int> targets;
-                    if(data->cellLabels.RowCount())
-                    {
-                        const auto n=data->globalSourceElements;
-                        for(int rank=0;rank<mpi.size;++rank)
-                            targets.insert(targets.end(),size_t(n/mpi.size+(rank<n%mpi.size)),rank);
-                    }
-                    input.explicitMaps.push_back({EntityKind::Cell,std::move(targets)});
-                    input.follows={{EntityKind::Node,EntityKind::Cell,Adj::Node2Cell},
-                                   {EntityKind::Bnd,EntityKind::Cell,Adj::Bnd2Cell}}; });
-                return NativeMeshTransition::BuildOwned(owned, mpi, input);
-            };
-            auto moved = move();
-            const auto plan = NativeRowTransfer(moved.transfers.at(EntityKind::Cell), mpi, data->distribution);
-            data->cellLabels = Setup::Transfer(plan, data->cellLabels);
-            owned = std::move(moved.owned);
-        }
+        auto owned = NativeMeshBuilder::Build(std::move(*native), options);
         GhostSpec spec;
         spec.chains.push_back({EntityKind::Cell, {Adj::Cell2Node}, EntityKind::Node});
         auto state = NativeMeshAssembler::Build(mpi, std::move(owned), spec);

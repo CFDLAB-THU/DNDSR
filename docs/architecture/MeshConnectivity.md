@@ -656,8 +656,38 @@ families. A slot may explicitly recreate faces or edges. A field on a
 destroyed family has no automatic transfer. Only the missing families
 enter the grouped topology builder, before final ghost assembly.
 Application-defined collective callbacks and device attachments still
-use the single-mesh API. Optional output-cache reconstruction can also
-enter a subgroup provider.
+use the single-mesh API. For `RebuildOutput`, the controller passes all
+requested destination meshes to [NativeMeshOutput::BuildBatch](../../src/Geom/IO/NativeMeshOutput.cpp)
+before publication. Periodic image requests, counts and label replies
+use the same slot order. An invalidated cache occupies an empty slot.
+
+### Grouped input and archive restoration
+
+[ReadMeshArchivesOwned](../../src/Geom/IO/NativeArchiveRows.cpp) reads
+each file on the specified membership. Once all files are closed,
+[OwnedSpaces](../../src/Geom/Setup/OwnedSpaces.cpp) collects family sizes
+in one table. Prefixes follow mesh rank order, even for a reversed subset
+of the control ranks. A full archive restores its saved incidence and
+persistent namespace. A primary archive supplies node cones for grouped
+incidence construction. Legacy primary rows receive a fresh namespace.
+The resulting owned rows can enter graph partitioning before ghost assembly.
+Writers use the captured rank lengths for each entity family. They compare
+the combined metadata before entering the file protocol.
+
+[ReadBoundaryFiles](../../src/Geom/IO/BoundaryIngress.cpp) accepts a mix
+of bare CGNS and HDF5 walls. A designated CGNS reader loads the source.
+Every participating rank receives the label and body inventory. Restored
+or newly constructed cells carry their six-column labels through the same
+permutation as the geometry. Grouped assembly imports the referenced nodes.
+The controller checks primitive identity, body selections and symmetry
+provenance before returning any wall. For partition-only output it captures
+all requested primary meshes and labels before opening the output files.
+
+For fitted wall-distance archives, [MaterialWallDistance](../../src/Geom/TreeOverset/MaterialWallDistance.cpp)
+matches saved node and facet IDs in separate slots of a common directory.
+Both families transfer together after route admission. A slot doing a
+fresh search does not consume archived values. A nonmember contributes
+neither IDs nor values but still participates in control decisions.
 
 ### Initial Cartesian construction
 
@@ -699,9 +729,12 @@ bands with the regional field. The source and background-owner routes
 share the same physical and normalized closed-box tests. The last scan
 checks the balanced publication. A source pose callback must be local.
 
-Wall file import, archive replay and optional stationary repair retain
-membership providers. `PrepareGroups` coordinates failure across those
-calls. The calls themselves can still block one another.
+[Stationary repair](../../src/Geom/Cartesian/StationaryWallRefinement.cpp)
+advances the unresolved trees by support and refinement round.
+[Archive restoration](../../src/Geom/Cartesian/CartesianArchiveBatch.cpp)
+rebuilds ownership, contacts and solid data after file access. Collective
+file protocols and distributed ParMETIS calls can still block overlapping
+memberships. `PrepareGroups` coordinates failure across those calls.
 
 ### Cartesian placement and motion
 

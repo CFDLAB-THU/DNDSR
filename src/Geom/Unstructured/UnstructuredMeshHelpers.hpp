@@ -179,87 +179,33 @@ namespace DNDS::Geom
                                                                               deferNewFacesUntilPreparation));
     }
 
-    /// Open an existing native or legacy primary archive. Schema detection
-    /// is explicit and collective; legacy decode preserves original IDs but
-    /// creates a new namespace because the old format stores none.
+    struct MeshArchiveInput
+    {
+        MPIInfo mpi;
+        Serializer::SerializerFactory factory;
+        std::string inputPath;
+        bool repartition = false;
+        PartitionOptions partition{};
+        int ghostLayers = 1;
+        bool requireVolume = false, adaptivePartition = false;
+    };
+
+    /// File access stays on the writer groups. Build primary incidence,
+    /// graph support and requested placement across all restored slots.
+    std::vector<std::optional<NativeOwnedMeshData>> ReadMeshArchivesOwned(
+        const MPIInfo &control, const std::shared_ptr<Runtime::CommunicationContext> &context,
+        std::vector<std::optional<MeshArchiveInput>> inputs);
+
+    /// Existing standalone readers use the same phases with one slot.
     inline NativeOwnedMeshData ReadNativeMeshFromArchiveOwned(
         const MPIInfo &mpi, Serializer::SerializerFactory factory, const std::string &inputPath,
         bool repartition = false, const PartitionOptions &partOpts = {}, int ghostLayers = 1, bool requireVolume = false, bool adaptivePartition = false)
     {
-        std::string signature;
-        FieldTransferDetail::LocalStage(mpi, [&]
-                                        {
-            const Serializer::HDF5Compression compression{factory.hdfDeflateLevel, factory.hdfBitshuffleLZ4, factory.hdfCompression, factory.hdfCompressionLevel};
-            DNDS_check_throw_info(ghostLayers >= 1 && (factory.type == "JSON" || factory.type == "H5") &&
-                                  compression.Valid() && factory.hdfChunkSize >= 0 &&
-                                  (!compression.Enabled() || (factory.type == "H5" && factory.hdfChunkSize > 0)) &&
-                                  factory.jsonBinaryDeflateLevel >= 0 && factory.jsonBinaryDeflateLevel <= 9,
-                                  "native archive serializer configuration invalid");
-            signature = nlohmann::json{{"path", inputPath}, {"type", factory.type}, {"filter", compression.filter}, {"level", compression.level},
-                {"chunk", factory.hdfChunkSize}, {"collectiveData", factory.hdfCollOnData}, {"collectiveMeta", factory.hdfCollOnMeta},
-                {"jsonDeflate", factory.jsonBinaryDeflateLevel}, {"codec", factory.jsonUseCodecOnUInt8}, {"repartition", repartition}, {"ghostLayers", ghostLayers},
-                {"requireVolume",requireVolume}, {"adaptivePartition",adaptivePartition}, {"partitionType", partOpts.metisType}, {"ufactor", partOpts.metisUfactor}, {"seed", partOpts.metisSeed},
-                {"weight", partOpts.edgeWeightMethod}, {"cuts", partOpts.metisNcuts}}.dump();
-            DNDS_check_throw_info(signature.size() <= size_t(INT_MAX), "native archive configuration too large"); });
-        int length = mpi.rank == 0 ? int(signature.size()) : 0;
-        MPI_Bcast(&length, 1, MPI_INT, 0, mpi.comm);
-        std::string canonical;
-        FieldTransferDetail::LocalStage(mpi, [&]
-                                        { canonical = mpi.rank == 0 ? signature : std::string(size_t(length), '\0'); });
-        MPI_Bcast(canonical.data(), length, MPI_CHAR, 0, mpi.comm);
-        FieldTransferDetail::LocalStage(mpi, [&]
-                                        { DNDS_check_throw_info(signature == canonical, "native archive reader options differ across ranks"); });
-        Serializer::SerializerBaseSSP serializer;
-        std::string path;
-        FieldTransferDetail::LocalStage(mpi, [&]
-                                        {
-            path = std::get<0>(factory.ModifyFilePath(inputPath, mpi, "part_%d", true));
-            std::ifstream probe(path, std::ios::binary);
-            DNDS_check_throw_info(probe.good(), "native archive input file is not readable"); });
-        // HDF5 serializer construction duplicates a communicator.
-        serializer = factory.BuildSerializer(mpi);
-        struct CloseArchive
-        {
-            Serializer::SerializerBaseSSP serializer;
-            bool opened = false, json = false;
-            ~CloseArchive()
-            {
-                if (opened || json)
-                    try
-                    {
-                        serializer->CloseFile();
-                    }
-                    catch (...)
-                    {
-                        MPI::AbortIfSolverFailure("native mesh derivation failed");
-                    }
-            }
-        } close{serializer, false, factory.type == "JSON"};
-        // JSON opens/parses one independent file per rank. Agree on parse
-        // success before any rank enters the schema collectives: otherwise a
-        // rank-local malformed file can strand peers in schema Bcast while a
-        // coordinated caller proceeds to its failure/cleanup agreement.
-        // HDF5 OpenFile may itself be collective and must not be wrapped in a
-        // recoverable local-stage guard. Solver catches still terminate.
-        if (factory.type == "JSON")
-            FieldTransferDetail::LocalStage(mpi, [&]
-                                            { serializer->OpenFile(path, true); });
-        else
-            serializer->OpenFile(path, true);
-        close.opened = true;
-        if (requireVolume && !serializer->IsPerRank())
-            DNDS_check_throw_info(!serializer->ListCurrentPath().count("wall"), "bare wall archive is not a solver volume");
-        const auto partition = repartition && !serializer->IsPerRank() ? Serializer::ArrayGlobalOffset_EvenSplit : Serializer::ArrayGlobalOffset_Unknown;
-        auto owned = ReadCompatibleNativeMeshArchiveOwned(mpi, serializer, "meshPart", partition, adaptivePartition ? &repartition : nullptr);
-        serializer->CloseFile();
-        close.opened = close.json = false;
-        if (repartition)
-        {
-            NativePartitionOptions options{partOpts.metisType, partOpts.metisUfactor, partOpts.metisSeed,
-                                           partOpts.edgeWeightMethod, partOpts.metisNcuts, ghostLayers};
-            owned = NativeMeshPreparation::PartitionOwned(owned, mpi, options).owned;
-        }
-        return owned;
+        std::vector<std::optional<MeshArchiveInput>> inputs;
+        MPI::LocalStage(mpi, [&]
+                        { inputs.emplace_back(MeshArchiveInput{mpi, std::move(factory), inputPath, repartition, partOpts, ghostLayers, requireVolume, adaptivePartition}); });
+        auto result = ReadMeshArchivesOwned(mpi, {}, std::move(inputs));
+        return std::move(result.front().value());
     }
 
     /// Open and publish the archive, including its requested ghost closure.

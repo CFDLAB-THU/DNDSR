@@ -232,19 +232,36 @@ TEST_CASE("Batch parent routes retain mesh sender order, local permutations and 
     {
         std::optional<MeshTransitionHandle> b;
         std::vector<std::optional<Transition::Request>> requests{
-            Transition::Request{a, gather, fields, 1}, std::nullopt, Transition::Request{identity, unchanged, fields, 1}};
+            Transition::Request{a, gather, fields, 1, TransitionCachePolicy::RebuildOutput},
+            std::nullopt, Transition::Request{identity, unchanged, fields, 1}};
         std::vector<std::shared_ptr<R::CommunicationContext>> domains{main, nullptr, main};
         if (subset != MPI_COMM_NULL)
         {
-            auto second = TransitionFixture(MPIInfo(subset));
+            auto second = TransitionFixture(MPIInfo(subset), true);
             b.emplace(second);
             auto &order = reverse.localPermutations[EntityKind::Cell];
             order.resize(size_t(second->NumCell()));
             std::iota(order.rbegin(), order.rend(), DNDS::index(0));
-            requests[1].emplace(Transition::Request{*b, reverse, fields, 1});
+            requests[1].emplace(Transition::Request{*b, reverse, fields, 1, TransitionCachePolicy::RebuildOutput});
             domains[1] = R::CommunicationContext::Duplicate(subset);
         }
         auto batch = Transition::PrepareBatch(control, requests);
+        CHECK_FALSE(batch.At(2).PreparedOutput());
+        for (size_t k : {0, 1})
+            if (requests[k])
+            {
+                const auto &candidate = batch.At(k);
+                const auto &mesh = *candidate.DestinationMesh();
+                const auto &layout = candidate.PreparedOutput();
+                REQUIRE(layout);
+                const auto expected = NativeMeshOutput::Build(*mesh.CurrentNativeState(), mesh.getMPI());
+                CHECK(layout->globalCells == expected.globalCells);
+                CHECK(layout->globalNodes == expected.globalNodes);
+                CHECK(layout->pointSourceRows == expected.pointSourceRows);
+                CHECK(layout->connectivity == expected.connectivity);
+                CHECK(layout->offsets == expected.offsets);
+                CHECK(layout->types == expected.types);
+            }
         CHECK_THROWS(batch.CellRows(0));
         auto invalid = domains;
         if (world.rank == 0)

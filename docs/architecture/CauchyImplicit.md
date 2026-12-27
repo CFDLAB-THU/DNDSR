@@ -468,10 +468,12 @@ repeated ILU scratch used for neighbor reads. `SpatialPreparation::BindHalos`
 binds their physical fields across slots. Each solve exchanges current
 values and retains its own matrix and stopping decision.
 
-CUDA scalar products and optional collective checks can require separate
-MPI or NCCL reduction setup. Those providers and polynomial multigrid
-hierarchies still initialize by group. Standalone solver constructors
-retain direct setup.
+Coordinated solves combine ready scalar products through the linear
+controller and include optional finite checks in the same admission.
+Standalone solvers bind their own reduction tables. The polynomial
+hierarchy groups the coarse FV plans by domain and level, then prepares
+their workspaces and smoothers. CUDA polynomial multigrid is restricted
+to a single domain.
 
 ### Multidomain correction
 

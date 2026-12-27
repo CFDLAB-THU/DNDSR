@@ -572,8 +572,9 @@ The separate snapshot JSON lists the products of an output event.
    the topology and coordinate hashes for all domains in one reduction.
    Empty owners participate. Nonmembers contribute no data.
 2. `output.checkpointFullMesh=true` embeds the unstructured mesh. A Cartesian
-   checkpoint always includes its tree and solid mask. Cartesian capture
-   still validates tree balance collectively on the owning group.
+   checkpoint always includes its tree and solid mask. `CaptureFaceLocal`
+   uses the prepared face-balanced mesh. The controller admits its
+   inventory together with the other domains before opening any files.
 3. The controller prepares every local image before opening a child file.
    Synchronous CPU output can retain read leases on the solver fields until
    writing finishes. `Domain::PrepareCheckpoint` defaults to a detached

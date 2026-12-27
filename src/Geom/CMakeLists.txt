@@ -9,7 +9,7 @@ set(LIBNAME geom)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     set_source_files_properties(Geometry/DistributedWallSearch.cpp Geometry/WallSearch.cpp Elements/Geometry/P1Queries.cpp Spatial/BoundingBoxTree.cpp Geometry/AnalyticRegion.cpp SizeField/SizeField.cpp Boundary/BoundaryGeometry.cpp Boundary/PreparedBoundaryQueries.cpp Cartesian/ImmersedSurface.cpp Cartesian/PreparedCartesianWall.cpp Cartesian/PreparedWallSizing.cpp Cartesian/CartesianMeshSettings.cpp Cartesian/StaticMesh.cpp IO/BoundaryCGNS.cpp TreeOverset/ForegroundSnapshot.cpp TreeOverset/PartitionPolicy.cpp Cartesian/MaterialSizing.cpp Cartesian/DistributedSizeField.cpp Interface/DistributedDonorPointRoute.cpp PROPERTIES
         COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
-    set_source_files_properties(DyadicTree/ConstructionBatch.cpp Cartesian/StaticTreeSizing.cpp Cartesian/SizeContributionBatch.cpp Cartesian/WallContactBatch.cpp Cartesian/CartesianSolidBatch.cpp Cartesian/CartesianRecut.cpp Cartesian/CartesianSpaceBatch.cpp Cartesian/CartesianSolidSnapshot.cpp Cartesian/CartesianArchiveBatch.cpp Cartesian/CartesianActiveComponents.cpp Cartesian/StationaryWallSupport.cpp Cartesian/StationaryWallRefinement.cpp TreeOverset/Handoff.cpp
+    set_source_files_properties(DyadicTree/ConstructionBatch.cpp Cartesian/StaticTreeSizing.cpp Cartesian/SizeContributionBatch.cpp Cartesian/WallContactBatch.cpp Cartesian/CartesianSolidBatch.cpp Cartesian/CartesianRecut.cpp Cartesian/CartesianSpaceBatch.cpp Cartesian/CartesianSolidSnapshot.cpp Cartesian/CartesianArchiveBatch.cpp IO/BoundaryIngress.cpp Cartesian/CartesianActiveComponents.cpp Cartesian/StationaryWallSupport.cpp Cartesian/StationaryWallRefinement.cpp TreeOverset/Handoff.cpp
         PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
     set_source_files_properties(Elements/Geometry/SimplexBoxContact.cpp PROPERTIES
         COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off;-frounding-math")
@@ -77,12 +77,14 @@ Cartesian/CartesianSolidBatch.cpp
 Cartesian/CartesianActiveSpace.cpp
 IO/BoundaryCGNS.cpp
 IO/BoundaryArchive.cpp
+IO/BoundaryIngress.cpp
 Elements/Elements.cpp
 Elements/Geometry/P1Queries.cpp
 Elements/Geometry/SimplexBoxContact.cpp
 Geometry/AnalyticRegion.cpp
 SizeField/SizeField.cpp
 Setup/EntityHaloBatch.cpp
+Setup/OwnedSpaces.cpp
 TreeOverset/ForegroundSnapshot.cpp
 TreeOverset/MaterialWallDistance.cpp
 TreeOverset/Handoff.cpp
@@ -125,6 +127,7 @@ Unstructured/UnstructuredMesh_Topology.cpp
 Transition/NativeMeshPartitionGraph_Owned.cpp
 Transition/NativeMeshAssembler.cpp
 IO/NativeMeshArchive.cpp
+IO/NativeArchiveRows.cpp
 Compat/NativeMeshLegacyArchive.cpp
 IO/NativeMeshCGNS.cpp
 IO/NativeMeshOpenFOAM.cpp

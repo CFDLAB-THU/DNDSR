@@ -471,12 +471,26 @@ namespace DNDS::Geom
                 result._parentTransfers=std::move(plans[k].transfers);
             } });
         if (schedule[2])
-            Setup::PrepareGroups(control, local, [&](size_t k)
-                                 {
-                if(requests[k]->caches!=TransitionCachePolicy::RebuildOutput) return;
-                auto &result=*results[k];
-                auto output=NativeMeshOutput::Build(*result._next->CurrentNativeState(),result._source->mpi);
-                result._output=std::make_shared<NativeMeshOutput>(std::move(output)); }, "mesh output preparation failed");
+        {
+            // Each detached mesh retains its state until publication. Keep
+            // invalidated slots empty, including on control-only ranks.
+            std::vector<std::optional<NativeMeshOutput::Input>> layouts;
+            MPI::LocalStage(control, [&]
+                            {
+                layouts.resize(n);
+                for (auto k : local)
+                    if (requests[k]->caches == TransitionCachePolicy::RebuildOutput)
+                    {
+                        const auto &result = *results[k];
+                        layouts[k].emplace(NativeMeshOutput::Input{*result._next->CurrentNativeState(), result._source->mpi});
+                    } });
+            auto outputs = NativeMeshOutput::BuildBatch(control, context, layouts);
+            MPI::LocalStage(control, [&]
+                            {
+                for (auto k : local)
+                    if (layouts[k])
+                        results[k]->_output = std::make_shared<NativeMeshOutput>(std::move(outputs[k].value())); }, "mesh output preparation failed");
+        }
         return batch;
     }
 

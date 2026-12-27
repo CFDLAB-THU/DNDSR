@@ -2,7 +2,7 @@
 #include "Geom/Transition/FieldTransfer.hpp"
 #include "DNDS/Runtime/Array/RowBuilder.hpp"
 #include "Geom/Unstructured/NativeMeshBuilder.hpp"
-#include "Geom/IO/NativeMeshArchive.hpp"
+#include "Geom/IO/NativeArchiveRows.hpp"
 #include "DNDS/Serializer/SerializerJSON.hpp"
 #include <regex>
 #include <cstring>
@@ -180,6 +180,17 @@ namespace DNDS::Geom
         const MPIInfo &mpi, S::SerializerBaseSSP serializer, const std::string &name,
         S::ArrayGlobalOffset partition, bool *repartitionOnRankChange)
     {
+        return RestoreNativeArchive(ReadCompatibleArchiveRows(mpi, std::move(serializer), name, partition,
+                                                              repartitionOnRankChange ? OptionalRef(*repartitionOnRankChange) : OptionalRef<bool>{}));
+    }
+
+    static NativeArchiveRows ReadLegacyArchiveRows(const MPIInfo &mpi, S::SerializerBaseSSP serializer,
+                                                   const std::string &name, S::ArrayGlobalOffset partition);
+
+    NativeArchiveRows ReadCompatibleArchiveRows(const MPIInfo &mpi, S::SerializerBaseSSP serializer,
+                                                const std::string &name, S::ArrayGlobalOffset partition,
+                                                OptionalRef<bool> repartitionOnRankChange)
+    {
         int schema = 0;
         FieldTransferDetail::LocalStage(mpi, [&]
                                         {
@@ -194,12 +205,18 @@ namespace DNDS::Geom
         MPI_Bcast(&expected, 1, MPI_INT, 0, mpi.comm);
         FieldTransferDetail::LocalStage(mpi, [&]
                                         { Check(schema == expected, "mesh archive schemas differ across ranks"); });
-        return schema == 1 ? ReadNativeMeshArchiveOwned(mpi, std::move(serializer), name, partition, repartitionOnRankChange)
-                           : NativeMeshLegacyArchive::ReadOwned(mpi, std::move(serializer), name, partition);
+        return schema == 1 ? ReadNativeArchiveRows(mpi, std::move(serializer), name, partition, repartitionOnRankChange)
+                           : ReadLegacyArchiveRows(mpi, std::move(serializer), name, partition);
     }
 
     NativeOwnedMeshData NativeMeshLegacyArchive::ReadOwned(const MPIInfo &mpi, S::SerializerBaseSSP serializer,
                                                            const std::string &name, S::ArrayGlobalOffset partition)
+    {
+        return RestoreNativeArchive(ReadLegacyArchiveRows(mpi, std::move(serializer), name, partition));
+    }
+
+    static NativeArchiveRows ReadLegacyArchiveRows(const MPIInfo &mpi, S::SerializerBaseSSP serializer,
+                                                   const std::string &name, S::ArrayGlobalOffset partition)
     {
         FieldTransferDetail::LocalStage(mpi, [&]
                                         {
@@ -274,18 +291,7 @@ namespace DNDS::Geom
                           data.periodicInfo.translation[size_t(frame)].map().allFinite(), "legacy periodic frame nonfinite"); });
             }
         }
-        const auto nodes = EntitySpace::CreateOwned(EntityKind::Node, mpi, index(data.coords->RowCount()));
-        data.spaces.emplace(EntityKind::Node, nodes);
-        data.spaces.emplace(EntityKind::Cell, nodes.CreateSibling(EntityKind::Cell, index(data.cellInfo->RowCount())));
-        data.spaces.emplace(EntityKind::Bnd, nodes.CreateSibling(EntityKind::Bnd, index(data.bndInfo->RowCount())));
-        NativeMeshInput input{mpi, data.dimension, data.spaces.at(EntityKind::Cell), nodes, data.spaces.at(EntityKind::Bnd),
-                              *data.relations[size_t(MeshRelation::CellNodes)], *data.relations[size_t(MeshRelation::BoundaryNodes)],
-                              *data.coords, *data.cellInfo, *data.bndInfo, data.ids};
-        input.periodic = data.periodic;
-        input.cellNodesPbi = data.cellNodesPbi;
-        input.boundaryNodesPbi = data.bndNodesPbi;
-        input.periodicInfo = data.periodicInfo;
-        return NativeMeshBuilder::Build(std::move(input), {1, true});
+        return {mpi, std::move(data), {}};
     }
 
     std::shared_ptr<const UnstructuredMeshState> NativeMeshLegacyArchive::Read(const MPIInfo &mpi, S::SerializerBaseSSP serializer,

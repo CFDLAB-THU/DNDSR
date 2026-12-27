@@ -570,10 +570,19 @@ TEST_CASE("Imported wall and repeated passive P1 sizing agree across distributed
         slots[0].emplace(Batch::Input{2, firstSettings, placement.Context(0)});
     if (placement.DomainRank(1) >= 0)
         slots[1].emplace(Batch::Input{2, secondSettings, placement.Context(1)});
-    auto results = Batch::Build(placement.ControlContext(), slots);
+    // CGNS parsing and serial METIS are reader-local here. All other ranks
+    // must reach joint setup without waiting for a membership reduction.
+    auto results = [&]
+    {
+        RecutProbe probe(placement.Control());
+        auto prepared = Batch::Build(placement.ControlContext(), slots);
+        CHECK(recutMemberReductions == 0);
+        CHECK(recutMemberGathers == 0);
+        return prepared;
+    }();
 
-    // Isolate directory preparation from the blocking CGNS reader. Even
-    // the rank outside both groups must enter admission and rejection.
+    // Also isolate directory preparation to count the nonblocking posts.
+    // The rank outside both groups must enter admission and rejection.
     using Queries = DNDS::Geom::PreparedBoundaryQueries;
     std::vector<std::optional<Queries::Input>> directories(results.size());
     int expectedPosts = 0;

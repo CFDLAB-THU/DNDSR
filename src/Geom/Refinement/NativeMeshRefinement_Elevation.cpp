@@ -3,7 +3,7 @@
 #include "Geom/Connectivity/NativeMeshClosure.hpp"
 #include "Geom/Connectivity/AdjacencyRegistry.hpp"
 #include "Geom/Connectivity/NativePeriodicMatch.hpp"
-#include "Geom/Setup/MeshCounts.hpp"
+#include "Geom/Setup/OwnedSpaces.hpp"
 #include "Geom/Setup/MeshPulls.hpp"
 #include "Geom/Unstructured/PrimaryMeshes.hpp"
 #include "DNDS/Core/OMP.hpp"
@@ -25,56 +25,6 @@ namespace DNDS::Geom
             }
             return Runtime::Array<T>::FromSharedStorage(builder.Commit());
         }
-
-        struct Sizes : Setup::MeshMember
-        {
-            const RefinedSpaces::Counts &input;
-            explicit Sizes(const RefinedSpaces::Counts &input) : MeshMember(input.mpi), input(input) {}
-            DNDS_LOCAL_OPERATOR std::string Describe() const
-            {
-                DNDS_check_throw_info(input.nodes >= 0 && input.cells >= 0 && input.boundaries >= 0,
-                                      "invalid refined mesh extents");
-                return "refinement";
-            }
-        };
-    }
-
-    std::vector<std::optional<RefinedSpaces>> RefinedSpaces::Build(
-        const MPIInfo &control, const std::vector<std::optional<Counts>> &inputs)
-    {
-        Setup::MeshGroup<Sizes> batch(control, {}, inputs);
-        const Setup::MeshCounts<3> counts(batch, [](const Sizes &lane)
-                                          { return std::array<index, 3>{lane.input.nodes, lane.input.cells, lane.input.boundaries}; });
-        std::vector<std::optional<RefinedSpaces>> spaces;
-        MPI::LocalStage(control, [&]
-                        {
-            spaces.resize(inputs.size());
-            for (const Sizes &lane : batch.members)
-            {
-                const auto &mpi = lane.mpi;
-                const auto identity = std::make_shared<const uint8_t>(0);
-                Runtime::VersionTracker versions;
-                auto family = [&](EntityKind kind, size_t column)
-                {
-                    auto global = std::make_shared<GlobalOffsetsMapping>();
-                    auto &offsets = global->ROffsets();
-                    auto &lengths = global->RLengths();
-                    offsets.resize(size_t(mpi.size) + 1);
-                    lengths.resize(mpi.size);
-                    for (int r = 0; r < mpi.size; ++r)
-                    {
-                        lengths[r] = counts.Peer(lane, r)[column];
-                        offsets[r + 1] = CheckedSize::Add(offsets[r], lengths[r]);
-                    }
-                    const auto owned = lengths[mpi.rank];
-                    auto ghost = std::make_shared<OffsetAscendIndexMapping>(offsets[mpi.rank], owned, OffsetAscendIndexMapping::OwnedOnly{mpi.size});
-                    EntitySpace space(kind, mpi, owned, 0, identity, versions.Stamp(), std::move(global), std::move(ghost), versions);
-                    space._publishedMaps = true;
-                    return space;
-                };
-                spaces[lane.slot].emplace(RefinedSpaces{family(EntityKind::Node, 0), family(EntityKind::Cell, 1), family(EntityKind::Bnd, 2)});
-            } });
-        return spaces;
     }
 
     namespace
@@ -179,7 +129,7 @@ namespace DNDS::Geom
                 return {*coneRead, EntityKind::Edge, query, owner, periodic ? &*periodic : nullptr};
             }
 
-            DNDS_LOCAL_OPERATOR RefinedSpaces::Counts Count(NativeInterpolation spans)
+            DNDS_LOCAL_OPERATOR OwnedSpaces::Counts Count(NativeInterpolation spans)
             {
                 generated.emplace(std::move(spans));
                 return {mpi, CheckedSize::Add(owned.spaces.at(EntityKind::Node).NumOwned(), generated->entities.NumOwned()),
@@ -220,7 +170,7 @@ namespace DNDS::Geom
                 Pull(Setup::PullSource(cells), globals, std::move(fields));
             }
 
-            DNDS_LOCAL_OPERATOR PrimaryMeshInput Finish(const RefinedSpaces &spaces, NativeMeshProvenance &provenance)
+            DNDS_LOCAL_OPERATOR PrimaryMeshInput Finish(const OwnedSpaces &spaces, NativeMeshProvenance &provenance)
             {
                 const auto &[nodes, cells, boundaries] = spaces;
                 const auto &oldNodes = owned.spaces.at(EntityKind::Node);
@@ -449,13 +399,13 @@ namespace DNDS::Geom
                 for (Elevation &mesh : batch.members)
                     requests[mesh.slot].emplace(mesh.Discover(std::move(closures[mesh.slot].value()))); });
             auto spans = AdjacencyRegistry::InterpolateBatch(control, batch.context, requests);
-            std::vector<std::optional<RefinedSpaces::Counts>> counts;
+            std::vector<std::optional<OwnedSpaces::Counts>> counts;
             MPI::LocalStage(control, [&]
                             {
                 counts.resize(inputs.size());
                 for (Elevation &mesh : batch.members)
                     counts[mesh.slot].emplace(mesh.Count(std::move(spans[mesh.slot].value()))); });
-            auto spaces = RefinedSpaces::Build(control, counts);
+            auto spaces = OwnedSpaces::Build(control, counts);
             Setup::RunMeshPulls<&Elevation::RequestParents>(batch);
             MPI::LocalStage(control, [&]
                             {

@@ -30,8 +30,9 @@ One `RankExecution` owns the engine and lanes per simulation rank. A rank
 outside all domain groups still participates in simulation control.
 
 File-backed meshes enter the [grouped Geom construction](MeshConnectivity.md)
-through `ReadDomainMeshes` and `ReadCartesianDomains`. An injected geometry
-factory or checkpoint restore supplies geometry directly. Initial construction
+through `ReadDomainMeshes` and `ReadCartesianDomains`. Built-in restart
+separates file access from restoring the native and Cartesian mesh groups.
+An injected geometry factory supplies geometry directly. Initial construction
 and fitted motion both use `DomainInitialization::Build`. It resolves the
 equation schema, worker pool and physical state inputs for every local slot
 before a common admission check. `FiniteVolumePreparation` combines the
@@ -55,8 +56,12 @@ They can reuse scratch because computation on the rank is ordered. A moving
 immersed boundary can require separate support at the midpoint. Cartesian
 pseudo-time smoothing posts all eligible halos for a pass before the next
 pass consumes them. A shorter sequence stops contributing once it finishes.
-CFV metric assembly, independent linear and multigrid providers, Cartesian
-refinement and parallel archive access still have group-specific setup calls.
+The [FV controller](CauchyIteration.md#finite-volume-preparation-across-mesh-kinds)
+groups metric assembly and field bindings across mesh kinds. Cartesian
+refinement advances by level. Initial mesh loading still has separate
+unstructured and Cartesian construction stages. Distinct communicator
+creation, collective file access, ParMETIS and external factories can
+serialize overlapping memberships at setup.
 
 Before allocating solver state, `AdmitDomainActivity` checks for at least
 one active row in every overset domain and verifies fitted RANS wall data
@@ -64,8 +69,9 @@ on every member. It combines the per-slot decisions on the control group.
 For independent unstructured RANS domains, the controller agrees on the
 presence of archived vectors and the wall selection before constructing
 the first FV plan. Reuse performs no subgroup communication. Fresh
-wall searches still enter the distributed Geom builder on their mesh group.
-Standalone Cartesian ACM still checks connected pressure components.
+wall searches enter `WallDistanceBatch` on the common control group.
+Independent Cartesian ACM domains share component propagation rounds
+while retaining separate pressure references.
 The solver reports RANS cell-center and first-layer distance minima from
 the time-policy reduction. A rank with no reporting callback contributes
 its local values too. Constructing or redistributing an FV plan by itself

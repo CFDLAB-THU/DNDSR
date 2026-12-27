@@ -1,7 +1,6 @@
 #include "MaterialSizing.hpp"
 #include "Geom/Setup/EntityHaloBatch.hpp"
 #include "Geom/Setup/MeshGroup.hpp"
-#include "Geom/Setup/PreparationBatch.hpp"
 #include "Geom/IO/SerialMeshBatch.hpp"
 #include "DNDS/Core/CommunicationAnnotations.hpp"
 #include "Geom/Quadratures/Quadrature.hpp"
@@ -328,16 +327,10 @@ namespace DNDS::Geom::Cartesian
         std::vector<ssp<PreparedMeshSizing>> results;
         std::vector<std::optional<SerialMeshInput>> files;
         std::vector<std::optional<NativeOwnedMeshData>> owned;
-        struct Archive
-        {
-            size_t slot;
-            MPIInfo mpi;
-            const CartesianInput::CartesianMeshSourceSettings &source;
-        };
-        std::vector<Archive> archives;
+        std::vector<std::optional<MeshArchiveInput>> archives;
         const std::string suffix = ".dnds.h5";
         size_t count = 0;
-        std::array<int, 2> kinds{};
+        std::array<int, 3> kinds{};
         MPI::LocalStage(mpi, [&]
                         {
             std::vector<size_t> offsets;
@@ -349,6 +342,7 @@ namespace DNDS::Geom::Cartesian
             DNDS_check_throw_info(count<=size_t(INT_MAX),"too many passive sizing slots");
             results.resize(inputs.size());
             files.resize(count);
+            archives.resize(count);
             owned.resize(count);
             for(Member &m:batch.members)
             {
@@ -366,7 +360,9 @@ namespace DNDS::Geom::Cartesian
                     if (source.averageMinPasses) kinds[1]=1;
                     if(file.size()>=suffix.size() && file.compare(file.size()-suffix.size(),suffix.size(),suffix)==0)
                     {
-                        archives.push_back({slot,m.mpi,source});
+                        kinds[2]=1;
+                        archives[slot].emplace(MeshArchiveInput{m.mpi,Serializer::SerializerFactory("H5"),
+                            file.substr(0,file.size()-suffix.size()),source.repartition,{},1,true,true});
                         continue;
                     }
                     kinds[0]=1;
@@ -394,11 +390,13 @@ namespace DNDS::Geom::Cartesian
                         if(read[j]) requests[j].emplace(MeshDerivationInput{m.mpi,std::move(*read[j]),{}}); });
             owned = DeriveAndPartitionNativeMeshesOwned(mpi, context, std::move(requests));
         }
-        Setup::PrepareGroups(mpi, archives, [&](const Archive &a)
-                             {
-            const auto &file=a.source.file;
-            owned[a.slot].emplace(ReadNativeMeshFromArchiveOwned(a.mpi,Serializer::SerializerFactory("H5"),
-                file.substr(0,file.size()-suffix.size()),a.source.repartition,{},1,true,true)); }, "passive volume archive import failed");
+        if (kinds[2])
+        {
+            auto read = ReadMeshArchivesOwned(mpi, context, std::move(archives));
+            for (size_t i = 0; i < count; ++i)
+                if (read[i])
+                    owned[i] = std::move(read[i]);
+        }
 
         // Only smoothed sources require face incidence. Join all source
         // slots in a single final ghost assembly with the original recipes.

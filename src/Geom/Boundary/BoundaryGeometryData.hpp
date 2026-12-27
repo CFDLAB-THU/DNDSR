@@ -3,6 +3,8 @@
 #include "Geom/Boundary/BoundaryGeometry.hpp"
 #include "Geom/IO/BoundaryCGNS.hpp"
 #include "Geom/Unstructured/OwnedMeshData.hpp"
+#include "Geom/Unstructured/NativeMeshBuilder.hpp"
+#include "Geom/IO/NativeArchiveRows.hpp"
 #include <optional>
 
 namespace DNDS::Geom::Detail
@@ -51,13 +53,26 @@ namespace DNDS::Geom::Detail
                                             const std::vector<std::pair<index, index>> &sourcePieces,
                                             size_t groups, const std::vector<index> &groupIds);
         static BoundaryGeometry Build(std::shared_ptr<BoundaryGeometryData> data, NativeWallInput input,
-                                      MPIInfo mpi, BoundaryDistribution placement);
+                                      MPIInfo mpi);
         static BoundaryGeometry Publish(std::shared_ptr<BoundaryGeometryData> data);
     };
     std::string EncodeWallMetadata(const BoundaryGeometry &);
     void DecodeWallMetadata(const std::string &, BoundaryGeometryData &, const BoundaryCGNSOptions &);
-    std::shared_ptr<Runtime::CommunicationContext> WallControl(MPIInfo, const std::string &, const BoundaryCGNSOptions &,
-                                                               const std::shared_ptr<Runtime::CommunicationContext> &);
-    BoundaryGeometry PlaceWall(std::shared_ptr<BoundaryGeometryData>, NativeOwnedMeshData, MPIInfo, BoundaryDistribution);
+    void CheckWallLabels(const NativeOwnedMeshData &owned, const Runtime::Array<index> &labels);
     std::pair<tPoint, real> QuadCenter(const tSmallCoords &coordinates);
+    NativeWallInput ReadWallSource(const std::string &, const BoundaryCGNSOptions &,
+                                   const std::shared_ptr<BoundaryGeometryData> &);
+    std::string WallMetadata(const BoundaryGeometryData &);
+    std::string WallDescription(MPIInfo, const std::string &, const BoundaryCGNSOptions &);
+    NativeMeshInput PackWallInput(const std::shared_ptr<BoundaryGeometryData> &, const NativeWallInput &, MPIInfo,
+                                  const EntitySpace &, const EntitySpace &, const EntitySpace &);
+    struct WallArchiveInput
+    {
+        std::shared_ptr<BoundaryGeometryData> data;
+        NativeArchiveRows rows;
+        std::string meshNamespace;
+        bool recut = false;
+    };
+    WallArchiveInput ReadWallArchiveRows(MPIInfo, const std::string &, const BoundaryCGNSOptions &,
+                                         const std::shared_ptr<Runtime::CommunicationContext> &);
 }

@@ -1,3 +1,4 @@
+#include "Geom/Setup/OwnedSpaces.hpp"
 #include "Geom/Refinement/OwnedRefinement.hpp"
 #include "Geom/Unstructured/PrimaryMeshes.hpp"
 #include "Geom/Setup/MeshPulls.hpp"
@@ -91,7 +92,7 @@ namespace DNDS::Geom
                 Pull(source, remote, {{*owned.coords, ghostCoords}});
             }
 
-            DNDS_LOCAL_OPERATOR RefinedSpaces::Counts Split()
+            DNDS_LOCAL_OPERATOR OwnedSpaces::Counts Split()
             {
                 const auto &nodes = owned.spaces.at(EntityKind::Node);
                 const auto numbering = nodes.ReadNumbering();
@@ -194,7 +195,7 @@ namespace DNDS::Geom
                 return {mpi, nodes.NumOwned(), CheckedSize::Cast<index>(cellNodes.size()), CheckedSize::Cast<index>(boundaryNodes.size())};
             }
 
-            DNDS_LOCAL_OPERATOR PrimaryMeshInput Finish(RefinedSpaces spaces, NativeMeshProvenance &provenance)
+            DNDS_LOCAL_OPERATOR PrimaryMeshInput Finish(OwnedSpaces spaces, NativeMeshProvenance &provenance)
             {
                 NativeMeshInput input{mpi, owned.dimension, std::move(spaces.cells), std::move(spaces.nodes), std::move(spaces.boundaries), ChildRows(cellNodes), ChildRows(boundaryNodes), *owned.coords, Column(cellInfo), Column(boundaryInfo), {}};
                 provenance.sourceNamespace = owned.identity.meshNamespace;
@@ -223,13 +224,13 @@ namespace DNDS::Geom
         {
             Setup::MeshGroup<Bisection> batch(control, context, inputs);
             Setup::RunMeshPulls<&Bisection::Request>(batch);
-            std::vector<std::optional<RefinedSpaces::Counts>> counts;
+            std::vector<std::optional<OwnedSpaces::Counts>> counts;
             MPI::LocalStage(control, [&]
                             {
                 counts.resize(inputs.size());
                 for (Bisection &mesh : batch.members)
                     counts[mesh.slot].emplace(mesh.Split()); });
-            auto spaces = RefinedSpaces::Build(control, counts);
+            auto spaces = OwnedSpaces::Build(control, counts);
             MPI::LocalStage(control, [&]
                             {
                 primary.resize(inputs.size());

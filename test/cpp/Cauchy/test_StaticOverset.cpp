@@ -608,7 +608,28 @@ TEST_CASE("Fitted material archive keys the wall subset and node frame independe
     {
         const DNDS::MPIInfo readers(reversed);
         const auto mesh = T::Geometry(1, domain, readers).UnstructuredOwner();
-        auto restored = O::MaterialWallDistance::Prepare(*mesh, 2, input);
+        // Same file, opposite rank order, independent ID directories. Keep
+        // one empty slot and a live search in the same control transaction.
+        auto live = input;
+        live.archive.clear();
+        live.read = false;
+        auto restoredBatch = O::MaterialWallDistance::PrepareBatch(
+            DNDS::Runtime::CommunicationContext::Duplicate(mpi.comm), 2,
+            {O::MaterialWallInput{*original, input}, std::nullopt, O::MaterialWallInput{*mesh, input},
+             O::MaterialWallInput{*mesh, live}});
+        REQUIRE(restoredBatch[0]);
+        CHECK_FALSE(restoredBatch[1]);
+        REQUIRE(restoredBatch[2]);
+        REQUIRE(restoredBatch[3]);
+        for (const auto k : {0, 2})
+        {
+            const auto reference = (k == 0 ? field : *restoredBatch[3]).nodal.Read();
+            const auto actual = restoredBatch[k]->nodal.Read();
+            for (T::I i = 0; i < actual.View().RowCount(); ++i)
+                for (int col = 0; col < 4; ++col)
+                    CHECK(reference.View()(i, col) == actual.View()(i, col));
+        }
+        auto &restored = restoredBatch[2].value();
         mesh->PublishNodeWallDist(restored.numerical);
         const auto data = restored.nodal.Read();
         const auto read = mesh->AcquireRead(DNDS::Geom::MeshReadRequirements::CellFlux());

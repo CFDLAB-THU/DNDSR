@@ -6,7 +6,9 @@
 #include "DNDS/Core/CommunicationAnnotations.hpp"
 #include "Geom/Transition/FieldTransfer.hpp"
 #include "DNDS/Runtime/Array/ArrayIO.hpp"
-#include "DNDS/Runtime/Communication/IdRowTransfer.hpp"
+#include "Geom/Setup/IdRowBatch.hpp"
+#include "Geom/Setup/PartitionOrder.hpp"
+#include "DNDS/Runtime/Communication/CommunicationPolicies.hpp"
 #include "DNDS/Serializer/SerializerH5.hpp"
 
 namespace DNDS::Geom::TreeOverset
@@ -64,36 +66,37 @@ namespace DNDS::Geom::TreeOverset
             return selected;
         }
 
-        Values ReadRows(const Context &context, const Serializer::SerializerBaseSSP &file,
-                        const std::string &name, const Ids &ids, int width)
+        struct SavedField
         {
-            const MPIInfo mpi(context->Communicator());
-            index total = 0;
-            file->ReadIndex(name + "_count", total);
-            DNDS_check_throw_info(total == MPI::AllreduceValue<MPI::Reduction::Sum>(index(ids.RowCount()), mpi.comm),
-                                  "wrong fitted wall archive " + name + " count");
-            const auto split = EvenSplitRange(mpi.rank, mpi.size, total);
-            const Serializer::ArrayGlobalOffset part{split.second - split.first, split.first};
-            const auto from = R::ReadArray<index>(file, name + "_ids", mpi, part);
-            const auto data = R::ReadArray<real>(file, name, mpi, part);
-            context->Preflight(!data.Layout().IsVariable() && data.Layout().Width() == width,
-                               "invalid fitted wall archive row shape");
-            Values result(R::RowLayout::Dense(ids.RowCount(), width));
-            const auto route = R::BuildRowTransferById(context, from, ids, true);
-            R::PayloadPlan(route, data.Layout(), result.Layout(), R::ElementSchema::For<real>())
-                .Bind(data, result, R::TransferTransport::Direct, {R::TransferMode::Transient, context, 0})
-                .Begin()
-                .Wait();
-            return result;
-        }
+            Ids ids;
+            Values data, matched;
+            Setup::PartitionOrder order;
+
+            void Read(const MPIInfo &mpi, const Serializer::SerializerBaseSSP &file,
+                      const std::string &name, index expected, int width)
+            {
+                index total = 0;
+                file->ReadIndex(name + "_count", total);
+                DNDS_check_throw_info(total == expected, "wrong fitted wall archive " + name + " count");
+                const auto split = EvenSplitRange(mpi.rank, mpi.size, total);
+                const Serializer::ArrayGlobalOffset part{split.second - split.first, split.first};
+                ids = R::ReadArray<index>(file, name + "_ids", mpi, part);
+                data = R::ReadArray<real>(file, name, mpi, part);
+                MPI::LocalStage(mpi, [&]
+                                { DNDS_check_throw_info(!data.Layout().IsVariable() && data.Layout().Width() == width &&
+                                                            data.RowCount() == ids.RowCount(),
+                                                        "invalid fitted wall archive row shape"); });
+            }
+        };
 
         void WriteRows(const MPIInfo &mpi, const Serializer::SerializerBaseSSP &file, const std::string &name,
-                       const Ids &ids, const Values &rows)
+                       const Ids &ids, const Values &rows, index total)
         {
-            file->WriteIndex(name + "_count", MPI::AllreduceValue<MPI::Reduction::Sum>(index(ids.RowCount()), mpi.comm));
+            file->WriteIndex(name + "_count", total);
             R::WriteArray(ids, file, name + "_ids", mpi);
             R::WriteArray(rows, file, name, mpi);
         }
+
         /// A lane owns the material coordinates, certificates and transient
         /// sidecar rows. It never owns a collective or a transfer operation.
         struct Material : Setup::MeshMember
@@ -113,6 +116,28 @@ namespace DNDS::Geom::TreeOverset
             std::vector<WallSelection> sets;
             std::vector<tPoint> points;
             MaterialWallDistance result;
+            SavedField nodeFile, facetFile;
+            std::tuple<std::vector<Setup::PartitionColumn<real>>> payloads;
+
+            DNDS_LOCAL_OPERATOR void PackArchive()
+            {
+                if (!input.read)
+                    return;
+                auto &columns = std::get<0>(payloads);
+                columns.push_back(nodeFile.order.Column(nodeFile.data, nodeFile.matched));
+                columns.push_back(facetFile.order.Column(facetFile.data, facetFile.matched));
+            }
+
+            DNDS_LOCAL_OPERATOR void AcceptArchive()
+            {
+                if (!input.read)
+                    return;
+                CheckSaved(nodeFile.matched, facetFile.matched);
+                nodes = std::move(nodeFile.matched);
+                payloads = {};
+                nodeFile = {};
+                facetFile = {};
+            }
 
             explicit Material(MaterialWallInput &source)
                 : MeshMember(source.mesh.getMPI()), mesh(source.mesh), input(source.settings),
@@ -309,32 +334,75 @@ namespace DNDS::Geom::TreeOverset
 
         /// Only explicit archive I/O uses the original file membership.
         /// Live searches share control rounds across all eligible meshes.
-        void ReadArchive(Material &m)
+        void ReadArchive(Material &m, index totalFacets)
         {
             const auto &mpi = m.mpi;
-            const auto context = R::CommunicationContext::Duplicate(mpi.comm);
             const auto &input = m.input;
             auto file = std::make_shared<Serializer::SerializerH5>(mpi);
             file->OpenFile(input.archive, true);
             std::string stored;
             file->ReadString("metadata", stored);
-            context->Preflight(stored == m.header || (input.search.backend == "automatic" && stored == m.legacyHeader), "incompatible wall archive body, units, frame, wall subset or error");
-            auto values = ReadRows(context, file, "nodes", m.nodeIds, nodeWidth);
-            auto boundaries = ReadRows(context, file, "facets", m.facetIds, facetWidth);
+            MPI::LocalStage(mpi, [&]
+                            { DNDS_check_throw_info(stored == m.header || (input.search.backend == "automatic" && stored == m.legacyHeader),
+                                                    "incompatible wall archive body, units, frame, wall subset or error"); });
+            m.nodeFile.Read(mpi, file, "nodes", m.space.NumGlobal(), nodeWidth);
+            m.facetFile.Read(mpi, file, "facets", totalFacets, facetWidth);
             file->CloseFile();
-            context->LocalStage([&]
-                                { m.CheckSaved(values, boundaries); });
-            m.nodes = std::move(values);
         }
 
-        void WriteArchive(Material &m)
+        void WriteArchive(Material &m, index totalFacets)
         {
             auto file = std::make_shared<Serializer::SerializerH5>(m.mpi);
             file->OpenFile(m.input.archive, false);
             file->WriteString("metadata", m.header);
-            WriteRows(m.mpi, file, "nodes", m.nodeIds, m.nodes);
-            WriteRows(m.mpi, file, "facets", m.facetIds, m.walls);
+            WriteRows(m.mpi, file, "nodes", m.nodeIds, m.nodes, m.space.NumGlobal());
+            WriteRows(m.mpi, file, "facets", m.facetIds, m.walls, totalFacets);
             file->CloseFile();
+        }
+
+        /// Close the member files before matching either family. All node
+        /// and facet directories share two control-wide sparse rounds. The
+        /// group slot distinguishes even identical IDs in unrelated meshes.
+        void RestoreFields(Setup::MeshGroup<Material> &batch, const std::vector<index> &totals)
+        {
+            const auto &mpi = batch.control;
+            std::vector<R::CommunicationPolicies::Setting> policies;
+            MPI::LocalStage(mpi, [&]
+                            {
+                policies.resize(batch.slots.size());
+                for (Material &m : batch.members)
+                    if (m.input.read)
+                    {
+                        auto &policy = policies[m.slot];
+                        policy.context = m.space.Communication();
+                        if (!policy.context) policy.duplicate = m.mpi.comm;
+                    } });
+            const auto contexts = R::CommunicationPolicies::Prepare(mpi, policies);
+            Setup::PrepareGroups(mpi, batch.members, [&](Material &m)
+                                 {
+                if (m.input.read) ReadArchive(m, totals[m.slot]); }, "another fitted wall input failed");
+            std::vector<std::optional<Setup::IdRowInput>> requests;
+            MPI::LocalStage(mpi, [&]
+                            {
+                requests.resize(2 * batch.slots.size());
+                for (Material &m : batch.members)
+                    if (m.input.read)
+                    {
+                        const auto k = m.slot;
+                        requests[2*k].emplace(Setup::IdRowInput{contexts[k], m.nodeFile.ids, m.nodeIds});
+                        requests[2*k+1].emplace(Setup::IdRowInput{contexts[k], m.facetFile.ids, m.facetIds});
+                    } });
+            auto routes = Setup::BuildIdRows(mpi, batch.context, requests);
+            MPI::LocalStage(mpi, [&]
+                            {
+                for (Material &m : batch.members)
+                    if (m.input.read)
+                    {
+                        m.nodeFile.order.Assign(routes[2*m.slot].value());
+                        m.facetFile.order.Assign(routes[2*m.slot+1].value());
+                    } });
+            using Rows = Setup::MeshPhase<&Material::PackArchive, Setup::PayloadRound<real>, &Material::AcceptArchive>;
+            Setup::RunMeshPhases<Rows>(batch);
         }
     }
 
@@ -402,9 +470,18 @@ namespace DNDS::Geom::TreeOverset
                 m.length=lengths[m.slot];
                 DNDS_check_throw_info(std::isfinite(m.length) && m.length>0,"invalid fitted geometry extent");
             } });
+        std::vector<index> facetCounts;
+        if (needs[ArchiveInput] || needs[SidecarOutput])
+        {
+            MPI::LocalStage(mpi, [&]
+                            {
+                facetCounts.resize(inputs.size());
+                for (Material &m : batch.members)
+                    facetCounts[m.slot] = CheckedSize::Cast<index>(m.facets.size()); });
+            MPI::AllreduceInPlace<MPI::Reduction::Sum>(MPI::ContiguousView<index>{facetCounts.data(), facetCounts.size()}, mpi.comm);
+        }
         if (needs[ArchiveInput])
-            Setup::PrepareGroups(mpi, batch.members, [](Material &m)
-                                 { if (m.input.read) ReadArchive(m); }, "another fitted wall input failed");
+            RestoreFields(batch, facetCounts);
         if (needs[BVH])
         {
             // Differing zone lists can still select exactly the same patches.
@@ -472,9 +549,9 @@ namespace DNDS::Geom::TreeOverset
             }
             DNDS_check_throw_info(cursor==index(ghosts.RowCount()),"wrong material wall ghost size"); });
         if (needs[SidecarOutput])
-            Setup::PrepareGroups(mpi, batch.members, [](Material &m)
+            Setup::PrepareGroups(mpi, batch.members, [&](Material &m)
                                  {
-                if(!m.input.read && !m.input.archive.empty()) WriteArchive(m); }, "another fitted wall archive write failed");
+                if(!m.input.read && !m.input.archive.empty()) WriteArchive(m, facetCounts[m.slot]); }, "another fitted wall archive write failed");
         return results;
     }
 

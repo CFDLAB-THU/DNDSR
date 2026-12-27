@@ -1,10 +1,16 @@
 #pragma once
 
 #include "StaticMesh.hpp"
+#include "Geom/IO/BoundaryIngress.hpp"
 #include <variant>
 
 namespace DNDS::Geom::Cartesian
 {
+    /// Local request description shared by construction and wall-only export.
+    BoundaryFileInput WallFile(int dim, const CartesianInput::CartesianWallSettings &settings,
+                               const std::shared_ptr<Runtime::CommunicationContext> &context,
+                               std::optional<BoundarySymmetry> symmetry);
+
     /// Control-wide Cartesian ingress. Slots preserve domain order, including
     /// nonmembers, and each result retains the member's own communication
     /// context. Inputs remain valid until all candidate meshes are admitted.

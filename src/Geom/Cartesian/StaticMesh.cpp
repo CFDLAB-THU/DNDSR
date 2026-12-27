@@ -138,32 +138,47 @@ namespace DNDS::Geom::Cartesian
     template Sizing::SizeField<2> RegionalSizing<2>(const CartesianInput::CartesianMeshSettings &, uint64_t);
     template Sizing::SizeField<3> RegionalSizing<3>(const CartesianInput::CartesianMeshSettings &, uint64_t);
 
+    DNDS_LOCAL_OPERATOR static BoundaryCGNSOptions WallOptions(int dim, const CartesianInput::CartesianWallSettings &settings,
+                                                               std::optional<BoundarySymmetry> symmetry)
+    {
+        Geom::BoundaryCGNSOptions options;
+        options.physicalDimension = dim;
+        options.readerRank = settings.readerRank;
+        DNDS_check_throw_info(settings.distribution == "metis" || settings.distribution == "even", "wall.distribution must be metis or even");
+        options.distribution = settings.distribution == "metis" ? Geom::BoundaryDistribution::Metis : Geom::BoundaryDistribution::Even;
+        options.repartition = settings.repartition;
+        options.checkSelfIntersections = settings.checkSelfIntersections;
+        DNDS_check_throw_info(bool(symmetry) == (settings.symmetrySide >= 0), "missing or unexpected Cartesian wall symmetry plane");
+        options.symmetry = std::move(symmetry);
+        for (const auto &input : settings.bodies)
+        {
+            Geom::BoundaryWallSelection selection{input.id, input.name, {}};
+            for (const auto &patch : input.patches)
+                selection.patches.push_back({patch.id, patch.nameOrPath});
+            options.walls.push_back(std::move(selection));
+        }
+        return options;
+    }
+
+    BoundaryFileInput WallFile(int dim, const CartesianInput::CartesianWallSettings &settings,
+                               const std::shared_ptr<Runtime::CommunicationContext> &context,
+                               std::optional<BoundarySymmetry> symmetry)
+    {
+        auto options = WallOptions(dim, settings, std::move(symmetry));
+        constexpr auto suffix = ".dnds.h5";
+        const bool archive = settings.file.size() >= 8 && settings.file.compare(settings.file.size() - 8, 8, suffix) == 0;
+        return {context, settings.file, std::move(options), archive};
+    }
+
     BoundaryGeometry ReadCartesianWallSource(int dim, const CartesianInput::CartesianWallSettings &settings,
                                              const std::shared_ptr<Runtime::CommunicationContext> &context,
                                              std::optional<BoundarySymmetry> symmetry)
     {
-        Geom::BoundaryCGNSOptions options;
-        context->LocalStage([&]
-                            {
-            options.physicalDimension = dim;
-            options.readerRank = settings.readerRank;
-            DNDS_check_throw_info(settings.distribution == "metis" || settings.distribution == "even", "wall.distribution must be metis or even");
-            options.distribution = settings.distribution == "metis" ? Geom::BoundaryDistribution::Metis : Geom::BoundaryDistribution::Even;
-            options.repartition = settings.repartition;
-            options.checkSelfIntersections = settings.checkSelfIntersections;
-            DNDS_check_throw_info(bool(symmetry) == (settings.symmetrySide >= 0), "missing or unexpected Cartesian wall symmetry plane");
-            options.symmetry = std::move(symmetry);
-            for (const auto &input : settings.bodies)
-            {
-                Geom::BoundaryWallSelection selection{input.id, input.name, {}};
-                for (const auto &patch : input.patches)
-                    selection.patches.push_back({patch.id, patch.nameOrPath});
-                options.walls.push_back(std::move(selection));
-            } });
-        constexpr auto suffix = ".dnds.h5";
-        const bool archive = settings.file.size() >= 8 && settings.file.compare(settings.file.size() - 8, 8, suffix) == 0;
-        return archive ? Geom::ReadBoundaryArchive(MPIInfo(context->Communicator()), settings.file, options, context)
-                       : Geom::ReadBoundaryCGNS(MPIInfo(context->Communicator()), settings.file, options, context);
+        std::vector<std::optional<BoundaryFileInput>> requests;
+        MPI::LocalStage(MPIInfo(context->Communicator()), [&]
+                        { requests.emplace_back(WallFile(dim, settings, context, std::move(symmetry))); });
+        auto walls = ReadBoundaryFiles(context, requests);
+        return std::move(walls.front().value());
     }
 
     PreparedBoundaryQueries ReadCartesianWall(int dim, const CartesianInput::CartesianWallSettings &settings,
@@ -199,6 +214,30 @@ namespace DNDS::Geom::Cartesian
                                                     Serializer::ArrayGlobalOffset_EvenSplit, StaticBalance(request.settings));
             input->CloseFile();
             return rows;
+        }
+
+        /// Archives define the root frame. This transformation is local
+        /// even when the archived frame differs from the configured one.
+        DNDS_LOCAL_OPERATOR std::optional<BoundarySymmetry> WallPlane(
+            int dimension, const CartesianInput::CartesianMeshSettings &settings, const Ingress::Result &archive)
+        {
+            if (settings.wall.symmetrySide < 0)
+                return {};
+            if (!archive)
+                return LogicalSymmetryPlane::FromSettings(settings, dimension).AsBoundarySymmetry();
+            auto frame = settings;
+            std::visit([&](const auto &tree)
+                       {
+                const auto &mesh = tree.space.Mesh();
+                frame.side = mesh.Root().side;
+                for (int axis = 0; axis < dimension; ++axis)
+                {
+                    frame.origin[axis] = mesh.Root().origin[axis];
+                    frame.periodicAxes[axis] = mesh.Periodic().enabled[axis];
+                    for (int column = 0; column < dimension; ++column)
+                        frame.axes[axis][column] = mesh.Root().axes[axis][column];
+                } }, *archive);
+            return LogicalSymmetryPlane::FromSettings(frame, dimension).AsBoundarySymmetry();
         }
 
         /// Local cache construction is independent of the construction
@@ -332,34 +371,6 @@ namespace DNDS::Geom::Cartesian
                 stage.emplace(progress.Stage("mesh/tree-initialize"));
             }
 
-            /// Archives define their own geometry frame, including which
-            /// root side is a symmetry plane. Only the physical source is
-            /// read here. Directory preparation follows all file providers.
-            void ReadWall(const Ingress::Result &archive, std::optional<PreparedBoundaryQueries::Input> &input)
-            {
-                auto stage = progress.Stage("mesh/read-boundary");
-                std::optional<BoundarySymmetry> symmetry;
-                if (settings.wall.symmetrySide >= 0)
-                    context->LocalStage([&]
-                                        {
-                        auto frame=settings;
-                        if(archive)
-                        {
-                            const auto &mesh=std::get<StaticMesh<dim>>(*archive).space.Mesh();
-                            frame.side=mesh.Root().side;
-                            for(int axis=0;axis<dim;++axis)
-                            {
-                                frame.origin[axis]=mesh.Root().origin[axis];
-                                frame.periodicAxes[axis]=mesh.Periodic().enabled[axis];
-                                for(int column=0;column<dim;++column)
-                                    frame.axes[axis][column]=mesh.Root().axes[axis][column];
-                            }
-                        }
-                        symmetry=LogicalSymmetryPlane::FromSettings(frame,dim).AsBoundarySymmetry(); });
-                auto source = ReadCartesianWallSource(dim, settings.wall, context, std::move(symmetry));
-                input.emplace(PreparedBoundaryQueries::Input{std::move(source), context, {size_t(settings.wall.maximumRequestsPerRound)}});
-            }
-
             void RequestWall(CartesianWallBatch::Slot &slot, const CartesianSpaceBatch::Result &result, bool seed)
             {
                 const auto &space = std::get<CartesianCellSpace<dim>>(*result);
@@ -491,12 +502,26 @@ namespace DNDS::Geom::Cartesian
                         std::visit([](auto &c) { c.Initialize(); }, m.state); });
                 if (!hasImports)
                     return;
+                std::vector<std::optional<BoundaryFileInput>> files;
                 std::vector<std::optional<PreparedBoundaryQueries::Input>> sources;
+                std::vector<Diagnostics::SetupProgress::Scope> stages;
                 MPI::LocalStage(group.control, [&]
-                                { sources.resize(results.size()); });
-                Setup::PrepareGroups(group.control, imports, [&](TreeMember &m)
-                                     { std::visit([&](auto &c)
-                                                  { c.ReadWall(results[m.slot], sources[m.slot]); }, m.state); }, "Cartesian wall import failed");
+                                {
+                    files.resize(results.size());
+                    sources.resize(results.size());
+                    for (TreeMember &m : imports)
+                    {
+                        stages.emplace_back(m.request.progress.Stage("mesh/read-boundary"));
+                        auto plane = WallPlane(m.request.dimension, m.request.settings, results[m.slot]);
+                        files[m.slot] = WallFile(m.request.dimension, m.request.settings.wall, m.request.context, std::move(plane));
+                    } });
+                auto walls = ReadBoundaryFiles(group.context, files);
+                MPI::LocalStage(group.control, [&]
+                                {
+                    for (TreeMember &m : imports)
+                        sources[m.slot].emplace(PreparedBoundaryQueries::Input{std::move(walls[m.slot].value()),
+                            m.request.context, {size_t(m.request.settings.wall.maximumRequestsPerRound)}});
+                    stages.clear(); });
                 auto prepared = PreparedBoundaryQueries::PrepareBatch(group.context, sources);
                 MPI::LocalStage(group.control, [&]
                                 {

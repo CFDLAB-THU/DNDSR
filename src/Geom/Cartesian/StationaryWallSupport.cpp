@@ -306,13 +306,19 @@ namespace DNDS::Geom::Cartesian
             return std::visit([](const auto &v)
                               { std::ostringstream o; o << v.space.Mesh().Topology().Generation() << '/' << v.body << '/' << v.zone << '/' << v.budget << '/' << v.boundary.Source().PhysicalDimension(); return o.str(); }, input);
         }
+        /// The controller admits the ownership context before any facet
+        /// work. MPI_Comm_compare is local but requires both group handles.
+        void CheckMembership() const
+        {
+            std::visit([](const auto &v)
+                       { v.boundary.Source().ValidateDistributedFor(*v.space.Mesh().Topology().Context()); }, input);
+        }
         template <int dim>
         DNDS_LOCAL_OPERATOR void PrepareFacets(const Input<dim> &v)
         {
             const auto &space = v.space;
             const auto &mesh = space.Mesh();
             const auto &tree = mesh.Topology();
-            const auto &context = tree.Context();
             const auto &source = v.boundary.Source();
             const auto &certified = v.certified;
             const auto body = v.body;
@@ -322,7 +328,6 @@ namespace DNDS::Geom::Cartesian
             data->symmetry = source.Symmetry();
             DNDS_check_throw_info(v.budget > 0 && v.budget <= size_t(INT64_MAX), "invalid wall support budget");
             certified.ValidateFor(space);
-            source.ValidateDistributedFor(*context);
             DNDS_check_throw_info(source.PhysicalDimension() == dim && source.Bodies().size() == 1 &&
                                       source.Bodies().front().id == body && source.Bodies().front().components == 1 &&
                                       source.Bodies().front().orientation != 0 && zone > 0,
@@ -590,7 +595,8 @@ namespace DNDS::Geom::Cartesian
         const auto &in = std::get<StationarySupportBatch::Input<dim>>(*slot);
         StationarySupportBatch::Lane lane(*slot);
         context->LocalStage([&]
-                            { lane.PrepareFacets(in); });
+                            { lane.CheckMembership();
+                              lane.PrepareFacets(in); });
         const auto &source = boundary.Source();
         const auto stats = WallDetail::VisitBoundaryTreeContacts(
             tree, mesh.Root(), source, lane.owned, false, budget, size_t(tree.OwnedCount()), false,
@@ -615,7 +621,11 @@ namespace DNDS::Geom::Cartesian
         const MPIInfo mpi(control->Communicator());
         Setup::MeshGroup<Lane> batch(mpi, control, slots);
         MPI::LocalStage(mpi, [&]
-                        { for (Lane &lane : batch.members) lane.Initialize(); });
+                        { for (Lane &lane : batch.members)
+                          {
+                              lane.CheckMembership();
+                              lane.Initialize();
+                          } });
         Setup::GatherRound gathers(mpi, batch.members.size(), 1);
         for (Lane &lane : batch.members)
             gathers.PostFixed(lane.mpi, lane.bounds, 7, MPI_DOUBLE);

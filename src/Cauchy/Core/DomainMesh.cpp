@@ -67,26 +67,6 @@ namespace DNDS::Cauchy
             return {mpi, settings.dimension, 0, {1, true, Geom::MeshAuditOptions{}, communication}, std::move(periodic), Geom::NativeSerialDistribution::ReaderOwned, Geom::CGNSFileInput{settings.file, mapper}};
         }
 
-        Geom::NativeOwnedMeshData ReadArchive(const DomainMeshInput &input, const MPIInfo &mpi,
-                                              const std::shared_ptr<Runtime::CommunicationContext> &communication)
-        {
-            const auto &settings = input.domain.settings.mesh;
-            const auto &partition = settings.partition;
-            const auto &progress = input.progress;
-            Geom::NativeOwnedMeshData owned;
-            auto stage = progress.Stage("mesh/read-archive");
-            // Euler partition archives already contain the derived cells and periodic
-            // correspondences. Elevation and bisection apply only to CGNS ingress.
-            owned = Geom::ReadNativeMeshFromArchiveOwned(mpi, Serializer::SerializerFactory("H5"),
-                                                         ArchiveBase(settings.file), settings.repartition, partition, 1, true);
-            DNDS_check_throw_info(owned.dimension == settings.dimension, "distributed mesh dimension differs from mesh.dimension");
-            owned.communication = communication;
-            for (auto &[kind, space] : owned.spaces)
-                space = space.WithCommunication(communication);
-
-            return owned;
-        }
-
         DNDS_LOCAL_OPERATOR Geom::SolverMeshInput SolverInput(const DomainConfig &domain, const MPIInfo &mpi,
                                                               Geom::NativeOwnedMeshData owned, Diagnostics::SetupProgress progress)
         {
@@ -171,15 +151,39 @@ namespace DNDS::Cauchy
             } });
         const auto contexts = Runtime::CommunicationPolicies::Prepare(control, policies);
         OMP::set_full_parallel_OMP();
-        // Parallel HDF5 still owns the collective file protocol. No other
-        // file provider or graph cut enters the archive loop.
-        Geom::Setup::PrepareGroups(control, archives, [&](Ingress &mesh)
-                                   {
-            const auto &in=mesh.input;
-            const real started=MPI_Wtime();
-            auto data=ReadArchive(in,mesh.mpi,contexts[mesh.slot]);
-            in.timings.meshIngress=MPI_Wtime()-started;
-            owned[mesh.slot].emplace(SolverInput(in.domain,mesh.mpi,std::move(data),in.progress)); }, "unstructured archive ingress failed on another group");
+        // Archive cells already include any elevation and bisection. Keep
+        // only the file protocol on each membership, then restore together.
+        if (MPI::AllreduceValue<MPI::Reduction::Max>(int(!archives.empty()), control.comm))
+        {
+            const real started = MPI_Wtime();
+            std::vector<std::optional<Geom::MeshArchiveInput>> files;
+            std::vector<Diagnostics::SetupProgress::Scope> stages;
+            MPI::LocalStage(control, [&]
+                            {
+                files.resize(inputs.size());
+                for (Ingress &mesh : archives)
+                {
+                    const auto &s = mesh.input.domain.settings.mesh;
+                    stages.emplace_back(mesh.input.progress.Stage("mesh/read-archive"));
+                    files[mesh.slot].emplace(Geom::MeshArchiveInput{mesh.mpi, Serializer::SerializerFactory("H5"),
+                        ArchiveBase(s.file), s.repartition, s.partition, 1, true});
+                } });
+            auto restored = Geom::ReadMeshArchivesOwned(control, context, std::move(files));
+            const auto elapsed = MPI_Wtime() - started;
+            MPI::LocalStage(control, [&]
+                            {
+                for (Ingress &mesh : archives)
+                {
+                    const auto &in = mesh.input;
+                    auto &data = restored[mesh.slot].value();
+                    DNDS_check_throw_info(data.dimension == in.domain.settings.mesh.dimension, "distributed mesh dimension differs from mesh.dimension");
+                    data.communication = contexts[mesh.slot];
+                    for (auto &[kind, space] : data.spaces)
+                        space = space.WithCommunication(data.communication);
+                    in.timings.meshIngress = elapsed;
+                    owned[mesh.slot].emplace(SolverInput(in.domain, mesh.mpi, std::move(data), in.progress));
+                } });
+        }
         if (MPI::AllreduceValue<MPI::Reduction::Max>(int(archives.size() != batch.members.size()), control.comm))
         {
             struct RestoreTeam
@@ -592,6 +596,24 @@ namespace DNDS::Cauchy
                 }
             } });
         MPI::AgreeGroupDescriptions(batch, inventories);
+        std::vector<std::optional<Geom::BoundaryArchiveImage>> preparedWalls;
+        if (wallOnly)
+        {
+            std::vector<std::optional<Geom::BoundaryFileInput>> requests;
+            MPI::LocalStage(batch, [&]
+                            {
+                requests.resize(bases.size());
+                for (const auto id : writers)
+                {
+                    const auto &settings = config.Domains()[id].settings.mesh;
+                    std::optional<Geom::BoundarySymmetry> symmetry;
+                    if (settings.cartesian.wall.symmetrySide >= 0)
+                        symmetry = Geom::Cartesian::LogicalSymmetryPlane::FromSettings(settings.cartesian, settings.dimension).AsBoundarySymmetry();
+                    requests[id] = Geom::Cartesian::WallFile(settings.dimension, settings.cartesian.wall, placement.Context(id), std::move(symmetry));
+                } });
+            auto walls = Geom::ReadBoundaryFiles(placement.ControlContext(), requests);
+            preparedWalls = Geom::BoundaryArchiveImage::Capture(batch, walls);
+        }
         auto snapshots = Images::Capture(placement.ControlContext(), sources);
         Geom::Setup::PrepareGroups(batch, writers, [&](index id)
                                    {
@@ -609,11 +631,7 @@ namespace DNDS::Cauchy
                     context->LocalStage([&]
                                         { if (!mpi.rank && std::filesystem::path(path).has_parent_path())
                                               std::filesystem::create_directories(std::filesystem::path(path).parent_path()); });
-                    std::optional<Geom::BoundarySymmetry> symmetry;
-                    if (settings.cartesian.wall.symmetrySide >= 0)
-                        symmetry = Geom::Cartesian::LogicalSymmetryPlane::FromSettings(settings.cartesian, settings.dimension).AsBoundarySymmetry();
-                    auto wall = Geom::Cartesian::ReadCartesianWallSource(settings.dimension, settings.cartesian.wall, context, symmetry);
-                    Geom::WriteBoundaryArchive(wall, path);
+                    preparedWalls[id].value().Write(path);
                     return;
                 }
                 auto writer = std::make_shared<Serializer::SerializerH5>(mpi);
