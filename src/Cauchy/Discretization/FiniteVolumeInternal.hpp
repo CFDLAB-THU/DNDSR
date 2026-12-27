@@ -1,12 +1,16 @@
 #pragma once
 
 #include "Cauchy/IO/BoundaryOutputGeometry.hpp"
+#include "DNDS/Core/CommunicationAnnotations.hpp"
+#include <string_view>
 
 #include "Cauchy/Boundary/BoundaryPointOperator.hpp"
 #include "Cauchy/Discretization/RANSWallProjection.hpp"
 #include "Cauchy/Boundary/ACMBoundary.hpp"
 #include "Cauchy/Discretization/ACMKernelPoint.hpp"
 #include "Cauchy/Discretization/FiniteVolumeStencil.hpp"
+#include "Cauchy/Discretization/ImmersedWall.hpp"
+#include "Cauchy/Discretization/ImmersedObservations.hpp"
 #include "Cauchy/Discretization/FiniteVolumeKernelPolicy.hpp"
 #include "Cauchy/Discretization/CPU/FiniteVolumeSampleKernels.hpp"
 // Private shared preparation data. Public callers use FiniteVolume and explicit
@@ -65,6 +69,10 @@ namespace DNDS::Cauchy
             std::optional<PreparedDomainGeometry> geometry;
             Runtime::Array<BoundaryFaceRange> faces{Runtime::RowLayout::Dense(0, 1)};
             std::optional<Runtime::Array<BoundaryFaceRange>> deviceFaces;
+            // Frozen packets and pressure-projected copies have independent
+            // values and scratch, but all use the same immutable row masks.
+            std::optional<Runtime::Array<uint8_t>> deviceInterfaceFaces, deviceInterfaceQuadrature;
+            void PlaceInterfaceRows(Runtime::ExecutionContext context);
             index quadratureRows = 0;
             int integrationOrder = 1;
             int meanIntegrationOrder = 5;
@@ -76,12 +84,22 @@ namespace DNDS::Cauchy
         struct WallTables;
     }
     struct BoundaryOutputGeometry;
+    class JacobianGeometryStorage;
     struct FiniteVolume::Data
     {
         PreparedDomainGeometry geometry;
         DomainSettings settings;
         std::shared_ptr<Runtime::CommunicationWorker> communicationWorker;
-        std::shared_ptr<Runtime::TransferProvider> haloProvider;
+        std::shared_ptr<Runtime::NCCLTransferProvider> haloProvider;
+        /// Prepared together across domains. Host initialization must still
+        /// use the original MPI routes until device placement consumes this.
+        struct DeviceProviders
+        {
+            Runtime::Device device;
+            std::shared_ptr<Runtime::NCCLTransferProvider> halo;
+            std::optional<NumericalReductions> reductions;
+        };
+        std::optional<DeviceProviders> preparedProviders;
         EquationSystem equation;
         BoundaryPointOperator boundaryPoint;
         RigidMotion motion;
@@ -94,7 +112,7 @@ namespace DNDS::Cauchy
         mutable bool hasModeledWallFunction = false;
         mutable uint8_t wallProjectionColumns = 0;
         std::shared_ptr<const WallModel::WallTables> wallTables;
-        void PrepareWallColumns(Runtime::ExecutionContext context);
+        void PlaceWallColumns(Runtime::ExecutionContext context);
         NumericalReductions reductions{metrics.Communication()};
         /// Present only for the variational family. Constant/P0 and explicit
         /// physical-gradient P1 own no Taylor basis, VR matrices or modal plan.
@@ -106,6 +124,11 @@ namespace DNDS::Cauchy
         /// no device branch and CFV owns all numerical kernel selection.
         CFV::ReconstructionDeviceKernel reconstructionKernel = CFV::ReconstructionDeviceKernel::FP64;
         CFV::GradientPlan gradient;
+        std::optional<Runtime::Array<real>> shiftedWallSites;
+        /// Center-site physical normals for the frozen implicit wall closure.
+        std::optional<Runtime::Array<real>> shiftedWallCenters;
+        std::shared_ptr<const ImmersedObservations> immersedObservations;
+        std::shared_ptr<const struct ImmersedColumnPlan> immersedColumns;
         Geom::EntityWorkPartition partition;
         FiniteVolumeStencilStorage stencil;
         // Coarse exact dispatch avoids growing the frequently traversed Sample
@@ -119,6 +142,7 @@ namespace DNDS::Cauchy
         /// One oriented mean-geometry face per cell incidence. Approximate
         /// Jacobians never traverse the RHS quadrature samples above.
         std::shared_ptr<const LinearPatternStorage> jacobianColumns;
+        std::shared_ptr<const JacobianGeometryStorage> placedJacobian;
         std::vector<int> boundaryZones;
         std::vector<BoundaryOutputRow> boundaryOutputRows;
         struct CopyableMutex
@@ -132,7 +156,6 @@ namespace DNDS::Cauchy
         };
         CopyableMutex boundaryOutputMutex;
         mutable std::shared_ptr<const BoundaryOutputGeometry> boundaryOutputGeometry;
-        std::shared_ptr<const BoundaryOutputGeometry> PrepareBoundaryOutput() const;
         bool hasPressureBoundary = false;
         std::vector<int> zoneIds;
         std::map<int, std::int32_t> zoneSlots;
@@ -187,19 +210,19 @@ namespace DNDS::Cauchy
         void BuildSourceQuadrature();
         /// Build compact canonical face routing and incidence matrix slots.
         /// No expanded sample/rotation/BC geometry is retained or published.
-        void BuildStencil();
+        DNDS_LOCAL_OPERATOR void BuildStencil(int rank);
         /// Allocate/fill PP query maps, borrowing face/source caches without
         /// changing the canonical per-cell point order or sampling rules.
         void BuildPositivityQuadrature(bool limitedVR);
-        Runtime::TransferBinding BindHalo(CFV::FVField &field, const char *channel = "cauchy-field") const
+        Runtime::TransferBinding BindHalo(CFV::FVField &field, std::string_view channel = "cauchy-field") const
         {
             return metrics.BindHalo(field, HaloTransferOptions(channel));
         }
-        Algebra::DofHalo<> BindTrackedHalo(CFV::FVField &field, const char *channel = "cauchy-mean") const
+        Algebra::DofHalo<> BindTrackedHalo(CFV::FVField &field, std::string_view channel = "cauchy-mean") const
         {
             return metrics.BindTrackedHalo(field, HaloTransferOptions(channel));
         }
-        Runtime::TransferOptions HaloTransferOptions(const char *channel) const
+        Runtime::TransferOptions HaloTransferOptions(std::string_view channel) const
         {
             Runtime::TransferOptions options;
             options.provider = haloProvider;
@@ -239,7 +262,9 @@ namespace DNDS::Cauchy
                 wall.replaceFirstLayerSamples = settings.numerics.firstLayerCenterWallDistance;
                 wall.centerQuadratureSamples = settings.numerics.cellCenterWallDistanceForQuadrature;
                 for (const auto &[zone, condition] : settings.boundaries)
-                    if (condition.kind == "noSlipWall")
+                    if ((condition.kind == "noSlipWall" || (settings.mesh.includeSlipWallDistance && condition.kind == "slipWall")) &&
+                        !(settings.immersedWall.Reconstructed() && settings.mesh.cartesian.wall.symmetrySide >= 0 &&
+                          std::stoi(zone) == settings.mesh.cartesian.boundaryZones.at(size_t(settings.mesh.cartesian.wall.symmetrySide))))
                         wall.wallZones.push_back(std::stoi(zone));
             }
             for (const auto &[zone, condition] : settings.boundaries)
@@ -248,21 +273,87 @@ namespace DNDS::Cauchy
             options.progress = std::move(progress);
             return options;
         }
-        static CFV::FiniteVolumePlan PrepareMetrics(const PreparedDomainGeometry &geometry,
-                                                    const DomainSettings &settings, const EquationSystem &equation,
-                                                    Diagnostics::SetupProgress progress)
+        static CFV::FiniteVolumeMetricOptions PrepareMetricOptions(const PreparedDomainGeometry &geometry,
+                                                                   const DomainSettings &settings, const EquationSystem &equation,
+                                                                   Diagnostics::SetupProgress progress,
+                                                                   std::shared_ptr<const CFV::ImmersedConstraints> immersed)
         {
             auto options = MetricOptions(settings, equation, geometry.IsCartesian(), progress);
+            options.immersed = std::move(immersed);
             if (options.wallDistance)
-                options.wallDistance->externalPatches = geometry.ExternalWallPatches();
+            {
+                options.wallDistance->externalSampling = geometry.ExternalWallSampling();
+                if (settings.immersedWall.Reconstructed() && settings.immersedWall.Stationary())
+                {
+                    // Pack only owned wall primitives here. The controller
+                    // admits these local inputs before distributed sampling.
+                    auto physical = std::make_shared<CFV::ImmersedWallDistanceSource>();
+                    physical->imported.name = "immersed physical wall";
+                    physical->imported.vertices = settings.mesh.dimension;
+                    physical->search = settings.mesh.wallSearch;
+                    physical->search.backend = "distributedBVH";
+                    physical->symmetrySide = settings.mesh.cartesian.wall.symmetrySide;
+                    const auto wall = geometry.Immersed();
+                    DNDS_check_throw_info(wall && !options.wallDistance->externalSampling, "stationary IBM needs its own physical wall source");
+                    std::vector<CFV::ImmersedWallDistanceSource::Sphere> solids;
+                    for (const auto &body : wall->bodies)
+                    {
+                        const auto &zones = options.wallDistance->wallZones;
+                        const bool selected = std::find(zones.begin(), zones.end(), body.surface.Zone()) != zones.end();
+                        physical->requirePhysicalSurface |= selected;
+                        if (!wall->stationary)
+                        {
+                            const auto [center, radius] = body.surface.BoundingBall({});
+                            solids.push_back({center, radius});
+                            if (selected)
+                                physical->spheres.push_back({center, radius});
+                        }
+                        else if (selected)
+                        {
+                            DNDS_check_throw_info(geometry.ImportedWall(), "imported IBM lacks its owned physical surface");
+                            const auto &source = geometry.ImportedWall()->Source();
+                            for (index row = 0; row < source.Size(); ++row)
+                            {
+                                const auto id = source.Primitive(row);
+                                if (id.bodyId != body.surface.Body())
+                                    continue;
+                                Geom::WallPatch patch;
+                                patch.source = id.sourceElement;
+                                patch.piece = id.piece;
+                                const auto coordinates = source.Geometry(row).Coordinates();
+                                patch.xyz.leftCols(settings.mesh.dimension) = coordinates;
+                                physical->localRepresentationError = std::max(physical->localRepresentationError, source.RepresentationError(row));
+                                physical->imported.patches.push_back(std::move(patch));
+                            }
+                        }
+                    }
+                    physical->fluid = [wall, solids = std::move(solids)](index leaf, const Geom::tPoint &point, real h)
+                    {
+                        if (wall->stationary)
+                        {
+                            const auto certificate = wall->stationary->CertificateKind(leaf);
+                            if (certificate == Geom::Cartesian::SolidCellKind::Fluid)
+                                return true;
+                            if (certificate == Geom::Cartesian::SolidCellKind::Hole)
+                                return false;
+                            return wall->stationary->IsFluid(point, 2 * h);
+                        }
+                        for (const auto &sphere : solids)
+                            if ((point - sphere.center).norm() <= sphere.radius)
+                                return false;
+                        return true;
+                    };
+                    options.wallDistance->immersedSampling = std::move(physical);
+                }
+            }
             options.activity = geometry.Activity();
             options.interfaceZone = geometry.InterfaceZone();
-            return geometry.VisitSource([&](const auto &source) -> CFV::FiniteVolumePlan
-                                        {
-                if constexpr (std::is_same_v<std::decay_t<decltype(source)>, ssp<Geom::UnstructuredMesh>>)
-                    return CFV::FiniteVolumePlan::ConstructMetrics(source, options);
-                else
-                    return CFV::FiniteVolumePlan::ConstructMetrics(source.space, source.solid, options); });
+            return options;
+        }
+        static CFV::GradientMethod GradientMethodFor(const DomainSettings &settings)
+        {
+            return settings.numerics.gradient == "greenGauss" ? CFV::GradientMethod::GreenGauss : settings.numerics.gradient == "ggmp" ? CFV::GradientMethod::GGMP
+                                                                                                                                       : CFV::GradientMethod::LeastSquares;
         }
         static std::vector<int> GradientExtrapolatedZones(const DomainSettings &settings)
         {
@@ -280,26 +371,44 @@ namespace DNDS::Cauchy
                 "fixed-flow thermal policy is unavailable for this equation");
             return *fixedFlowThermalBounds;
         }
-        Data(PreparedDomainGeometry source, DomainSettings controls, EquationSystem physics,
-             Diagnostics::SetupProgress progress, std::optional<CFV::FiniteVolumePlan> preparedMetrics = {},
-             std::optional<CFV::VariationalReconstructionPlan> preparedReconstruction = {})
-            : geometry(std::move(source)), settings(std::move(controls)), equation(std::move(physics)), boundaryPoint(equation), motion(settings.motion, settings.mesh.dimension), flux(Riemann::RiemannFlux::Resolve(settings.numerics.flux)),
-              fluxPolicy(FiniteVolumeDetail::ResolveFluxKernelPolicy(settings, flux)),
-              boundary(settings.boundaries, equation), metrics(preparedMetrics ? std::move(*preparedMetrics) : PrepareMetrics(geometry, settings, equation, progress)),
-              // Only the variational family owns Taylor bases, reconstruction
-              // matrices and modal coefficient storage. Direct P0/P1 consume
-              // means or physical gradients without a compatibility plan.
-              reconstruction(preparedReconstruction ? std::move(preparedReconstruction) : settings.numerics.reconstruction == "variational" ? std::make_optional(CFV::VariationalReconstructionPlan::ConstructRecCoeff(metrics, settings.numerics.cfv,
-                                                                                                                                                                                                                       // LVR's P1 WBAP uses GradientPlan. Only modal WBAP reads the secondary matrices.
-                                                                                                                                                                                                                       CFV::ReconstructionCapabilities::ForSweeps(settings.numerics.limiter == "WBAP"), progress, settings.execution.device == "cpu" && (settings.numerics.cfv.storage.PackedRawB() || settings.numerics.cfv.storage.PackedInverse())))
-                                                                                                                                            : std::nullopt),
-              gradient(CFV::GradientPlan::Prepare(metrics, settings.numerics.gradient == "greenGauss" ? CFV::GradientMethod::GreenGauss : settings.numerics.gradient == "ggmp" ? CFV::GradientMethod::GGMP
-                                                                                                                                                                               : CFV::GradientMethod::LeastSquares,
-                                                  1e-13, progress, settings.numerics.leastSquares, GradientExtrapolatedZones(settings))),
+        /// Resolve all point operators during local admission. A bad
+        /// boundary or flux on one member must fail before any other member
+        /// can enter collective metric construction.
+        struct PointOperators
+        {
+            BoundaryPointOperator boundaryPoint;
+            RigidMotion motion;
+            Riemann::RiemannFlux flux;
+            FiniteVolumeDetail::FluxKernelPolicy fluxPolicy;
+            BoundarySystem boundary;
+
+            PointOperators(const DomainSettings &settings, const EquationSystem &equation)
+                : boundaryPoint(equation), motion(settings.motion, settings.mesh.dimension),
+                  flux(Riemann::RiemannFlux::Resolve(settings.numerics.flux)),
+                  fluxPolicy(FiniteVolumeDetail::ResolveFluxKernelPolicy(settings, flux)),
+                  boundary(settings.boundaries, equation) {}
+        };
+        static CFV::ReconstructionCapabilities SweepCapabilities(const DomainSettings &settings)
+        {
+            // LVR's P1 WBAP uses GradientPlan. Only modal WBAP reads the secondary matrices.
+            return CFV::ReconstructionCapabilities::ForSweeps(settings.numerics.limiter == "WBAP");
+        }
+        static bool PackSweepMatrices(const DomainSettings &settings)
+        {
+            const auto &storage = settings.numerics.cfv.storage;
+            return settings.execution.device == "cpu" && (storage.PackedRawB() || storage.PackedInverse());
+        }
+        /// Adopt completed publications only. Contact and halo discovery,
+        /// matrix construction and global summaries belong to the batch.
+        Data(PreparedDomainGeometry source, DomainSettings controls, EquationSystem physics, PointOperators &&operators,
+             CFV::FiniteVolumePlan preparedMetrics, std::optional<CFV::VariationalReconstructionPlan> preparedReconstruction,
+             CFV::GradientPlan preparedGradient)
+            : geometry(std::move(source)), settings(std::move(controls)), equation(std::move(physics)),
+              boundaryPoint(std::move(operators.boundaryPoint)), motion(std::move(operators.motion)),
+              flux(std::move(operators.flux)), fluxPolicy(std::move(operators.fluxPolicy)), boundary(std::move(operators.boundary)),
+              metrics(std::move(preparedMetrics)), reconstruction(std::move(preparedReconstruction)), gradient(std::move(preparedGradient)),
               partition(metrics.CellWorkPartition())
         {
-            if (settings.execution.communicationExecution == "worker")
-                communicationWorker = std::make_shared<Runtime::CommunicationWorker>();
             if (!equation.HasMixture())
             {
                 if (!equation.IsACM())
@@ -327,7 +436,7 @@ namespace DNDS::Cauchy
         struct State;
         std::shared_ptr<State> state;
         PositivityWorkspace(std::shared_ptr<const Data> owner, const EquationDofs &prototype,
-                            std::optional<Physics::Chemistry::ChemicalWorkerPool> workers);
+                            std::optional<Physics::Chemistry::ChemicalWorkerPool> workers, bool bindGlobalStatistics = true);
         void Apply(const EquationDofs &input, const EquationDofs &unlimited, EquationDofs &flux, bool refresh);
         /// Common queued CPU/CUDA producer. Sampling, degree selection and
         /// bounded recovery stay cell-local. No controller drain or global

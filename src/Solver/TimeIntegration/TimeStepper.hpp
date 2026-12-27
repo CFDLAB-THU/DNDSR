@@ -167,24 +167,73 @@ namespace DNDS::ODE
         }
         bool HasHistory() const { return _bdf && _bdf->HasHistory(); }
         bool HasPendingTrial() const { return _pending; }
-        /// Transfer live method payloads directly to this freshly prepared
-        /// destination. No checkpoint clones or third set of stage fields.
-        /// copy must preserve each field's meaning while remapping owned rows;
-        /// all asynchronous writes finish before return. The caller replaces
-        /// its old StageGroup ticket with ActiveGroup() after publication.
+        /// The controller retains both steppers, the trial and their
+        /// allocations, unchanged except for the enumerated destinations,
+        /// until every submitted payload and halo has completed. No history
+        /// fields are cloned and the destination has no active group yet.
+        class PendingTransfer
+        {
+            friend class StateTimeStepper;
+            StateTimeStepper &_destination;
+            const StateTimeStepper &_source;
+            Field &_trial;
+            Binding _trialBinding;
+            uint64_t _sourceGeneration, _destinationGeneration;
+
+            PendingTransfer(StateTimeStepper &destination, const StateTimeStepper &source, Field &trial)
+                : _destination(destination), _source(source), _trial(trial), _trialBinding(trial),
+                  _sourceGeneration(source._stageGeneration), _destinationGeneration(destination._stageGeneration) {}
+
+        public:
+            void Publish() const
+            {
+                DNDS_check_throw_info(_sourceGeneration == _source._stageGeneration &&
+                                          _destinationGeneration == _destination._stageGeneration,
+                                      "expired time migration");
+                _trialBinding.Check(_trial, true);
+                _destination.PublishTransfer(_source, _trial);
+            }
+        };
+
+        template <class Collect>
+        [[nodiscard]] PendingTransfer CollectTransfer(const StateTimeStepper &source, Field &trial, Collect &&collect,
+                                                      bool currentRateReady = false)
+        {
+            DNDS_check_throw_info(this != &source && _method == source._method && _rateHistory == source._rateHistory &&
+                                      _stageGeneration != std::numeric_limits<uint64_t>::max(),
+                                  "invalid time migration or changed method or rate history");
+            if (_ditr)
+                DNDS_check_throw_info(_ditrSettings.fraction == source._ditrSettings.fraction &&
+                                          _ditrSettings.theta == source._ditrSettings.theta &&
+                                          _ditrSettings.variant == source._ditrSettings.variant,
+                                      "time migration changed DITR coefficients");
+            Check(trial);
+            PendingTransfer pending(*this, source, trial);
+            const bool active = source._stagesActive || source._pending;
+            if (_bdf)
+                _bdf->CollectTransfer(*source._bdf, active, collect);
+            if (_dirk)
+                _dirk->CollectTransfer(*source._dirk, active, source._nextStage + int(source._stagePrepared && currentRateReady), collect);
+            if (_ditr)
+                _ditr->CollectTransfer(*source._ditr, collect);
+            return pending;
+        }
+
+        /// Standalone synchronous adapter. The remapper must finish its
+        /// writes before returning. Replace the old ticket with ActiveGroup().
         template <class Copy>
         void TransferFrom(const StateTimeStepper &source, Field &trial, Copy &&copy, bool currentRateReady = false)
         {
-            DNDS_check_throw_info(_method == source._method && bool(_ditr) == bool(source._ditr) &&
-                                      _rateHistory == source._rateHistory,
-                                  "time migration changed method or rate history");
-            const bool active = source._stagesActive || source._pending;
+            CollectTransfer(source, trial, copy, currentRateReady).Publish();
+        }
+
+    private:
+        void PublishTransfer(const StateTimeStepper &source, Field &trial)
+        {
             if (_bdf)
-                _bdf->TransferFrom(*source._bdf, active, copy);
-            if (_dirk)
-                _dirk->TransferFrom(*source._dirk, active, source._nextStage + int(source._stagePrepared && currentRateReady), copy);
+                _bdf->PublishTransfer(*source._bdf);
             if (_ditr)
-                _ditr->TransferFrom(*source._ditr, trial, copy);
+                _ditr->PublishTransfer(*source._ditr, trial);
             _pendingDt = source._pendingDt;
             _startTime = source._startTime;
             _pending = source._pending;
@@ -198,14 +247,31 @@ namespace DNDS::ODE
             if (_stagePrepared)
             {
                 _preparedState.emplace(trial);
-                if (!_ditr)
+                if (source._preparedSource)
                     _preparedSource.emplace(Source());
             }
             ++_stageGeneration;
         }
+
+    public:
         /// Serialized group count: DIRK tableau stages, otherwise one group.
         int GroupNumber() const { return _dirk ? _dirk->StageNumber() : 1; }
         int CoupledStageNumber() const { return _ditr ? 2 : 1; }
+
+        /// Bind storage-dependent operators before the first trial. A fresh
+        /// midpoint has no physical value until BeginStep. Seed its existing
+        /// allocation for providers that validate their initial state. The
+        /// caller must preserve the binding. This creates no rate or history.
+        Field &InitializeIntermediate(const Field &seed)
+        {
+            DNDS_check_throw_info(_ditr && !_pending && !_stagesActive && !_stagePrepared && !_stageGeneration,
+                                  "intermediate setup requires a fresh coupled stepper");
+            Check(seed);
+            auto &middle = _ditr->IntermediateState();
+            Operations::RequireDistinct(middle, seed);
+            _operations.Copy(middle, seed);
+            return middle;
+        }
         /// Physical spatial rate at a completed coupled update. Both rates
         /// are retained by the method. A singular mass operator can require
         /// separate constraint norms even when I+H already meets its target.
@@ -235,6 +301,18 @@ namespace DNDS::ODE
         void BeginStep(const Field &initial, Field &trial, real time, real dt,
                        const Evaluate &evaluate = {}, bool steady = false)
         {
+            if (auto *rate = PrepareBeginStep(initial, trial, time, dt, steady))
+            {
+                DNDS_check_throw_info(evaluate, "DITR needs an initial rate evaluator");
+                evaluate(trial, *rate, time, 1);
+                PublishInitialRate(trial);
+            }
+        }
+
+        /// A non-null result is writable method storage. Keep trial and its
+        /// initial values unchanged until the matching PublishInitialRate.
+        Field *PrepareBeginStep(const Field &initial, Field &trial, real time, real dt, bool steady = false)
+        {
             Discard();
             RunLocal([&]
                      {
@@ -250,8 +328,24 @@ namespace DNDS::ODE
             _startTime = time;
             _nextStage = 0;
             if (_ditr)
-                _ditr->Begin(initial, trial, time, dt, evaluate);
+                return &_ditr->PrepareBegin(initial, trial, time, dt);
             _stagesActive = true;
+            return nullptr;
+        }
+
+        void PublishInitialRate(Field &trial)
+        {
+            DNDS_check_throw_info(_ditr && !_stagesActive, "no pending initial rate");
+            _ditr->PublishInitialRate(trial);
+            _stagesActive = true;
+        }
+
+        /// Borrow DIRK history for a batched evaluation or validation
+        /// before CompleteGroup. Other methods have no single DIRK rate.
+        Field *GroupRate(const StageGroup &group, Field &trial)
+        {
+            ValidateGroup(group, trial);
+            return _dirk ? &_dirk->Rate(_nextStage) : nullptr;
         }
 
         /// Prepare the next mathematical group. Ordinary DIRK stages contain

@@ -1,4 +1,5 @@
 #include "doctest.h"
+#include "Geom/Access/RelationAccess.hpp"
 #include "Geom/Transition/NativeMeshPartitionGraph.hpp"
 #include "Geom/Unstructured/NativeMeshPreparation.hpp"
 #include "Geom/Unstructured/NativeMeshBuilder.hpp"
@@ -250,16 +251,74 @@ TEST_CASE("Reader primary unweighted graph equals full facial publication and pa
     CheckReaderGraphAndPartition(*WeightedStrip(mpi, true), mpi);
 }
 
-TEST_CASE("Reader scratch rejects dimension-one boundary meshes collectively")
+TEST_CASE("Extracted dimension-one boundary meshes support partition and reorder")
 {
     const DNDS::MPIInfo mpi(MPI_COMM_WORLD);
     auto source = G::ConstructNativeMesh(ReaderPeriodic(mpi, false));
     auto boundary = G::NativeMeshExtraction::ExtractBoundary(*source, mpi).state;
     CHECK(boundary->Snapshot(R::Device::Host()).AcquireRead().HostView().Dimension() == 1);
-    CHECK_THROWS(G::detail::BuildReaderPartitionGraph(*boundary, mpi));
-    CHECK_THROWS(G::NativeMeshPreparation::Partition(*boundary, mpi));
-    CHECK_THROWS(G::NativeMeshTransition::ReorderLocalCells(*boundary, mpi));
+    const auto graph = G::detail::BuildReaderPartitionGraph(*boundary, mpi);
+    CHECK(graph.offsets.size() == size_t(boundary->NumOwned(G::EntityKind::Cell)) + 1);
+    G::NativePartitionOptions options;
+    auto partitioned = G::NativeMeshPreparation::Partition(*boundary, mpi, options);
+    CHECK(partitioned.state->MeshNamespace() == boundary->MeshNamespace());
+    CHECK(partitioned.state->NumGlobal(G::EntityKind::Cell) == boundary->NumGlobal(G::EntityKind::Cell));
+    auto reordered = G::NativeMeshTransition::ReorderLocalCells(*partitioned.state, mpi);
+    CHECK(reordered.state->MeshNamespace() == boundary->MeshNamespace());
+    CHECK_NOTHROW(reordered.state->Validate());
+    if (mpi.size > 1)
+    {
+        auto recut = G::NativeMeshPreparation::Partition(*partitioned.state, mpi, options);
+        CHECK(recut.state->MeshNamespace() == boundary->MeshNamespace());
+        CHECK(recut.state->NumGlobal(G::EntityKind::Cell) == boundary->NumGlobal(G::EntityKind::Cell));
+        CHECK_NOTHROW(recut.state->Validate());
+    }
+    options.edgeWeightMethod = 1;
+    CHECK_THROWS(G::NativeMeshPreparation::Partition(*boundary, mpi, options));
     CHECK_NOTHROW(boundary->Validate());
+}
+
+TEST_CASE("Line partition graph uses endpoints rather than quadratic midpoints")
+{
+    const DNDS::MPIInfo mpi(MPI_COMM_WORLD);
+    // The first component branches at 1 and closes through 0. Cell 4 is
+    // disconnected except that its endpoint is cell 0's quadratic midpoint.
+    const std::vector<std::vector<I>> cones{{0, 1, 4}, {1, 2}, {1, 3}, {2, 0}, {4, 5}};
+    auto nodes = G::EntitySpace::CreateOwned(G::EntityKind::Node, mpi, mpi.rank == 0 ? 6 : 0);
+    auto cells = nodes.CreateSibling(G::EntityKind::Cell, mpi.rank == 0 ? I(cones.size()) : 0);
+    auto boundaries = nodes.CreateSibling(G::EntityKind::Bnd, 0);
+    G::NativeMeshInput input{mpi, 1, cells, nodes, boundaries,
+                             NativePeriodicFixtures::Rows<I>(mpi.rank == 0 ? cones : std::vector<std::vector<I>>{}), R::Array<I>(),
+                             R::Array<DNDS::real>(R::RowLayout::Dense(size_t(nodes.NumOwned()), 3)),
+                             R::Array<G::ElemInfo>(R::RowLayout::Dense(size_t(cells.NumOwned()), 1)),
+                             R::Array<G::ElemInfo>(R::RowLayout::Dense(0, 1))};
+    {
+        auto coordinates = input.coordinates.Write();
+        for (size_t i = 0; i < size_t(nodes.NumOwned()); ++i)
+        {
+            coordinates.View()(i, 0) = DNDS::real(i);
+            coordinates.View()(i, 1) = 0;
+            coordinates.View()(i, 2) = 0;
+        }
+        auto info = input.cellInfo.Write();
+        for (size_t i = 0; i < size_t(cells.NumOwned()); ++i)
+            info.View()(i, 0) = {i == 0 ? G::Elem::Line3 : G::Elem::Line2, G::INTERNAL_ZONE};
+    }
+    auto source = G::ConstructNativeMesh(std::move(input));
+    const auto graph = G::detail::BuildReaderPartitionGraph(*source, mpi);
+    std::vector<idx_t> offsets{0}, neighbors;
+    if (mpi.rank == 0)
+        for (size_t i = 0; i < cones.size(); ++i)
+        {
+            for (size_t j = 0; j < cones.size(); ++j)
+                if (i != j && (cones[i][0] == cones[j][0] || cones[i][0] == cones[j][1] ||
+                               cones[i][1] == cones[j][0] || cones[i][1] == cones[j][1]))
+                    neighbors.push_back(idx_t(j));
+            offsets.push_back(idx_t(neighbors.size()));
+        }
+    CHECK(graph.offsets == offsets);
+    CHECK(graph.adjacency == neighbors);
+    CHECK_NOTHROW(source->Validate());
 }
 
 TEST_CASE("Face deferral agrees collectively and preserves weighted fallback")
@@ -542,5 +601,92 @@ TEST_CASE("Several physical faces of one cell pair contribute their maximum diam
         CHECK(graph.offsets == std::vector<idx_t>{0, 1, 2, 3, 5, 6});
         CHECK(graph.adjacency == std::vector<idx_t>{1, 0, 3, 2, 4, 3});
         CHECK(graph.weights == std::vector<idx_t>{half, half, half, half, cap, cap});
+    }
+}
+
+TEST_CASE("Line endpoint closure excludes midpoint contact and retains all-node incidence")
+{
+    const DNDS::MPIInfo mpi(MPI_COMM_WORLD);
+    // Cell 1 shares an endpoint with cell 0; cell 2 only touches its midpoint.
+    // On multiple ranks cell 0 is isolated on rank 0, cells 1 and 2 on rank 1,
+    // and any remaining ranks have no cells.
+    const std::vector<std::vector<I>> all{{0, 1, 2}, {1, 3}, {2, 4}};
+    std::vector<std::vector<I>> local;
+    if (mpi.size == 1)
+        local = all;
+    else if (mpi.rank == 0)
+        local = {all[0]};
+    else if (mpi.rank == 1)
+        local = {all[1], all[2]};
+    auto nodes = G::EntitySpace::CreateOwned(G::EntityKind::Node, mpi, mpi.rank == 0 ? 5 : 0);
+    auto cells = nodes.CreateSibling(G::EntityKind::Cell, I(local.size()));
+    auto boundaries = nodes.CreateSibling(G::EntityKind::Bnd, 0);
+    G::NativeMeshInput input{mpi, 1, cells, nodes, boundaries, NativePeriodicFixtures::Rows(local), R::Array<I>(),
+                             R::Array<DNDS::real>(R::RowLayout::Dense(size_t(nodes.NumOwned()), 3)),
+                             R::Array<G::ElemInfo>(R::RowLayout::Dense(local.size(), 1)),
+                             R::Array<G::ElemInfo>(R::RowLayout::Dense(0, 1))};
+    {
+        auto xyz = input.coordinates.Write();
+        for (I i = 0; i < nodes.NumOwned(); ++i)
+        {
+            xyz.View()(i, 0) = DNDS::real(i);
+            xyz.View()(i, 1) = 0;
+            xyz.View()(i, 2) = 0;
+        }
+        auto info = input.cellInfo.Write();
+        for (I i = 0; i < cells.NumOwned(); ++i)
+            info.View()(i, 0) = {cells.LocalToGlobal(i) == 0 ? G::Elem::Line3 : G::Elem::Line2, G::INTERNAL_ZONE};
+    }
+    auto owned = G::NativeMeshBuilder::Build(std::move(input));
+    G::GhostSpec recipe;
+    recipe.chains.push_back({G::EntityKind::Cell, {G::LineEndpointNeighbors()}, G::EntityKind::Cell});
+    recipe.chains.push_back({G::EntityKind::Cell, {G::Adj::Cell2Node}, G::EntityKind::Node});
+    recipe.chains.push_back({G::EntityKind::Cell, {G::LineEndpointNeighbors(), G::Adj::Cell2Node}, G::EntityKind::Node});
+    auto state = G::NativeMeshAssembler::Build(mpi, std::move(owned), recipe);
+    const auto space = state->Entities(G::EntityKind::Cell);
+    std::set<I> ghosts;
+    for (I i = space.NumOwned(); i < space.NumLocal(); ++i)
+        ghosts.insert(space.LocalToGlobal(i));
+    if (mpi.size > 1 && mpi.rank == 0)
+        CHECK(ghosts == std::set<I>{1});
+    else if (mpi.size > 1 && mpi.rank == 1)
+        CHECK(ghosts == std::set<I>{0});
+    else
+        CHECK(ghosts.empty());
+
+    const auto endpoint = state->Relation(G::LineEndpointNeighbors());
+    const auto &view = state->BorrowHostView();
+    for (I i = 0; i < space.NumOwned(); ++i)
+    {
+        const I id = space.LocalToGlobal(i);
+        const auto e = endpoint.GlobalRow(i);
+        std::vector<I> a;
+        for (auto row : view.CellCells(i))
+            a.push_back(row < 0 ? -1 - row : space.LocalToGlobal(row));
+        if (id == 0)
+        {
+            CHECK(std::find(e.begin(), e.end(), 1) != e.end());
+            CHECK(std::find(e.begin(), e.end(), 2) == e.end());
+            CHECK(std::find(a.begin(), a.end(), 2) != a.end());
+        }
+        if (id == 2)
+        {
+            CHECK(std::find(e.begin(), e.end(), 0) == e.end());
+            CHECK(std::find(a.begin(), a.end(), 0) != a.end());
+        }
+    }
+    // Public graph queries return owned local neighbors, not ghost rows.
+    const auto neighbors = state->BuildLocalCellNeighbors();
+    REQUIRE(neighbors.size() == size_t(space.NumOwned()));
+    for (I i = 0; i < space.NumOwned(); ++i)
+    {
+        const I id = space.LocalToGlobal(i);
+        std::set<I> actual;
+        for (I neighbor : neighbors[size_t(i)])
+            actual.insert(space.LocalToGlobal(neighbor));
+        const std::set<I> expected = mpi.size == 1 && id == 0   ? std::set<I>{1}
+                                     : mpi.size == 1 && id == 1 ? std::set<I>{0}
+                                                                : std::set<I>{};
+        CHECK(actual == expected);
     }
 }

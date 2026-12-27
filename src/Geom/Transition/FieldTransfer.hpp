@@ -11,11 +11,53 @@
 #include <cctype>
 #include <cstdint>
 #include <optional>
+#include <typeindex>
 
 namespace DNDS::Geom
 {
     namespace FieldTransferDetail
     {
+        /// The two type-specific operations are local. The mesh controller
+        /// packs logical entries and owns all communication between them.
+        /// A finish function may retain a source lease until publication.
+        struct HostRows
+        {
+            Runtime::ArrayStorage::Shared source;
+            Runtime::TransferLayout destination;
+            std::function<std::unique_ptr<PreparedCompanion>(Runtime::ArrayStorage::Shared)> finish;
+        };
+
+        /// Detect the actual registered adapter, so replacing a standalone
+        /// callback also removes its former eligibility for joint submission.
+        struct HostPreparation
+        {
+            std::type_index type;
+            decltype(CompanionEntry::prepare) standalone;
+            std::function<HostRows()> describe;
+
+            std::unique_ptr<PreparedCompanion> operator()(const PermutationTransfer &map, const MPIInfo &mpi) const
+            {
+                return standalone(map, mpi);
+            }
+        };
+
+        /// One arithmetic wire representation per active C++ type. Custom
+        /// record and legacy MPI typemaps retain their registered provider.
+        using HostScalarTypes = std::tuple<int8_t, uint8_t, int16_t, uint16_t, int32_t, uint32_t,
+                                           int64_t, uint64_t, float, double, long double, bool>;
+        template <class T, class... Scalars>
+        bool JointSchema(const Runtime::ElementSchema &schema, std::tuple<Scalars...> *)
+        {
+            if constexpr ((std::is_same_v<T, Scalars> || ...))
+                return schema.SharesDefinition(Runtime::ElementSchema::For<T>());
+            return false;
+        }
+        template <class T>
+        bool JointSchema(const Runtime::ElementSchema &schema)
+        {
+            return JointSchema<T>(schema, static_cast<HostScalarTypes *>(nullptr));
+        }
+
         /// Agree on a canonical earlier payload without assuming every rank's
         /// local alias inventory is the same.
         inline int AgreeAliasCandidate(const MPIInfo &mpi, int candidate, size_t relationCount)
@@ -192,6 +234,16 @@ namespace DNDS::Geom
             payload.Bind(array, next->next).Begin(context).Wait();
             return next;
         };
+        if (context.device == Runtime::Device::Host() && FieldTransferDetail::JointSchema<T>(schema))
+            entry.prepare = FieldTransferDetail::HostPreparation{typeid(T), std::move(entry.prepare), [slot, destinationLayout]
+                                                                 {
+                                                                     return FieldTransferDetail::HostRows{slot->SharedStorage(), destinationLayout,
+                                                                                                          [slot](Runtime::ArrayStorage::Shared values)
+                                                                                                          {
+                                                                                                              return std::make_unique<FieldTransferDetail::Prepared<Runtime::Array<T>>>(
+                                                                                                                  slot, Runtime::Array<T>::FromSharedStorage(std::move(values)));
+                                                                                                          }};
+                                                                 }};
         auto validate = entry.preflight;
         auto prepare = entry.prepare;
         entry.fn = [validate, prepare, disposition, communication](const PermutationTransfer &transfer, const MPIInfo &mpi)
@@ -280,6 +332,27 @@ namespace DNDS::Geom
                 .Wait();
             return next;
         };
+        entry.prepare = FieldTransferDetail::HostPreparation{typeid(uint8_t), std::move(entry.prepare), [slot]
+                                                             {
+                                                                 // Runtime Field defines its full physical stride as the row.
+                                                                 const auto &field = *slot;
+                                                                 const size_t width = CheckedSize::Multiply(field.Layout().stride, sizeof(T));
+                                                                 auto storage = Runtime::ArrayStorage::FromBuffer(Runtime::RowLayout::Dense(field.Layout().rows, width),
+                                                                                                                  field.Values(), 1);
+                                                                 return FieldTransferDetail::HostRows{std::move(storage), {}, [slot](Runtime::ArrayStorage::Shared values)
+                                                                                                      {
+                                                                                                          auto layout = slot->Layout();
+                                                                                                          layout.rows = size_t(values->RowCount());
+                                                                                                          auto distribution = slot->GetDistribution();
+                                                                                                          distribution.owned = layout.rows;
+                                                                                                          ++distribution.epoch;
+                                                                                                          auto next = std::make_unique<FieldTransferDetail::Prepared<Runtime::Field<T>>>(
+                                                                                                              slot, Runtime::Field<T>(layout, distribution, slot->Association()));
+                                                                                                          auto target = next->next.Values();
+                                                                                                          Runtime::Copy(values->Values(), target).Wait();
+                                                                                                          return next;
+                                                                                                      }};
+                                                             }};
         auto validate = entry.preflight;
         auto prepare = entry.prepare;
         entry.fn = [validate, prepare, disposition, communication](const PermutationTransfer &transfer, const MPIInfo &mpi)

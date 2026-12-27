@@ -2,19 +2,10 @@
 
 #include "VolumeDonorPlan.hpp"
 #include "Geom/Cartesian/CartesianTransition.hpp"
-#include "DNDS/Runtime/Communication/IdRowTransfer.hpp"
+#include "Handoff.hpp"
 
 namespace DNDS::Geom::TreeOverset
 {
-    /// FG rows use native material ordering on each domain. The coupling
-    /// communicator also includes ranks with zero rows in that domain.
-    struct ForegroundTransition
-    {
-        Runtime::RowTransferPlan route;
-        std::vector<index> gained; // candidate rows
-        std::vector<index> lost;   // source rows
-    };
-
     /// Short-lived geometry handoff between two stationary assemblies.
     /// An accepted support plan certifies only its requested points.
     template <int dim>
@@ -25,49 +16,6 @@ namespace DNDS::Geom::TreeOverset
         std::optional<Cartesian::CartesianTransition<dim>> _background;
         std::vector<ForegroundTransition> _foreground;
         std::optional<VolumeDonorPlan<dim>> _centers;
-
-        struct MaterialRows
-        {
-            Runtime::Array<index> ids;
-            Runtime::Array<uint8_t> active;
-        };
-        static MaterialRows Capture(const ActiveAssembly<dim> &assembly, size_t body)
-        {
-            const auto &snapshot = assembly.AssemblyEpoch().Snapshots()[body];
-            const auto count = snapshot ? snapshot->cells.size() : 0;
-            MaterialRows result;
-            result.ids = Runtime::BuildArrayRows<index>(count, [](size_t)
-                                                        { return 1; }, [&](size_t row, auto out)
-                                                        { out[0] = snapshot->cells[row].persistentId; }, 1);
-            result.active = Runtime::Array<uint8_t>(Runtime::RowLayout::Dense(count, 1));
-            if (snapshot)
-            {
-                const auto read = assembly.Foreground()[body]->AcquireRead();
-                auto write = result.active.Write();
-                const auto view = read.HostView();
-                for (size_t row = 0; row < count; ++row)
-                    write.View()(row, 0) = view.IsActive(index(row));
-            }
-            return result;
-        }
-
-        static std::vector<index> Gains(const Runtime::RowTransferPlan &route, const MaterialRows &from, const MaterialRows &to)
-        {
-            const auto context = route.Context();
-            Runtime::Array<uint8_t> mapped;
-            context->LocalStage([&]
-                                { mapped = Runtime::Array<uint8_t>(to.active.Layout()); });
-            const Runtime::PayloadPlan plan(route, from.active.Layout(), mapped.Layout(), Runtime::ElementSchema::Arithmetic<uint8_t>());
-            auto binding = plan.Bind(from.active, mapped);
-            binding.Begin().Wait();
-            std::vector<index> result;
-            context->LocalStage([&]
-                                {
-                const auto old = mapped.Read(), current = to.active.Read();
-                for (index row = 0; row < route.DestinationRows(); ++row)
-                    if (!old.View()(row, 0) && current.View()(row, 0)) result.push_back(row); });
-            return result;
-        }
 
     public:
         /// A numerical transfer with its own integration sites can skip the
@@ -81,6 +29,7 @@ namespace DNDS::Geom::TreeOverset
             const auto context = mesh.Topology().Context();
             const auto bodies = next.Foreground().size();
             std::optional<Cartesian::CellActivity> prior, current;
+            std::optional<Runtime::Array<uint8_t>::ReadLease> before, after;
             context->LocalStage([&]
                                 {
                 ValidateFor(update);
@@ -88,17 +37,16 @@ namespace DNDS::Geom::TreeOverset
                                       "incompatible overset transition");
                 prior = _source.BackgroundActivity();
                 current = _candidate.BackgroundActivity();
-                _foreground.reserve(bodies); });
-            _background.emplace(old.BackgroundCells(), next.BackgroundCells(), &*prior, &*current);
-            for (size_t body = 0; body < bodies; ++body)
+                before.emplace(old.Masks().ReadForegroundActive());
+                after.emplace(next.Masks().ReadForegroundActive()); });
+            // Both schedules depend only on the two frozen publications.
+            // Release mask leases and transfer scratch before donor queries.
             {
-                MaterialRows before, after;
-                context->LocalStage([&]
-                                    {
-                    before = Capture(_source, body);
-                    after = Capture(_candidate, body); });
-                const auto route = Runtime::BuildRowTransferById(context, before.ids, after.ids, true);
-                _foreground.push_back({route, Gains(route, before, after), Gains(route.Reverse(), after, before)});
+                auto foreground = HandoffDetail::ForegroundRound::Submit(
+                    context, bodies, old.Masks().Overlay().Owned(), std::move(*before),
+                    next.Masks().Overlay().Owned(), std::move(*after), update.ForegroundMigration());
+                _background.emplace(old.BackgroundCells(), next.BackgroundCells(), &*prior, &*current);
+                _foreground = foreground.Wait();
             }
 
             Setup::AgreeControl(context, std::array<uint64_t, 1>{prepareCenters});

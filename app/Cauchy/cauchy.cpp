@@ -1,8 +1,8 @@
 #include "Cauchy/Core/DomainMesh.hpp"
 #include "Cauchy/Core/Simulation.hpp"
 #include "Cauchy/Core/StepResult.hpp"
-#include "Cauchy/IO/ControlServer.hpp"
-#include "Cauchy/IO/OutputCoordinator.hpp"
+#include "Cauchy/IO/RunControl.hpp"
+#include "Cauchy/IO/RunSimulation.hpp"
 #include "DNDS/MPI/CollectiveStage.hpp"
 #include "DNDS/MPI/Failure.hpp"
 #include "DNDS/Core/OMP.hpp"
@@ -178,127 +178,9 @@ static int Run(int argc, char **argv, double started, const UserStopSignal &sign
                 DNDS::Cauchy::WritePartitionedMeshes(config, mpi.comm);
                 return 0;
             }
-            DNDS::Cauchy::Simulation simulation(config, mpi.comm,
-                                                DNDS::Cauchy::Simulation::RestartGeometryFactory(config, restartPath, mpi.comm));
-            if (!restartPath.empty())
-                simulation.ReadCheckpoint(restartPath, meansOnly ? DNDS::Cauchy::CheckpointLoadMode::MeansOnly
-                                                                 : DNDS::Cauchy::CheckpointLoadMode::Resume);
-            DNDS::Cauchy::RunControl control(config, mpi.rank);
-            DNDS::Cauchy::OutputCoordinator outputs(simulation, config, mpi,
-                                                    started, &control,
-                                                    [&]
-                                                    { signals.Poll(control); });
-            DNDS::Cauchy::ControlServer controlServer(
-                control, config.Output().control, config.Output().prefix,
-                outputs.RunManifestPath(), mpi.rank, outputs.Logger());
-            controlServer.Start();
-            const auto domainCount = DNDS::index(config.Domains().size());
-            std::vector<DNDS::Cauchy::PhysicalStepLimit> limits(
-                static_cast<size_t>(domainCount));
-            const auto visitDomains = [&](const auto &action)
-            {
-                for (DNDS::index iDomain = 0; iDomain < domainCount; ++iDomain)
-                    if (simulation.Local(iDomain))
-                        action(iDomain, simulation.GetDomain(iDomain));
-            };
-
-            using DNDS::Cauchy::RunStop;
-            auto stop = RunStop::None;
-            bool reached = false;
-            for (DNDS::index step = 0;; ++step)
-            {
-                {
-                    const auto &liveTime = outputs.LiveTime();
-                    const bool done = liveTime.tEnd > 0
-                                          ? DNDS::Cauchy::EquationTimeStepper::ReachedTimeTarget(
-                                                simulation.Time(), liveTime.tEnd)
-                                          : step >= liveTime.steps;
-                    if (done)
-                        break;
-                }
-                stop = outputs.PollStop(outputs.LiveTime().wallSeconds > 0 &&
-                                        MPI_Wtime() - started >= outputs.LiveTime().wallSeconds);
-                if (stop != RunStop::None)
-                    break;
-                const auto &time = outputs.LiveTime();
-                if (time.tEnd > 0
-                        ? DNDS::Cauchy::EquationTimeStepper::ReachedTimeTarget(
-                              simulation.Time(), time.tEnd)
-                        : step >= time.steps)
-                    break;
-
-                DNDS::real dt = std::min(time.dt, simulation.PreparePhysicalInterval());
-                if (time.cfl > 0)
-                    visitDomains([&](DNDS::index, auto &domain)
-                                 { dt = std::min(dt, domain.StableStep(time.cfl)); });
-                dt = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Min>(
-                    dt, mpi.comm);
-                if (time.positivity.enabled)
-                {
-                    visitDomains([&](DNDS::index iDomain, auto &domain)
-                                 { limits[size_t(iDomain)] = domain.LimitPhysicalStep(dt); });
-                    for (DNDS::index iDomain = 0; iDomain < domainCount;
-                         ++iDomain)
-                        if (simulation.Local(iDomain))
-                            dt = std::min(dt, limits[size_t(iDomain)].dt);
-                    dt = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Min>(
-                        dt, mpi.comm);
-                }
-
-                std::optional<DNDS::real> exactTarget;
-                if (!time.steady)
-                {
-                    const auto adjusted = outputs.SnapStep(dt);
-                    dt = adjusted.dt;
-                    exactTarget = adjusted.exactTime;
-                }
-                int retries = 0;
-                for (;;)
-                {
-                    outputs.BeginAttempt(
-                        dt, retries,
-                        time.steady
-                            ? simulation.Time()
-                            : exactTarget.value_or(simulation.Time() + dt));
-                    const auto result = simulation.Advance(dt, exactTarget);
-                    outputs.FlushPending();
-                    if (result.interrupted)
-                    {
-                        stop = RunStop::Requested;
-                        break;
-                    }
-                    if (result)
-                        break;
-                    stop = outputs.PollStop();
-                    if (stop == RunStop::Requested)
-                        break;
-                    if (retries++ >= time.maxRetries)
-                        DNDS::MPI::Abort(
-                            mpi.comm,
-                            "Cauchy timestep retries exhausted: " +
-                                result.reason);
-                    outputs.WarnRetry(result.reason);
-                    dt *= .5;
-                    exactTarget.reset();
-                }
-                if (stop != RunStop::None)
-                    break;
-
-                const auto &output = outputs.LiveOutput();
-                const bool printStep =
-                    output.consoleInterval > 0 &&
-                    simulation.Step() % uint64_t(output.consoleInterval) == 0;
-                reached = outputs.CompleteAcceptedStep(
-                              time.steady ? 0 : dt, retries, limits,
-                              time.positivity.enabled, printStep) ||
-                          reached;
-                if (reached)
-                    break;
-            }
-            if (stop == RunStop::None)
-                stop = outputs.PollStop();
-            status = outputs.Finalize(stop, reached);
-            controlServer.Stop();
+            status = DNDS::Cauchy::RunSimulation(config, mpi, started, restartPath, meansOnly,
+                                                 [&](DNDS::Cauchy::RunControl &control)
+                                                 { signals.Poll(control); });
         }
         catch (const std::exception &exception)
         {

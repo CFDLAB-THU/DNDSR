@@ -1,4 +1,5 @@
 #pragma once
+#include "DNDS/Runtime/Execution/LocalCompute.hpp"
 #include "DNDS/Core/OptionalRef.hpp"
 
 #include "Cauchy/State/EquationDofs.hpp"
@@ -17,7 +18,7 @@ namespace DNDS::Cauchy
     /** @brief Owned mean-state acceptance on an explicit execution lane.
      * @details The policy, optional mask and reduction result are retained here;
      * each submitted read retains its state allocations. No MPI or repair is
-     * performed. Evaluate drains before returning its numerical status. A
+     * performed. Evaluate waits for its local compute prefix before returning its numerical status. A
      * physically invalid mean is an ordinary InvalidState result, allowing a
      * controller's explicit step rejection; shape/residency misuse still fails
      * at the host wrapper. CPU includes mixture/segmented layouts, CUDA only
@@ -26,7 +27,7 @@ namespace DNDS::Cauchy
      */
     class MeanStateCheck
     {
-        NumericalStatus EvaluateImpl(Runtime::EagerEngine &, const Runtime::ExecutionStream &, const EquationDofs &, OptionalRef<IterationChecks>) const;
+        NumericalStatus EvaluateImpl(Runtime::LocalCompute, const EquationDofs &, OptionalRef<IterationChecks>) const;
         struct Data;
         std::shared_ptr<Data> _data;
 
@@ -38,7 +39,7 @@ namespace DNDS::Cauchy
         /// Mesh means use the exact retained FV activity publication. No copied
         /// mask is allocated; the acquired read remains alive through execution.
         MeanStateCheck(CFV::FiniteVolumePlan, AdmissibilityPolicy, Runtime::ExecutionContext);
-        void Submit(Runtime::EagerEngine &, const Runtime::ExecutionStream &, const EquationDofs &, IterationChecks &) const;
-        NumericalStatus Evaluate(Runtime::EagerEngine &, const Runtime::ExecutionStream &, const EquationDofs &) const;
+        void Submit(Runtime::LocalCompute, const EquationDofs &, IterationChecks &) const;
+        NumericalStatus Evaluate(Runtime::LocalCompute, const EquationDofs &) const;
     };
 }

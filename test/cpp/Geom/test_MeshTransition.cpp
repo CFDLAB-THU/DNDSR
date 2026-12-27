@@ -11,6 +11,7 @@
 #include "DNDS/Serializer/SerializerJSON.hpp"
 #include <filesystem>
 #include <map>
+#include <numeric>
 
 using namespace DNDS;
 using namespace DNDS::Geom;
@@ -171,6 +172,9 @@ TEST_CASE("Detached transition retains source scopes and publishes matching nati
     SUBCASE("reconstructed faces") { input.destroyKinds.insert(EntityKind::Face); }
     auto prepared = PreparedMeshTransition::Prepare(handle, input,
                                                     {RegisterField(idsSlot, EntityKind::Cell, "ids"), RegisterField(historySlot, EntityKind::Cell, "history")});
+    if (prepared.Recreated(EntityKind::Face))
+        CHECK_THROWS(prepared.ParentRows(EntityKind::Face));
+    CHECK(prepared.ParentRows(EntityKind::Cell).DestinationRows() == prepared.DestinationMesh()->NumCell());
     CHECK(handle.Get() == source);
     CHECK(ids.Values().Identity() == oldIdentity);
     CHECK(oldStamp.Valid());
@@ -207,6 +211,157 @@ TEST_CASE("Detached transition retains source scopes and publishes matching nati
         CHECK(oldStamp.Valid());
     }
     CHECK_THROWS(prepared.Publish());
+}
+
+TEST_CASE("Batch parent routes retain mesh sender order, local permutations and untouched families")
+{
+    using Transition = PreparedMeshTransition;
+    const auto world = TransitionMPI();
+    auto first = TransitionFixture(world);
+    MeshTransitionHandle a(first), identity(first);
+    ReorderInput gather, unchanged, reverse;
+    gather.explicitMaps.push_back({EntityKind::Cell, std::vector<MPI_int>(size_t(first->NumCell()), world.size - 1)});
+    const std::vector<CompanionEntry> fields;
+    const auto control = R::CommunicationContext::Duplicate(world.comm);
+    const auto main = R::CommunicationContext::Duplicate(world.comm);
+    // The first mesh gathers all cells onto one rank. The second has a
+    // different group, in reverse rank order. The last keeps identity even
+    // though the transition did not emit a transfer for either family.
+    MPI_Comm subset = MPI_COMM_NULL;
+    MPI_Comm_split(world.comm, world.size == 1 || world.rank + 1 < world.size ? 0 : MPI_UNDEFINED, -world.rank, &subset);
+    {
+        std::optional<MeshTransitionHandle> b;
+        std::vector<std::optional<Transition::Request>> requests{
+            Transition::Request{a, gather, fields, 1, TransitionCachePolicy::RebuildOutput},
+            std::nullopt, Transition::Request{identity, unchanged, fields, 1}};
+        std::vector<std::shared_ptr<R::CommunicationContext>> domains{main, nullptr, main};
+        if (subset != MPI_COMM_NULL)
+        {
+            auto second = TransitionFixture(MPIInfo(subset), true);
+            b.emplace(second);
+            auto &order = reverse.localPermutations[EntityKind::Cell];
+            order.resize(size_t(second->NumCell()));
+            std::iota(order.rbegin(), order.rend(), DNDS::index(0));
+            requests[1].emplace(Transition::Request{*b, reverse, fields, 1, TransitionCachePolicy::RebuildOutput});
+            domains[1] = R::CommunicationContext::Duplicate(subset);
+        }
+        auto batch = Transition::PrepareBatch(control, requests);
+        CHECK_FALSE(batch.At(2).PreparedOutput());
+        for (size_t k : {0, 1})
+            if (requests[k])
+            {
+                const auto &candidate = batch.At(k);
+                const auto &mesh = *candidate.DestinationMesh();
+                const auto &layout = candidate.PreparedOutput();
+                REQUIRE(layout);
+                const auto expected = NativeMeshOutput::Build(*mesh.CurrentNativeState(), mesh.getMPI());
+                CHECK(layout->globalCells == expected.globalCells);
+                CHECK(layout->globalNodes == expected.globalNodes);
+                CHECK(layout->pointSourceRows == expected.pointSourceRows);
+                CHECK(layout->connectivity == expected.connectivity);
+                CHECK(layout->offsets == expected.offsets);
+                CHECK(layout->types == expected.types);
+            }
+        CHECK_THROWS(batch.CellRows(0));
+        auto invalid = domains;
+        if (world.rank == 0)
+            invalid[0].reset();
+        CHECK_THROWS(batch.PrepareParentRows(world, invalid));
+        CHECK(a.Get() == first);
+        batch.PrepareParentRows(world, domains);
+        CHECK(batch.At(2).ParentTransfers().empty());
+        CHECK(batch.CellRows(0).DestinationRows() == (world.rank == world.size - 1 ? first->Entities(EntityKind::Cell).NumGlobal() : 0));
+        for (size_t slot = 0; slot < domains.size(); ++slot)
+            if (domains[slot])
+            {
+                const auto &mesh = batch.At(slot);
+                for (auto kind : {EntityKind::Cell, EntityKind::Bnd})
+                {
+                    const auto route = mesh.ParentRows(kind);
+                    CHECK(route.Context() == domains[slot]);
+                    CHECK_FALSE(route.HasCollisions());
+                    CHECK_FALSE(route.Reverse().HasCollisions());
+                    CHECK(route.SourceRows() == mesh.SourceMesh()->Entities(kind).NumOwned());
+                    CHECK(route.DestinationRows() == mesh.DestinationMesh()->Entities(kind).NumOwned());
+                    if (kind == EntityKind::Cell)
+                        CHECK(&batch.CellRows(slot).SendRows() == &route.SendRows());
+                    // Transfer IDs independently of the mesh companion code.
+                    R::Array<DNDS::index> old(R::RowLayout::Dense(route.SourceRows(), 1));
+                    R::Array<DNDS::index> next(R::RowLayout::Dense(route.DestinationRows(), 1));
+                    {
+                        auto write = old.Write();
+                        for (DNDS::index i = 0; i < route.SourceRows(); ++i)
+                            write.View()(i, 0) = mesh.SourceMesh()->OriginalEntityId(kind, i);
+                    }
+                    R::PayloadPlan(route, old.Layout(), next.Layout(), R::ElementSchema::For<DNDS::index>())
+                        .Bind(old, next)
+                        .Begin()
+                        .Wait();
+                    const auto read = next.Read();
+                    for (DNDS::index i = 0; i < route.DestinationRows(); ++i)
+                        CHECK(read.View()(i, 0) == mesh.DestinationMesh()->OriginalEntityId(kind, i));
+                }
+            }
+        const auto retained = batch.CellRows(0);
+        Transition::PublishBatch(world, batch);
+        CHECK_THROWS(batch.CellRows(0));
+        CHECK_THROWS(batch.At(0).ParentRows(EntityKind::Bnd));
+        CHECK(retained.Valid());
+        first->TransformCoords([](tPoint x)
+                               { x[0] += 1; return x; });
+        CHECK_FALSE(retained.Valid());
+    }
+    if (subset != MPI_COMM_NULL)
+        MPI_Comm_free(&subset);
+}
+
+TEST_CASE("Joint host attachments preserve logical column order through a failed layout and retry")
+{
+    using Transition = PreparedMeshTransition;
+    const auto mpi = TransitionMPI();
+    auto first = TransitionFixture(mpi), second = TransitionFixture(mpi);
+    MeshTransitionHandle a(first), b(second);
+    const auto mapA = TransitionInput(*first), mapB = TransitionInput(*second);
+    auto values = std::make_shared<R::Array<double>>(R::RowLayout::ColMajor(size_t(first->NumCell()), 3));
+    auto ids = std::make_shared<R::Array<int64_t>>(R::RowLayout::Dense(size_t(second->NumCell()), 1, 3));
+    {
+        auto writeA = values->Write();
+        auto writeB = ids->Write();
+        for (DNDS::index i = 0; i < first->NumCell(); ++i)
+            for (DNDS::index j = 0; j < 3; ++j)
+                writeA.View()(i, j) = 10 * first->OriginalEntityId(EntityKind::Cell, i) + j;
+        for (DNDS::index i = 0; i < second->NumCell(); ++i)
+            writeB.View()(i, 0) = second->OriginalEntityId(EntityKind::Cell, i);
+    }
+    const auto idA = values->Identity(), idB = ids->Identity();
+    const auto registerValues = [&](DNDS::index width)
+    {
+        return RegisterArray(values, EntityKind::Cell, "vector", R::ElementSchema::For<double>(),
+                             R::ExecutionContext::Host(), CompanionDisposition::TransferIfReordered,
+                             R::TransferLayout::TiledColMajor(width, 4));
+    };
+    std::vector<CompanionEntry> fieldsA{registerValues(mpi.rank == 0 ? 2 : 3)};
+    std::vector<CompanionEntry> fieldsB{RegisterArray(ids, EntityKind::Cell, "id")};
+    std::vector<std::optional<Transition::Request>> requests{
+        Transition::Request{a, mapA, fieldsA, 1}, std::nullopt, Transition::Request{b, mapB, fieldsB, 1}};
+    CHECK_THROWS(Transition::PrepareBatch(mpi, requests));
+    CHECK(a.Get() == first);
+    CHECK(b.Get() == second);
+    CHECK(values->Identity() == idA);
+    CHECK(ids->Identity() == idB);
+    fieldsA[0] = registerValues(3);
+    auto batch = Transition::PrepareBatch(mpi, requests);
+    Transition::PublishBatch(mpi, batch);
+    CHECK(values->Layout().Kind() == R::RowLayoutKind::TiledColMajorTable);
+    CHECK(ids->Layout().Stride() == 3);
+    const auto readA = values->Read();
+    const auto readB = ids->Read();
+    const auto nextA = a.Get(), nextB = b.Get();
+    for (DNDS::index i = 0; i < nextA->NumCell(); ++i)
+        for (DNDS::index j = 0; j < 3; ++j)
+            CHECK(readA.View()(i, j) == 10 * nextA->OriginalEntityId(EntityKind::Cell, i) + j);
+    for (DNDS::index i = 0; i < nextB->NumCell(); ++i)
+        CHECK(readB.View()(i, 0) == nextB->OriginalEntityId(EntityKind::Cell, i));
 }
 
 TEST_CASE("Detached periodic transition retains geometry and relation companion rows")

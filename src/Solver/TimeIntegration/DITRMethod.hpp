@@ -115,10 +115,20 @@ namespace DNDS::ODE
         }
         void Begin(const State &initial, State &endpoint, real time, real dt, const Evaluate &evaluate)
         {
+            DNDS_check_throw_info(evaluate, "DITR needs an initial rate evaluator");
+            auto &rate = PrepareBegin(initial, endpoint, time, dt);
+            evaluate(endpoint, rate, time, 1);
+            PublishInitialRate(endpoint);
+        }
+
+        /// Freeze the endpoint while the enclosing controller fills the
+        /// method-owned initial rate. No stage may read the guesses yet.
+        State &PrepareBegin(const State &initial, State &endpoint, real time, real dt)
+        {
             Discard();
             Local([&]
                   {
-                DNDS_check_throw_info(evaluate && std::isfinite(time) && std::isfinite(dt) && dt > 0 &&
+                DNDS_check_throw_info(std::isfinite(time) && std::isfinite(dt) && dt > 0 &&
                                           std::isfinite(1 / dt) && std::isfinite(time + dt) && time + dt > time,
                                       "invalid DITR method trial");
                 _operations.CheckCompatible(_initial, initial);
@@ -133,9 +143,19 @@ namespace DNDS::ODE
             _time = time;
             _dt = dt;
             _inverseDt = 1 / dt;
-            EvaluateChecked(evaluate, endpoint, _initialRate, time, 1);
+            _otherRateBinding.emplace(_initialRate);
+            return _initialRate;
+        }
+
+        /// Publish the completed initial rate once into both stage guesses.
+        void PublishInitialRate(State &endpoint)
+        {
             Local([&]
                   {
+                DNDS_check_throw_info(!_active && _endpointBinding && _otherRateBinding, "no pending DITR initialization");
+                _endpointBinding->Check(endpoint, true);
+                _otherRateBinding->Check(_initialRate);
+                _otherRateBinding.reset();
                 _operations.Copy(_middleRate, _initialRate);
                 _operations.Copy(_endRate, _initialRate); });
             _active = true;
@@ -266,7 +286,7 @@ namespace DNDS::ODE
             _nextCoupledStage = 0;
         }
         template <class Copy>
-        void TransferFrom(const DITRMethod &source, State &endpoint, Copy &&copy)
+        void CollectTransfer(const DITRMethod &source, Copy &&copy)
         {
             DNDS_check_throw_info(!source._prepared && source._nextCoupledStage == 0,
                                   "DITR migration requires both corrections and their stopping observation");
@@ -278,15 +298,24 @@ namespace DNDS::ODE
                 copy(_middleRate, source._middleRate);
                 copy(_endRate, source._endRate);
             }
+        }
+        /// Install bindings only after the midpoint and both rates are ready.
+        void PublishTransfer(const DITRMethod &source, State &endpoint)
+        {
+            Discard();
             _time = source._time;
             _dt = source._dt;
             _inverseDt = source._inverseDt;
             _active = source._active;
-            _prepared = false;
-            _nextCoupledStage = 0;
             _middleBinding = Binding(_middle);
             if (_active)
                 _endpointBinding.emplace(endpoint);
+        }
+        template <class Copy>
+        void TransferFrom(const DITRMethod &source, State &endpoint, Copy &&copy)
+        {
+            CollectTransfer(source, copy);
+            PublishTransfer(source, endpoint);
         }
         /// Caller commits its endpoint only after acceptance/publication. No
         /// hidden time/history commit is required for this one-step method.

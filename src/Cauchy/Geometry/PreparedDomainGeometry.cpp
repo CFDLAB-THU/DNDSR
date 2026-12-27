@@ -1,5 +1,6 @@
 #include "Cauchy/Geometry/PreparedDomainGeometry.hpp"
 #include "DNDS/Runtime/Communication/CollectiveValidation.hpp"
+#include "Geom/Setup/RecordBatch.hpp"
 
 namespace DNDS::Cauchy
 {
@@ -10,6 +11,48 @@ namespace DNDS::Cauchy
         _unstructuredStamp = mesh->versions.Stamp(Runtime::Change::Topology | Runtime::Change::Geometry |
                                                   Runtime::Change::Distribution | Runtime::Change::Layout);
         Validate();
+    }
+
+    PreparedDomainGeometry PreparedDomainGeometry::PrepareNumericalSpace() const
+    {
+        return VisitSource([&](const auto &source) -> PreparedDomainGeometry
+                           {
+            if constexpr (std::is_same_v<std::decay_t<decltype(source)>, ssp<Geom::UnstructuredMesh>>)
+                return *this;
+            else
+            {
+                const auto &context = source.space.Mesh().Topology().Context();
+                Geom::Setup::AgreeControl(context, std::array<uint64_t, 2>{bool(source.numbering), bool(_active)});
+                if (source.numbering) return *this;
+                const auto numbering = Geom::Cartesian::CartesianCellNumbering::Build(_active ? *_active : source.solid.Faces());
+                return WithCartesianNumbering(numbering);
+            } });
+    }
+
+    PreparedDomainGeometry PreparedDomainGeometry::WithCartesianNumbering(const Geom::Cartesian::CartesianCellNumbering &numbering) const
+    {
+        Validate();
+        DNDS_check_throw_info(IsCartesian(), "Cartesian support requires a tree domain");
+        auto result = *this;
+        std::visit([&](auto &source)
+                   {
+            if constexpr (!std::is_same_v<std::decay_t<decltype(source)>, ssp<Geom::UnstructuredMesh>>)
+            {
+                DNDS_check_throw_info(numbering.Leaves().SameOrder(source.space.Cells()), "Cartesian support belongs to a different leaf order");
+                source.numbering = std::make_shared<const Geom::Cartesian::CartesianCellNumbering>(numbering);
+            } }, result._source);
+        return result;
+    }
+
+    const Geom::Cartesian::CartesianCellNumbering &PreparedDomainGeometry::CartesianNumbering() const
+    {
+        const auto *ptr = std::visit([](const auto &source) -> const Geom::Cartesian::CartesianCellNumbering *
+                                     {
+            if constexpr (std::is_same_v<std::decay_t<decltype(source)>, ssp<Geom::UnstructuredMesh>>)
+                return nullptr;
+            else return source.numbering.get(); }, _source);
+        DNDS_check_throw_info(ptr, "Cartesian numerical support has not been prepared");
+        return *ptr;
     }
 
     PreparedDomainGeometry PreparedDomainGeometry::WithActivity(Geom::TreeOverset::ActiveCellFaces active, int interfaceZone,
@@ -30,6 +73,10 @@ namespace DNDS::Cauchy
                                        age->Layout().Width() == 1),
                               "invalid overset lifetime table");
         result._backgroundAge = std::move(age);
+        std::visit([](auto &source)
+                   {
+            if constexpr (!std::is_same_v<std::decay_t<decltype(source)>, ssp<Geom::UnstructuredMesh>>)
+                source.numbering.reset(); }, result._source);
         result._active = std::make_shared<const Geom::TreeOverset::ActiveCellFaces>(std::move(active));
         result._interfaceZone = interfaceZone;
         return result;
@@ -63,7 +110,7 @@ namespace DNDS::Cauchy
 
     bool PreparedDomainGeometry::SameDomain(const PreparedDomainGeometry &other) const
     {
-        if (!IsCurrent() || !other.IsCurrent() || _active != other._active || _wallPatches != other._wallPatches || _source.index() != other._source.index())
+        if (!IsCurrent() || !other.IsCurrent() || _active != other._active || _wallSampling != other._wallSampling || _source.index() != other._source.index())
             return false;
         return std::visit([&](const auto &source)
                           {

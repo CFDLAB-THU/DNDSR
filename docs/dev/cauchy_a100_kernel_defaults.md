@@ -128,12 +128,15 @@ decaying to a generic Array view. Dimension also specializes the derivative
 arithmetic and indexing. Optional viscous inputs select a typed role on the
 host, without another instantiation axis or an input copy.
 
-One manifest generates 24 one-kernel CUDA TUs in the build directory. Block
-width remains runtime; it does not multiply the catalog. The private common
+One manifest generates the CUDA shape catalog in the build directory. Block
+width remains a runtime control. The private common
 body and CMake generator dependency contract are documented in
 [kernel contracts](../architecture/CauchyKernelContracts.md#cuda-rhs-shape-catalog).
-The local register cap keeps 512-thread launches within the register file and
-does not constrain reduced-precision comparison TUs.
+The generated units use a register cap compatible with 512 threads.
+Five-component 3D P2/P3 segmented launches at exactly 128 threads
+use a separate compilation unit with a 128-thread bound and up to
+255 registers per thread for both Cartesian and unstructured geometry.
+Reduced-precision comparison units have their own compilation settings.
 Cooperative reductions stay deterministic and retain complete-face selection,
 tail-lane/barrier and scheduled-lifetime contracts. Polynomial PP retains its
 runtime shape dispatch and numerical policy.

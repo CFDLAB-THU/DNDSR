@@ -95,7 +95,7 @@ namespace DNDS::Geom
 
         template <class T>
         Runtime::PairReadView<T> CaptureNative(const Runtime::Array<T> &owned, const Runtime::Array<T> &ghost);
-        void Validate(const MeshReadRequirements &requirements, MeshAuditOptions audit = {}) const;
+        void Validate(const MeshReadRequirements &requirements, MeshAuditOptions audit = {}, bool partialCellStar = false) const;
         void Restrict(const MeshReadRequirements &requirements);
 
     public:

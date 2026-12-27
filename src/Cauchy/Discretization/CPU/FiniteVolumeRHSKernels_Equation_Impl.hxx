@@ -13,6 +13,7 @@
 #include "Cauchy/Physics/ViscousFlux.hpp"
 #include "Cauchy/Boundary/PerfectGasBoundary.hpp"
 #include "Cauchy/Discretization/PressureFluxBlend.hpp"
+#include "Cauchy/Boundary/ShiftedWall.hpp"
 #include "CFV/Math/PeriodicFrame.hpp"
 #include "Cauchy/Riemann/RiemannFluxMath.hpp"
 #include "DNDS/Core/OMP.hpp"
@@ -42,8 +43,6 @@ namespace DNDS::Cauchy::CPU
         const bool viscous = request.viscous;
         const auto &fluxPolicy = request.fluxPolicy;
         const real shockFluxGamma = fluxPolicy.pressureBlendFlux == Riemann::PressureBlendFlux::HLLE ? equation.Gas().gamma : 0;
-        const bool noRsOnWall = fluxPolicy.noRsOnWall;
-        const bool noGRPOnWall = fluxPolicy.noGRPOnWall;
         const bool rusanovFlux = fluxPolicy.rusanov;
         const auto &fluxRequirements = fluxPolicy.required;
         const auto &baseFluxSettings = fluxPolicy.settings;
@@ -275,6 +274,9 @@ namespace DNDS::Cauchy::CPU
                 const real distance = !cartesian && viscous ? request.stencil.PenaltyDistance(iFace, entry) : patchDistance;
                 const auto &sample = FiniteVolumeDetail::ExpandSample(request.stencil.RHSFaceSample(iFace, side, entry, distance), request.conditions);
                 const bool internal = sample.other != UnInitIndex;
+                const bool shifted = cartesian && !internal && sample.boundary.shifted;
+                const bool noRsOnWall = !shifted && fluxPolicy.noRsOnWall;
+                const bool noGRPOnWall = !shifted && fluxPolicy.noGRPOnWall;
                 const auto boundaryKind = sample.boundary.kind;
                 const real weight = metric.GetFaceWeight(sample.point);
                 const bool modelledWall = !internal && boundaryKind == BoundaryKind::NoSlipWall &&
@@ -347,6 +349,92 @@ namespace DNDS::Cauchy::CPU
                     }
                     const auto evaluateBoundary = [&](std::vector<real> &values, BoundaryPointStateKind kind)
                     {
+                        if constexpr (cartesian)
+                        {
+                            if (shifted)
+                            {
+                                if (sample.boundaryPoint < 0 || sample.boundaryPoint >= request.incoming.RowCount() ||
+                                    request.incoming.Width() != ShiftedWall::Width || width < (acm ? 4 : 5) ||
+                                    width > (acm ? 6 : 7) || request.flowFirst != 0)
+                                    return NumericalStatus{NumericalError::InvalidInput, 6260, iCell, sample.point};
+                                const auto site = request.incoming[sample.boundaryPoint];
+                                if (site[ShiftedWall::Law] < 0)
+                                    return NumericalStatus{NumericalError::InvalidInput, 6261, iCell, sample.point};
+                                const bool exterior = kind == BoundaryPointStateKind::ExteriorState;
+                                const bool useViscous = !exterior && distinctViscous;
+                                auto &atWall = scratch.immersedWall;
+                                for (int c = 0; c < width; ++c)
+                                    atWall[c] = owned(iCell, c);
+                                const auto evaluate = [&](const auto &row, int first, int offset, int columns, int count)
+                                {
+                                    for (int c = 0; c < columns; ++c)
+                                        for (int j = 0; j < count; ++j)
+                                            atWall[first + c] += row[(offset + c) * count + j] * site[ShiftedWall::Basis + j];
+                                };
+                                if constexpr (Form == ReconstructionForm::Modal || Form == ReconstructionForm::DirectGradient)
+                                    evaluate(useViscous ? viscousCoefficients[iCell] : coefficients[iCell], 0, 0, C,
+                                             Form == ReconstructionForm::Modal ? M : D);
+                                else if constexpr (Form == ReconstructionForm::Generic)
+                                {
+                                    if (!request.firstOrder && request.direct && request.linear)
+                                        for (index k = 0; k < request.directLocations.size(); ++k)
+                                        {
+                                            const auto loc = request.directLocations[k];
+                                            const auto &fields = useViscous ? request.directViscousViews : request.directViews;
+                                            evaluate(fields[loc.physicalField][iCell], request.logicalFirst[k], loc.firstComponent, loc.componentNumber, dim);
+                                        }
+                                    if (!request.firstOrder && !request.direct)
+                                        for (index k = 0; k < index(request.meanBlocks.size()); ++k)
+                                        {
+                                            const auto &fields = useViscous ? request.viscousRecBlocks : request.recBlocks;
+                                            evaluate(fields[k][iCell], request.logicalFirst[k], 0, request.meanBlocks[k].ComponentNumber(), modes);
+                                        }
+                                }
+                                const auto apply = [&]
+                                {
+                                    ShiftedWall::State flowWall{}, trace{};
+                                    const int flowCount = acm ? 4 : 5;
+                                    for (int c = 0; c < flowCount; ++c)
+                                    {
+                                        flowWall[c] = atWall[c];
+                                        trace[c] = values[c];
+                                    }
+                                    if (!ShiftedWall::Apply(site, flowWall, trace, exterior))
+                                        return false;
+                                    if (ransModel && sample.boundary.kind == BoundaryKind::NoSlipWall)
+                                    {
+                                        auto &target = scratch.immersedTarget;
+                                        target = atWall;
+                                        const auto status = boundary.TryEvaluate(target, sample.boundary, sample.boundaryPoint,
+                                                                                 {sample.normal[0], sample.normal[1], sample.normal[2]},
+                                                                                 {sample.ownPoint[0], sample.ownPoint[1], sample.ownPoint[2]},
+                                                                                 evaluator, frame, request.time, BoundaryPointStateKind::ViscousPenaltyTrace,
+                                                                                 boundaryMean, request.hasWall ? wallValues.cellMean(sample.cell, 0) : 0,
+                                                                                 request.incoming);
+                                        if (!status)
+                                            return false;
+                                        for (int c = 0; c < ransModel->ComponentNumber(); ++c)
+                                        {
+                                            const int j = request.ransFirst + c;
+                                            values[j] += (exterior ? 2 : 1) * (target[j] - atWall[j]);
+                                        }
+                                    }
+                                    std::copy_n(trace.begin(), flowCount, values.begin());
+                                    return true;
+                                };
+                                if (apply())
+                                    return NumericalStatus{};
+                                if (allowPointFallback)
+                                {
+                                    ++localFallbacks;
+                                    for (int c = 0; c < width; ++c)
+                                        atWall[c] = owned(iCell, c);
+                                    if (apply())
+                                        return NumericalStatus{};
+                                }
+                                return NumericalStatus{NumericalError::InvalidState, 6262, iCell, sample.point};
+                            }
+                        }
                         return boundary.TryEvaluate(values, sample.boundary, sample.boundaryPoint,
                                                     {sample.normal[0], sample.normal[1], sample.normal[2]},
                                                     {sample.ownPoint[0], sample.ownPoint[1], sample.ownPoint[2]},
@@ -454,7 +542,7 @@ namespace DNDS::Cauchy::CPU
                 }
                 auto leftFlow = left.Flow(request.flowFirst), rightFlow = right.Flow(request.flowFirst);
                 const bool wallFluxState = (noRsOnWall || modelledWall) && !internal && boundaryKind == BoundaryKind::NoSlipWall;
-                const bool mirrorIsothermal = fluxPolicy.isothermalWallInviscidMirror && !wallFluxState &&
+                const bool mirrorIsothermal = !shifted && fluxPolicy.isothermalWallInviscidMirror && !wallFluxState &&
                                               !internal && boundaryKind == BoundaryKind::NoSlipWall && sample.boundary.isothermal;
                 if (mirrorIsothermal)
                 {
@@ -521,6 +609,11 @@ namespace DNDS::Cauchy::CPU
                     {
                         Gather(request.meanBlocks, sample.other, cellMean);
                         meanRight = sample.changesFrame ? FiniteVolumeDetail::RotateState(cellMean.Flow(request.flowFirst), sample.rotation) : cellMean.Flow(request.flowFirst);
+                    }
+                    else if (shifted)
+                    {
+                        if (!ShiftedWall::ApplyMean(request.incoming[sample.boundaryPoint], meanRight, true))
+                            return NumericalStatus{NumericalError::InvalidState, 6262, iCell, sample.point};
                     }
                     else
                     {
@@ -629,6 +722,12 @@ namespace DNDS::Cauchy::CPU
                                             ? FiniteVolumeDetail::RotateState(cellMean.Flow(request.flowFirst), sample.rotation)
                                             : cellMean.Flow(request.flowFirst);
                         }
+                        else if (shifted)
+                        {
+                            rightMean = ownMean;
+                            if (!ShiftedWall::ApplyMean(request.incoming[sample.boundaryPoint], rightMean, false))
+                                return NumericalStatus{NumericalError::InvalidState, 6262, iCell, sample.point};
+                        }
                         else
                         {
                             const auto trace = FiniteVolumeDetail::BoundaryGradientValue(sample, gas, ownMean, request.time, frame, request.incoming);
@@ -694,7 +793,7 @@ namespace DNDS::Cauchy::CPU
                         const auto &vRight = distinctViscous || !internal ? right.viscousValues : right.values;
                         for (index j = 0; j < width; ++j)
                         {
-                            face.values[j] = .5 * (left.values[j] + right.values[j]);
+                            face.values[j] = shifted ? vRight[j] : .5 * (left.values[j] + right.values[j]);
                             for (int d = 0; d < 3; ++d)
                                 face.gradient(j, d) = .5 * (left.gradient(j, d) + right.gradient(j, d)) +
                                                       normal[d] * (vRight[j] - vLeft[j]) * inverseDistance;
@@ -723,6 +822,17 @@ namespace DNDS::Cauchy::CPU
                             real operator()(int k, int d) const { return point.gradient(first + k, d); }
                         };
                         ViscousFluxOptions transportOptions{wall && !sample.boundary.isothermal, wall};
+                        if (shifted && transportOptions.adiabatic)
+                        {
+                            const auto &law = equation.Gas();
+                            auto gradients = face.FlowDerivative(request.flowFirst);
+                            const auto primitive = law.PrimitiveGradient(faceFlow, gradients);
+                            ShiftedWall::Insulate(request.incoming[sample.boundaryPoint], primitive[4],
+                                                  faceFlow[0] * law.gasConstant / (law.gamma - 1), gradients[4]);
+                            for (int d = 0; d < 3; ++d)
+                                face.gradient(request.flowFirst + 4, d) = gradients[4][d];
+                            transportOptions.adiabatic = false;
+                        }
                         if (request.ransFirst >= 0)
                         {
                             const auto &model = equation.RANS();
@@ -742,8 +852,10 @@ namespace DNDS::Cauchy::CPU
                             for (int j = 0; j < model.ComponentNumber(); ++j)
                                 flux[request.ransFirst + j] -= diffusionRANS.value[j];
                         }
-                        const auto diffusion = PrepareViscousFlux(faceFlow, face.FlowDerivative(request.flowFirst), point, face.Species(request.speciesFirst, independent),
-                                                                  SpeciesGradient{face, request.speciesFirst}, normal, speciesFlux, transport, transportOptions);
+                        auto diffusion = PrepareViscousFlux(faceFlow, face.FlowDerivative(request.flowFirst), point, face.Species(request.speciesFirst, independent),
+                                                            SpeciesGradient{face, request.speciesFirst}, normal, speciesFlux, transport, transportOptions);
+                        if (shifted)
+                            ShiftedWall::ReplaceShearHeat(request.incoming[sample.boundaryPoint], faceFlow, diffusion);
                         for (int j = 0; j < 5; ++j)
                         {
                             flux[request.flowFirst + j] -= diffusion[j];

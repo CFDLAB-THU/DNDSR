@@ -213,6 +213,9 @@ def test_hub_snapshot_forwards_memory_and_legacy_defaults(tmp_path, monkeypatch)
     assert calls[-1] == ("POST", "/api/v1/snapshot", legacy)
 
 
+# This serial subprocess owns its MPI world. Under mpiexec it would inherit
+# the parent ranks' bootstrap handles with a different registry on each rank.
+@pytest.mark.mpi_skip
 @pytest.mark.skipif(not CAUCHY_EXE.is_file(), reason="cauchy.exe not built")
 def test_hub_live_cauchy_steering_and_graceful_stop_e2e(tmp_path):
     """Launch real cauchy.exe, discover via registry, steer live config, and stop gracefully."""

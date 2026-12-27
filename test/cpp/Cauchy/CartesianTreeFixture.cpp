@@ -161,7 +161,9 @@ namespace CartesianTreeCauchyTest
     Matrix Expected(const Geometry &geometry, bool acm, int pass, bool constant, bool rest, bool closed)
     {
         const auto &g = geometry.physical;
-        Matrix result = Matrix::Zero(g.owned, acm ? 4 : 5);
+        const I activeOwned = std::count(geometry.active.begin(), geometry.active.begin() + g.owned, uint8_t(1));
+        Matrix result = Matrix::Zero(activeOwned, acm ? 4 : 5);
+        I row = 0;
         for (I cell = 0; cell < g.owned; ++cell)
             if (geometry.active[size_t(cell)])
             {
@@ -173,8 +175,9 @@ namespace CartesianTreeCauchyTest
                         right = State(g.centers[size_t(face.other)], acm, pass, constant, rest);
                     else if (closed || face.zone == WallZone)
                         right = Exterior(left, face.normal, acm);
-                    result.row(cell) -= face.area * Flux(left, right, face.normal, acm).transpose();
+                    result.row(row) -= face.area * Flux(left, right, face.normal, acm).transpose();
                 }
+                ++row;
             }
         return result;
     }
@@ -214,9 +217,11 @@ namespace CartesianTreeCauchyTest
             for (const auto &point : points)
             {
                 REQUIRE(point.cell >= 0);
-                REQUIRE(point.cell < g.owned);
-                CHECK(geometry.active[size_t(point.cell)]);
-                const auto &faces = g.cells[size_t(point.cell)];
+                REQUIRE(point.cell < fv.Metrics().NumCell());
+                const auto leaf = fv.PreparedGeometry().CartesianNumbering().CellToLeaf(point.cell);
+                REQUIRE(leaf < g.owned);
+                CHECK(geometry.active[size_t(leaf)]);
+                const auto &faces = g.cells[size_t(leaf)];
                 const auto found = std::find_if(faces.begin(), faces.end(), [&](const auto &face)
                                                 { return face.id == point.face; });
                 REQUIRE(found != faces.end());
@@ -242,8 +247,9 @@ namespace CartesianTreeCauchyTest
         std::vector<Point> result;
         for (I cell = 0; cell < fv.Metrics().NumCellProc(); ++cell)
         {
-            const G::Elem::Quadrature rule(G::Elem::Element{mesh.CellType(cell)}, 1);
-            result.push_back(mesh.CellMap(cell, std::get<0>(rule.GetQuadraturePointInfo(0))).point);
+            const auto leaf = fv.Metrics().IsCartesian() ? fv.Metrics().CartesianNumbering().CellToLeaf(cell) : cell;
+            const G::Elem::Quadrature rule(G::Elem::Element{mesh.CellType(leaf)}, 1);
+            result.push_back(mesh.CellMap(leaf, std::get<0>(rule.GetQuadraturePointInfo(0))).point);
         }
         return result;
     }
@@ -258,8 +264,29 @@ namespace CartesianTreeCauchyTest
             CHECK_FALSE(bool(plan.Metrics().WallDistance()));
         const auto &equation = plan.Equation();
         const I width = acm ? 4 : 5, owned = plan.Metrics().NumCell();
-        REQUIRE(I(centers.size()) == plan.Metrics().NumCellProc());
-        REQUIRE(active.size() == centers.size());
+        std::vector<Point> numericalCenters;
+        std::vector<uint8_t> numericalActive;
+        if (host.PreparedGeometry().IsCartesian())
+        {
+            const auto &numbering = host.PreparedGeometry().CartesianNumbering();
+            REQUIRE(centers.size() == active.size());
+            for (I cell = 0; cell < plan.Metrics().NumCellProc(); ++cell)
+            {
+                const auto leaf = numbering.CellToLeaf(cell);
+                REQUIRE(leaf >= 0);
+                REQUIRE(size_t(leaf) < centers.size());
+                CHECK(active[size_t(leaf)]);
+                numericalCenters.push_back(centers[size_t(leaf)]);
+                numericalActive.push_back(active[size_t(leaf)]);
+            }
+        }
+        else
+        {
+            numericalCenters = centers;
+            numericalActive = active;
+        }
+        REQUIRE(I(numericalCenters.size()) == plan.Metrics().NumCellProc());
+        REQUIRE(numericalActive.size() == numericalCenters.size());
         // The shared CUDA RHS requires compact AoS at this entry. CPU runs
         // retain padded AoS and the separate SoA/AoSoA layout coverage.
         auto state = C::EquationDofs::Coupled(equation.Schema(), plan.Metrics().BuildField(
@@ -286,8 +313,8 @@ namespace CartesianTreeCauchyTest
             INFO("backend=", backend, ", layout=", layout, ", pass=", pass, ", acm=", acm);
             Matrix means(owned, width);
             for (I cell = 0; cell < owned; ++cell)
-                if (active[size_t(cell)])
-                    means.row(cell) = State(centers[size_t(cell)], acm, pass, constant, rest).transpose();
+                if (numericalActive[size_t(cell)])
+                    means.row(cell) = State(numericalCenters[size_t(cell)], acm, pass, constant, rest).transpose();
                 else
                     means.row(cell).setConstant(std::numeric_limits<double>::quiet_NaN());
             Upload(state.CoupledField().Owned(), means, copy);
@@ -302,7 +329,7 @@ namespace CartesianTreeCauchyTest
                                                             auxiliary ? DNDS::OptionalRef<C::AuxiliaryValues>(values) : DNDS::OptionalRef<C::AuxiliaryValues>{}));
             result.residual.push_back(Read(residual.CoupledField().Owned()));
             for (I cell = 0; cell < owned; ++cell)
-                if (!active[size_t(cell)])
+                if (!numericalActive[size_t(cell)])
                     for (I col = 0; col < width; ++col)
                         CHECK(result.residual.back()(cell, col) == 0);
             std::vector<int> zones;

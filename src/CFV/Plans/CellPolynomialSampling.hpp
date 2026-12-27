@@ -14,8 +14,8 @@ namespace DNDS::CFV
         ReconstructionPointBasisView basis;
         Runtime::ArrayView<const real, false, Runtime::TableRows> cached;
         int cachedDerivatives = 0, modes = 0, derivatives = 0;
-        DNDS_DEVICE_CALLABLE bool IsActive(index cell) const { return quadrature.IsActive(cell); }
-        DNDS_DEVICE_CALLABLE Math::TaylorPointEvaluation PreparePoint(index cell, index q) const
+        DNDS_HD_INLINE bool IsActive(index cell) const { return quadrature.IsActive(cell); }
+        DNDS_HD_INLINE Math::TaylorPointEvaluation PreparePoint(index cell, index q) const
         {
             DNDS_HD_assert(IsActive(cell) && q >= quadrature.Begin(cell) && q < quadrature.End(cell));
             if (cachedDerivatives)
@@ -23,8 +23,8 @@ namespace DNDS::CFV
             const auto point = quadrature.GetPoint(q);
             return basis.PreparePoint(cell, {point[0], point[1], point[2]});
         }
-        DNDS_DEVICE_CALLABLE real EvaluateAtPoint(index cell, index q, const Math::TaylorPointEvaluation &point,
-                                                  int derivative, int mode) const
+        DNDS_HD_INLINE real EvaluateAtPoint(index cell, index q, const Math::TaylorPointEvaluation &point,
+                                            int derivative, int mode) const
         {
             DNDS_HD_assert(IsActive(cell) && q >= quadrature.Begin(cell) && q < quadrature.End(cell) &&
                            derivative >= 0 && derivative < derivatives && mode >= 0 && mode < modes);
@@ -49,8 +49,8 @@ namespace DNDS::CFV
         Runtime::ArrayView<const Math::CartesianTaylorBasisParameters> parameters;
         Runtime::ArrayView<const real, false, Runtime::TableRows> referenceBasis;
         int modes = 0, derivatives = 0;
-        DNDS_DEVICE_CALLABLE bool IsActive(index cell) const { return quadrature.IsActive(cell); }
-        DNDS_DEVICE_CALLABLE Math::CartesianBasisRow<dim> PreparePoint(index cell, index q) const
+        DNDS_HD_INLINE bool IsActive(index cell) const { return quadrature.IsActive(cell); }
+        DNDS_HD_INLINE Math::CartesianBasisRow<dim> PreparePoint(index cell, index q) const
         {
             DNDS_HD_assert(IsActive(cell) && q >= quadrature.Begin(cell) && q < quadrature.End(cell));
             const auto ordinal = q - quadrature.Begin(cell);
@@ -123,8 +123,10 @@ namespace DNDS::CFV
         }
 
     public:
+        /// A staged import must remain private until its parent columns arrive.
         CellPolynomialSampling(FiniteVolumePlan metrics, VariationalReconstructionPlan reconstruction, int order, int derivativeOrder,
-                               const CellPolynomialSampling *source = nullptr, DerivedDataTransfer *transfer = nullptr);
+                               OptionalRef<const CellPolynomialSampling> source = {}, OptionalRef<DerivedDataTransfer> transfer = {},
+                               OptionalRef<Detail::ParentColumns> columns = {});
         CellPolynomialSampling Placed(FiniteVolumePlan metrics, VariationalReconstructionPlan reconstruction,
                                       Runtime::ExecutionContext context) const;
         void Validate() const

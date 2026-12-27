@@ -1,5 +1,6 @@
 #include "doctest.h"
 #include "Geom/Transition/MeshTransition.hpp"
+#include "Geom/Transition/FieldTransfer.hpp"
 #include "Geom/Unstructured/NativeMeshBuilder.hpp"
 #include "Geom/Connectivity/NativeMeshTopology.hpp"
 #include "Geom/Transition/NativeMeshTransition.hpp"
@@ -131,6 +132,84 @@ namespace
             }
         }
     }
+}
+TEST_CASE("Mixed topology recreation keeps retained parent rows across overlapping mesh groups")
+{
+    using Kind = G::EntityKind;
+    using Transition = G::PreparedMeshTransition;
+    const DNDS::MPIInfo control(MPI_COMM_WORLD);
+    // At np4 the face and edge groups share rank 1. Rank 2 also owns a
+    // retained mesh disjoint from the face group. Rank 3 has no mesh.
+    const std::array<bool, 3> participates{control.rank < 2,
+                                           control.size == 1 || control.rank == 1 || control.rank == 2,
+                                           control.rank == std::min(2, control.size - 1)};
+    std::array<MPI_Comm, 3> groups;
+    for (size_t k = 0; k < groups.size(); ++k)
+        MPI_Comm_split(control.comm, participates[k] ? 0 : MPI_UNDEFINED, -control.rank, &groups[k]);
+    {
+        std::array<std::optional<G::MeshTransitionHandle>, 3> handles;
+        std::array<G::ReorderInput, 3> plans;
+        std::array<std::vector<G::CompanionEntry>, 3> fields;
+        std::array<std::shared_ptr<R::Array<I>>, 3> values;
+        std::vector<std::optional<Transition::Request>> requests(groups.size());
+        for (size_t k = 0; k < groups.size(); ++k)
+            if (participates[k])
+            {
+                const DNDS::MPIInfo mpi(groups[k]);
+                auto source = G::UnstructuredMesh::FromNative(mpi, Cube(mpi, false, k == 0));
+                handles[k].emplace(source);
+                auto &plan = plans[k];
+                plan.explicitMaps.push_back({Kind::Cell, std::vector<DNDS::MPI_int>(size_t(source->NumCell()), mpi.size - 1)});
+                if (k != 2)
+                    plan.destroyKinds.insert(k == 0 ? Kind::Face : Kind::Edge);
+                values[k] = std::make_shared<R::Array<I>>(R::RowLayout::Dense(size_t(source->NumCell()), 1));
+                if (source->NumCell())
+                {
+                    auto write = values[k]->Write();
+                    write.View()(0, 0) = 100 + I(k);
+                }
+                fields[k].push_back(G::RegisterArray(values[k], Kind::Cell, "material"));
+                requests[k].emplace(Transition::Request{*handles[k], plan, fields[k], 1});
+            }
+
+        auto batch = Transition::PrepareBatch(control, requests);
+        for (size_t k = 0; k < groups.size(); ++k)
+            if (participates[k])
+            {
+                const auto &slot = batch.At(k);
+                const auto before = handles[k]->Get()->CurrentNativeState();
+                const auto after = slot.DestinationMesh()->CurrentNativeState();
+                CHECK(before->MeshNamespace() == after->MeshNamespace());
+                CHECK(values[k]->RowCount() == size_t(before->NumOwned(Kind::Cell)));
+                CHECK(slot.DescribeParentRows(Kind::Cell).destinationRows == after->NumOwned(Kind::Cell));
+                for (auto kind : {Kind::Face, Kind::Edge})
+                {
+                    const bool recreated = plans[k].destroyKinds.count(kind) != 0;
+                    CHECK(slot.Recreated(kind) == recreated);
+                    CHECK(after->NumGlobal(kind) == before->NumGlobal(kind));
+                    const auto floor = before->NextEntityId(kind);
+                    CHECK(after->NextEntityId(kind) == floor + (recreated ? before->NumGlobal(kind) : 0));
+                    if (recreated)
+                        CHECK_THROWS(slot.DescribeParentRows(kind));
+                    for (I i = 0; i < after->NumOwned(kind); ++i)
+                        CHECK((after->OriginalEntityId(kind, i) >= floor) == recreated);
+                }
+            }
+
+        Transition::PublishBatch(control, batch);
+        for (size_t k = 0; k < groups.size(); ++k)
+            if (participates[k])
+            {
+                const DNDS::MPIInfo mpi(groups[k]);
+                CHECK(handles[k]->Get()->NumCell() == (mpi.rank == mpi.size - 1 ? 1 : 0));
+                CHECK(values[k]->RowCount() == size_t(handles[k]->Get()->NumCell()));
+                if (values[k]->RowCount())
+                    CHECK(values[k]->Read().View()(0, 0) == 100 + I(k));
+            }
+    }
+    for (auto &group : groups)
+        if (group != MPI_COMM_NULL)
+            MPI_Comm_free(&group);
 }
 TEST_CASE("Native-only repeated face/edge reconstruction reserves IDs and stages exact retained output")
 {

@@ -4,6 +4,8 @@
 #include <Eigen/QR>
 #include <functional>
 #include <limits>
+#include <memory>
+#include <vector>
 
 namespace DNDS::Linear
 {
@@ -63,6 +65,7 @@ namespace DNDS::Linear
     private:
         Operations _operations;
         int _subspace;
+        bool _busy = false;
         Field _solution, _action, _residual, _preconditioned, _work;
         std::vector<Field> _basis;
         MatrixXR _h;
@@ -105,6 +108,7 @@ namespace DNDS::Linear
         /// change layouts, retain conflicting views or mutate them during Solve.
         void VisitOperatorInputs(const std::function<void(Field &)> &visit)
         {
+            DNDS_check_throw_info(!_busy, "cannot rebind a live GMRES iteration");
             visit(_solution);
             for (auto &field : _basis)
                 visit(field);
@@ -114,206 +118,359 @@ namespace DNDS::Linear
         /// permits a finite iteration-limited inexact solve. Other stop reasons
         /// must not be applied as an accepted nonlinear correction.
         const Field &Solution() const { return _solution; }
-        LinearIterationReport Solve(const Field &rhs, const Operator &apply, const Preconditioner &precondition,
-                                    const Products &products, KrylovSettings settings = {}, const Field *initialGuess = nullptr)
+        /// A pending dependency describes borrowed fields. No communication
+        /// is started by the iteration. Controllers may collect the same kind
+        /// of request across independent systems before satisfying any one.
+        enum class Operation
         {
-            Check(rhs);
-            CheckSource(rhs, false);
-            if (initialGuess)
+            Apply,
+            Precondition,
+            Products,
+            Complete
+        };
+
+        /// One live cursor per workspace. Inputs and owner outlive the cursor.
+        /// Complete the requested operation, then call Advance once. Advancing
+        /// a product request supplies its globally agreed values in probe order.
+        class Iteration
+        {
+            friend class StateGMRES;
+            enum class Phase
             {
-                Check(*initialGuess);
-                CheckSource(*initialGuess, true);
-            }
-            DNDS_check_throw_info(apply && precondition && products && settings.maxIterations >= 0 && settings.residualCheckInterval > 0 &&
-                                      std::isfinite(settings.relativeTolerance) && settings.relativeTolerance >= 0 &&
-                                      std::isfinite(settings.absoluteTolerance) && settings.absoluteTolerance >= 0,
-                                  "invalid GMRES callbacks or controls");
+                RightNorm,
+                InitialAction,
+                InitialNorm,
+                InitialPrecondition,
+                InitialLeft,
+                ScalePrecondition,
+                ScaleNorm,
+                ColumnAction,
+                ColumnPrecondition,
+                FirstPass,
+                SecondPass,
+                DirectionNorm,
+                CheckAction,
+                CheckNorm,
+                CheckPrecondition,
+                CheckLeft,
+                SolutionNorm,
+                Complete
+            };
+            StateGMRES &owner;
+            const Field &rhs;
+            const bool guess;
+            const KrylovSettings settings;
             LinearIterationReport report;
-            const auto finish = [&](LinearStop stop)
+            Operation pending = Operation::Complete;
+            Phase phase = Phase::Complete;
+            const Field *input = nullptr;
+            Field *mutableInput = nullptr, *output = nullptr;
+            std::vector<const Field *> probes;
+            real normB = 0, target = 0, leftTarget = 0, beforeNorm = 0;
+            int j = 0;
+            bool closed = false;
+
+            Iteration(StateGMRES &workspace, const Field &b, KrylovSettings controls, const Field *initial)
+                : owner(workspace), rhs(b), guess(bool(initial)), settings(controls)
             {
-                if ((stop == LinearStop::Converged || stop == LinearStop::IterationLimit) && (initialGuess || report.iterations > 0))
+                owner.Check(rhs);
+                owner.CheckSource(rhs, false);
+                if (initial)
                 {
-                    // A callback can annihilate a bad direction. A small true
-                    // residual alone must not label a nonfinite iterate usable.
-                    ++report.innerProductBatches;
-                    const auto value = products(_solution, {&_solution});
-                    DNDS_check_throw_info(value.size() == 1, "GMRES solution-norm batch size differs");
-                    if (!(value[0] >= 0) || !std::isfinite(value[0]))
-                        stop = LinearStop::NonFinite;
+                    owner.Check(*initial);
+                    owner.CheckSource(*initial, true);
                 }
+                DNDS_check_throw_info(!owner._busy && settings.maxIterations >= 0 && settings.residualCheckInterval > 0 &&
+                                          std::isfinite(settings.relativeTolerance) && settings.relativeTolerance >= 0 &&
+                                          std::isfinite(settings.absoluteTolerance) && settings.absoluteTolerance >= 0,
+                                      "busy GMRES workspace or invalid controls");
+                probes.reserve(size_t(owner._subspace) + 1);
+                if (initial)
+                    owner._operations.CopyGuess(owner._solution, *initial);
+                else
+                    owner._operations.Fill(owner._solution, real(0));
+                Norm(rhs, Phase::RightNorm);
+                owner._busy = true;
+            }
+            void Action(Field &x, Phase next)
+            {
+                pending = Operation::Apply;
+                phase = next;
+                mutableInput = &x;
+                output = &owner._action;
+                ++report.operatorApplications;
+            }
+            void PC(const Field &x, Field &y, Phase next)
+            {
+                pending = Operation::Precondition;
+                phase = next;
+                input = &x;
+                output = &y;
+                ++report.preconditionerApplications;
+            }
+            void Product(const Field &field, Phase next)
+            {
+                pending = Operation::Products;
+                phase = next;
+                input = &field;
+                ++report.innerProductBatches;
+            }
+            void Norm(const Field &field, Phase next)
+            {
+                probes.assign(1, &field);
+                Product(field, next);
+            }
+            void Complete(LinearStop stop)
+            {
                 report.stop = stop;
                 report.converged = stop == LinearStop::Converged;
                 report.usable = report.converged || stop == LinearStop::IterationLimit;
-                return report;
-            };
-            const auto norm = [&](const Field &field)
-            {
-                ++report.innerProductBatches;
-                const auto value = products(field, {&field});
-                DNDS_check_throw_info(value.size() == 1, "GMRES inner-product batch size differs");
-                return value[0] >= 0 ? std::sqrt(value[0]) : std::numeric_limits<real>::quiet_NaN();
-            };
-            const auto action = [&](Field &input, Field &output)
-            { apply(input, output); ++report.operatorApplications; };
-            const auto pc = [&](const Field &input, Field &output)
-            { precondition(input, output); ++report.preconditionerApplications; };
-            if (!initialGuess)
-                _operations.Fill(_solution, real(0));
-            else
-                _operations.CopyGuess(_solution, *initialGuess);
-            const real normB = norm(rhs);
-            if (!std::isfinite(normB))
-                return finish(LinearStop::NonFinite);
-            const real target = std::max(settings.absoluteTolerance, settings.relativeTolerance * normB);
-            if (initialGuess)
-            {
-                action(_solution, _action);
-                _operations.LinearCombination(_residual, real(1), rhs, real(-1), _action);
+                pending = Operation::Complete;
+                phase = Phase::Complete;
             }
-            else
-                _operations.Copy(_residual, rhs); // A is linear and x is exactly zero.
-            report.initialTrueResidual = report.trueResidual = norm(_residual);
-            if (!std::isfinite(report.trueResidual))
-                return finish(LinearStop::NonFinite);
-            if (report.trueResidual <= target)
-                return finish(LinearStop::Converged);
-            if (!settings.maxIterations)
-                return finish(LinearStop::IterationLimit);
-            pc(_residual, _preconditioned);
-            report.preconditionedResidual = norm(_preconditioned);
-            real preconditionedB = report.preconditionedResidual;
-            if (initialGuess)
+            void Finish(LinearStop stop)
             {
-                pc(rhs, _work);
-                preconditionedB = norm(_work);
+                // A callback can annihilate a bad direction. Always check a
+                // potentially usable nonzero iterate, even at the iteration cap.
+                if ((stop == LinearStop::Converged || stop == LinearStop::IterationLimit) && (guess || report.iterations > 0))
+                {
+                    report.stop = stop;
+                    return Norm(owner._solution, Phase::SolutionNorm);
+                }
+                Complete(stop);
             }
-            const real leftTarget = std::max(settings.relativeTolerance * preconditionedB,
-                                             normB > 0 ? settings.absoluteTolerance * (preconditionedB / normB) : real(0));
-            if (!std::isfinite(preconditionedB) || !std::isfinite(leftTarget))
-                return finish(LinearStop::NonFinite);
-            std::vector<const Field *> probes;
-            probes.reserve(size_t(_subspace) + 1);
-            // TODO(sync-free-gmres): managed device scalar reductions and
-            // TODO(sync-free-iteration-control): device-side stopping/restart.
-            // Deferred beyond Plan 60's current implementation scope.
-            // Reduction results should be managed, device-aware scalar buffers
-            // (GPU global memory on CUDA), not host-returned scalar values.
-            // Queue a dependent kernel phase to consume those buffers, update
-            // Hessenberg/Givens/residual data, and prepare vector coefficients.
-            // This permits a fixed-count sequence without per-product host
-            // observation; it does not remove Arnoldi's numerical dependencies.
-            // Dynamic stopping/restart/breakdown remains the harder controller
-            // problem. Candidate future designs are CUDA Dynamic Parallelism
-            // with device-managed streams, or a persistent/mega driver kernel
-            // explicitly managing asynchronous device work and overlap.
-            // Neither is implemented here. Portable MPI still needs host
-            // progress; a device-driven distributed loop needs a compatible
-            // communication backend and rank-consistent collective ordering.
-            while (report.iterations < settings.maxIterations)
+            void Cycle()
             {
                 const real beta = report.preconditionedResidual;
                 if (!std::isfinite(beta))
-                    return finish(LinearStop::NonFinite);
+                    return Finish(LinearStop::NonFinite);
                 if (beta == 0)
-                    return finish(LinearStop::PreconditionerBreakdown);
-                _operations.Copy(_basis[0], _preconditioned);
-                _operations.Scale(_basis[0], 1 / beta);
-                _h.setZero();
-                _g.setZero();
-                _g[0] = beta;
-                int used = 0;
-                bool closed = false;
-                for (int j = 0; j < _subspace && report.iterations < settings.maxIterations; ++j)
+                    return Finish(LinearStop::PreconditionerBreakdown);
+                owner._operations.Copy(owner._basis[0], owner._preconditioned);
+                owner._operations.Scale(owner._basis[0], 1 / beta);
+                owner._h.setZero();
+                owner._g.setZero();
+                owner._g[0] = beta;
+                j = 0;
+                Action(owner._basis[0], Phase::ColumnAction);
+            }
+            void FirstCycle(real preconditionedB)
+            {
+                leftTarget = std::max(settings.relativeTolerance * preconditionedB,
+                                      normB > 0 ? settings.absoluteTolerance * (preconditionedB / normB) : real(0));
+                if (!std::isfinite(preconditionedB) || !std::isfinite(leftTarget))
+                    return Finish(LinearStop::NonFinite);
+                Cycle();
+            }
+            void Projection(const std::vector<real> &values)
+            {
+                for (auto value : values)
+                    if (!std::isfinite(value))
+                        return Finish(LinearStop::NonFinite);
+                if (phase == Phase::FirstPass)
                 {
-                    action(_basis[j], _action);
-                    pc(_action, _work);
-                    probes.clear();
-                    for (int i = 0; i <= j; ++i)
-                        probes.push_back(&_basis[i]);
-                    real beforeNorm = 0;
-                    for (int pass = 0; pass < 2; ++pass)
-                    {
-                        if (!pass)
-                            probes.push_back(&_work);
-                        ++report.innerProductBatches;
-                        auto projection = products(_work, probes);
-                        DNDS_check_throw_info(projection.size() == probes.size(), "GMRES projection batch size differs");
-                        for (auto value : projection)
-                            if (!std::isfinite(value))
-                                return finish(LinearStop::NonFinite);
-                        if (!pass)
-                        {
-                            if (projection.back() < 0)
-                                return finish(LinearStop::NonFinite);
-                            beforeNorm = std::sqrt(projection.back());
-                            probes.pop_back();
-                        }
-                        for (int i = 0; i <= j; ++i)
-                        {
-                            _h(i, j) += projection[i];
-                            _operations.Axpy(_work, -projection[i], _basis[i]);
-                        }
-                    }
-                    const real next = norm(_work);
-                    if (!std::isfinite(next))
-                        return finish(LinearStop::NonFinite);
-                    _h(j + 1, j) = next;
-                    closed = next <= 32 * std::numeric_limits<real>::epsilon() * beforeNorm;
-                    if (!closed)
-                    {
-                        _operations.Copy(_basis[j + 1], _work);
-                        _operations.Scale(_basis[j + 1], 1 / next);
-                    }
-                    for (int i = 0; i < j; ++i)
-                    {
-                        const real first = _h(i, j), second = _h(i + 1, j);
-                        _h(i, j) = _cosine[i] * first + _sine[i] * second;
-                        _h(i + 1, j) = -_sine[i] * first + _cosine[i] * second;
-                    }
-                    const real radius = std::hypot(_h(j, j), _h(j + 1, j));
-                    _cosine[j] = radius > 0 ? _h(j, j) / radius : 1;
-                    _sine[j] = radius > 0 ? _h(j + 1, j) / radius : 0;
-                    _h(j, j) = radius;
-                    _h(j + 1, j) = 0;
-                    _g[j + 1] = -_sine[j] * _g[j];
-                    _g[j] *= _cosine[j];
-                    ++report.iterations;
-                    used = j + 1;
-                    // This is a deliberate host decision. Keeping a dynamic
-                    // Arnoldi loop entirely on a device/inside a mutable queue
-                    // requires a later driver design, not an implicit wait in
-                    // an otherwise queued operator segment.
-                    const bool observe = report.iterations % settings.residualCheckInterval == 0;
-                    if (closed || (observe && std::abs(_g[j + 1]) <= leftTarget))
-                        break;
+                    if (values.back() < 0)
+                        return Finish(LinearStop::NonFinite);
+                    beforeNorm = std::sqrt(values.back());
+                    probes.pop_back();
                 }
-                const auto leastSquares = _h.topLeftCorner(used + 1, used).colPivHouseholderQr();
+                for (int i = 0; i <= j; ++i)
+                {
+                    owner._h(i, j) += values[i];
+                    owner._operations.Axpy(owner._work, -values[i], owner._basis[i]);
+                }
+                if (phase == Phase::FirstPass)
+                    return Product(owner._work, Phase::SecondPass);
+                Norm(owner._work, Phase::DirectionNorm);
+            }
+            void Column(real next)
+            {
+                if (!std::isfinite(next))
+                    return Finish(LinearStop::NonFinite);
+                owner._h(j + 1, j) = next;
+                closed = next <= 32 * std::numeric_limits<real>::epsilon() * beforeNorm;
+                if (!closed)
+                {
+                    owner._operations.Copy(owner._basis[j + 1], owner._work);
+                    owner._operations.Scale(owner._basis[j + 1], 1 / next);
+                }
+                for (int i = 0; i < j; ++i)
+                {
+                    const real first = owner._h(i, j), second = owner._h(i + 1, j);
+                    owner._h(i, j) = owner._cosine[i] * first + owner._sine[i] * second;
+                    owner._h(i + 1, j) = -owner._sine[i] * first + owner._cosine[i] * second;
+                }
+                const real radius = std::hypot(owner._h(j, j), owner._h(j + 1, j));
+                owner._cosine[j] = radius > 0 ? owner._h(j, j) / radius : 1;
+                owner._sine[j] = radius > 0 ? owner._h(j + 1, j) / radius : 0;
+                owner._h(j, j) = radius;
+                owner._h(j + 1, j) = 0;
+                owner._g[j + 1] = -owner._sine[j] * owner._g[j];
+                owner._g[j] *= owner._cosine[j];
+                ++report.iterations;
+
+                const int used = j + 1;
+                const bool observe = report.iterations % settings.residualCheckInterval == 0;
+                if (!closed && !(observe && std::abs(owner._g[used]) <= leftTarget) &&
+                    used < owner._subspace && report.iterations < settings.maxIterations)
+                {
+                    ++j;
+                    return Action(owner._basis[j], Phase::ColumnAction);
+                }
+                const auto leastSquares = owner._h.topLeftCorner(used + 1, used).colPivHouseholderQr();
                 // A zero operator produces a rank-zero projected system. It
                 // is an algebraic breakdown, not a nonfinite update direction.
                 if (!leastSquares.rank())
-                    return finish(LinearStop::ArnoldiBreakdown);
-                const VectorXR coefficients = leastSquares.solve(_g.head(used + 1));
+                    return Finish(LinearStop::ArnoldiBreakdown);
+                const VectorXR coefficients = leastSquares.solve(owner._g.head(used + 1));
                 if (!coefficients.allFinite())
-                    return finish(LinearStop::NonFinite);
+                    return Finish(LinearStop::NonFinite);
                 for (int i = 0; i < used; ++i)
-                    _operations.Axpy(_solution, coefficients[i], _basis[i]);
-                action(_solution, _action);
-                _operations.LinearCombination(_residual, real(1), rhs, real(-1), _action);
-                report.trueResidual = norm(_residual);
-                if (!std::isfinite(report.trueResidual))
-                    return finish(LinearStop::NonFinite);
-                pc(_residual, _preconditioned);
-                report.preconditionedResidual = norm(_preconditioned);
-                if (!std::isfinite(report.preconditionedResidual))
-                    return finish(LinearStop::NonFinite);
-                if (report.trueResidual <= target)
-                    return finish(LinearStop::Converged);
-                if (closed)
-                    return finish(LinearStop::ArnoldiBreakdown);
-                if (report.iterations < settings.maxIterations)
-                    ++report.restarts;
+                    owner._operations.Axpy(owner._solution, coefficients[i], owner._basis[i]);
+
+                Action(owner._solution, Phase::CheckAction);
             }
-            return finish(LinearStop::IterationLimit);
+
+        public:
+            Iteration(const Iteration &) = delete;
+            Iteration &operator=(const Iteration &) = delete;
+            ~Iteration() { owner._busy = false; }
+            Operation Next() const { return pending; }
+            Field &OperatorInput() const
+            {
+                DNDS_check_throw_info(pending == Operation::Apply, "expected GMRES matrix action");
+                return *mutableInput;
+            }
+            const Field &Input() const
+            {
+                DNDS_check_throw_info(pending == Operation::Products || pending == Operation::Precondition, "expected GMRES read input");
+                return *input;
+            }
+            Field &Output() const
+            {
+                DNDS_check_throw_info(pending == Operation::Apply || pending == Operation::Precondition, "expected GMRES output");
+                return *output;
+            }
+            const std::vector<const Field *> &Probes() const
+            {
+                DNDS_check_throw_info(pending == Operation::Products, "expected GMRES product request");
+                return probes;
+            }
+            const LinearIterationReport &Report() const
+            {
+                DNDS_check_throw_info(pending == Operation::Complete, "GMRES iteration still has a pending operation");
+                return report;
+            }
+            void Advance(const std::vector<real> &values = {})
+            {
+                DNDS_check_throw_info(pending != Operation::Complete &&
+                                          values.size() == (pending == Operation::Products ? probes.size() : size_t(0)),
+                                      "unexpected GMRES completion or invalid product count");
+                const auto norm = [&]
+                { return values[0] >= 0 ? std::sqrt(values[0]) : std::numeric_limits<real>::quiet_NaN(); };
+                switch (phase)
+                {
+                case Phase::RightNorm:
+                    normB = norm();
+                    if (!std::isfinite(normB))
+                        return Finish(LinearStop::NonFinite);
+                    target = std::max(settings.absoluteTolerance, settings.relativeTolerance * normB);
+                    if (guess)
+                        return Action(owner._solution, Phase::InitialAction);
+                    owner._operations.Copy(owner._residual, rhs);
+                    return Norm(owner._residual, Phase::InitialNorm);
+                case Phase::InitialAction:
+                case Phase::CheckAction:
+                    owner._operations.LinearCombination(owner._residual, real(1), rhs, real(-1), owner._action);
+                    return Norm(owner._residual, phase == Phase::InitialAction ? Phase::InitialNorm : Phase::CheckNorm);
+                case Phase::InitialNorm:
+                    report.initialTrueResidual = report.trueResidual = norm();
+                    if (!std::isfinite(report.trueResidual))
+                        return Finish(LinearStop::NonFinite);
+                    if (report.trueResidual <= target)
+                        return Finish(LinearStop::Converged);
+                    if (!settings.maxIterations)
+                        return Finish(LinearStop::IterationLimit);
+                    return PC(owner._residual, owner._preconditioned, Phase::InitialPrecondition);
+                case Phase::InitialPrecondition:
+                case Phase::CheckPrecondition:
+                    return Norm(owner._preconditioned, phase == Phase::InitialPrecondition ? Phase::InitialLeft : Phase::CheckLeft);
+                case Phase::InitialLeft:
+                    report.preconditionedResidual = norm();
+                    if (guess)
+                        return PC(rhs, owner._work, Phase::ScalePrecondition);
+                    return FirstCycle(report.preconditionedResidual);
+                case Phase::ScalePrecondition:
+                    return Norm(owner._work, Phase::ScaleNorm);
+                case Phase::ScaleNorm:
+                    return FirstCycle(norm());
+                case Phase::ColumnAction:
+                    return PC(owner._action, owner._work, Phase::ColumnPrecondition);
+                case Phase::ColumnPrecondition:
+                    probes.clear();
+                    for (int i = 0; i <= j; ++i)
+                        probes.push_back(&owner._basis[i]);
+                    probes.push_back(&owner._work);
+                    return Product(owner._work, Phase::FirstPass);
+                case Phase::FirstPass:
+                case Phase::SecondPass:
+                    return Projection(values);
+                case Phase::DirectionNorm:
+                    return Column(norm());
+                case Phase::CheckNorm:
+                    report.trueResidual = norm();
+                    if (!std::isfinite(report.trueResidual))
+                        return Finish(LinearStop::NonFinite);
+                    return PC(owner._residual, owner._preconditioned, Phase::CheckPrecondition);
+                case Phase::CheckLeft:
+                    report.preconditionedResidual = norm();
+                    if (!std::isfinite(report.preconditionedResidual))
+                        return Finish(LinearStop::NonFinite);
+                    if (report.trueResidual <= target)
+                        return Finish(LinearStop::Converged);
+                    if (closed)
+                        return Finish(LinearStop::ArnoldiBreakdown);
+                    if (report.iterations >= settings.maxIterations)
+                        return Finish(LinearStop::IterationLimit);
+                    ++report.restarts;
+                    return Cycle();
+                case Phase::SolutionNorm:
+                    return Complete(values[0] >= 0 && std::isfinite(values[0]) ? report.stop : LinearStop::NonFinite);
+                case Phase::Complete:
+                    break;
+                }
+                DNDS_check_throw_info(false, "GMRES advanced past completion");
+            }
+        };
+        std::unique_ptr<Iteration> Begin(const Field &rhs, KrylovSettings settings = {}, const Field *initialGuess = nullptr)
+        {
+            return std::unique_ptr<Iteration>(new Iteration(*this, rhs, settings, initialGuess));
+        }
+        LinearIterationReport Solve(const Field &rhs, const Operator &apply, const Preconditioner &precondition,
+                                    const Products &products, KrylovSettings settings = {}, const Field *initialGuess = nullptr)
+        {
+            DNDS_check_throw_info(apply && precondition && products, "invalid GMRES callbacks");
+            auto cursor = Begin(rhs, settings, initialGuess);
+            while (cursor->Next() != Operation::Complete)
+            {
+                switch (cursor->Next())
+                {
+                case Operation::Apply:
+                    apply(cursor->OperatorInput(), cursor->Output());
+                    cursor->Advance();
+                    break;
+                case Operation::Precondition:
+                    precondition(cursor->Input(), cursor->Output());
+                    cursor->Advance();
+                    break;
+                case Operation::Products:
+                    cursor->Advance(products(cursor->Input(), cursor->Probes()));
+                    break;
+                case Operation::Complete:
+                    break;
+                }
+            }
+            return cursor->Report();
         }
     };
 }

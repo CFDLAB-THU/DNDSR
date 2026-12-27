@@ -1,4 +1,5 @@
 #include "Cauchy/Discretization/FiniteVolumeWorkspaceInternal.hpp"
+#include "Cauchy/Discretization/PublicationPin.hpp"
 
 namespace DNDS::Cauchy
 {
@@ -106,9 +107,11 @@ namespace DNDS::Cauchy
     void Workspace::DirectGradientPublication::Publish(const Data &plan, const R::Array<real> &meanValues, const R::Array<real> &inputValues,
                                                        const R::Array<real> &outputValues, const std::optional<BoundaryInputs> &packet, real stageTime)
     {
-        const auto meanRead = meanValues.Read({meanValues.GetDevice(), nullptr});
-        const auto inputRead = inputValues.Read({inputValues.GetDevice(), nullptr});
-        const auto outputRead = outputValues.Read({outputValues.GetDevice(), nullptr});
+        const R::ExecutionContext context{meanValues.GetDevice(), nullptr};
+        const auto unused = R::Completion::FromExternalCompletion(context);
+        const Detail::PublicationPin meanRead(meanValues.Read(context), unused);
+        const Detail::PublicationPin inputRead(inputValues.Read(context), unused);
+        const Detail::PublicationPin outputRead(outputValues.Read(context), unused);
         mean.emplace(meanValues);
         input.emplace(inputValues);
         output.emplace(outputValues);
@@ -118,8 +121,8 @@ namespace DNDS::Cauchy
         if (plan.hasInterfaces)
         {
             DNDS_check_throw_info(packet && packet->Time() == stageTime, "direct gradient publication needs a current interface packet");
-            const auto centers = packet->FaceCenterValues().ReadOwned({meanValues.GetDevice(), nullptr});
-            const auto quadrature = packet->QuadratureValues().ReadOwned({meanValues.GetDevice(), nullptr});
+            const Detail::PublicationPin centers(packet->FaceCenterValues().ReadOwned(context), unused);
+            const Detail::PublicationPin quadrature(packet->QuadratureValues().ReadOwned(context), unused);
             boundary.emplace(*packet);
         }
         time = stageTime;
@@ -131,9 +134,11 @@ namespace DNDS::Cauchy
     bool Workspace::DirectGradientPublication::Current(const Data &plan, const R::Array<real> &meanValues, const R::Array<real> &inputValues,
                                                        const R::Array<real> &outputValues, const std::optional<BoundaryInputs> &packet, real stageTime) const
     {
-        const auto meanRead = meanValues.Read({meanValues.GetDevice(), nullptr});
-        const auto inputRead = inputValues.Read({inputValues.GetDevice(), nullptr});
-        const auto outputRead = outputValues.Read({outputValues.GetDevice(), nullptr});
+        const R::ExecutionContext context{meanValues.GetDevice(), nullptr};
+        const auto unused = R::Completion::FromExternalCompletion(context);
+        const Detail::PublicationPin meanRead(meanValues.Read(context), unused);
+        const Detail::PublicationPin inputRead(inputValues.Read(context), unused);
+        const Detail::PublicationPin outputRead(outputValues.Read(context), unused);
         if (time != stageTime || !geometry || !geometry->IsCurrent() || !numericalDomain ||
             !numericalDomain->SameNumericalDomain(plan.metrics) || reconstruction != plan.settings.numerics.reconstruction ||
             gradient != plan.settings.numerics.gradient || limiter != plan.settings.numerics.limiter ||
@@ -143,8 +148,8 @@ namespace DNDS::Cauchy
             return !boundary;
         if (!packet || !boundary || packet->Time() != stageTime)
             return false;
-        const auto centers = packet->FaceCenterValues().ReadOwned({meanValues.GetDevice(), nullptr});
-        const auto quadrature = packet->QuadratureValues().ReadOwned({meanValues.GetDevice(), nullptr});
+        const Detail::PublicationPin centers(packet->FaceCenterValues().ReadOwned(context), unused);
+        const Detail::PublicationPin quadrature(packet->QuadratureValues().ReadOwned(context), unused);
         return boundary->Current(*packet);
     }
 }

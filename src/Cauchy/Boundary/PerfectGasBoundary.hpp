@@ -198,7 +198,7 @@ namespace DNDS::Cauchy
                     for (int j = 0; j < Components; ++j)
                         wall.state[j] = mean[j];
                     wall.molecularViscosity = properties.value.transport.viscosity;
-                    wall.wallDistance = meanWallDistance;
+                    wall.wallDistance = DNDS::Physics::RANS::NumericalWallDistance(meanWallDistance);
                     target = PrepareRANSWallTarget(model, wall, inside[0]);
                 }
                 for (int j = 0; j < Components - 5; ++j)

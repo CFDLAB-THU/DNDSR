@@ -28,17 +28,16 @@ namespace
                 settings.numerics.reconstructionSolver.amgxCycles = 2;
                 settings.numerics.reconstructionSolver.amgxStorage = "upload";
                 settings.numerics.reconstructionBoundaryFromPolynomial = false;
-                const auto uploaded = M::Run(source, fixture.geometry, settings, acm, mode, 2, seed);
+                const auto uploaded = M::Run(source, M::CompactGeometry(fixture.geometry), settings, acm, mode, 2, seed);
                 settings.numerics.reconstructionSolver.amgxStorage = "native";
-                const auto native = M::Run(source, fixture.geometry, settings, acm, mode, 2, seed);
+                const auto native = M::Run(source, M::CompactGeometry(fixture.geometry), settings, acm, mode, 2, seed);
                 M::Compare(native, uploaded, true, 2e-8);
                 if (seed == M::Seed::Rest)
-                    for (M::I cell = 0; cell < fixture.geometry.physical.owned; ++cell)
-                        if (fixture.geometry.active[size_t(cell)])
-                        {
-                            CHECK(native.residual.row(cell).norm() < 2e-10);
-                            CHECK(native.warm.row(cell).norm() < 2e-10);
-                        }
+                    for (M::I cell = 0; cell < M::ActiveCount(fixture.geometry); ++cell)
+                    {
+                        CHECK(native.residual.row(cell).norm() < 2e-10);
+                        CHECK(native.warm.row(cell).norm() < 2e-10);
+                    }
             }
     }
 }

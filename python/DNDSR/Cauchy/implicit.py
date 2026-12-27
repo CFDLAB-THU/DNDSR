@@ -24,23 +24,8 @@ def _single_stage_iterations(session):
         session.finish_iteration(terminal)
 
 
-def _solve_group(session, policy):
-    if policy in ("singleStageImplicit", "pythonSingleStageImplicit"):
-        _single_stage_iterations(session)
-    elif policy in ("ditrSequential2Stage", "pythonDITRSequential2Stage"):
-        while not session.complete:
-            session.begin_iteration()
-            session.advance_stage(0)
-            session.advance_stage(1)
-            session.observe()
-            session.finish_iteration(session.local_terminal)
-    else:
-        raise ValueError(f"No Python nonlinear controller for {policy!r}")
-
-
 def _solve_single_stage_group(group):
-    """One implicit stage across all local domains, including dislocated runs."""
-    domains = range(group.local_domains)
+    """Drive controller-wide phases, including ranks without local sessions."""
     while True:
         iteration = group.begin_iteration()
         group.refresh_interfaces(0, iteration)
@@ -48,40 +33,33 @@ def _solve_single_stage_group(group):
         group.finish_interfaces()
         terminal = group.agree_terminal()
         if not terminal:
-            for domain in domains:
-                if not group.local_terminal(domain):
-                    group.advance_stage(domain, 0)
-        group.publish_iteration(terminal)
-        if terminal:
+            group.correct()
+        if group.publish_iteration(terminal):
             return
 
 
 def _solve_ditr_domain_group(group):
-    """Round zero refreshes both RHS values. Later rounds correct and refresh each stage in order."""
-    domains = range(group.local_domains)
+    """Each stage consumes every correction and publishes all new rates."""
     while True:
-        iteration = group.begin_iteration()
+        group.begin_iteration()
         for stage in (0, 1):
-            group.refresh_interfaces(stage, iteration)
-            for domain in domains:
-                group.advance_stage(domain, stage)
-            group.finish_interfaces()
+            group.advance_coupled_stage(stage)
         group.observe_all()
-        if group.finish_iteration():
+        if group.finish_ditr_iteration():
             return
 
 
 def advance_domain(domain, dt):
-    """Advance one standalone domain with Python stage and iteration control.
+    """Advance one standalone domain with Python nonlinear iteration control.
 
     Enter on every rank. The domain owns trial and accepted storage, the ODE
     history, and normalized residuals. A numerical rejection discards the trial;
     the caller selects any retry timestep. Do not reenter or mutate the domain
     concurrently. Unexpected failures in collective work must terminate the run.
     """
-    result = domain._begin_standalone_step(dt)
-    while result and domain._has_next_group:
-        result = domain._advance_group(_solve_group)
+    from ._ext.cauchy_pybind11 import _prepare_python_step
+
+    result = _prepare_python_step(domain, dt)
     if result:
         domain.commit_step()
     else:

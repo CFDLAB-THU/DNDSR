@@ -15,7 +15,7 @@ namespace DNDS::Cauchy
         void AdvanceChemicalTeam(const EquationSystem &equation, const EquationDofs &state, EquationDofs &values,
                                  std::vector<Physics::Chemistry::ChemicalWorkerPool::Lease> team, real dt,
                                  const Physics::Chemistry::ReactorStepSettings &controls, real sourceScale,
-                                 Runtime::ArrayView<const uint8_t> activity = {})
+                                 Geom::GeometryRows<uint8_t, 1> activity = {})
         {
             state.RequireSchema(equation.Schema());
             state.RequireCompatible(values);
@@ -86,7 +86,7 @@ namespace DNDS::Cauchy
         const auto read = metrics.AcquireRead();
         read.VisitCells([&](const auto &cells)
                         {
-            Runtime::ArrayView<const uint8_t> activity;
+            Geom::GeometryRows<uint8_t, 1> activity;
             if constexpr (!std::is_same_v<std::decay_t<decltype(cells)>, CFV::StoredFiniteVolumeCellView>)
                 activity = cells.active;
             AdvanceChemicalTeam(equation, state, values, pool.AcquireUpTo(OMP::DistributedThreads()), dt, controls, sourceScale, activity); });

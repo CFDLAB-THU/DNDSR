@@ -115,12 +115,14 @@ namespace DNDS::Cauchy::CUDA
         R::Array<RHSFacePackage> hostPackages(R::RowLayout::Dense(packages.size(), 1));
         R::Array<RHSFaceSegment> hostSegments(R::RowLayout::Dense(segments.size(), 1));
         {
-            auto p = hostPackages.Write();
-            auto s = hostSegments.Write();
+            auto packageWrite = hostPackages.Write();
+            auto segmentWrite = hostSegments.Write();
+            const auto p = packageWrite.View<R::FixedRows<1, 1>>();
+            const auto s = segmentWrite.View<R::FixedRows<1, 1>>();
             for (index i = 0; i < index(packages.size()); ++i)
-                p.View()(i, 0) = packages[i];
+                p(i, 0) = packages[i];
             for (index i = 0; i < index(segments.size()); ++i)
-                s.View()(i, 0) = segments[i];
+                s(i, 0) = segments[i];
         }
         data->packages = hostPackages.To(context.device, context);
         data->segments = hostSegments.To(context.device, context);
@@ -128,8 +130,8 @@ namespace DNDS::Cauchy::CUDA
         data->segments.SetName("Cauchy/RHS/faceSegments", DNDS_ALLOCATION_SITE());
         data->packageRead.emplace(data->packages.Read(context));
         data->segmentRead.emplace(data->segments.Read(context));
-        view.packages = data->packageRead->View<R::FixedRows<1>>();
-        view.segments = data->segmentRead->View<R::FixedRows<1>>();
+        view.packages = data->packageRead->View<R::FixedRows<1, 1>>();
+        view.segments = data->segmentRead->View<R::FixedRows<1, 1>>();
         view.ValidateDevice(context.device);
         return RHSFacePackages(std::move(data));
     }

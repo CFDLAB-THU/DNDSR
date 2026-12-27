@@ -36,17 +36,19 @@ namespace DNDS::CFV::Detail
 
     /// Eligibility borrows the authoritative active incidences and finite zone
     /// palette. Shared interior faces can be checked twice, without a face mask.
+    template <size_t Width>
     struct CartesianCharacteristicFacesView
     {
-        Runtime::ArrayView<const Geom::TreeOverset::ActiveFaceIncidence> faces;
-        Runtime::ArrayView<const int32_t> policies;
-        index mirrorColumn = 0;
-        uint32_t mirrorMask = 0;
+        Geom::IncidenceRows<Geom::TreeOverset::ActiveFaceIncidence> faces;
+        // Gradient [zone, flags] and VR [zone, class, mirror] are the
+        // two immutable palettes. Both store their native compact rows.
+        static_assert(Width == 2 || Width == 3);
+        Geom::GeometryRows<int32_t, Width> policies;
+        static constexpr index mirrorColumn = Width - 1;
+        static constexpr uint32_t mirrorMask = Width == 2 ? 2 : 1;
         void ValidateDevice(Runtime::Device device) const
         {
             Runtime::ValidateViewDevices(device, faces, policies);
-            DNDS_check_throw_info(mirrorColumn > 0 && mirrorColumn < policies.Width() && mirrorMask,
-                                  "Cartesian characteristic boundary palette is invalid");
         }
         DNDS_DEVICE_CALLABLE bool Uses(const Geom::TreeOverset::ActiveFaceIncidence &incidence) const
         {
@@ -77,6 +79,7 @@ namespace DNDS::CFV::Detail
     /// On failure set sticky status to nonzero. Consumers must read that status
     /// after this launch, with the same retained matrix read reservation.
     void LaunchValidateCharacteristics(Runtime::ExecutionContext, DeviceCharacteristicView, Runtime::ArrayView<int> status);
+    template <size_t Width>
     void LaunchValidateCharacteristics(Runtime::ExecutionContext, DeviceCharacteristicView,
-                                       CartesianCharacteristicFacesView, Runtime::ArrayView<int> status);
+                                       CartesianCharacteristicFacesView<Width>, Runtime::ArrayView<int> status);
 }

@@ -39,9 +39,10 @@ namespace DNDS::Geom::TreeOverset
                                     uint64_t beginTime, uint64_t endTime)
         {
             const auto context = assembly.Overlay().Tree().Context();
-            Setup::AgreeControl(context, std::array<uint64_t, 4>{beginTime, endTime, bodies.size(), assembly.Overlay().Revision()});
+            Setup::ControlRecord controls;
             context->LocalStage([&]
                                 {
+                controls.Append(std::array<uint64_t, 4>{beginTime, endTime, bodies.size(), assembly.Overlay().Revision()});
                 DNDS_check_throw_info(beginTime < endTime, "motion interval time identities must increase");
                 DNDS_check_throw_info(bodies.size() == assembly.Margins().displacement.size(), "motion/body contract count mismatch");
                 for (size_t body = 0; body < bodies.size(); ++body)
@@ -59,6 +60,13 @@ namespace DNDS::Geom::TreeOverset
                     const real bound = motion.absolutePose ? motion.travelUpper : motion.path.DisplacementUpper(motion.referenceRadius);
                     DNDS_check_throw_info(std::isfinite(bound) && bound >= 0 && bound <= assembly.Margins().displacement[body],
                                           "continuous rigid motion exceeds the predefined displacement budget");
+                    controls.Append(RealBits(motion.referenceRadius));
+                    for (const auto &v : {motion.path.center, motion.path.q0, motion.path.q1, motion.path.translation})
+                        for (int axis = 0; axis < 3; ++axis)
+                            controls.Append(RealBits(v[axis]));
+                    controls.Append(bool(motion.absolutePose));
+                    controls.Append(motion.revision);
+                    controls.Append(RealBits(motion.travelUpper));
                 }
                 const auto &overlay = assembly.Overlay();
                 for (size_t row = 0; row < overlay.Owned().size(); ++row)
@@ -74,22 +82,7 @@ namespace DNDS::Geom::TreeOverset
                                                   coordinates.col(node), motion.path.center, motion.referenceRadius),
                                               "represented FG/solid support exceeds the admitted reference ball");
                 } });
-            for (const auto &body : bodies)
-            {
-                std::array<uint64_t, 16> fields;
-                fields[13] = bool(body.absolutePose);
-                fields[14] = body.revision;
-                fields[15] = RealBits(body.travelUpper);
-                fields[0] = RealBits(body.referenceRadius);
-                for (int axis = 0; axis < 3; ++axis)
-                {
-                    fields[size_t(1 + axis)] = RealBits(body.path.center[axis]);
-                    fields[size_t(4 + axis)] = RealBits(body.path.q0[axis]);
-                    fields[size_t(7 + axis)] = RealBits(body.path.q1[axis]);
-                    fields[size_t(10 + axis)] = RealBits(body.path.translation[axis]);
-                }
-                Setup::AgreeControl(context, fields);
-            }
+            controls.Agree(context);
             std::shared_ptr<const State> state;
             context->LocalStage([&]
                                 { state = std::make_shared<const State>(std::move(assembly), std::move(bodies), beginTime, endTime); });

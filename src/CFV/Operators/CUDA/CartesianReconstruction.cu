@@ -3,6 +3,7 @@
 #include "CFV/Detail/CartesianReconstructionKernels.hpp"
 #include "CFV/Operators/CUDA/CartesianReconstructionStaged.cuh"
 #include "CFV/Operators/CUDA/CartesianRegularJacobi.cuh"
+#include "CFV/Operators/CUDA/CartesianFixedJacobi.cuh"
 #include <cuda_runtime.h>
 
 namespace DNDS::CFV::Detail
@@ -15,7 +16,7 @@ namespace DNDS::CFV::Detail
         template <int dim>
         struct SweepArguments
         {
-            R::ArrayView<const CartesianReconstructionLaunchView<dim>> descriptor;
+            Geom::GeometryRows<CartesianReconstructionLaunchView<dim>, 1> descriptor;
             R::ArrayView<const index> selected;
             R::PairReadView<real> mean, coefficients;
             R::ArrayView<const real> boundary, target, alpha;
@@ -23,91 +24,58 @@ namespace DNDS::CFV::Detail
             index components, count;
             real relaxation;
             bool all, resetStatus, coreFirst, core, limited, quantizedSweepMaps;
+            bool exceptionsOnly;
 
-            explicit SweepArguments(const CartesianReconstructionKernelView<dim> &v)
+            explicit SweepArguments(const CartesianReconstructionKernelView<dim> &v, bool exceptions = false)
                 : descriptor(v.launchDescriptor), selected(v.selected), mean(v.mean), coefficients(v.coefficients),
                   boundary(v.boundary), target(v.target), alpha(v.alpha), output(v.output),
                   components(v.components), count(v.count), relaxation(v.relaxation), all(v.all),
                   resetStatus(v.resetStatus), coreFirst(v.coreFirst), core(v.core), limited(v.limited),
-                  quantizedSweepMaps(v.quantizedSweepMaps) {}
+                  quantizedSweepMaps(v.quantizedSweepMaps), exceptionsOnly(exceptions) {}
 
-            DNDS_DEVICE_CALLABLE CartesianReconstructionKernelView<dim> Expand() const
+            __device__ __forceinline__ CartesianSweepOperands<dim> Borrow() const
             {
-                const auto &fixed = descriptor(0, 0);
-                CartesianReconstructionKernelView<dim> v;
-                v.geometry = fixed.geometry;
-                v.bank = fixed.bank;
-                v.sweep = fixed.sweep;
-                v.boundaryFaces = fixed.boundaryFaces;
-                v.basis = fixed.basis;
-                v.radialParameters = fixed.radialParameters;
-                v.radialBoundaryWeights = fixed.radialBoundaryWeights;
-                v.workers = fixed.workers;
-                v.coreFirstPosition = fixed.coreFirstPosition;
-                v.coreCount = fixed.coreCount;
-                v.selected = selected;
-                v.mean = mean;
-                v.coefficients = coefficients;
-                v.boundary = boundary;
-                v.target = target;
-                v.alpha = alpha;
-                v.output = output;
-                v.components = components;
-                v.count = count;
-                v.relaxation = relaxation;
-                v.all = all;
-                v.resetStatus = resetStatus;
-                v.coreFirst = coreFirst;
-                v.core = core;
-                v.limited = limited;
-                v.quantizedSweepMaps = quantizedSweepMaps;
-                return v;
+                return {descriptor(0, 0), *this};
             }
         };
 
-        template <int dim>
-        struct SampleArguments
+        __global__ void ValidatePenalty(Geom::GeometryRows<uint8_t, 1> active, R::ArrayView<const real> target, R::ArrayView<const real> alpha, R::ArrayView<int> status)
         {
-            using Mesh = Geom::Cartesian::CartesianMeshKernelView<dim>;
-            decltype(Mesh::cellKeys) keys;
-            decltype(Mesh::root) root;
-            unsigned height;
-            index local;
-            R::ArrayView<const Math::CartesianTaylorBasisParameters> basis;
-            R::ArrayView<const uint8_t> active;
-            R::PairReadView<real> mean, coefficients;
-            R::ArrayView<real> output;
-            index components;
-            bool axisymmetric;
-            explicit SampleArguments(const CartesianReconstructionKernelView<dim> &v)
-                : keys(v.geometry.mesh.cellKeys), root(v.geometry.mesh.root), height(v.geometry.mesh.height),
-                  local(v.geometry.mesh.localCells), basis(v.basis), active(v.sampleActive), mean(v.mean), coefficients(v.coefficients),
-                  output(v.output), components(v.components), axisymmetric(v.geometry.axisymmetric) {}
-            DNDS_DEVICE_CALLABLE CartesianReconstructionKernelView<dim> Expand() const
+            const index first = index(blockIdx.x) * blockDim.x + threadIdx.x;
+            const index stride = index(gridDim.x) * blockDim.x;
+            if (!active.data && target.kind == R::RowLayoutKind::Table && target.stride == target.Width())
             {
-                CartesianReconstructionKernelView<dim> v;
-                v.geometry.mesh.cellKeys = keys;
-                v.geometry.mesh.root = root;
-                v.geometry.mesh.height = height;
-                v.geometry.mesh.localCells = local;
-                v.geometry.axisymmetric = axisymmetric;
-                v.basis = basis;
-                v.sampleActive = active;
-                v.mean = mean;
-                v.coefficients = coefficients;
-                v.output = output;
-                v.components = components;
-                return v;
+                // Fully active dense tables can be checked as one linear span.
+                // A zero penalty still requires a finite target.
+                for (index cell = first; cell < target.RowCount(); cell += stride)
+                {
+                    const real weight = alpha(cell, 0);
+                    if (!(weight >= 0 && weight <= 1))
+                        atomicExch(&status(0, 0), 1);
+                }
+                for (index i = first; i < target.RowCount() * target.Width(); i += stride)
+                    if (!std::isfinite(target.data[i]))
+                        atomicExch(&status(0, 0), 1);
+                return;
             }
-        };
-
-        __global__ void ValidatePenalty(R::ArrayView<const uint8_t> active, R::ArrayView<const real> target, R::ArrayView<const real> alpha, R::ArrayView<int> status)
-        {
-            for (index cell = index(blockIdx.x) * blockDim.x + threadIdx.x; cell < target.RowCount(); cell += index(gridDim.x) * blockDim.x)
-                if (active(cell, 0) && !CartesianPenaltyValid(target, alpha, cell))
+            // Consecutive lanes read consecutive coefficients of one row.
+            // Every invocation validates the complete active penalty field,
+            // including rows outside the selected core or halo transaction.
+            constexpr int Width = 32;
+            const int lane = threadIdx.x % Width;
+            for (index cell = first / Width; cell < target.RowCount(); cell += stride / Width)
+            {
+                if (active.data && !active(cell, 0))
+                    continue;
+                const real weight = alpha(cell, 0);
+                bool valid = weight >= 0 && weight <= 1;
+                for (index column = lane; column < target.Width(); column += Width)
+                    valid = valid && std::isfinite(target(cell, column));
+                if (!valid)
                     atomicExch(&status(0, 0), 1);
+            }
         }
-        __global__ void CommitActive(R::ArrayView<const uint8_t> active, R::ArrayView<const real> input,
+        __global__ void CommitActive(Geom::GeometryRows<uint8_t, 1> active, R::ArrayView<const real> input,
                                      R::ArrayView<real> output, R::ArrayView<const int> status)
         {
             if (status(0, 0))
@@ -122,10 +90,39 @@ namespace DNDS::CFV::Detail
                     output(i / width, i % width) = input(i / width, i % width);
             }
         }
-        template <int dim, bool Ordered, bool Limited, class Compute = real, bool FullAccumulation = false>
-        __global__ void Sweep(SweepArguments<dim> arguments, R::ArrayView<int> status)
+        // Each lane accumulates one output mode in the original summation
+        // order. Only the constrained inverse needs the other modes' RHS.
+        template <bool Limited>
+        __global__ void SweepImmersed(const __grid_constant__ SweepArguments<3> arguments, int *status)
         {
-            const auto view = arguments.Expand();
+            const auto k = arguments.Borrow();
+            const int lane = threadIdx.x % 32;
+            if (__shfl_sync(0xffffffffu, lane == 0 ? atomicAdd(status, 0) : 0, 0))
+                return;
+            __shared__ ImmersedSweepWork work[4];
+            const auto count = k.all ? k.immersed.rows.RowCount() : k.count;
+            for (index at = (index(blockIdx.x) * blockDim.x + threadIdx.x) / 32; at < count;
+                 at += index(gridDim.x) * blockDim.x / 32)
+            {
+                const auto cell = k.all ? k.immersed.rows(at, 0).cell : k.selected(at, 0);
+                const auto entry = k.all ? at : -2 - index(k.sweep.routes.rows[cell]);
+                if (entry < 0)
+                    continue;
+                const real penalty = Limited ? k.alpha(cell, 0) : 0;
+                const real scale = k.relaxation * (1 - penalty);
+                // The generic exceptions worker already performs the target-only copy.
+                if (Limited && scale == 0)
+                    continue;
+                const CartesianNumericalTopologyView<3, true> topology{k.geometry.mesh, k.geometry.activeFaces};
+                if (!ImmersedSweepTeam<false, Limited, 32>(k, topology, entry, {}, scale, penalty, lane, work[threadIdx.x / 32]))
+                    atomicExch(status, 1);
+                __syncwarp();
+            }
+        }
+        template <int dim, bool Ordered, bool Limited, class Compute, bool FullAccumulation, bool AllowRadial>
+        __global__ void Sweep(const __grid_constant__ SweepArguments<dim> arguments, R::ArrayView<int> status)
+        {
+            const auto view = arguments.Borrow();
             // Earlier core failure leaves the entire sweep unusable. A stream
             // dependency makes that status visible before dependent execution.
             if constexpr (Ordered || Limited)
@@ -134,21 +131,31 @@ namespace DNDS::CFV::Detail
             // For SOR one thread processes one immutable logical worker at a
             // time. CUDA block dimensions do not change the mathematical order.
             for (index row = index(blockIdx.x) * blockDim.x + threadIdx.x; row < view.count; row += index(gridDim.x) * blockDim.x)
-                if (!view.template Sweep<Ordered, Limited, Compute, FullAccumulation>(row))
+            {
+                if constexpr (dim == 3 && !Ordered)
+                    if (arguments.exceptionsOnly)
+                    {
+                        const auto cell = view.all ? row : view.selected(row, 0);
+                        if (view.sweep.routes.Interior(cell))
+                            continue;
+                        if (view.sweep.routes.rows[cell] <= -2 && (!Limited || view.relaxation * (1 - view.alpha(cell, 0)) != 0))
+                            continue;
+                    }
+                if (!view.template Sweep<Ordered, Limited, Compute, FullAccumulation, AllowRadial>(row))
                     atomicExch(&status(0, 0), 1);
+            }
         }
         template <int dim, bool IdentityFrame>
-        __global__ void Sample(SampleArguments<dim> arguments, R::ArrayView<const index> cells,
+        __global__ void Sample(const __grid_constant__ CartesianReconstructionSampleView<dim> view, R::ArrayView<const index> cells,
                                R::ArrayView<const real> points, int derivative, R::ArrayView<int> status)
         {
-            const auto view = arguments.Expand();
             for (index row = index(blockIdx.x) * blockDim.x + threadIdx.x; row < cells.RowCount(); row += index(gridDim.x) * blockDim.x)
                 if (!view.template Sample<IdentityFrame>(row, cells, points, derivative))
                     atomicExch(&status(0, 0), 1);
         }
         template <int dim>
         bool LaunchCooperative(R::ExecutionContext context, const CartesianReconstructionKernelView<dim> &view,
-                               R::ArrayView<int> status)
+                               R::ArrayView<int> status, bool exceptionsOnly)
         {
             using K = ReconstructionDeviceKernel;
             if (view.sor)
@@ -158,7 +165,7 @@ namespace DNDS::CFV::Detail
             }
             if (view.kernel == K::FP64)
                 return CartesianRegular::Launch(context, view, status, false);
-            const auto arguments = SweepArguments<dim>(view);
+            const auto arguments = SweepArguments<dim>(view, exceptionsOnly);
             const auto launch = [&](auto scalar, auto warp, auto tensor, auto tf32, auto pipeline, auto full)
             {
                 CartesianStaged::Launch<dim, decltype(scalar), decltype(warp)::value, decltype(tensor)::value,
@@ -236,21 +243,41 @@ namespace DNDS::CFV::Detail
             if (view.limited && view.target.RowCount())
             {
                 R::CheckKernelArgumentBudget<decltype(view.geometry.activeFaces.active), decltype(view.target), decltype(view.alpha), decltype(status)>();
-                ValidatePenalty<<<unsigned(std::min<index>(256, (view.target.RowCount() + 127) / 128)), 128, 0, stream>>>(view.geometry.activeFaces.active, view.target, view.alpha, status);
+                const auto &activity = view.geometry.activeFaces;
+                const bool full = activity.owned.RowCount() == activity.ownedCells;
+                const auto active = full ? Geom::GeometryRows<uint8_t, 1>{} : activity.active;
+                const unsigned blocks = unsigned(std::min<index>(2048, (view.target.RowCount() + 3) / 4));
+                ValidatePenalty<<<blocks, 128, 0, stream>>>(active, view.target, view.alpha, status);
             }
-            const bool cooperative = LaunchCooperative(context, view, status);
-            if (view.count && !cooperative)
+            // Jacobi launches read the same frozen iterate. The core/halo
+            // selections and transaction status are shared by both launches.
+            bool split = false;
+            if constexpr (dim == 3)
+                split = CartesianFixed::Launch(context, view, status);
+            if constexpr (dim == 3)
+                if (split && view.immersed.rows.RowCount())
+                {
+                    const auto count = view.all ? view.immersed.rows.RowCount() : view.count;
+                    const auto blocks = unsigned(std::min<index>(1024, (count + 3) / 4));
+                    if (view.limited)
+                        SweepImmersed<true><<<blocks, 128, 0, stream>>>(SweepArguments<3>(view), status.data);
+                    else
+                        SweepImmersed<false><<<blocks, 128, 0, stream>>>(SweepArguments<3>(view), status.data);
+                }
+            const bool complete = split && (view.regular.enabled || view.sweep.routes.interiorCount == view.mean.owned.rows);
+            const bool cooperative = !complete && !view.immersed.rows.data && LaunchCooperative(context, view, status, split);
+            if (view.count && !complete && !cooperative)
             {
                 const unsigned blocks = unsigned(std::min<index>(256, (view.count + 127) / 128));
-                const auto launch = [&](auto ordered)
+                const auto launch = [&](auto ordered, auto radial)
                 {
                     const auto arithmetic = [&](auto tag, auto full)
                     {
                         using Compute = decltype(tag);
                         if (view.limited)
-                            Sweep<dim, decltype(ordered)::value, true, Compute, decltype(full)::value><<<blocks, 128, 0, stream>>>(SweepArguments<dim>(view), status);
+                            Sweep<dim, decltype(ordered)::value, true, Compute, decltype(full)::value, decltype(radial)::value><<<blocks, 128, 0, stream>>>(SweepArguments<dim>(view, split), status);
                         else
-                            Sweep<dim, decltype(ordered)::value, false, Compute, decltype(full)::value><<<blocks, 128, 0, stream>>>(SweepArguments<dim>(view), status);
+                            Sweep<dim, decltype(ordered)::value, false, Compute, decltype(full)::value, decltype(radial)::value><<<blocks, 128, 0, stream>>>(SweepArguments<dim>(view, split), status);
                     };
                     switch (view.kernel)
                     {
@@ -273,28 +300,35 @@ namespace DNDS::CFV::Detail
                         DNDS_check_throw_info(false, "Cartesian sweep selector has no matching launch implementation");
                     }
                 };
+                const auto dispatch = [&](auto ordered)
+                {
+                    if constexpr (dim == 2)
+                        if (view.geometry.axisymmetric)
+                            return launch(ordered, std::true_type{});
+                    launch(ordered, std::false_type{});
+                };
                 if (view.sor)
-                    launch(std::true_type{});
+                    dispatch(std::true_type{});
                 else
-                    launch(std::false_type{});
+                    dispatch(std::false_type{});
             }
             DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "Cartesian reconstruction CUDA launch failed");
         }
         template <int dim>
-        void LaunchSample(R::ExecutionContext context, const CartesianReconstructionKernelView<dim> &view,
+        void LaunchSample(R::ExecutionContext context, const CartesianReconstructionSampleView<dim> &view,
                           R::ArrayView<const index> cells, R::ArrayView<const real> points, int derivative,
                           bool identity, R::ArrayView<int> status)
         {
-            R::CheckKernelArgumentBudget<SampleArguments<dim>, decltype(cells), decltype(points), int, decltype(status)>();
+            R::CheckKernelArgumentBudget<CartesianReconstructionSampleView<dim>, decltype(cells), decltype(points), int, decltype(status)>();
             const auto stream = R::CUDAStream(context);
             DNDS_check_throw_info(cudaMemsetAsync(status.data, 0, sizeof(int), stream) == cudaSuccess, "Cartesian sample status initialization failed");
             if (cells.RowCount())
             {
                 const unsigned blocks = unsigned(std::min<index>(256, (cells.RowCount() + 127) / 128));
                 if (identity)
-                    Sample<dim, true><<<blocks, 128, 0, stream>>>(SampleArguments<dim>(view), cells, points, derivative, status);
+                    Sample<dim, true><<<blocks, 128, 0, stream>>>(view, cells, points, derivative, status);
                 else
-                    Sample<dim, false><<<blocks, 128, 0, stream>>>(SampleArguments<dim>(view), cells, points, derivative, status);
+                    Sample<dim, false><<<blocks, 128, 0, stream>>>(view, cells, points, derivative, status);
             }
             DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "Cartesian sampling CUDA launch failed");
         }
@@ -307,7 +341,7 @@ namespace DNDS::CFV::Detail
     {
         LaunchSweep(context, view, status);
     }
-    void LaunchCartesianCommit(R::ExecutionContext context, R::ArrayView<const uint8_t> active,
+    void LaunchCartesianCommit(R::ExecutionContext context, Geom::GeometryRows<uint8_t, 1> active,
                                R::ArrayView<const real> input, R::ArrayView<real> output, R::ArrayView<const int> status)
     {
         R::ValidateViewDevices(context.device, active, input, output, status);
@@ -316,12 +350,12 @@ namespace DNDS::CFV::Detail
             CommitActive<<<unsigned(std::min<index>(256, (output.RowCount() * output.Width() + 127) / 128)), 128, 0, R::CUDAStream(context)>>>(active, input, output, status);
         DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "Cartesian active reconstruction commit launch failed");
     }
-    void LaunchCartesianSample(R::ExecutionContext context, CartesianReconstructionKernelView<2> view,
+    void LaunchCartesianSample(R::ExecutionContext context, CartesianReconstructionSampleView<2> view,
                                R::ArrayView<const index> cells, R::ArrayView<const real> points, int derivative, bool identity, R::ArrayView<int> status)
     {
         LaunchSample(context, view, cells, points, derivative, identity, status);
     }
-    void LaunchCartesianSample(R::ExecutionContext context, CartesianReconstructionKernelView<3> view,
+    void LaunchCartesianSample(R::ExecutionContext context, CartesianReconstructionSampleView<3> view,
                                R::ArrayView<const index> cells, R::ArrayView<const real> points, int derivative, bool identity, R::ArrayView<int> status)
     {
         LaunchSample(context, view, cells, points, derivative, identity, status);

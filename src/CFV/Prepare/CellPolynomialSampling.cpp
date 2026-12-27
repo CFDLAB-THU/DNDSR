@@ -1,12 +1,13 @@
 #include "CFV/Plans/CellPolynomialSampling.hpp"
 #include "DNDS/Core/OMP.hpp"
 #include "CFV/Transition/DerivedDataTransfer.hpp"
+#include "CFV/Detail/ParentColumns.hpp"
 #include "Geom/Quadratures/Quadrature.hpp"
 
 namespace DNDS::CFV
 {
     CellPolynomialSampling::CellPolynomialSampling(FiniteVolumePlan metrics, VariationalReconstructionPlan reconstruction, int order, int derivativeOrder,
-                                                   const CellPolynomialSampling *source, DerivedDataTransfer *transfer)
+                                                   OptionalRef<const CellPolynomialSampling> source, OptionalRef<DerivedDataTransfer> transfer, OptionalRef<Detail::ParentColumns> columns)
         : _metrics(std::move(metrics)), _reconstruction(std::move(reconstruction)), _order(order), _cachedDerivatives(0)
     {
         namespace R = Runtime;
@@ -73,13 +74,19 @@ namespace DNDS::CFV
             DNDS_check_throw_info(transfer && source->_order == order && source->_cachedDerivatives == _cachedDerivatives &&
                                       source->_reconstruction.NRecDOF() == _reconstruction.NRecDOF(),
                                   "volume basis migration changed its polynomial or quadrature rule");
-            const auto old = source->_metrics.VolumeQuadrature(order).Offsets().To(R::Device::Host());
-            const auto read = old.Read();
-            std::vector<index> prefix(size_t(source->_metrics.NumCell()) + 1);
-            for (index i = 0; i < index(prefix.size()); ++i)
-                prefix[i] = read.View()(i, 0);
-            const auto &route = transfer->CellChildren("FV/volumeQ" + std::to_string(order), std::move(prefix));
-            route.Copy(source->_basis, _basis, _basis.Layout().Width());
+            const auto &offsetsBefore = source->_metrics.VolumeQuadrature(order).Offsets();
+            if (columns)
+                columns->AddChildren(source->_basis, _basis, _basis.Layout().Width(), offsetsBefore, rule.Offsets());
+            else
+            {
+                const auto old = offsetsBefore.To(R::Device::Host());
+                const auto read = old.Read();
+                std::vector<index> prefix(size_t(source->_metrics.NumCell()) + 1);
+                for (index i = 0; i < index(prefix.size()); ++i)
+                    prefix[i] = read.View()(i, 0);
+                const auto &route = transfer->CellChildren("FV/volumeQ" + std::to_string(order), std::move(prefix));
+                route.Copy(source->_basis, _basis, _basis.Layout().Width());
+            }
             transfer->Record("CFV/sampling/volumeBasis", IndexBounds::Multiply<uint64_t>(_basis.RowCount(), IndexBounds::Multiply<uint64_t>(_basis.Layout().Width(), sizeof(real), "volume basis row bytes"), "volume basis bytes"), true);
             return;
         }

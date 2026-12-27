@@ -366,7 +366,7 @@ jobs:
         run: |
           source venv/bin/activate
           CC=mpicc CXX=mpicxx cmake -B build -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
             -DDNDS_BUILD_TESTS=ON -DDNDS_TEST_LEVEL="$DNDS_CI_LEVEL" -DDNDS_USE_CUDA=OFF -DDNDS_USE_CANTERA=ON \
             -DDNDS_USE_OMP=ON -DDNDS_DIST_MT_USE_OMP=ON \
             -DPython_EXECUTABLE="$VIRTUAL_ENV/bin/python" \
@@ -404,6 +404,27 @@ jobs:
           DNDS_DIST_OMP_NUM_THREADS: "1"
           OMP_NUM_THREADS: "2"
           OMPI_MCA_hwloc_base_binding_policy: "none"
+
+      # Standalone LibTooling build on ephemeral full-test runners only.
+      # Install after solver tests to keep LLVM out of solver configuration.
+      - name: Check communication and host pointer contracts
+        if: needs.resolve.outputs.install-sys-deps == 'true' && needs.resolve.outputs.test-level == '2'
+        # Includes package installation, the LibTooling build and both scans.
+        timeout-minutes: 30
+        run: |
+          sudo apt-get install -y --no-install-recommends clang-19 llvm-19-dev libclang-19-dev libomp-19-dev
+          tools="$RUNNER_TEMP/communication-check"
+          cmake -S scripts/diagnostics/runtime_check -B "$tools" -G Ninja \
+            -DCMAKE_CXX_COMPILER=clang++-19 -DCMAKE_BUILD_TYPE=Release \
+            -DLLVM_DIR=/usr/lib/llvm-19/lib/cmake/llvm -DClang_DIR=/usr/lib/llvm-19/lib/cmake/clang
+          cmake --build "$tools" --target dnds-communication-check dnds-pointer-check --parallel 1
+          ctest --test-dir "$tools" -R '^(communication|pointer)_check_contracts$' --no-tests=error --output-on-failure
+          # LibTooling does not execute the Open MPI compiler wrapper.
+          mpi_includes="$(mpicxx --showme:incdirs | tr ' ' ':')"
+          CPLUS_INCLUDE_PATH="$mpi_includes" python3 scripts/diagnostics/runtime_check/check_host.py \
+            --checker "$tools/dnds-communication-check" --database build
+          CPLUS_INCLUDE_PATH="$mpi_includes" python3 scripts/diagnostics/runtime_check/check_pointers.py \
+            --checker "$tools/dnds-pointer-check" --database build --ci
 
       # ------------------------------------------------------------------
       # Always save ccache regardless of build/test outcome

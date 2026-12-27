@@ -49,6 +49,19 @@ static void CheckDyadic(D::SfcOrdering order)
     };
     const auto fine = split.Apply({parent}, 1, sample);
     compare(fine.front(), children);
+    // Query and donor ordinals are distinct, especially when a single
+    // coarse owner serves child sites on every rank. Only the controller
+    // exchanges donor-side values.
+    const auto local = [](size_t, const G::DistributedDonorPointRoute &route)
+    {
+        const auto xyz = route.DonorQueryPoints().Read();
+        return R::BuildArrayRows<double>(route.DonorQueryCells().RowCount(), [](size_t)
+                                         { return 1; }, [&](size_t i, auto row)
+                                         { row[0] = 1 + 2 * xyz.View()(i, 0) + 4 * xyz.View()(i, 1) + 6 * xyz.View()(i, 2); }, 1);
+    };
+    const auto routed = split.TryApply({parent}, 1, local, {}, {}, Plan::SampleOrder::Donor);
+    REQUIRE(routed.has_value());
+    compare(routed->front(), children);
     const auto merge = Plan::Prepare(C::CartesianTransition<dim>(b, a));
     compare(merge.Apply({fine.front()}, 1).front(), parent);
     // Independent box average of sum_j (j+1) x_j^3. A point at the
@@ -97,6 +110,20 @@ static void CheckDyadic(D::SfcOrdering order)
     CHECK_FALSE(split.SameSupports());
     CHECK_THROWS(split.CopyCompatible(0, parent, 1));
     compare(identity.CopyCompatible(0, children, 1), children);
+    // Different modal and limiter widths travel in the same ordered packet.
+    const auto modes = R::BuildArrayRows<double>(children.RowCount(), [](size_t)
+                                                 { return 3; }, [](size_t i, auto row)
+                                                 { for (int k = 0; k < 3; ++k) row[k] = 1000 * world.rank + i * 3 + k; }, 3);
+    const auto batch = identity.CopyCompatibleBatch({{0, children, 1}, {0, modes, 3}, {0, children, 1}});
+    REQUIRE(batch.size() == 3);
+    compare(batch[0], children);
+    compare(batch[2], children);
+    const auto expected = modes.Read();
+    const auto restored = batch[1].Read();
+    for (Row row = 0; row < children.RowCount(); ++row)
+        for (int k = 0; k < 3; ++k)
+            CHECK(restored.View()(row, k) == expected.View()(row, k));
+    CHECK_THROWS(identity.CopyCompatibleBatch({{0, children, 1}, {0, modes, world.rank == 0 ? 2 : 3}}));
     compare(identity.Apply({children}, 1).front(), children);
     CHECK_THROWS(identity.Apply({children}, 2));
     std::vector<uint8_t> bits(b.Cells().NumOwned(), 1);
@@ -231,6 +258,48 @@ TEST_CASE("Stationary AMR and separating foregrounds sample the retiring assembl
     CHECK(total(count.mixedParents) > 0);
     pending.Discard();
     CHECK(manager.Current()->Publication() == source.AssemblyEpoch().Publication());
+}
+
+TEST_CASE("Compact Cartesian transfer keeps geometry and numeric rows distinct")
+{
+    const auto context = R::CommunicationContext::Duplicate(world.comm);
+    const auto tree = D::DistributedDyadicTree<2>::Uniform(context, 7, 3, D::SfcOrdering::Morton);
+    const auto space = C::CartesianCellSpace<2>::Build(C::CartesianTreeMesh<2>::Build(tree, {}));
+    std::vector<uint8_t> active(space.Cells().NumOwned()), support(active.size());
+    for (Row leaf = 0; leaf < Row(active.size()); ++leaf)
+    {
+        active[leaf] = leaf % 3 == 1;
+        support[leaf] = leaf % 3 != 2;
+    }
+    const C::CellActivity mask(space.Cells(), active);
+    const auto old = C::CartesianCellNumbering::Build(space.Cells(), active);
+    const auto next = C::CartesianCellNumbering::Build(space.Cells(), support);
+    const C::CartesianTransition<2> transition(space, space, &mask, &mask);
+    const auto plan = DNDS::CFV::CellAverageTransferPlan<2>::Prepare(transition, 1, &old, &next);
+    CHECK_FALSE(plan.SameSupports());
+    const auto means = R::BuildArrayRows<double>(old.Cells().NumOwned(), [](size_t)
+                                                 { return 1; }, [&](size_t row, auto out)
+                                                 { out[0] = 100. + old.CellToLeaf(row); }, 1);
+    const auto labels = R::BuildArrayRows<Row>(old.Cells().NumOwned(), [](size_t)
+                                               { return 1; }, [&](size_t row, auto out)
+                                               { out[0] = (Row(1) << 54) + old.CellToLeaf(row); }, 1);
+    const auto result = plan.Apply({means}, 1).front();
+    const auto transferredLabels = plan.TransferLabels({labels}, 1).front();
+    const auto read = result.Read();
+    const auto labelRead = transferredLabels.Read();
+    CHECK(result.RowCount() == next.Cells().NumOwned());
+    for (Row row = 0; row < result.RowCount(); ++row)
+    {
+        const auto leaf = next.CellToLeaf(row);
+        CHECK(read.View()(row, 0) == (active[leaf] ? 100. + leaf : 0.));
+        CHECK(labelRead.View()(row, 0) == (active[leaf] ? (Row(1) << 54) + leaf : -1));
+    }
+    const auto identity = DNDS::CFV::CellAverageTransferPlan<2>::Prepare(transition, 1, &old, &old);
+    CHECK(identity.SameSupports());
+    const auto warm = identity.CopyCompatible(0, means, 1);
+    const auto warmRead = warm.Read();
+    for (Row row = 0; row < warm.RowCount(); ++row)
+        CHECK(warmRead.View()(row, 0) == 100. + old.CellToLeaf(row));
 }
 
 int main(int argc, char **argv)

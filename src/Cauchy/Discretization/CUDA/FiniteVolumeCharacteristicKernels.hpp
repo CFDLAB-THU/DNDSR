@@ -11,7 +11,7 @@ namespace DNDS::Cauchy::CUDA
     template <class Stencil>
     struct CharacteristicGeometryT
     {
-        Runtime::ArrayView<const Stencil, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> stencil;
+        Geom::GeometryRows<Stencil, 1> stencil;
         void ValidateDevice(Runtime::Device device) const
         {
             stencil.ValidateDevice(device);

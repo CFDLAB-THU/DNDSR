@@ -597,8 +597,11 @@ TEST_CASE("Constant-density physical accumulation omits only the algebraic press
                 // when the original equation enforced a stage constraint.
                 StateTimeStepper<C::EquationDofs, Ops> original(state, "ditr", {}, {.5, 1, DITRVariant::U2R2}, {}, history);
                 auto fresh = original.Fresh();
+                auto *bound = &fresh->InitializeIntermediate(state);
                 fresh->BeginStep(state, end, 0, .5, evaluate);
                 const auto group = fresh->PrepareGroup(end);
+                CHECK(&fresh->GroupState(group, end, 0) == bound);
+                CHECK_THROWS(fresh->InitializeIntermediate(state));
                 fresh->PrepareEquation(group, end, 0);
                 fresh->CompleteEquation(group, end, evaluate);
                 Ops::Copy(result, fresh->PrepareEquation(group, end, 1).resOther);

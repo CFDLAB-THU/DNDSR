@@ -1,4 +1,5 @@
 #pragma once
+#include "Cauchy/Implicit/JacobianAssemblyMap.hpp"
 #include "Cauchy/Config/LocalRows.hpp"
 
 #include "Cauchy/Implicit/CUDA/LinearBlockKernels.hpp"
@@ -40,6 +41,7 @@ namespace DNDS::Cauchy::CUDA
         VectorReadRows means;
         LinearReadRows pressure, pressureDerivative, radius, magnitudes;
         FrozenJacobianParameters parameters;
+        JacobianAssemblyMap mapping{};
     };
     using FrozenJacobianInput = FrozenJacobianInputT<FiniteVolumeStencilView>;
     using FrozenJacobianStatus = Runtime::ArrayView<NumericalStatus, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>;

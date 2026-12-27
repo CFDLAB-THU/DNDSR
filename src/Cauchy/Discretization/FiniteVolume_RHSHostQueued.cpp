@@ -80,7 +80,7 @@ namespace DNDS::Cauchy
         R::EagerEngine &engine, const R::ExecutionStream &stream, const EquationDofs &state, EquationDofs &output,
         CFV::ReconstructionRegion region, real time, std::shared_ptr<PointEvaluator> evaluator,
         OptionalRef<const AuxiliaryValues> auxiliary, OptionalRef<R::Array<real>> faceOutput,
-        OptionalRef<const R::Array<real>> incoming, const R::Array<real> *incomingShield)
+        OptionalRef<const R::Array<real>> incoming, OptionalRef<const R::Array<real>> incomingShield)
     {
         DNDS_check_throw_info(engine.Owns(stream) && stream.Context().device == owner->metrics.Device() &&
                                   state.Device() == owner->metrics.Device() && std::isfinite(time),
@@ -96,7 +96,7 @@ namespace DNDS::Cauchy
         if (owner->metrics.Device() != R::Device::Host())
         {
             DNDS_check_throw_info(!faceOutput, "queued CUDA RHS currently publishes its workspace face-flux array");
-            SubmitDeviceRHS(engine, stream, state, output, region, time, auxiliary, incoming);
+            SubmitDeviceRHS(engine, stream, state, output, region, time, auxiliary, incoming, incomingShield);
             return {};
         }
         DNDS_check_throw_info(!fixedFlowRHS || (state.PhysicalFieldNumber() == 1 && output.PhysicalFieldNumber() == 1 &&
@@ -459,7 +459,10 @@ namespace DNDS::Cauchy
         RequireNumericalSuccess(result->fluxStatus, "queued equation RHS");
         RequireNumericalSuccess(result->sourceStatus, "queued volume source");
         if (result->fixedDiagnostics)
+        {
             diagnostics.Merge(*result->fixedDiagnostics);
+            faceFallbacks = {diagnostics.FaceFallbacks(), 0};
+        }
         else
         {
             const index slot = result->region == CFV::ReconstructionRegion::HaloDependent ? 1 : 0;

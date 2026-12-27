@@ -695,6 +695,33 @@ TEST_CASE("Cauchy exposes one canonical layered input schema")
                       doctest::Contains("/unknownRoot"));
 }
 
+TEST_CASE("Shared batch safety is resolved from explicit requests across the full simulation")
+{
+    C::Json input = C::Json::object();
+    const auto local = C::SimulationConfig::Resolve(input, 2);
+    CHECK_FALSE(local.CheckLocalBatches());
+    CHECK_FALSE(local.CheckTransferBatches());
+    CHECK(local.Domains().front().settings.execution.checkAccess);
+    input["domains"] = C::Json::array({{{"name", "a"}, {"ranks", {0}}}, {{"name", "b"}, {"ranks", {1}}}});
+    auto &settings = input["domains"][1]["overrides"];
+    settings["execution"]["transferPreflight"] = "collective";
+    const auto optIn = C::SimulationConfig::Resolve(input, 2);
+    CHECK_FALSE(optIn.Domains()[0].settings.implicit.collectiveChecks);
+    CHECK(optIn.CheckLocalBatches());
+    CHECK(optIn.CheckTransferBatches());
+    settings["implicit"]["collectiveChecks"] = false;
+    CHECK_FALSE(C::SimulationConfig::Resolve(input, 2).CheckTransferBatches());
+    settings["execution"]["transferPreflight"] = "abortOnFailure";
+    settings["implicit"]["collectiveChecks"] = true;
+    const auto selective = C::SimulationConfig::Resolve(input, 2);
+    CHECK(selective.CheckLocalBatches());
+    CHECK_FALSE(selective.CheckTransferBatches());
+    settings = optIn.Root()["domains"][1]["settings"];
+    auto replay = C::SimulationConfig::Resolve(input, 2);
+    CHECK(replay.CheckTransferBatches());
+    CHECK(replay.WithCheckpointConfiguration(replay.Root(), 2).CheckTransferBatches());
+}
+
 TEST_CASE("MPI fail-fast launch validation is an explicit execution choice")
 {
     CHECK(C::ExecutionSettings{}.transferPreflight == "collective");

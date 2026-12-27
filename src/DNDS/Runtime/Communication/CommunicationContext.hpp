@@ -2,6 +2,7 @@
 
 #include "DNDS/MPI/MPI.hpp"
 #include "DNDS/Runtime/Communication/CollectiveValidation.hpp"
+#include <algorithm>
 #include <exception>
 #include <utility>
 #include <map>
@@ -16,6 +17,8 @@ namespace DNDS::Runtime
     /// ranks. No rank-local allocation counter determines message matching.
     class CommunicationContext
     {
+        friend struct CommunicationPolicies;
+        friend class FixedBindingBatch;
         struct State
         {
             MPI_Comm comm = MPI_COMM_NULL;
@@ -34,6 +37,26 @@ namespace DNDS::Runtime
         };
         std::shared_ptr<State> _state;
         bool _collectivePreflight = true;
+        /// Snapshot a bounded, positive tag window for collective selection.
+        /// Exclude live reservations as well as tags beyond this rank's limit.
+        /// The caller still reserves the selected tags before publication.
+        template <size_t Words>
+        bool OccupiedTags(int64_t first, uint64_t *bits) const
+        {
+            const int64_t end = first + 64 * Words;
+            const auto mark = [&](int64_t tag)
+            {
+                const auto offset = size_t(tag - first);
+                bits[offset / 64] |= uint64_t(1) << (offset % 64);
+            };
+            std::lock_guard<std::mutex> lock(_state->mutex);
+            for (auto it = _state->tags.lower_bound(int(first)); it != _state->tags.end() && it->first < end; ++it)
+                if (!it->second.expired())
+                    mark(it->first);
+            for (auto tag = std::max(first, int64_t(_state->tagLimit) + 1); tag < end; ++tag)
+                mark(tag);
+            return end > _state->tagLimit;
+        }
         static void ReadTagLimit(State &state)
         {
             int flag = 0;
@@ -46,7 +69,15 @@ namespace DNDS::Runtime
         CommunicationContext(std::shared_ptr<State> state, bool collectivePreflight)
             : _state(std::move(state)), _collectivePreflight(collectivePreflight)
         {
-            CommunicationDetail::AgreePolicy(_state->comm, collectivePreflight);
+        }
+        static std::shared_ptr<State> TakeOwnership(MPI_Comm &comm)
+        {
+            DNDS_check_throw_info(comm != MPI_COMM_NULL && comm != MPI_COMM_WORLD && comm != MPI_COMM_SELF,
+                                  "adoption requires a new, non-predefined communicator");
+            auto state = std::make_shared<State>();
+            state->comm = std::exchange(comm, MPI_COMM_NULL);
+            ReadTagLimit(*state);
+            return state;
         }
 
     public:
@@ -70,12 +101,17 @@ namespace DNDS::Runtime
         /// call together; downstream copies retain the actual resource owner.
         static std::shared_ptr<CommunicationContext> Adopt(MPI_Comm &comm, bool collectivePreflight = true)
         {
-            DNDS_check_throw_info(comm != MPI_COMM_NULL && comm != MPI_COMM_WORLD && comm != MPI_COMM_SELF,
-                                  "adoption requires a new, non-predefined communicator");
-            auto state = std::make_shared<State>();
-            state->comm = std::exchange(comm, MPI_COMM_NULL);
-            ReadTagLimit(*state);
+            auto state = TakeOwnership(comm);
+            CommunicationDetail::AgreePolicy(state->comm, collectivePreflight);
             return std::shared_ptr<CommunicationContext>(new CommunicationContext(std::move(state), collectivePreflight));
+        }
+        /// Local ownership transfer after a coordinated group construction.
+        /// All members must have completed the same creation protocol and
+        /// agreed to use checked preflight. No configurable policy or subgroup
+        /// vote is permitted here. Use Adopt for caller-selected policies.
+        static std::shared_ptr<CommunicationContext> AdoptPreparedChecked(MPI_Comm &comm)
+        {
+            return std::shared_ptr<CommunicationContext>(new CommunicationContext(TakeOwnership(comm), true));
         }
         static std::shared_ptr<CommunicationContext> Duplicate(MPI_Comm comm, bool collectivePreflight = true)
         {
@@ -86,6 +122,7 @@ namespace DNDS::Runtime
         /// execution policy. This is not an independent message namespace.
         std::shared_ptr<CommunicationContext> WithPreflight(bool collectivePreflight) const
         {
+            CommunicationDetail::AgreePolicy(_state->comm, collectivePreflight);
             return std::shared_ptr<CommunicationContext>(new CommunicationContext(_state, collectivePreflight));
         }
         bool SharesResource(const CommunicationContext &other) const { return _state == other._state; }

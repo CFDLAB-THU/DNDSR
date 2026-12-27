@@ -10,8 +10,9 @@ entrypoints. They do not introduce a separate solver schedule.
 The Cartesian profile uses Euclidean, nonperiodic two- or three-dimensional
 cells with complete face-neighbor closure and face 2:1 balance. The FV owner
 retains an explicit all-active or physical-solid activity publication. Active
-cells see solid interfaces as physical boundaries; hole rows remain in field
-numbering but are not numerical inputs or outputs. Periodic, axisymmetric and
+cells see solid interfaces as physical boundaries. Stationary holes have no
+[numerical row](CartesianDomain.md#numerical-rows-and-material-leaves).
+Stage-inactive interval rows are skipped. Periodic, axisymmetric and
 Cauchy solver integration remain separate profiles.
 
 ## Shared operators and arithmetic geometry
@@ -23,6 +24,16 @@ signature share that table; they retain no per-cell weights, inverse matrix,
 metric array or template ID. Raw signatures preserve the represented root
 frame; preparation does not assume that its binary rotation matrix is exactly
 orthogonal. Cell/face coordinates and normals remain arithmetic geometry.
+
+CFV and the Cauchy limiter share `CartesianFaceDisplacement`. For the
+selected parent side, map the reference patch center through the root axes
+and scale by half the parent side length. The normal component in root
+coordinates is ±h/2. Tangential components are zero on a whole side and
+±h/4 on a split coarse side. This calculation avoids subtracting large world
+coordinates to obtain a small difference. The explicit side distinguishes
+the two periodic images when a cell neighbors itself. With radial weighting
+the displacement is relative to the volume barycenter, including the
+radius-weighted shift from the box center.
 
 The normalized weights scale as `1/h`, where `h` is the cell side. Relative
 SVD filtering is performed on the normalized system. LS requires full retained

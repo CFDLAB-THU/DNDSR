@@ -1,6 +1,9 @@
 #define DOCTEST_CONFIG_IMPLEMENT
 #include "doctest.h"
 #include "CFV/Plans/FiniteVolumePlan.hpp"
+#include "CFV/Detail/ReconstructionPreparation.hpp"
+#include "CFV/Transition/DerivedDataTransfer.hpp"
+#include "ReconstructionFixture.hpp"
 #include "DNDS/Algebra/DofAlgebra.hpp"
 #include "DNDS/Runtime/Execution/EagerEngine.hpp"
 #include "DNDS/Runtime/Execution/EagerArray.hpp"
@@ -13,6 +16,31 @@ namespace G = DNDS::Geom;
 namespace R = DNDS::Runtime;
 using I = DNDS::index;
 static DNDS::MPIInfo mpi;
+
+namespace
+{
+    bool checkingVRMigration = false;
+    int subgroupReductions = 0;
+    void CountMigrationReduction(MPI_Comm comm)
+    {
+        if (!checkingVRMigration)
+            return;
+        int relation = MPI_UNEQUAL;
+        PMPI_Comm_compare(mpi.comm, comm, &relation);
+        if (relation != MPI_IDENT && relation != MPI_CONGRUENT)
+            ++subgroupReductions;
+    }
+}
+extern "C" int MPI_Allreduce(const void *in, void *out, int count, MPI_Datatype type, MPI_Op op, MPI_Comm comm)
+{
+    CountMigrationReduction(comm);
+    return PMPI_Allreduce(in, out, count, type, op, comm);
+}
+extern "C" int MPI_Iallreduce(const void *in, void *out, int count, MPI_Datatype type, MPI_Op op, MPI_Comm comm, MPI_Request *request)
+{
+    CountMigrationReduction(comm);
+    return PMPI_Iallreduce(in, out, count, type, op, comm, request);
+}
 
 static void Fill(C::FVField &field, double offset)
 {
@@ -27,6 +55,124 @@ static void Equal(const C::FVField &left, const C::FVField &right)
     for (I iRow = 0; iRow < left.Owned().RowCount(); ++iRow)
         for (I component = 0; component < left.Width(); ++component)
             CHECK(a.View()(iRow, component) == doctest::Approx(b.View()(iRow, component)).epsilon(1e-13));
+}
+
+TEST_CASE("Grouped VR migration preserves raw and normalized tables with fallback and idle ranks")
+{
+    using Preparation = C::Detail::ReconstructionPreparation;
+    MPI_Comm members = MPI_COMM_NULL;
+    const bool active = mpi.size < 3 || mpi.rank != mpi.size - 1;
+    MPI_Comm_split(mpi.comm, active ? 0 : MPI_UNDEFINED, -mpi.rank, &members);
+    std::vector<std::optional<Preparation::Input>> slots(5);
+    const auto build = [&]
+    {
+        subgroupReductions = 0;
+        checkingVRMigration = true;
+        auto result = Preparation::Build(mpi, slots);
+        checkingVRMigration = false;
+        CHECK(subgroupReductions == 0);
+        for (size_t i = 0; i < slots.size(); ++i)
+            CHECK(bool(result[i]) == bool(slots[i]));
+        return result;
+    };
+    if (!active)
+    {
+        build();
+        return;
+    }
+    {
+        const DNDS::MPIInfo group(members);
+        auto mesh = CFVTest::CartesianHexes(group, 2);
+        const auto metrics = C::FiniteVolumePlan::ConstructMetrics(mesh, 3);
+        C::ReconstructionSettings settings;
+        settings.intOrder = 3;
+        const auto full = C::VariationalReconstructionPlan::ConstructRecCoeff(metrics, settings);
+        auto raw = settings;
+        raw.storage.representation = "raw";
+        raw.storage.inverseTriangle = true;
+        raw.storage.rawBPrecision = raw.storage.inversePrecision = "fp32";
+        raw.storage.aosRowPadding = 8;
+        const auto caps = C::ReconstructionCapabilities::ForSweeps(false);
+        const auto packed = C::VariationalReconstructionPlan::ConstructRecCoeff(metrics, raw, caps, {}, true);
+        auto coupled = raw;
+        coupled.storage.faceCoupling = true;
+        const auto fallback = C::VariationalReconstructionPlan::ConstructRecCoeff(metrics, coupled, caps, {}, true);
+
+        G::ReorderInput order;
+        if (group.size == 1)
+        {
+            std::vector<I> reversed(size_t(metrics.NumCell()));
+            for (I i = 0; i < metrics.NumCell(); ++i)
+                reversed[i] = metrics.NumCell() - i - 1;
+            order.localPermutations.emplace(G::EntityKind::Cell, std::move(reversed));
+        }
+        else
+            order.explicitMaps.push_back({G::EntityKind::Cell, std::vector<DNDS::MPI_int>(size_t(metrics.NumCell()), (group.rank + 1) % group.size)});
+        G::MeshTransitionHandle handle(mesh);
+        auto transition = G::PreparedMeshTransition::Prepare(handle, order, {});
+        const auto next = C::FiniteVolumePlan::ConstructMetrics(transition.DestinationMesh(), 3);
+        C::DerivedDataTransfer normalized(transition), matrices(transition), rebuilt(transition), requested(transition);
+        const auto registerSource = [&](size_t slot, const auto &source, auto &transfer)
+        {
+            slots[slot].emplace(Preparation::Input{next, source.Settings(), source.Capabilities(), {}, false, std::ref(transfer), nullptr, std::cref(source)});
+        };
+        registerSource(0, full, normalized);
+        registerSource(2, packed, matrices);
+        registerSource(3, fallback, rebuilt);
+        slots[4].emplace(Preparation::Input{next, settings, full.Capabilities(), {}, false, std::ref(requested)});
+        auto result = build();
+        const auto migrated = [](const auto &transfer, const char *field)
+        {
+            for (const auto &record : transfer.Records())
+                if (record.field == field)
+                    return record.migrated;
+            return false;
+        };
+        CHECK(migrated(normalized, "CFV/VR/matrixAInvB"));
+        CHECK(migrated(normalized, "CFV/VR/inverseConditions"));
+        CHECK(migrated(matrices, "CFV/VR/rawMatrixB32"));
+        CHECK(migrated(matrices, "CFV/VR/localInverse32"));
+        CHECK(migrated(matrices, "CFV/VR/rawBoundaryInjection"));
+        REQUIRE(rebuilt.Records().size() == 1);
+        CHECK(rebuilt.Records().front().reason == "face-coupled or recreated face family");
+        REQUIRE(requested.Records().size() == 1);
+        CHECK(requested.Records().front().reason == "operator rebuild policy");
+        const auto fresh = C::VariationalReconstructionPlan::ConstructRecCoeff(next, raw, caps, {}, true);
+        auto mean = next.BuildField(1);
+        Fill(mean, 1.);
+        next.BindHalo(mean).Begin().Wait();
+        const auto sweep = [&](const auto &plan)
+        {
+            auto coefficients = plan.BuildCoefficients(1);
+            auto work = plan.BuildWorkspace(1);
+            auto boundary = plan.BuildBoundaryValues(1);
+            Fill(coefficients, .13);
+            {
+                auto write = boundary.values.Write();
+                for (I q = 0; q < boundary.values.RowCount(); ++q)
+                    write.View()(q, 0) = 1.1 + .001 * q;
+            }
+            plan.BindHalo(coefficients).Begin().Wait();
+            plan.DoReconstructionIter(mean, coefficients, work, boundary);
+            return coefficients;
+        };
+        const auto compare = [&](const auto &actual, const auto &reference)
+        {
+            const auto a = actual.GetInverseDiagnostics(), b = reference.GetInverseDiagnostics();
+            CHECK(a.cells == 8);
+            CHECK(a.rankCounts == b.rankCounts);
+            CHECK(a.maxCondition == doctest::Approx(b.maxCondition));
+            const auto values = sweep(actual), expected = sweep(reference);
+            const auto x = values.Owned().Read(), y = expected.Owned().Read();
+            for (I i = 0; i < x.View().RowCount(); ++i)
+                for (I j = 0; j < I(values.Width()); ++j)
+                    CHECK(x.View()(i, j) == doctest::Approx(y.View()(i, j)).scale(1).epsilon(1e-11));
+        };
+        compare(result[0].value(), result[4].value());
+        compare(result[2].value(), fresh);
+        slots.clear();
+    }
+    MPI_Comm_free(&members);
 }
 
 TEST_CASE("Jacobi and WBAP core work overlaps real direct MPI and preserves unsplit results")

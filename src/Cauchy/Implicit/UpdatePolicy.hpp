@@ -7,6 +7,10 @@ namespace DNDS::Cauchy
 {
     struct NonlinearSolveGroup;
     struct DomainLinearRows;
+    struct SpatialResidual;
+    struct CoupledStageRate;
+    class LocalNorm;
+    using LocalNormSlots = std::array<std::shared_ptr<LocalNorm>, 4>;
     /// Method-declared contract checked before an update policy is used. A
     /// policy cannot silently change the number/order of coupled unknowns or
     /// observe a residual at another point in the nonlinear iteration.
@@ -33,9 +37,10 @@ namespace DNDS::Cauchy
         Json Metadata() const;
     };
 
-    /// Solver/operator callbacks for one nonlinear solve. Arithmetic, leases
-    /// and MPI remain owned by these adapters; the controller supplies the
-    /// immutable settings/schema/rank binding separately.
+    /// Arithmetic and leases for one solve. The simulation controller
+    /// collects residual operands, orders spatial phases and combines local
+    /// statistics. Only standalone policies use the single-session evaluate
+    /// adapter. A local producer must never submit or wait on network work.
     struct NonlinearProblem
     {
         NonlinearSolveControl control;
@@ -61,6 +66,18 @@ namespace DNDS::Cauchy
         /// then evaluates the new rates before moving to the other stage.
         std::function<DomainLinearRows(int, NonlinearIterationReport &, bool)> prepareCoupledLinear;
         std::function<void(int, NonlinearIterationReport &, bool)> finishCoupledLinear;
+        std::function<SpatialResidual()> spatialInput;
+        std::function<void(LocalNormSlots &)> produceNorms;
+        /// DITR separates completion of the local correction from rate
+        /// evaluation. The controller batches all inputs for one stage
+        /// before the method is allowed to consume any refreshed rate.
+        std::function<SpatialResidual(int)> rateInput;
+        std::function<CoupledStageRate(int)> stageRate;
+        /// Custom policies without a spatial operator can supply reports
+        /// already available locally. Only these evaluators may run inside
+        /// a group without a spatial batch. Never set on an adapter that
+        /// computes a global norm, even for a one-rank domain.
+        bool localEvaluation = false;
         void Validate(const UpdatePolicyDescriptor &descriptor) const;
     };
 

@@ -31,7 +31,7 @@ TEST_CASE("Switchable BVH candidates equal exhaustive box scans including thin r
 {
     std::mt19937_64 generator(97151);
     std::uniform_real_distribution<double> uniform(-1, 1);
-    std::vector<G::SpatialBox> boxes(512);
+    std::vector<G::SpatialBox> boxes(8193);
     for (I iBox = 0; iBox < I(boxes.size()); ++iBox)
     {
         const G::tPoint center{uniform(generator), uniform(generator), uniform(generator)};

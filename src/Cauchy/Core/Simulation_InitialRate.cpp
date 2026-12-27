@@ -1,4 +1,5 @@
 #include "Cauchy/Core/Simulation.hpp"
+#include "Cauchy/Discretization/SpatialBatch.hpp"
 #include "Cauchy/Core/ConnectedPressureGauge.hpp"
 #include "Cauchy/Implicit/NonlinearSolver.hpp"
 #include "Solver/StateGMRES.hpp"
@@ -39,15 +40,41 @@ namespace DNDS::Cauchy
         };
     }
 
-    real Simulation::EvaluateOversetContinuity(Domain &domain, EquationDofs &rate, real time)
+    /// Every probe uses the same spatial and resident sum tables as the
+    /// nonlinear stages. Keep tentative domains and the accepted domains
+    /// separate until the overset transfer is validated.
+    std::vector<real> Simulation::EvaluateOversetContinuity(const std::vector<std::unique_ptr<Domain>> &domains,
+                                                            const std::vector<EquationDofs *> &rates, real time)
     {
-        // BDF1 has no explicit initial rate slot. Both checks still use the
-        // same physical, volume-weighted continuity norm on the active cells.
-        auto &solver = *domain._execution.implicit;
-        solver.EvaluateRate(domain._state.trial, rate, time);
-        const auto norm = solver.SubmitGlobalRateNorm(rate, 2)();
-        DNDS_check_throw_info(norm.back() > 0 && std::isfinite(norm.at(3)) && norm[3] >= 0, "invalid ACM continuity norm");
-        return std::sqrt(norm[3] / norm.back());
+        const auto &local = _placement.LocalDomains();
+        std::vector<SpatialLease> holds(domains.size());
+        std::vector<SpatialResidual> rows;
+        for (auto i : local)
+        {
+            auto &d = *domains.at(i);
+            DNDS_check_throw_info(rates.at(i) && d._execution.implicit, "missing overset rate storage");
+            rows.push_back(d._execution.implicit->SpatialRows(holds[i], d._state.trial, time, {}));
+        }
+        _spatialBatch->EvaluateResiduals(rows);
+        std::vector<LocalNormSlots> slots;
+        std::vector<std::function<std::vector<real>()>> readers;
+        for (auto i : local)
+        {
+            auto &d = *domains[i];
+            auto &solver = *d._execution.implicit;
+            solver.FinishSpatialRows(holds[i], d._state.trial, time, *rates[i]);
+            readers.push_back(solver.ProduceRateNorm(*rates[i], 2, slots.emplace_back()[0]));
+        }
+        _spatialBatch->CombineRateChecks(slots);
+        std::vector<real> values(domains.size());
+        size_t offset = 0;
+        for (auto i : local)
+        {
+            const auto norm = readers.at(offset++)();
+            DNDS_check_throw_info(norm.back() > 0 && std::isfinite(norm.at(3)) && norm[3] >= 0, "invalid ACM continuity norm");
+            values[i] = std::sqrt(norm[3] / norm.back());
+        }
+        return values;
     }
 
     StepResult Simulation::CheckOversetEndpoint(real time)
@@ -55,10 +82,14 @@ namespace DNDS::Cauchy
         // The endpoint packet has just been reconstructed from scratch.
         // The last nonlinear stopping check used its own iterated traces.
         real maxima[3]{};
+        std::vector<EquationDofs *> outputs(_domains.size());
+        for (auto d : _placement.LocalDomains())
+            outputs[d] = &_domains[d]->_state.residual;
+        const auto samples = EvaluateOversetContinuity(_domains, outputs, time);
         for (auto d : _placement.LocalDomains())
         {
             auto &domain = *_domains[d];
-            const auto rms = EvaluateOversetContinuity(domain, domain._state.residual, time);
+            const auto rms = samples[d];
             const real ratio = domain.AlgebraicRateRatio(rms, 1);
             maxima[0] = std::max(maxima[0], ratio);
             maxima[1] = std::max(maxima[1], rms);
@@ -109,15 +140,19 @@ namespace DNDS::Cauchy
                 rates[d].emplace(EquationDofOperations::NewVector(domain.Dofs()));
             } });
         const index n = index(volumes.size());
+        std::vector<EquationDofs *> outputs(domains.size());
+        for (auto d : local)
+            outputs[d] = &*rates[d];
         const auto measure = [&]()
         {
+            const auto samples = EvaluateOversetContinuity(domains, outputs, _time);
             ProbeRate result(n);
             index i = 0;
             for (auto d : local)
             {
                 auto &domain = *domains[d];
                 auto &rate = *rates[d];
-                const real rms = EvaluateOversetContinuity(domain, rate, _time);
+                const real rms = samples[d];
                 result.rms = std::max(result.rms, rms);
                 result.ratio = std::max(result.ratio, domain.AlgebraicRateRatio(rms, -1));
                 const auto read = rate.PhysicalField(0).Owned().Read();

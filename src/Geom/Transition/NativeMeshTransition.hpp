@@ -1,4 +1,5 @@
 #pragma once
+#include "DNDS/Core/OptionalRef.hpp"
 #include "Geom/Unstructured/UnstructuredMeshState.hpp"
 #include "Geom/Unstructured/OwnedMeshData.hpp"
 #include "Geom/Transition/MeshReorderTypes.hpp"
@@ -27,6 +28,9 @@ namespace DNDS::Geom
         /// Exact input associations for validating external fields before
         /// transfer. Numeric identity maps do not imply matching entity stamps.
         std::map<EntityKind, EntitySpace> sourceSpaces;
+        /// Build retains the sender offsets of each distributed placement,
+        /// including surviving families when faces or edges are recreated.
+        std::map<EntityKind, std::vector<index>> incoming;
     };
 
     /// Owned construction output, with no finalized compute ghosts.
@@ -35,26 +39,70 @@ namespace DNDS::Geom
         NativeOwnedMeshData owned;
         std::unordered_map<EntityKind, PermutationTransfer> transfers;
         std::map<EntityKind, EntitySpace> sourceSpaces;
+        /// Retain the per-sender offsets for distributed
+        /// columns so attached fields need no second count discovery.
+        std::map<EntityKind, std::vector<index>> incoming;
     };
 
     /// Detached host-native transition. Persistent IDs and ordered companions
     /// move as payload; topology indices use sparse owner-directed remapping.
     class NativeMeshTransition
     {
+        struct Ordering;
+        struct OwnedMove;
+        static void RunOwned(const MPIInfo &control, std::shared_ptr<Runtime::CommunicationContext> context,
+                             std::vector<std::unique_ptr<OwnedMove>> &moves);
         static NativeOwnedMeshTransitionResult BuildOwnedImpl(const NativeOwnedMeshData &source, const MPIInfo &mpi,
                                                               const ReorderInput &input,
-                                                              const std::vector<index> *cellOld2New,
+                                                              OptionalRef<const std::vector<index>> cellOld2New,
                                                               bool validateOwnedProvenance = false);
         static NativeMeshTransitionResult BuildImpl(const UnstructuredMeshState &source, const MPIInfo &mpi,
                                                     const ReorderInput &input, int ghostLayers,
-                                                    const std::vector<index> *cellOld2New);
+                                                    OptionalRef<const std::vector<index>> cellOld2New);
 
     public:
+        /// Local projection of a detached capture. Remove requested families
+        /// before placement, then use their ID floors for owned topology
+        /// generation. The published source and its fields remain untouched.
+        struct Recreation
+        {
+            ReorderInput retained;
+            std::map<EntityKind, index> starts;
+            Recreation(NativeOwnedMeshData &capture, const ReorderInput &request);
+        };
+
+        /// A retained input is pinned by the caller. Validate sourceOrder
+        /// against the published spaces before detaching their ghost maps.
+        struct CapturedInput
+        {
+            const NativeOwnedMeshData &source;
+            MPIInfo mpi;
+            const ReorderInput &input;
+        };
+        /// Coordinate owned placement and remap across all ready meshes.
+        /// Absent slots supply no rows. The caller owns inventory agreement
+        /// for the captures and assembles closure only after this returns.
+        static std::vector<std::optional<NativeOwnedMeshTransitionResult>> MoveCaptured(
+            const MPIInfo &control, const std::shared_ptr<Runtime::CommunicationContext> &context,
+            const std::vector<std::optional<CapturedInput>> &inputs);
+
         /// Redistribute authoritative owned global rows and companions, then
         /// allow further owned topology construction before final assembly.
         /// This stage retains all families; explicit reconstruction uses Build.
         static NativeOwnedMeshTransitionResult BuildOwned(const NativeOwnedMeshData &source, const MPIInfo &mpi,
                                                           const ReorderInput &input);
+        struct OrderInput
+        {
+            const NativeOwnedMeshData &source;
+            MPIInfo mpi;
+            int nParts = 1, nPartsInner = 1;
+            bool coreFirst = false;
+        };
+        /// Shared closure and remote renumbering across independent permutations.
+        /// This retains mesh ownership, including on ranks with zero local cells.
+        static std::vector<std::optional<NativeOwnedMeshTransitionResult>> ReorderOwnedCellsBatch(
+            const MPIInfo &control, const std::shared_ptr<Runtime::CommunicationContext> &context,
+            const std::vector<std::optional<OrderInput>> &inputs);
         /// Owned-only local permutation using exact temporary facial graph
         /// scratch and full node-neighbor private-cell classification. Carries
         /// the resulting local partition ranges through final assembly.

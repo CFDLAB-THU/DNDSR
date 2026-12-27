@@ -1,5 +1,6 @@
 #pragma once
 
+#include "DNDS/Core/OptionalRef.hpp"
 #include "DNDS/Core/Offsets.hpp"
 #include "DNDS/Core/Permutation.hpp"
 #include "Geom/Geometry/Geometric.hpp"
@@ -21,7 +22,7 @@ namespace DNDS::Geom
     /// Compute the half-bandwidth of an adjacency range under an optional old->new permutation.
     inline index ComputeGraphBandwidth(
         tLocalMatStruct::const_iterator mat_begin, tLocalMatStruct::const_iterator mat_end,
-        const std::vector<index> *old2New = nullptr, index offset = 0)
+        OptionalRef<const std::vector<index>> old2New = {}, index offset = 0)
     {
         const index mat_size = size_t_to_signed<index>(mat_end - mat_begin);
         index bandwidth = 0;
@@ -218,7 +219,7 @@ namespace DNDS::Geom
                                get(vertex_color, cell2cellG), get(vertex_degree, cell2cellG));
         localFillOrderingOld2New = InvertPermutationChecked(
             localFillOrderingNew2Old, "The output of boost::cuthill_mckee_ordering is invalid!");
-        bandWidthNew = ComputeGraphBandwidth(mat.begin(), mat.end(), &localFillOrderingOld2New);
+        bandWidthNew = ComputeGraphBandwidth(mat.begin(), mat.end(), std::cref(localFillOrderingOld2New));
 
         return {localFillOrderingNew2Old, localFillOrderingOld2New};
     }
@@ -333,7 +334,7 @@ namespace DNDS::Geom
 
         localFillOrderingNew2Old = InvertPermutationChecked(
             localFillOrderingOld2New, "The output of CorrectRCM::CuthillMcKeeOrdering is invalid!");
-        bandWidthNew = ComputeGraphBandwidth(mat_begin, mat_end, &localFillOrderingOld2New, offset);
+        bandWidthNew = ComputeGraphBandwidth(mat_begin, mat_end, std::cref(localFillOrderingOld2New), offset);
 
         return {localFillOrderingNew2Old, localFillOrderingOld2New};
     }

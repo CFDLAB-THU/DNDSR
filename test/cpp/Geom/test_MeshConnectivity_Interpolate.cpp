@@ -969,10 +969,25 @@ TEST_CASE("InterpolateGlobal: 4x4x4 distributed hex faces (triply-periodic)")
     auto mesh = NativeStructuredInterpolation::BuildHex(g_mpi, N, 7);
     auto cone = mesh.cone.Read();
     RelationPeriodicBits bits(cone, mesh.ownedBits, mesh.ghostBits);
+    const auto faces = queryFor(mesh.types, false), lines = queryFor(mesh.types, true);
+    const auto resolve = owner();
+    using Input = AdjacencyRegistry::InterpolationInput;
+    const auto context = DNDS::Runtime::CommunicationContext::Duplicate(g_mpi.comm);
+    const auto joint = AdjacencyRegistry::InterpolateBatch(g_mpi, context,
+                                                           {Input{cone, EntityKind::Face, faces, resolve, &bits}, std::nullopt,
+                                                            Input{cone, EntityKind::Edge, lines, resolve, &bits}});
+    REQUIRE(joint.size() == 3);
+    CHECK_FALSE(joint[1]);
     for (const bool edges : {false, true})
     {
         auto query = queryFor(mesh.types, edges);
         auto result = AdjacencyRegistry::Interpolate(cone, edges ? EntityKind::Edge : EntityKind::Face, query, owner(), &bits);
+        const auto &other = joint[edges ? 2 : 0].value();
+        const auto expected = result.parent2entity.Read(), actual = other.parent2entity.Read();
+        REQUIRE(actual.RowCount() == expected.RowCount());
+        for (DNDS::index i = 0; i < expected.RowCount(); ++i)
+            CHECK(actual.GlobalRow(i) == expected.GlobalRow(i));
+        checkFrames(other, cone, bits, query, g_mpi.size * N, N, N);
         CHECK(result.entities.NumGlobal() == 3 * g_mpi.size * N * N * N);
         auto support = result.entity2parent.Read();
         for (DNDS::index row = 0; row < support.NumOwned(); ++row)

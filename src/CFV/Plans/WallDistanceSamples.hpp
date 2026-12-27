@@ -1,5 +1,8 @@
 #pragma once
 
+#include "Geom/Geometry/WallDistanceSampling.hpp"
+#include "Geom/Geometry/WallSearch.hpp"
+
 #include "DNDS/Core/OptionalRef.hpp"
 #include "DNDS/Config/IndexWidths.hpp"
 #include "Geom/Access/MeshAccess.hpp"
@@ -16,14 +19,19 @@ namespace DNDS::CFV
     class DerivedDataTransfer;
     namespace Detail
     {
+        class ParentColumns;
+        class CartesianMetricPreparation;
         struct WallDistanceData;
     }
 
     /// Borrowed resident views, indexed by local cell/face and quadrature ordinal.
     /// Retain WallDistanceRead through every use. cellMean uses the arithmetic
     /// quadrature mean, or the chosen first-layer distance on selected cells.
+    /// Fitted coverage can change across one box. There the mean uses the
+    /// center sample, and the sentinel retains the uncovered state per site.
     struct WallDistanceView
     {
+        DNDS_HD_INLINE static bool Covered(real value) { return value < veryLargeReal; }
         SampledScalarRows<const real> cells, faces;
         Runtime::ArrayView<const real, false, Runtime::FixedRows<1>> cellMean;
         void ValidateDevice(Runtime::Device device) const
@@ -63,6 +71,25 @@ namespace DNDS::CFV
         HalfMaxNodal,
     };
 
+    /// Frozen physical IBM source and rank-local side predicate. The predicate
+    /// is called concurrently for points in owned material leaves. It must
+    /// be read-only and use no MPI.
+    struct ImmersedWallDistanceSource
+    {
+        struct Sphere
+        {
+            Geom::tPoint center = Geom::tPoint::Zero();
+            real radius = 0;
+        };
+        Geom::WallSelection imported;
+        std::vector<Sphere> spheres;
+        Geom::WallSearchOptions search;
+        int symmetrySide = -1;
+        bool requirePhysicalSurface = false;
+        real localRepresentationError = 0;
+        std::function<bool(index, const Geom::tPoint &, real)> fluid;
+    };
+
     /// Geometry-only sampling request. Zone IDs are resolved by the caller.
     /// An absent request retains no wall samples or first-layer mask.
     struct WallDistanceOptions
@@ -74,10 +101,20 @@ namespace DNDS::CFV
         bool retainFirstLayer = false;
         bool replaceFirstLayerSamples = false;
         bool centerQuadratureSamples = false;
-        /// Optional rank-local physical wall segments (2D) or triangles (3D)
-        /// in Cartesian world coordinates. These contribute distance only.
-        std::shared_ptr<const std::vector<std::array<real, 9>>> externalPatches;
+        /// Optional fitted distance sampled directly at each Cartesian site.
+        std::shared_ptr<const Geom::WallDistanceSampling> externalSampling;
+        /// Physical stationary IBM source; mutually exclusive with fitted sampling.
+        std::shared_ptr<const ImmersedWallDistanceSource> immersedSampling;
     };
+
+    namespace Detail
+    {
+        struct CartesianWallInput
+        {
+            const FiniteVolumePlan &plan;
+            const WallDistanceOptions &options;
+        };
+    }
 
     /// Optional cache of a Geom-owned nodal wall-distance field. This does
     /// not search walls or create another wall-distance provider. Scalar nodal
@@ -97,6 +134,13 @@ namespace DNDS::CFV
         explicit WallDistanceSamples(std::shared_ptr<const Detail::WallDistanceData> data)
             : _data(std::move(data)) {}
 
+        friend class Detail::CartesianMetricPreparation;
+        /// All control ranks supply the same ordered slots. Each participating
+        /// rank retains its input through the last search and halo round.
+        static std::vector<std::optional<WallDistanceSamples>> ConstructCartesianBatch(
+            const MPIInfo &control, const std::vector<std::optional<Detail::CartesianWallInput>> &inputs,
+            std::shared_ptr<Runtime::CommunicationContext> context);
+
     public:
         /// Distance to selected represented Cartesian staircase patches.
         /// Deduplicate local corners, use bounded distributed nearest search,
@@ -111,6 +155,8 @@ namespace DNDS::CFV
         /// Center-based sampling broadcasts the floored center value over a cell
         /// and the average of adjacent floored centers over a face. A first-layer
         /// mean-distance override still serves mean consumers such as wall omega.
+        /// When columns are supplied, owned values are staged. The caller
+        /// keeps this plan unpublished until the shared exchange completes.
         static WallDistanceSamples Construct(ssp<Geom::UnstructuredMesh> mesh, int intOrder,
                                              real minimumDistance = 0,
                                              OptionalRef<const Runtime::ArrayPair<uint8_t>> firstLayer = {},
@@ -118,7 +164,8 @@ namespace DNDS::CFV
                                              bool retainFirstLayer = false, bool replaceSamples = true,
                                              bool centerQuadratureSamples = false,
                                              const QuadratureLayout *cellLayout = nullptr, const QuadratureLayout *faceLayout = nullptr,
-                                             const WallDistanceSamples *source = nullptr, DerivedDataTransfer *transfer = nullptr);
+                                             OptionalRef<const WallDistanceSamples> source = {}, OptionalRef<DerivedDataTransfer> transfer = {},
+                                             OptionalRef<Detail::ParentColumns> columns = {});
         const Runtime::Array<WallCellDistance> &FirstLayerCells() const;
         /// Minimum interpolated center sample over owned cells, before the floor.
         real LocalMinimumCellCenterDistance() const;
@@ -140,5 +187,14 @@ namespace DNDS::CFV
         const Runtime::Array<LocalIndex> &CellOffsets() const;
         const Runtime::Array<LocalIndex> &FaceOffsets() const;
         int IntegrationOrder() const;
+        /// Rank-local setup counters by selected surface and maximum-rank
+        /// collective query time. Empty/zero for other sampling paths.
+        const std::vector<Geom::WallSearchCounters> &SearchCounters() const;
+        real MaximumSearchSeconds() const;
+        /// Global upper bounds for P1 nearest-query arithmetic and physical
+        /// source-to-represented geometry discrepancy, respectively. The
+        /// analytical radial formula is not included in the first bound.
+        real MaximumSearchError() const;
+        real MaximumRepresentationError() const;
     };
 }

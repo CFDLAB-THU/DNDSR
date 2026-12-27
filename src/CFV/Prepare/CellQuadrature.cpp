@@ -283,7 +283,7 @@ namespace DNDS::CFV
                 {
                     constexpr int dim = std::is_same_v<Metric, CartesianFiniteVolumeView<2>> ? 2 : 3;
                     CartesianCellQuadratureView<dim> view{CartesianCellGeometryView<dim>::From(metric.mesh, metric.axisymmetric),
-                        _source->reference->View<Runtime::FixedRows<4>, false>(), metric.activeFaces.active,
+                        Geom::ReadGeometryRows<4, false>(*_source->reference), metric.activeFaces.active,
                         _source->layout->UniformView(), rule.HasCoordinates(), rule.HasWeights()};
                     view.ValidateDevice(context.device);
                     _view = view;

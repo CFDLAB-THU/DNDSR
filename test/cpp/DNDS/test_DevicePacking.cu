@@ -69,6 +69,46 @@ TEST_CASE("Device packing preserves wire row order across layouts and persistent
                 }
             }
 }
+TEST_CASE("Device packing places self rows between peer slices on a non-world communicator")
+{
+    MPI_Comm reversed;
+    MPI_Comm_split(mpi.comm, 0, mpi.size - 1 - mpi.rank, &reversed);
+    {
+        const int self = mpi.size - 1 - mpi.rank;
+        R::Array<double> source(Shape(1, 8, 5), device), destination(Shape(2, 8, 5), device);
+        // The local slice need not start at the same offset in send and
+        // receive buffers. Repeat with new data to catch stale workspaces.
+        std::vector<R::RowRequest> rows{{self, 4, 6}, {self, 2, 3}};
+        if (self > 0)
+            rows.push_back({self - 1, 7, 0});
+        for (auto mode : {R::TransferMode::Persistent, R::TransferMode::Transient})
+        {
+            R::TransferOptions options;
+            options.mode = mode;
+            const R::RowTransferPlan route(reversed, 8, 8, rows);
+            auto binding = R::PayloadPlan(route, source.Layout(), destination.Layout(), R::ElementSchema::For<double>())
+                               .Bind(source, destination, R::TransferTransport::DevicePacked, options);
+            for (int pass = 0; pass < 2; ++pass)
+            {
+                Fill(source, self + pass * mpi.size);
+                Fill(destination, -1);
+                auto op = binding.Begin(context);
+                op.WaitDestinationReady();
+                op.Wait();
+                const auto host = destination.To(R::Device::Host());
+                const auto read = host.Read();
+                for (int j = 0; j < 5; ++j)
+                {
+                    CHECK(read.View()(6, j) == Value(self + pass * mpi.size, 4, j));
+                    CHECK(read.View()(3, j) == Value(self + pass * mpi.size, 2, j));
+                    CHECK(read.View()(0, j) == (self ? Value(self - 1 + pass * mpi.size, 7, j) : Value(-1, 0, j)));
+                    CHECK(read.View()(1, j) == Value(-1, 1, j));
+                }
+            }
+        }
+    }
+    MPI_Comm_free(&reversed);
+}
 TEST_CASE("Device packing handles CSR zero rows empty source peers and distributed fanout")
 {
     auto shape = mpi.rank == 0 ? R::RowLayout::Ragged({0, 3, 7}) : R::RowLayout::Ragged({});
@@ -234,6 +274,71 @@ TEST_CASE("Device packing begins eagerly and overlaps owned compute with a gated
             CHECK(a.View()(row, j) == Value((mpi.rank + mpi.size - 1) % mpi.size, row, j));
             CHECK(b.View()(row, j) == Value(mpi.rank, row, j) * 2);
         }
+}
+TEST_CASE("Portable CUDA consumer advances opposite-order packed sends as one round")
+{
+    R::CommunicationContext control(mpi.comm);
+    R::EagerEngine engine;
+    auto compute = engine.CreateStream(std::make_shared<R::CUDALauncher>(0));
+    auto comm = engine.CreateStream(std::make_shared<R::CUDALauncher>(0));
+    const int previous = (mpi.rank + mpi.size - 1) % mpi.size;
+    const R::RowTransferPlan route(mpi.comm, 2, 2, {{previous, 1, 0}, {previous, 0, 1}});
+    std::vector<R::Array<double>> source, destination;
+    std::vector<R::TransferBinding> bindings;
+    for (int field = 0; field < 2; ++field)
+    {
+        source.emplace_back(Shape(1, 2, 5), device);
+        destination.emplace_back(Shape(2, 2, 5), device);
+        R::PayloadPlan payload(route, source.back().Layout(), destination.back().Layout(), R::ElementSchema::For<double>());
+        // Use private MPI namespaces so either order is legal on each peer.
+        bindings.push_back(payload.Bind(source.back(), destination.back(), R::TransferTransport::DevicePacked));
+    }
+    for (int pass = 0; pass < 6; ++pass)
+    {
+        for (int field = 0; field < 2; ++field)
+            Fill(source[field], mpi.rank + mpi.size * (field + 2 * pass));
+        // Submission arms both receives. The CUDA pack events still need
+        // controller progress to start the sends. Waiting for just the
+        // first operation on each rank would withhold both matching sends.
+        const int first = (mpi.rank + pass) % 2;
+        std::vector<R::TransferOperation> pending;
+        if (pass < 4)
+            pending = R::TransferBatch::SubmitAfter(control, engine, comm, compute.Record(),
+                                                    {&bindings[first], &bindings[1 - first]});
+        else
+        {
+            // The raw API has per-binding preflight. Start in matching
+            // order, then vary only the local order of progress.
+            for (const auto &binding : bindings)
+                pending.push_back(binding.Begin(comm.Context()));
+            if (first)
+                std::swap(pending.front(), pending.back());
+        }
+        if (pass < 2)
+        {
+            R::MPIProgress::EnqueueWait(compute, pending);
+            compute.Record().WaitHost();
+            for (auto &operation : pending)
+                CHECK(operation.Test());
+        }
+        else
+        {
+            R::MPIProgress progress;
+            const auto a = progress.Import(std::move(pending[0]));
+            const auto b = progress.Import(std::move(pending[1]));
+            progress.Drain();
+            CHECK(a.Ready());
+            CHECK(b.Ready());
+        }
+        for (int field = 0; field < 2; ++field)
+        {
+            const auto host = destination[field].To(R::Device::Host());
+            const auto read = host.Read();
+            for (I row = 0; row < 2; ++row)
+                for (I component = 0; component < 5; ++component)
+                    CHECK(read.View()(row, component) == Value(previous + mpi.size * (field + 2 * pass), 1 - row, component));
+        }
+    }
 }
 TEST_CASE("Device packed preflight rejects invalid placement and rolls back unmodified destination")
 {

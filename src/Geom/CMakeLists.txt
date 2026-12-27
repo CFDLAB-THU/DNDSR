@@ -7,11 +7,17 @@ set(LIBNAME geom)
 # Certificate decisions and outward-rounded interval endpoints must retain
 # IEEE finite/NaN behavior even in a caller-selected fast numerical build.
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    set_source_files_properties(Elements/Geometry/P1Queries.cpp Spatial/BoundingBoxTree.cpp Geometry/AnalyticRegion.cpp SizeField/SizeField.cpp Boundary/BoundaryGeometry.cpp Boundary/PreparedBoundaryQueries.cpp Cartesian/ImmersedSurface.cpp Cartesian/PreparedCartesianWall.cpp Cartesian/PreparedWallSizing.cpp Cartesian/CartesianMeshSettings.cpp Cartesian/StaticMesh.cpp IO/BoundaryCGNS.cpp TreeOverset/ForegroundSnapshot.cpp TreeOverset/PartitionPolicy.cpp Cartesian/DistributedSizeField.cpp Interface/DistributedDonorPointRoute.cpp PROPERTIES
+    set_source_files_properties(Geometry/DistributedWallSearch.cpp Geometry/WallSearch.cpp Elements/Geometry/P1Queries.cpp Spatial/BoundingBoxTree.cpp Geometry/AnalyticRegion.cpp SizeField/SizeField.cpp Boundary/BoundaryGeometry.cpp Boundary/PreparedBoundaryQueries.cpp Cartesian/ImmersedSurface.cpp Cartesian/PreparedCartesianWall.cpp Cartesian/PreparedWallSizing.cpp Cartesian/CartesianMeshSettings.cpp Cartesian/StaticMesh.cpp IO/BoundaryCGNS.cpp TreeOverset/ForegroundSnapshot.cpp TreeOverset/PartitionPolicy.cpp Cartesian/MaterialSizing.cpp Cartesian/DistributedSizeField.cpp Interface/DistributedDonorPointRoute.cpp PROPERTIES
         COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
-    set_source_files_properties(Cartesian/CartesianSolidSnapshot.cpp Cartesian/CartesianActiveComponents.cpp TreeOverset/Handoff.cpp
+    set_source_files_properties(DyadicTree/ConstructionBatch.cpp Cartesian/StaticTreeSizing.cpp Cartesian/SizeContributionBatch.cpp Cartesian/WallContactBatch.cpp Cartesian/CartesianSolidBatch.cpp Cartesian/CartesianRecut.cpp Cartesian/CartesianSpaceBatch.cpp Cartesian/CartesianSolidSnapshot.cpp Cartesian/CartesianArchiveBatch.cpp IO/BoundaryIngress.cpp Cartesian/CartesianActiveComponents.cpp Cartesian/StationaryWallSupport.cpp Cartesian/StationaryWallRefinement.cpp TreeOverset/Handoff.cpp
         PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
+    set_source_files_properties(Elements/Geometry/SimplexBoxContact.cpp PROPERTIES
+        COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off;-frounding-math")
 endif()
+# Keep the filtered boolean predicates available in header-only CGAL builds
+# even if the separate rational geometry backend uses system GMP.
+set_source_files_properties(Elements/Geometry/SimplexBoxContact.cpp PROPERTIES
+    COMPILE_DEFINITIONS "CGAL_DISABLE_GMP=1;CGAL_CORE_USE_BOOST_BACKEND=1")
 
 set(LINKS dnds)
 
@@ -50,22 +56,42 @@ message(STATUS "DNDS_PCH_TARGETS: ${DNDS_PCH_TARGETS}")
 set(CPPS
 Boundary/BoundaryGeometry.cpp
 Boundary/PreparedBoundaryQueries.cpp
+Geometry/DistributedWallSearch.cpp
+Geometry/WallSearch.cpp
 DyadicTree/LeafContacts.cpp
+DyadicTree/LeafRepartition.cpp
+DyadicTree/ConstructionBatch.cpp
 Cartesian/ImmersedSurface.cpp
+Cartesian/StationaryWallSupport.cpp Cartesian/StationaryWallRefinement.cpp
 Cartesian/PreparedCartesianWall.cpp
 Cartesian/PreparedWallSizing.cpp Cartesian/CartesianMeshSettings.cpp Cartesian/StaticMesh.cpp
-Cartesian/CartesianSolidSnapshot.cpp
+Cartesian/CartesianSolidSnapshot.cpp Cartesian/CartesianArchiveBatch.cpp
 Cartesian/CartesianActiveComponents.cpp
+Cartesian/CartesianCellNumbering.cpp
+Cartesian/CartesianRecut.cpp
+Cartesian/CartesianSpaceBatch.cpp
+Cartesian/StaticTreeSizing.cpp
+Cartesian/SizeContributionBatch.cpp
+Cartesian/WallContactBatch.cpp
+Cartesian/CartesianSolidBatch.cpp
+Cartesian/CartesianActiveSpace.cpp
 IO/BoundaryCGNS.cpp
+IO/BoundaryArchive.cpp
+IO/BoundaryIngress.cpp
 Elements/Elements.cpp
 Elements/Geometry/P1Queries.cpp
+Elements/Geometry/SimplexBoxContact.cpp
 Geometry/AnalyticRegion.cpp
 SizeField/SizeField.cpp
+Setup/EntityHaloBatch.cpp
+Setup/OwnedSpaces.cpp
 TreeOverset/ForegroundSnapshot.cpp
+TreeOverset/MaterialWallDistance.cpp
 TreeOverset/Handoff.cpp
 TreeOverset/PartitionPolicy.cpp
 TreeOverset/NativeMigration.cpp
 TreeOverset/ActiveCellFaces.cpp
+Cartesian/MaterialSizing.cpp
 Cartesian/DistributedSizeField.cpp
 Cartesian/CartesianTreeIO.cpp
 Cartesian/HyperTreeGridOutput.cpp
@@ -78,6 +104,8 @@ Spatial/SurfacePointMap.cpp
 Connectivity/MeshConnectivity.cpp
 Access/RelationAccess_Operations.cpp
 Connectivity/AdjacencyRegistry_Operations.cpp
+Connectivity/AdjacencyTraversal.cpp
+Connectivity/AdjacencyPublication.cpp
 Connectivity/AdjacencyRegistry.cpp
 Connectivity/MeshConnectivity_Ghost.cpp
 Unstructured/UnstructuredMesh.cpp
@@ -88,15 +116,18 @@ Geometry/UnstructuredMesh_Geometry.cpp
 Geometry/MeshEdit.cpp
 Unstructured/UnstructuredMeshSnapshot.cpp
 Unstructured/UnstructuredMeshState.cpp
+Unstructured/MeshIdentity.cpp
 Unstructured/NativeMeshBuilder.cpp
 Transition/NativeMeshTransition.cpp
 Unstructured/NativeMeshPreparation.cpp
+Unstructured/SolverMeshPreparation.cpp
 Unstructured/NativeMeshBuilder_Construct.cpp
 Connectivity/NativeMeshTopology_Prepare.cpp
 Unstructured/UnstructuredMesh_Topology.cpp
 Transition/NativeMeshPartitionGraph_Owned.cpp
 Transition/NativeMeshAssembler.cpp
 IO/NativeMeshArchive.cpp
+IO/NativeArchiveRows.cpp
 Compat/NativeMeshLegacyArchive.cpp
 IO/NativeMeshCGNS.cpp
 IO/NativeMeshOpenFOAM.cpp

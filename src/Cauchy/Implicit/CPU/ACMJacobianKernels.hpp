@@ -39,6 +39,7 @@ namespace DNDS::Cauchy::CPU
         /// Laminar source-free requests may leave it uninitialized.
         bool sourcePrepared = false;
         JacobianAssemblyMap mapping{};
+        RHSScalarView shiftedWallCenters{};
     };
     using ACMJacobianPreparation = ACMJacobianPreparationT<FiniteVolumeStencilView>;
     template <class Stencil>

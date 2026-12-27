@@ -12,11 +12,11 @@ namespace
 
     template <int dim>
     void Reconstruction(int degree, S::T::D::SfcOrdering ordering, bool adaptive, S::SolidCase kind, bool sor,
-                        int zeroRootProfile = 0)
+                        int zeroRootProfile = 0, bool unionSpace = false)
     {
         INFO("dimension=", dim, ", degree=", degree, ", ordering=", int(ordering), ", adaptive=", adaptive, ", solid=", int(kind), ", SOR=", sor);
         S::Fixture<dim> fixture(ordering, adaptive, kind, !adaptive, 2, zeroRootProfile != 0);
-        const auto &g = fixture.geometry;
+        const auto g = unionSpace ? S::Fixture<dim>::BuildGeometry(fixture.space, kind, false) : fixture.geometry;
         auto settings = S::Q::Settings(degree);
         settings.SORInstead = sor;
         settings.sorBlockCells = 3;
@@ -26,6 +26,9 @@ namespace
         F::FiniteVolumeMetricOptions options;
         options.integrationOrder = settings.intOrder;
         options.wbapMirrorZones = {S::WallZone, 7};
+        if (unionSpace)
+            options.cartesianNumbering = std::make_shared<S::C::CartesianCellNumbering>(
+                S::C::CartesianCellNumbering::Build(fixture.space.Cells(), std::vector<uint8_t>(size_t(fixture.space.Cells().NumOwned()), 1)));
         if (zeroRootProfile == 2)
         {
             settings.boundaryZoneWeights[0] = {.65, .2, .03, .01};
@@ -71,7 +74,7 @@ namespace
         residency.retainHostPayloads = false;
         const auto plan = S::TestDevice() == R::Device::Host() ? host : host.Place(S::TestDevice(), S::Context(), residency, &resident);
         const auto polynomial = S::Q::MakePolynomial(fixture.space, degree);
-        const auto [means, original] = S::PolynomialValues(fixture, polynomial);
+        const auto [means, original] = S::PolynomialValues(fixture, polynomial, true, &g);
         const I width = original.cols();
         const auto operators = S::Operators(g, settings, polynomial);
         const auto expected = S::Linear(g, operators, means, original);
@@ -230,6 +233,7 @@ TEST_CASE("Cartesian solid reconstruction matches independent active face integr
         }
     Reconstruction<2>(3, S::T::D::SfcOrdering::Hilbert, false, S::SolidCase::All, true);
     Reconstruction<3>(2, S::T::D::SfcOrdering::Morton, true, S::SolidCase::All, false);
+    Reconstruction<2>(2, S::T::D::SfcOrdering::Morton, true, S::SolidCase::Low, false, 0, true);
 }
 
 TEST_CASE("Cartesian default root zone zero retains finite boundary classes weights and mirror policy")

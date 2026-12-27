@@ -15,7 +15,7 @@ namespace DNDS::Cauchy::CUDA
         /// from duplicate physical connections. Evaluate each contribution in
         /// parent zero's frame on both traversals, also for rotated periodicity.
         template <class Stencil>
-        __global__ void FaceStrengths(Column<const Stencil> geometry,
+        __global__ void FaceStrengths(Geom::GeometryRows<Stencil, 1> geometry,
                                       Column<const int> offsets, Column<const int> columns,
                                       Column<real> weights, Column<int> error)
         {
@@ -26,14 +26,16 @@ namespace DNDS::Cauchy::CUDA
                 const index begin = offsets(iCell, 0), end = offsets(iCell + 1, 0);
                 for (index slot = begin; slot < end; ++slot)
                     weights(slot, 0) = 0;
+                if (!s.IsActive(iCell))
+                    continue;
                 const auto faces = s.topology.CellFaces(iCell);
                 for (rowsize i = 0; i < faces.size(); ++i)
                 {
                     const index face = faces[i];
                     const auto cells = s.topology.FaceCells(face);
                     const int side = s.topology.CellIsFaceBack(iCell, face, i) ? 0 : 1;
-                    const index other = s.topology.CellFaceOther(iCell, face, i);
-                    if (other == UnInitIndex || other == iCell)
+                    const index other = cells[1 - side];
+                    if (other == UnInitIndex || other == iCell || !s.IsActive(other))
                         continue;
                     const index slot = s.columns(face, side);
                     if (cells[side] != iCell || other < 0 || slot < 0 ||

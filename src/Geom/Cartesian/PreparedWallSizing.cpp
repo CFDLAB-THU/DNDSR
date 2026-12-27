@@ -1,5 +1,6 @@
 #include "PreparedWallSizing.hpp"
 #include "BoundaryTreeContacts.hpp"
+#include "DNDS/Core/OMP.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -86,15 +87,16 @@ namespace DNDS::Geom::Cartesian
             data = std::make_shared<Data>(std::move(source), settings);
             for (const auto &rule : rules) data->rules.emplace(rule.body, rule);
             data->facets.resize(size_t(data->source.Size()));
-            for (index row = 0; row < data->source.Size(); ++row)
+            OMP::ForSetupRows(0, data->source.Size(), [&](index row)
+                              {
                 if (data->rules.count(data->source.Primitive(row).bodyId))
                 {
-                    const auto face = data->source.Geometry(row);
+                    const auto face = data->source.PredicateGeometry(row);
                     data->facets[size_t(row)].emplace(Q::PreparedSimplex::Prepare(
                         Q::P1GeometryView(face.Type(), face.Coordinates().data(), face.Coordinates().cols())));
                     DNDS_check_throw_info(data->facets[size_t(row)]->ValidateGeometry() == Q::QueryStatus::Inside,
                                           "invalid represented wall sizing facet");
-                } });
+                } }); });
         return PreparedWallSizing(std::move(data));
     }
 

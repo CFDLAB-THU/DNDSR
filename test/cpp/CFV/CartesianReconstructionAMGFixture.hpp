@@ -38,7 +38,7 @@ namespace CartesianReconstructionAMGTest
                 std::vector<S::CellOperator>, Matrix, Matrix, std::vector<I> = {});
     };
     Projected Project(const S::Geometry &, const std::vector<S::CellOperator> &,
-                      const Matrix &, const std::vector<I> &);
+                      const Matrix &, const std::vector<I> &, I modes);
     Matrix Defect(const Problem &, const Matrix &coefficients);
     double Norm(const Problem &, const Matrix &defect);
     void CheckOperator(const F::ReconstructionAMGOperator &, const Problem &);
@@ -50,16 +50,20 @@ namespace CartesianReconstructionAMGTest
 
     template <int dim>
     Problem Solid(int degree, W::Profile profile, bool adaptive, bool rotated, S::SolidCase kind,
-                  P::D::SfcOrdering order, bool solid = true, MPI_Comm communicator = MPI_COMM_SELF)
+                  P::D::SfcOrdering order, bool solid = true, MPI_Comm communicator = MPI_COMM_SELF,
+                  bool unionSpace = false)
     {
         const auto space = W::Space<dim>(order, adaptive, rotated, false, 1.3, 2, true, communicator);
         const auto mask = solid ? S::Fixture<dim>::BuildMask(space, kind) : C::CartesianSolidMask<dim>::Prepare(space, {});
-        const auto geometry = solid ? S::Fixture<dim>::BuildGeometry(space, kind) : W::Fixture<dim>::MakeGeometry(space, false);
+        const auto geometry = solid ? S::Fixture<dim>::BuildGeometry(space, kind, !unionSpace) : W::Fixture<dim>::MakeGeometry(space, false);
         auto settings = W::Settings(degree, profile, W::Functional::LengthScale::BaryDiff);
         settings.SORInstead = false;
         settings.jacobiRelax = 1;
         F::FiniteVolumeMetricOptions options;
         options.integrationOrder = settings.intOrder;
+        if (unionSpace)
+            options.cartesianNumbering = std::make_shared<C::CartesianCellNumbering>(
+                C::CartesianCellNumbering::Build(space.Cells(), std::vector<uint8_t>(size_t(space.Cells().NumOwned()), 1)));
         const auto metrics = F::FiniteVolumePlan::ConstructMetrics(space, mask, options);
         return Problem(metrics, settings, geometry, W::Operators(geometry, settings), W::Means(geometry),
                        W::Coefficients(geometry, int(N::Q::Orders(dim, degree).size()) - 1));

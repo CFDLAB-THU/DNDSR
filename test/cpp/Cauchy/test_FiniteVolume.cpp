@@ -2,8 +2,10 @@
 #include "doctest.h"
 #include <cstdlib>
 #include "Cauchy/Discretization/FiniteVolume.hpp"
+#include "Cauchy/Discretization/SpatialPreparation.hpp"
 #include "Cauchy/Core/Domain.hpp"
 #include "Cauchy/Core/DomainMesh.hpp"
+#include "Cauchy/Core/RankExecution.hpp"
 #include "Cauchy/Core/Simulation.hpp"
 #include "Cauchy/Core/StepResult.hpp"
 #include "DNDS/Algebra/DofHalo.hpp"
@@ -32,11 +34,23 @@ static C::EquationDofs Bind(const C::FiniteVolume &fv, const DNDS::CFV::FVField 
 }
 static std::atomic<bool> countReductions{false};
 static std::atomic<int> reductions{0};
+static std::atomic<int> contextCopies{0};
+struct CountingScope
+{
+    CountingScope() { countReductions = true; }
+    ~CountingScope() { countReductions = false; }
+};
 extern "C" int MPI_Allreduce(const void *send, void *receive, int count, MPI_Datatype type, MPI_Op operation, MPI_Comm comm)
 {
     if (countReductions)
         ++reductions;
     return PMPI_Allreduce(send, receive, count, type, operation, comm);
+}
+extern "C" int MPI_Comm_dup(MPI_Comm comm, MPI_Comm *copy)
+{
+    if (countReductions)
+        ++contextCopies;
+    return PMPI_Comm_dup(comm, copy);
 }
 TEST_CASE("Finite-volume workspace identity follows its shared plan and rejects foreign or expired plans")
 {
@@ -292,6 +306,30 @@ TEST_CASE("Partition-only H5 preserves nodal wall distances in the input frame")
         domain.settings.mesh.repartition = repartition;
         const auto restored = C::ReadDomainMesh(domain, mpi, communication, timing, {});
         REQUIRE(restored->HasNodeWallDist());
+        // The solver-frame and replayed meshes both own vectors. Adding
+        // another read-only source must not add a per-mesh agreement.
+        const auto originalStamp = original->versions.Stamp(), restoredStamp = restored->versions.Stamp();
+        const auto votes = [&](const std::vector<std::optional<C::DomainWallInput>> &batch)
+        {
+            reductions = 0;
+            countReductions = true;
+            C::EnsureDomainWallDistances(mpi, batch);
+            countReductions = false;
+            return reductions.load();
+        };
+        auto other = settings;
+        const C::DomainWallInput first{*original, settings, {}}, second{*restored, other, {}};
+        const auto one = votes({first});
+        CHECK(one > 0);
+        if (mpi.size > 1)
+        {
+            other.mesh.includeSlipWallDistance = mpi.rank == 0;
+            CHECK_THROWS(C::EnsureDomainWallDistances(mpi, {first, std::nullopt, second}));
+            other.mesh.includeSlipWallDistance = false;
+        }
+        CHECK(votes({first, std::nullopt, second}) == one);
+        CHECK(originalStamp.Valid());
+        CHECK(restoredStamp.Valid());
         CHECK(restored->Entities(DNDS::Geom::EntityKind::Face).NumGlobal() ==
               original->Entities(DNDS::Geom::EntityKind::Face).NumGlobal());
         for (DNDS::index i = 0; i < restored->NumNodeProc(); ++i)
@@ -327,11 +365,6 @@ TEST_CASE("Cauchy collective switch reaches prepared halos without changing the 
                     write.View()(iCell, j) = values[j];
             }
         }
-        struct CountingScope
-        {
-            CountingScope() { countReductions = true; }
-            ~CountingScope() { countReductions = false; }
-        };
         if (!checks)
         {
             const auto countBinding = [&](const auto &bind)
@@ -378,6 +411,111 @@ TEST_CASE("Cauchy collective switch reaches prepared halos without changing the 
                 else
                     CHECK(value == reference[size_t(iCell * 5 + j)]);
             }
+    }
+}
+TEST_CASE("Spatial preparation batches independent equation bindings and refreshes their own halos")
+{
+    using Preparation = C::SpatialPreparation;
+    const auto mesh = CauchyTest::PeriodicQuads(mpi, 3);
+    C::DomainSettings settings;
+    settings.numerics.reconstruction = "variational";
+    settings.numerics.cfv.maxOrder = 2;
+    settings.numerics.reconstructionIterations = 2;
+    settings.numerics.reconstructionTolerance = 1e-30;
+    settings.numerics.reconstructionResidualCheckInterval = 1;
+    settings.numerics.limiter = "WBAP";
+    const auto equation = C::EquationSystem::Resolve(settings.equation);
+    C::FiniteVolume fv(mesh, settings, equation);
+    R::EagerEngine engine(2, std::make_shared<R::AccessTrackingContext>());
+    const auto stream = engine.CreateCPUStream();
+
+    // Bind before assigning any numerical values. Exercise a second halo
+    // refresh on the same warm reconstruction with a different mean field.
+    const auto evaluate = [&](C::EquationDofs &state, const Preparation::Result &prepared, int slot, bool grouped)
+    {
+        auto output = Bind(fv, fv.Metrics().BuildField(5));
+        std::vector<double> rhs;
+        for (int step = 0; step < 2; ++step)
+        {
+            {
+                auto write = state.CoupledField().Owned().Write();
+                for (DNDS::index cell = 0; cell < fv.Metrics().NumCell(); ++cell)
+                {
+                    const auto center = fv.Metrics().GetCellCent(cell);
+                    const auto wave = .01 * (1 + slot + 4 * step) * std::sin(6.283185307179586 * center[0]);
+                    const auto values = equation.Gas().Conservative({1 + wave, .3, -.1, .2, 1});
+                    for (int j = 0; j < 5; ++j)
+                        write.View()(cell, j) = values[j];
+                }
+            }
+            contextCopies = 0;
+            {
+                CountingScope scope;
+                fv.Evaluate(state, output, *prepared.reconstruction, *prepared.workspace, engine, stream);
+            }
+            // A direct FV call can take a batched workspace. Only the
+            // first such call needs its own CPU reduction namespace.
+            CHECK(contextCopies.load() == int(grouped && step == 0));
+            engine.Synchronize();
+            CHECK(std::isfinite(fv.LastReconstructionUpdate(*prepared.workspace)));
+            rhs.push_back(fv.LastReconstructionUpdate(*prepared.workspace));
+            const auto read = output.CoupledField().Owned().Read();
+            for (DNDS::index cell = 0; cell < fv.Metrics().NumCell(); ++cell)
+                for (int j = 0; j < 5; ++j)
+                    rhs.push_back(read.View()(cell, j));
+        }
+        return rhs;
+    };
+
+    std::vector<std::vector<double>> reference;
+    for (int slot = 0; slot < 4; ++slot)
+    {
+        auto state = Bind(fv, fv.Metrics().BuildField(5));
+        reference.push_back(evaluate(state, {fv.BuildReconstructionState(state), fv.BuildWorkspace(state)}, slot, false));
+    }
+    int singleVotes = 0;
+    for (int count : {1, 2, 4})
+    {
+        std::vector<C::EquationDofs> states;
+        states.reserve(count);
+        std::vector<std::optional<Preparation::Input>> inputs;
+        for (int slot = 0; slot < count; ++slot)
+        {
+            states.push_back(Bind(fv, fv.Metrics().BuildField(5)));
+            inputs.emplace_back(Preparation::Input{fv, states.back()});
+        }
+        if (mpi.size > 1 && count == 2)
+        {
+            auto missing = inputs;
+            if (!mpi.rank)
+                missing.clear();
+            CHECK_THROWS(Preparation::Build(mpi, missing));
+            inputs.back()->options.captureBoundaryFlux = !mpi.rank;
+            CHECK_THROWS(Preparation::Build(mpi, inputs));
+            inputs.back()->options.captureBoundaryFlux = false;
+        }
+        reductions = 0;
+        contextCopies = 0;
+        const auto prepared = [&]
+        {
+            CountingScope countScope;
+            return Preparation::Build(mpi, inputs);
+        }();
+        if (count == 1)
+        {
+            singleVotes = reductions.load();
+            CHECK(singleVotes > 0);
+        }
+        CHECK(reductions.load() == singleVotes);
+        CHECK(contextCopies.load() == 0);
+        inputs.clear();
+        REQUIRE(prepared.size() == states.size());
+        for (int slot = 0; slot < count; ++slot)
+        {
+            REQUIRE(prepared[slot].reconstruction);
+            REQUIRE(prepared[slot].workspace);
+            CHECK(evaluate(states[slot], prepared[slot], slot, true) == reference[slot]);
+        }
     }
 }
 TEST_CASE("Semantic finite-volume dispatch preserves the trusted flow kernel and rejects an incompatible model before communication")
@@ -745,6 +883,17 @@ TEST_CASE("Cauchy communication worker preserves nonconstant P3 RHS")
     {
         MESSAGE("communication worker coverage requires DNDS_TEST_COMMUNICATION_WORKER=1 and MPI_THREAD_MULTIPLE");
         return; // Runtime capability rejection is tested in the transfer suite.
+    }
+    {
+        C::ExecutionSettings settings;
+        C::RankExecution rank(settings);
+        settings.communicationExecution = "worker";
+        auto first = rank.PayloadWorker(settings);
+        REQUIRE(first);
+        settings.communicationExecution = "caller";
+        CHECK_FALSE(rank.PayloadWorker(settings));
+        settings.communicationExecution = "worker";
+        CHECK(rank.PayloadWorker(settings) == first);
     }
     const auto mesh = CauchyTest::PeriodicQuads(mpi, 3);
     std::vector<double> reference;

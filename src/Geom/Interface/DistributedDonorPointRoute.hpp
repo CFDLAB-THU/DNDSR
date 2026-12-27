@@ -66,10 +66,31 @@ namespace DNDS::Geom
             std::function<index(index)> originalCellId,
             DonorRouteIdentity identity, bool hostOnly = true);
 
+        /// One independent directed lane. Callbacks inspect only the local
+        /// publication. A nonmember supplies no donor space but can receive.
+        struct Input
+        {
+            std::optional<EntitySpace> donorCells;
+            std::vector<DonorPointMatch> matches;
+            std::shared_ptr<const void> publication;
+            std::function<void()> validatePublication;
+            std::function<index(index)> originalCellId;
+            DonorRouteIdentity identity;
+            bool hostOnly = true;
+        };
+        /// Prepare all directed lanes in a common sparse exchange. Keep
+        /// independent receiver order, sample numbers and version guards.
+        static std::vector<DistributedDonorPointRoute> PrepareBatch(
+            const std::shared_ptr<Runtime::CommunicationContext> &coupling, std::vector<Input> inputs);
+
         /// Preserve surface projection semantics and the historical public API.
         /// The retained map validates the patch/pose; receivers keep the original
         /// query point and donors evaluate at the projected reference point.
         static DistributedDonorPointRoute FromSurface(DistributedInterfacePointMap map);
+        /// Match donor identities for an ordered set of independent patches
+        /// with one sparse request route. Input maps share the coupling order.
+        static std::vector<DistributedDonorPointRoute> FromSurfaces(
+            const std::shared_ptr<Runtime::CommunicationContext> &context, std::vector<DistributedInterfacePointMap> maps);
 
         void Validate() const;
         void ValidateFor(const std::shared_ptr<const void> &publication, DonorRouteIdentity identity) const;

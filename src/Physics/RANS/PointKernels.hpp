@@ -18,25 +18,44 @@ namespace DNDS::Physics::RANS
     /// Source-specific cell length is checked by TrySource, not by transport.
     DNDS_DEVICE_CALLABLE inline NumericalStatus CheckPoint(const PointParameters &parameters, const Point &point) noexcept
     {
+        // NVCC 13.2 with relocatable device code can emit different literal
+        // return values under the same weak symbol in separate shape units.
+        // Keep one automatic status and set its fields in the failing branch.
+        NumericalStatus status;
         if (!parameters.Supported())
-            return {NumericalError::UnsupportedRequest};
+        {
+            status.code = NumericalError::UnsupportedRequest;
+            return status;
+        }
         if (parameters.kind == ModelKind::None)
-            return {};
+            return status;
         if (!(point.state[0] > 0 && point.molecularViscosity > 0 && point.wallDistance > 0) ||
             !std::isfinite(point.molecularViscosity) || !std::isfinite(point.wallDistance) ||
             (!point.incompressible && (!(point.cp > 0 && point.gamma > 1) || !std::isfinite(point.cp) || !std::isfinite(point.gamma))))
-            return {NumericalError::InvalidState, 1};
+        {
+            status.code = NumericalError::InvalidState;
+            status.detail = 1;
+            return status;
+        }
         for (int j = 0; j < 5 + parameters.ComponentNumber(); ++j)
         {
             if (point.incompressible && j == 4)
                 continue; // The mechanical closure has no energy channel.
             if (!std::isfinite(point.state[j]))
-                return {NumericalError::InvalidState, 10 + j};
+            {
+                status.code = NumericalError::InvalidState;
+                status.detail = 10 + j;
+                return status;
+            }
             for (int d = 0; d < 3; ++d)
                 if (!std::isfinite(point.gradient(d, j)))
-                    return {NumericalError::InvalidState, 20 + 3 * j + d};
+                {
+                    status.code = NumericalError::InvalidState;
+                    status.detail = 20 + 3 * j + d;
+                    return status;
+                }
         }
-        return {};
+        return status;
     }
 
     /// RANS fraction used by the active hybrid source, sampled at the cell

@@ -91,11 +91,27 @@ namespace
                 simulation.UpdateTreeOverset(request);
                 CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(simulation.GetOversetDiagnostics().prolongations, mpi.comm) > 0);
             }
+            if (config.Domains()[0].settings.numerics.riemann.dissipationMode == C::Riemann::DissipationMode::DES)
+            {
+                // SA shielding needs the same physical gradient route as SST.
+                // Probe the cold and reused CFL caches on both mesh generations.
+                auto time = config.Time();
+                time.dt = .005;
+                time.cfl = .001;
+                std::vector<C::PhysicalStepLimit> reports;
+                const auto first = simulation.SelectPhysicalStep(time, reports);
+                CHECK(first > 0);
+                CHECK(first < time.dt);
+                CHECK(simulation.SelectPhysicalStep(time, reports) == doctest::Approx(first).epsilon(1e-13));
+                CHECK(simulation.Step() == step);
+            }
             REQUIRE(simulation.Advance(.005).accepted);
             CHECK(simulation.Step() == step + 1);
             CHECK(simulation.RankLinearWork().solves > 0);
             const auto packets = simulation.GetInterfaceDiagnostics();
             CHECK(packets.queryPoints > 0);
+            CHECK(packets.launches == packets.retirements);
+            CHECK(packets.bindings <= packets.launches);
             if (acm && config.Domains()[0].settings.equation.rans.model == "KOmegaWilcox" && step == 0)
                 CHECK(packets.meanFallbacks > 0);
             CHECK(simulation.GetOversetDiagnostics().epoch == uint64_t(step));
@@ -103,6 +119,7 @@ namespace
             if (acm)
                 CHECK(std::isfinite(simulation.GetOversetDiagnostics().endpointContinuityRMS));
             double wall = 1e100;
+            std::array<T::I, 2> coverage{};
             for (auto d : simulation.Placement().LocalDomains())
             {
                 const auto &domain = simulation.GetDomain(d);
@@ -110,7 +127,24 @@ namespace
                 CHECK(fv.Equation().HasRANS() == rans);
                 CHECK(fv.Equation().HasMixture() == (config.Domains()[d].settings.equation.eos == "idealGasMixture"));
                 if (d == 0 && rans)
+                {
                     wall = fv.Metrics().WallDistance()->LocalMinimumCellCenterDistance();
+                    const auto lease = fv.Metrics().WallDistance()->AcquireRead();
+                    const auto distances = lease.HostView();
+                    const auto metric = fv.Metrics().AcquireRead();
+                    bool valid = true;
+                    metric.VisitCells([&](const auto &view)
+                                      {
+                        for (T::I i=0; i<domain.Dofs().Space().OwnedRows(); ++i)
+                            if (view.IsActive(i))
+                            {
+                                const double value = distances.cellMean(i,0);
+                                const bool covered = distances.Covered(value);
+                                ++coverage[covered];
+                                valid &= covered ? value > 0 && value <= 1.00001 : value == DNDS::veryLargeReal;
+                            } });
+                    CHECK(valid);
+                }
                 const auto &stages = domain.LastImplicitStages();
                 REQUIRE_FALSE(stages.empty());
                 const auto &residual = stages.back().residual;
@@ -143,6 +177,9 @@ namespace
             if (rans)
             {
                 wall = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Min>(wall, mpi.comm);
+                MPI_Allreduce(MPI_IN_PLACE, coverage.data(), 2, MPI_INT64_T, MPI_SUM, mpi.comm);
+                CHECK(coverage[0] > 0);
+                CHECK(coverage[1] > 0);
                 CHECK(wall > 0);
                 CHECK(wall < 2); // A periodic all-fluid root alone would return the far-wall sentinel.
             }
@@ -212,6 +249,13 @@ TEST_CASE("Fitted CPU DITR preserves RANS rows and wall support across domain fi
     DNDS::MPIInfo mpi;
     mpi.setWorld();
     SUBCASE("ACM SA") { AdvancePair(PhysicsInput(mpi.size, true, "SA", 1, "Barth"), mpi, true); }
+    SUBCASE("ACM SA distributed material distance through motion and adaptation")
+    {
+        auto input = PhysicsInput(mpi.size, true, "SA", 1, "Barth");
+        for (int fg : {1, 2})
+            input["domains"][fg]["overrides"]["mesh"]["wallSearch"] = {{"backend", "distributedBVH"}};
+        AdvancePair(input, mpi, true);
+    }
     SUBCASE("ACM Wilcox") { AdvancePair(PhysicsInput(mpi.size, true, "KOmegaWilcox", 2, "none"), mpi, false); }
     SUBCASE("ACM SST split") { AdvancePair(PhysicsInput(mpi.size, true, "KOmegaSST", 2, "none", mpi.size > 1), mpi, false); }
     SUBCASE("gas SA") { AdvancePair(PhysicsInput(mpi.size, false, "SA", 1, "WBAP_Barth"), mpi, true); }

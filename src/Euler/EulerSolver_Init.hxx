@@ -209,7 +209,7 @@ namespace DNDS::Euler
             ownedForPrepare = Geom::ReadNativeMeshFromArchiveOwned(
                 mpi, Serializer::SerializerFactory(config.dataIOControl.meshPartitionedReaderType),
                 getPartitionedMeshInput(), config.dataIOControl.readMeshMode == 2,
-                config.dataIOControl.meshPartitionOptions);
+                config.dataIOControl.meshPartitionOptions, 1, true);
         OMP::set_full_parallel_OMP();
         auto prepared = Geom::PrepareNativeMeshForSolverOwned(std::move(ownedForPrepare), mpi, prepOpts);
         mesh = Geom::UnstructuredMesh::FromNative(mpi, std::move(prepared));

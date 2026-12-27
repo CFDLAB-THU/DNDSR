@@ -316,6 +316,131 @@ TEST_CASE("Numerical reductions on two GPUs use the selected transport")
     }
 }
 
+TEST_CASE("Directed correction keeps the reverse slot zero across value refreshes")
+{
+    if (mpi.size != 2)
+        return;
+    const auto device = R::Device::CUDA(DeviceOrdinal());
+    const auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    const A::DofSpace space(context, 2, 1, "directed two-domain oracle");
+    std::vector<std::vector<I>> send(2), receive(2);
+    send[1 - mpi.rank] = {1};
+    receive[1 - mpi.rank] = {0};
+    const auto route = R::RowTransferPlan::Known(context, 2, 1, send, receive);
+    constexpr int n = 5;
+    const auto equation = C::EquationSystem::Resolve(C::DomainSettings{}.equation);
+    R::EagerEngine engine;
+    const auto stream = engine.CreateStream(std::make_shared<R::CUDALauncher>(device.ordinal));
+    C::LinearExecution execution;
+    execution.streams = C::LinearExecution::Streams{stream, engine.CreateStream(std::make_shared<R::CUDALauncher>(device.ordinal))};
+    for (int mode : {0, 1, 2})
+    {
+        CAPTURE(mode);
+        if (mode && !A::AmgXPreconditioner::Available())
+            continue;
+        C::LinearMatrixOptions options;
+        options.rowMajorBlocks = true;
+        options.amgxNativeStorage = mode == 2;
+        options.indices = C::LinearIndexStorage::Int32;
+        auto problem = std::make_shared<C::LinearProblemContext>(space, n, std::vector<std::vector<I>>{{1, 2}, {0}}, std::vector<I>{1},
+                                                                 C::DiagonalStorage::Block, C::OffDiagonalStorage::Assembled, device, C::LinearSweepPartitions{}, options);
+        R::Array<real> strength(R::RowLayout::Dense(3, 1));
+        {
+            auto write = strength.Write();
+            for (int i = 0; i < 3; ++i)
+                write.View()(i, 0) = 1;
+        }
+        problem->SetGeometricWeights(strength.To(device));
+        const auto layout = R::RowLayout::Dense(2, n);
+        A::DofField<real> field(space, R::Array<real>(layout, device), R::Array<real>(R::RowLayout::Dense(1, n), device));
+        auto rhs = C::EquationDofs::Coupled(equation.Schema(), field);
+        const auto bind = [&](auto &part)
+        {
+            return R::PayloadPlan(route, part.Owned().Layout(), part.Ghost().Layout(), R::ElementSchema::Arithmetic<real>())
+                .Bind(part.Owned(), part.Ghost(), R::TransferTransport::DevicePacked);
+        };
+        C::LinearSolveSettings settings;
+        settings.method = mode ? "amgx" : "jacobi";
+        settings.amgMaxLevels = 1;
+        settings.stopping = "fixedCount";
+        settings.maxIterations = 2;
+        C::DofLinearSolver solver(problem, rhs, bind, settings, execution);
+        for (int update : {0, 1})
+        {
+            CAPTURE(update);
+            // Four scalar rows per component. Row one is a held donor on
+            // rank zero after the refresh. It has no receiving equation.
+            Eigen::Matrix4d matrix = Eigen::Matrix4d::Zero();
+            Eigen::Matrix<real, 4, n> exact;
+            for (int r = 0; r < 2; ++r)
+            {
+                const int i = 2 * r;
+                const bool held = update && !r;
+                matrix(i, i) = 3. + update;
+                matrix(i + 1, i + 1) = held ? 1. : 4.;
+                matrix(i, i + 1) = -.4 - .3 * update;
+                matrix(i, 3 - i) = -.8;
+                for (int c = 0; c < n; ++c)
+                {
+                    exact(i, c) = Exact(r, 0, c);
+                    exact(i + 1, c) = held ? 0 : Exact(r, 1, c);
+                }
+            }
+            const int i = 2 * mpi.rank;
+            const auto b = (matrix * exact).eval();
+            R::Array<real> diagonal(R::RowLayout::Dense(2, n * n)), off(R::RowLayout::Dense(3, n * n)), source(layout);
+            {
+                auto d = diagonal.Write(), a = off.Write(), s = source.Write();
+                for (int k = 0; k < n * n; ++k)
+                {
+                    const bool same = k % (n + 1) == 0;
+                    d.View()(0, k) = same ? matrix(i, i) : 0;
+                    d.View()(1, k) = same ? matrix(i + 1, i + 1) : 0;
+                    // The native table stores ghost blocks before the
+                    // local principal CSR. Upload uses logical CSR order.
+                    a.View()(mode == 2 ? 1 : 0, k) = same ? matrix(i, i + 1) : 0;
+                    a.View()(mode == 2 ? 0 : 1, k) = same ? matrix(i, 3 - i) : 0;
+                    a.View()(2, k) = 0;
+                }
+                for (int row = 0; row < 2; ++row)
+                    for (int c = 0; c < n; ++c)
+                        s.View()(row, c) = b(i + row, c);
+            }
+            problem->Diagonal().CopyFrom(diagonal, stream.Context()).Wait();
+            auto values = problem->OffDiagonal().Values();
+            values.CopyFrom(off, stream.Context()).Wait();
+            field.Owned().CopyFrom(source, stream.Context()).Wait();
+            const auto report = solver.Solve(rhs, {}, std::vector<real>(n, 1));
+            REQUIRE(report.usable);
+            CHECK(report.iterations == 2);
+            // Dense independent reference for the local principal smoother
+            // and two outer defect corrections, including the remote block.
+            Eigen::Matrix<real, 4, n> x = Eigen::Matrix<real, 4, n>::Zero();
+            for (int sweep = 0; sweep < 2; ++sweep)
+            {
+                const auto defect = (b - matrix * x).eval();
+                for (int r = 0; r < 2; ++r)
+                {
+                    const auto local = matrix.block<2, 2>(2 * r, 2 * r);
+                    Eigen::Matrix<real, 2, n> dx = Eigen::Matrix<real, 2, n>::Zero();
+                    for (int it = 0; it < (mode ? 8 : 1); ++it)
+                        dx += (mode ? .75 : 1.) * (local.diagonal().cwiseInverse().asDiagonal() * (defect.middleRows<2>(2 * r) - local * dx)).eval();
+                    x.middleRows<2>(2 * r) += dx;
+                }
+            }
+            const auto answer = solver.Solution().CoupledField().Owned().To(R::Device::Host());
+            const auto read = answer.Read();
+            for (int row = 0; row < 2; ++row)
+                for (int c = 0; c < n; ++c)
+                    CHECK(read.View()(row, c) == doctest::Approx(x(i + row, c)).epsilon(1.e-10).scale(1));
+            const auto reverse = values.To(R::Device::Host());
+            auto host = reverse.Read();
+            for (int k = 0; k < n * n; ++k)
+                CHECK(host.View()(2, k) == 0);
+        }
+    }
+}
+
 TEST_CASE("Rank-local AmgX upload extracts owned blocks and refreshes their values")
 {
     if (mpi.size != 2 || !A::AmgXPreconditioner::Available())

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "PreparedDomainGeometry.hpp"
+#include "OversetSizingProgress.hpp"
 #include "Geom/Interface/DistributedDonorPointRoute.hpp"
 
 namespace DNDS::Cauchy
@@ -39,6 +40,7 @@ namespace DNDS::Cauchy
 
     struct OversetDiagnostics
     {
+        OversetSizingProgress sizing;
         real seconds = 0, imbalanceBefore = 0, imbalance = 0, rhoBefore = 0, rho = 0;
         real rhoAnchorBefore = 0, rhoAnchor = 0;
         uint64_t migrated = 0, assemblies = 0;

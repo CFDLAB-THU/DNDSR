@@ -26,6 +26,17 @@ namespace DNDS::Geom
         unsigned _changes = 0;
         bool _closed = false;
 
+        // Detached coordinate and wall-vector publications share the same
+        // epoch validation and local commit. Their controllers perform the
+        // collective admission before committing any destination.
+        friend struct UnstructuredMesh;
+        friend struct WallDistanceBatch;
+        friend struct CoordinateEditBatch;
+        static std::shared_ptr<UnstructuredMeshState> PrepareGeometry(
+            const UnstructuredMesh &mesh, const std::shared_ptr<const UnstructuredMeshState> &prepared,
+            const Runtime::VersionStamp &stamp);
+        static void CommitGeometry(UnstructuredMesh &mesh, std::shared_ptr<UnstructuredMeshState> next, Runtime::Change changes);
+
         MeshEdit() = default;
         void Check() const;
         static void CheckRow(index row, index count);

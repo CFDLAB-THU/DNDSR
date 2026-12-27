@@ -10,7 +10,7 @@ namespace DNDS::CFV
     template <int dim>
     struct CartesianCellGeometryView
     {
-        Runtime::ArrayView<const uint32_t> keys;
+        Geom::GeometryRows<uint32_t, dim + 1> keys;
         Geom::Cartesian::CartesianRoot<dim> root;
         unsigned height = 0;
         index ownedCells = 0, localCells = 0;
@@ -19,7 +19,7 @@ namespace DNDS::CFV
 
         static CartesianCellGeometryView From(const Geom::Cartesian::CartesianMeshKernelView<dim> &mesh, bool radial = false)
         {
-            return {mesh.cellKeys, mesh.root, mesh.height, mesh.ownedCells, mesh.localCells, mesh.publicationIdentity, radial};
+            return {mesh.NumericalKeys(), mesh.root, mesh.height, mesh.ownedCells, mesh.localCells, mesh.publicationIdentity, radial};
         }
         void ValidateDevice(Runtime::Device device) const
         {
@@ -28,9 +28,8 @@ namespace DNDS::CFV
                                       keys.RowCount() == localCells && keys.Width() == dim + 1,
                                   "invalid Cartesian cell geometry projection");
         }
-        /// Delegate to Geom's canonical arithmetic, keeping one definition of
-        /// key/root mapping. Inlined workers eliminate unused descriptor fields.
-        DNDS_DEVICE_CALLABLE Geom::Cartesian::CartesianMeshKernelView<dim> Geometry() const
+        /// Explicit descriptor snapshot for consumers that need a mesh view.
+        DNDS_HD_INLINE Geom::Cartesian::CartesianMeshKernelView<dim> Geometry() const
         {
             Geom::Cartesian::CartesianMeshKernelView<dim> result;
             result.cellKeys = keys;
@@ -40,18 +39,20 @@ namespace DNDS::CFV
             result.localCells = localCells;
             return result;
         }
-        DNDS_DEVICE_CALLABLE real CellSide(index cell) const { return Geometry().CellSide(cell); }
-        DNDS_DEVICE_CALLABLE real CellVolume(index cell) const
+        DNDS_HD_INLINE Geom::Cartesian::CartesianCellMap<dim> CellMap() const & { return {keys, root, height}; }
+        Geom::Cartesian::CartesianCellMap<dim> CellMap() const && = delete;
+        DNDS_HD_INLINE real CellSide(index cell) const { return CellMap().CellSide(cell); }
+        DNDS_HD_INLINE real CellVolume(index cell) const
         {
-            const real volume = Geometry().CellVolume(cell);
+            const real volume = CellMap().CellVolume(cell);
             return axisymmetric ? volume * CellCenter(cell)[1] : volume;
         }
-        DNDS_DEVICE_CALLABLE Geom::Cartesian::Point<dim> CellCenter(index cell) const { return Geometry().CellCenter(cell); }
-        DNDS_DEVICE_CALLABLE Geom::tPoint CellBarycenter(index cell) const { return CartesianCellBarycenter<dim>(*this, cell, axisymmetric); }
-        DNDS_DEVICE_CALLABLE real CellJacobian(index cell) const { return Geometry().CellJacobian(cell); }
-        DNDS_DEVICE_CALLABLE Geom::Cartesian::Point<dim> CellPoint(index cell, const Geom::Cartesian::Point<dim> &reference) const
+        DNDS_HD_INLINE Geom::Cartesian::Point<dim> CellCenter(index cell) const { return CellMap().CellCenter(cell); }
+        DNDS_HD_INLINE Geom::tPoint CellBarycenter(index cell) const { return CartesianCellBarycenter<dim>(*this, cell, axisymmetric); }
+        DNDS_HD_INLINE real CellJacobian(index cell) const { return CellMap().CellJacobian(cell); }
+        DNDS_HD_INLINE Geom::Cartesian::Point<dim> CellPoint(index cell, const Geom::Cartesian::Point<dim> &reference) const
         {
-            return Geometry().CellPoint(cell, reference);
+            return CellMap().CellPoint(cell, reference);
         }
     };
 }

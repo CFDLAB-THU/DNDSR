@@ -9,6 +9,12 @@
 
 namespace DNDS::CFV::Detail
 {
+    enum class CartesianRadialStorage
+    {
+        AsPrepared,
+        PhysicalFP64
+    };
+
     /// Physical radial operator assembled in bounded worker-local scratch.
     /// Only one face's coupling/injection is live; no incidence map or radius
     /// class is published. Public arrays are column-major with leading modes.
@@ -25,7 +31,8 @@ namespace DNDS::CFV::Detail
         const CartesianFiniteVolumeView<dim> *geometry = nullptr;
         const CartesianReconstructionBankView<dim> *bank = nullptr;
         const CartesianRadialReconstructionParameters *parameters = nullptr;
-        Runtime::ArrayView<const real> boundaryWeights;
+        Geom::GeometryRows<real, 4> boundaryWeights;
+        bool raw = false;
 
         DNDS_DEVICE_CALLABLE real MomentCorrection(index material, int mode) const
         {
@@ -65,16 +72,18 @@ namespace DNDS::CFV::Detail
             value = stored;
             return true;
         }
+        template <bool ConsumeMatrix = false>
         DNDS_DEVICE_CALLABLE bool PrepareCell(const CartesianFiniteVolumeView<dim> &metric,
                                               const CartesianReconstructionBankView<dim> &shared,
-                                              const CartesianRadialReconstructionParameters &recipe, Runtime::ArrayView<const real> palette,
-                                              index material, bool wantInverse)
+                                              const CartesianRadialReconstructionParameters &recipe, Geom::GeometryRows<real, 4> palette,
+                                              index material, bool wantInverse, CartesianRadialStorage storage = CartesianRadialStorage::AsPrepared)
         {
             if constexpr (dim != 2)
                 return false;
             geometry = &metric;
             bank = &shared;
             parameters = &recipe;
+            raw = storage == CartesianRadialStorage::AsPrepared && recipe.raw;
             boundaryWeights = palette;
             cell = material;
             modes = bank->modes;
@@ -86,19 +95,29 @@ namespace DNDS::CFV::Detail
                 value = 0;
             for (auto &value : inverse)
                 value = 0;
-            const auto topology = metric.NumericalTopology();
-            for (rowsize slot = 0; slot < topology.Faces(cell).size(); ++slot)
-                if (!PrepareFace(slot, true))
+            const auto faces = metric.BorrowTopology().ActiveIncidences(cell);
+            for (rowsize slot = 0; slot < faces.size(); ++slot)
+                if (!PrepareFace(faces[slot], true))
                     return false;
             for (int entry = 0; entry < modes * modes; ++entry)
                 if (!std::isfinite(matrix[entry]))
                     return false;
             if (!wantInverse)
                 return true;
-            if (!Math::SmallFilteredInverse<MaxModes>(matrix.data(), modes, modes, inverse.data(),
-                                                      recipe.relativeCutoff, recipe.absoluteCutoff, diagnostics))
+            // Sweep and defect consume only the inverse. The next PrepareFace
+            // resets coupling, so both dense buffers can serve the Jacobi SVD.
+            // Other callers can still request the original physical matrix.
+            if constexpr (ConsumeMatrix)
+            {
+                if (!Math::SmallFilteredInverseWithWorkspace<MaxModes>(matrix.data(), modes, modes, inverse.data(),
+                                                                       recipe.relativeCutoff, recipe.absoluteCutoff, diagnostics,
+                                                                       matrix.data(), coupling.data()))
+                    return false;
+            }
+            else if (!Math::SmallFilteredInverse<MaxModes>(matrix.data(), modes, modes, inverse.data(),
+                                                           recipe.relativeCutoff, recipe.absoluteCutoff, diagnostics))
                 return false;
-            if (recipe.raw)
+            if (raw)
             {
                 if (recipe.inverseTriangle)
                     for (int column = 0; column < modes; ++column)
@@ -111,7 +130,7 @@ namespace DNDS::CFV::Detail
             }
             return true;
         }
-        DNDS_DEVICE_CALLABLE bool PrepareFace(rowsize slot, bool accumulateMatrix = false)
+        DNDS_DEVICE_CALLABLE bool PrepareFace(const Geom::TreeOverset::ActiveFaceIncidence &link, bool accumulateMatrix = false)
         {
             for (auto &value : coupling)
                 value = 0;
@@ -120,9 +139,8 @@ namespace DNDS::CFV::Detail
             for (auto &value : injection)
                 value = 0;
             const auto &mesh = geometry->mesh;
-            const auto topology = geometry->NumericalTopology();
-            const index face = topology.Faces(cell)[slot], other = topology.Other(cell, face, slot);
-            const unsigned side = topology.Back(cell, face, slot) ? 0 : 1;
+            const index face = link.face, other = link.neighbor;
+            const unsigned side = link.back ? 0 : 1;
             const bool boundary = other == UnInitIndex;
             const real ownHalf = .5 * mesh.CellSide(cell);
             const auto periodic = geometry->Periodic();
@@ -146,7 +164,7 @@ namespace DNDS::CFV::Detail
                 return false;
             if (boundary)
             {
-                const index boundaryClass = index(bank->BoundaryClass(topology.Zone(cell, face, slot))) - 1;
+                const index boundaryClass = index(bank->BoundaryClass(link.zone)) - 1;
                 if (boundaryClass < 0 || boundaryClass >= boundaryWeights.RowCount() || boundaryWeights.Width() != 4)
                     return false;
                 for (int order = 0; order <= bank->degree; ++order)
@@ -237,7 +255,7 @@ namespace DNDS::CFV::Detail
             {
                 if (!std::isfinite(coupling[entry]))
                     return false;
-                if (!accumulateMatrix && parameters->raw && parameters->rawBFP32 && !Narrow(coupling[entry]))
+                if (!accumulateMatrix && raw && parameters->rawBFP32 && !Narrow(coupling[entry]))
                     return false;
             }
             for (int mode = 0; mode < modes; ++mode)
@@ -250,7 +268,7 @@ namespace DNDS::CFV::Detail
         }
         DNDS_DEVICE_CALLABLE bool ProjectFace(bool quantizedMaps)
         {
-            if (parameters->raw)
+            if (raw)
                 return true;
             real scratch[MaxModes]{};
             for (int column = 0; column < modes; ++column)
@@ -299,10 +317,10 @@ namespace DNDS::CFV::Detail
             return false;
         const auto &recipe = plan.radialParameters(0, 0);
         CartesianRadialReconstructionRow<dim> row;
-        if (!row.PrepareCell(plan.geometry, plan.bank, recipe, plan.radialBoundaryWeights, cell, true))
+        if (!row.template PrepareCell<true>(plan.geometry, plan.bank, recipe, plan.radialBoundaryWeights, cell, true))
             return false;
-        const auto topology = plan.geometry.NumericalTopology();
-        const auto faces = topology.Faces(cell);
+        const auto topology = plan.geometry.BorrowTopology();
+        const auto faces = topology.ActiveIncidences(cell);
         const real penalty = Limited ? plan.alpha(cell, 0) : 0;
         const real scale = plan.relaxation * (1 - penalty);
         constexpr int Chunk = 4;
@@ -312,10 +330,10 @@ namespace DNDS::CFV::Detail
             const index count = std::min(index(Chunk), plan.components - firstComponent);
             for (rowsize slot = 0; slot < faces.size(); ++slot)
             {
-                const index face = faces[slot], neighbor = topology.Other(cell, face, slot);
+                const index face = faces[slot].face, neighbor = faces[slot].neighbor;
                 if (neighbor == cell)
                     continue;
-                if (!row.PrepareFace(slot) || !row.ProjectFace(plan.quantizedSweepMaps))
+                if (!row.PrepareFace(faces[slot]) || !row.ProjectFace(plan.quantizedSweepMaps))
                     return false;
                 index boundaryRow = -1;
                 if (neighbor == UnInitIndex)

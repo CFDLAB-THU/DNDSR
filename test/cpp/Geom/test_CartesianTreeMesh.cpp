@@ -2,6 +2,7 @@
 #include "doctest.h"
 #include "Geom/Cartesian/CartesianTreeMesh.hpp"
 #include "Geom/Cartesian/CartesianCellSpace.hpp"
+#include "Geom/Cartesian/CartesianActiveSpace.hpp"
 #include "Geom/Cartesian/CartesianAdjacency.hpp"
 #include "Geom/Cartesian/RootQueryGeometry.hpp"
 #include "Geom/Access/MeshFacade.hpp"
@@ -439,10 +440,17 @@ static void CheckSizeUpdate(D::SfcOrdering order)
     C::SizeUpdateCounters first;
     const auto mesh = C::PrepareSizeUpdate<dim>(initial, root, field, 1, settings, {}, &first);
     C::SizeUpdateCounters initialization;
-    const auto initialized = C::InitializeTree<dim>(context, 5, order, root, field, 1, settings, &initialization);
+    // Exercise exact post-cut occupancy explicitly. Adaptive construction
+    // is allowed to retain a skew below its configured threshold.
+    auto uniformCuts = settings;
+    uniformCuts.construction.mode = DNDS::Geom::DyadicTree::ConstructionMode::Always;
+    const auto initialized = C::InitializeTree<dim>(context, 5, order, root, field, 1, uniformCuts, &initialization);
+    const auto adaptive = C::InitializeTree<dim>(context, 5, order, root, field, 1, settings);
     const auto initializedCount = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(uint64_t(initialized.OwnedCount()), context->Communicator());
     const uint64_t perRankCeiling = (initializedCount + uint64_t(mpi.size) - 1) / uint64_t(mpi.size);
     CHECK(uint64_t(initialized.OwnedCount()) <= perRankCeiling);
+    CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(uint64_t(adaptive.OwnedCount()), context->Communicator()) == initializedCount);
+    CHECK(5 * uint64_t(adaptive.OwnedCount()) <= 7 * perRankCeiling);
     CHECK(initialization.peakLocalLeaves <= (1u << dim) * std::max(uint64_t(1), perRankCeiling));
     const auto initializedBytes = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(initialization.migration.sentBytes, context->Communicator());
     if (mpi.size > 1)
@@ -880,6 +888,181 @@ TEST_CASE("Cartesian archives preserve compact keys holes roots and read partiti
         CheckArchive<2>(order);
         CheckArchive<3>(order);
     }
+}
+
+TEST_CASE("Cartesian compact numbering and projected periodic faces preserve leaf geometry")
+{
+    namespace O = DNDS::Geom::TreeOverset;
+    using I = DNDS::index;
+    const auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    C::PeriodicAxes<2> periodic;
+    periodic.enabled[0] = periodic.enabled[1] = true;
+    auto tree = D::DistributedDyadicTree<2>::Uniform(context, 4, 2, D::SfcOrdering::Morton);
+    const auto mesh = C::CartesianTreeMesh<2>::Build(tree, {}, nullptr, {}, periodic);
+    const auto leaves = C::CartesianCellSpace<2>::Build(mesh);
+    const auto originalRead = mesh.AcquireRead();
+    const auto original = originalRead.View();
+    const auto selected = [&](I owner, I row)
+    { return !(mpi.size > 1 && owner == 0) && row % 2 == 0; };
+    std::vector<uint8_t> first(size_t(original.ownedCells)), second(size_t(original.ownedCells));
+    for (I leaf = 0; leaf < original.ownedCells; ++leaf)
+    {
+        first[size_t(leaf)] = selected(mpi.rank, leaf);
+        second[size_t(leaf)] = !first[size_t(leaf)];
+    }
+    const auto mask = std::make_shared<const int>(1);
+    auto makeFaces = [&](const std::vector<uint8_t> &flags)
+    {
+        return O::ActiveCellFaces::Prepare(context, leaves.Cells(), original.Incidence(), flags, {}, mesh.Publication(), mask, [] {});
+    };
+    const auto firstFaces = makeFaces(first);
+    const auto secondFaces = makeFaces(second);
+    const auto numbering = C::CartesianCellNumbering::Build(firstFaces);
+    const auto opposite = C::CartesianCellNumbering::Build(secondFaces);
+    CHECK(numbering.Publication() != opposite.Publication());
+    CHECK_FALSE(numbering.IsIdentity());
+    if (mpi.size > 1 && mpi.rank == 0)
+        CHECK(numbering.Cells().NumOwned() == 0);
+    std::vector<uint8_t> all(size_t(original.ownedCells), 1);
+    const auto unionNumbering = C::CartesianCellNumbering::Build(leaves.Cells(), all);
+    CHECK(unionNumbering.IsIdentity());
+    CHECK(unionNumbering.Cells().SameOrder(leaves.Cells()));
+
+    // One round contains both filters on a shared leaf order, an unused
+    // slot, the identity map and a member with no active cells anywhere.
+    using Numbering = C::CartesianCellNumbering;
+    std::vector<uint8_t> none(all.size());
+    std::vector<std::optional<Numbering::Input>> slots(5);
+    slots[0].emplace(firstFaces);
+    slots[2].emplace(leaves.Cells(), second);
+    slots[3].emplace(leaves.Cells(), all);
+    slots[4].emplace(leaves.Cells(), none);
+    auto invalid = first;
+    if (mpi.rank == 0)
+        invalid.push_back(1);
+    slots[0].emplace(leaves.Cells(), invalid);
+    CHECK_THROWS(Numbering::BuildBatch(mpi, slots, context));
+    slots[0].emplace(firstFaces);
+    const auto grouped = Numbering::BuildBatch(mpi, slots, context);
+    REQUIRE(grouped.size() == slots.size());
+    CHECK_FALSE(grouped[1]);
+    REQUIRE(grouped[0]);
+    REQUIRE(grouped[2]);
+    REQUIRE(grouped[3]);
+    REQUIRE(grouped[4]);
+    CHECK(grouped[3]->Cells().SameOrder(leaves.Cells()));
+    CHECK(grouped[4]->Cells().NumGlobal() == 0);
+    for (const auto &[slot, expected] : {std::pair{0, numbering}, std::pair{2, opposite}})
+    {
+        const auto &actual = *grouped[slot];
+        REQUIRE(actual.Cells().NumLocal() == expected.Cells().NumLocal());
+        for (I row = 0; row < expected.Cells().NumLocal(); ++row)
+        {
+            CHECK(actual.CellToLeaf(row) == expected.CellToLeaf(row));
+            CHECK(actual.Cells().LocalToGlobal(row) == expected.Cells().LocalToGlobal(row));
+        }
+        // Validate both directions against an independently discovered
+        // pull of exactly the selected remote compact rows.
+        const auto &cells = actual.Cells();
+        std::vector<I> wanted;
+        for (I row = cells.NumOwned(); row < cells.NumLocal(); ++row)
+            wanted.push_back(cells.LocalToGlobal(row));
+        const auto reference = cells.WithGhosts(std::move(wanted)).DescribeRowTransfer(*context);
+        const auto rows = cells.DescribeRowTransfer(*context);
+        CHECK(rows.send == reference.send);
+        CHECK(rows.receive == reference.receive);
+    }
+
+    const auto identity = C::CartesianActiveSpace<2>::Build(leaves, unionNumbering);
+    const auto identityRead = identity.AcquireRead();
+    CHECK(identityRead.View().cellKeys.data == original.cellKeys.data);
+    const auto unionFirst = firstFaces.Project(unionNumbering);
+    const auto unionSecond = secondFaces.Project(unionNumbering);
+    CHECK(unionFirst.Publication() != unionSecond.Publication());
+    const auto unionFirstRead = unionFirst.AcquireRead();
+    const auto unionSecondRead = unionSecond.AcquireRead();
+    for (I leaf = 0; leaf < original.localCells; ++leaf)
+        CHECK(unionFirstRead.View().IsActive(leaf) != unionSecondRead.View().IsActive(leaf));
+
+    // Derive each owner's compact ordinal independently from the material
+    // owner row, including an entirely inactive rank and preceding holes.
+    for (I leaf = 0; leaf < original.localCells; ++leaf)
+    {
+        const I owner = original.cellOwners(leaf, 0), ownerLeaf = original.cellOwners(leaf, 1);
+        const auto cell = numbering.LeafToCell(leaf);
+        if (!selected(owner, ownerLeaf))
+        {
+            CHECK(cell == DNDS::UnInitIndex);
+            continue;
+        }
+        REQUIRE(cell != DNDS::UnInitIndex);
+        CHECK(numbering.CellToLeaf(cell) == leaf);
+        I expectedRow = 0;
+        for (I prior = 0; prior < ownerLeaf; ++prior)
+            expectedRow += selected(owner, prior);
+        const auto global = numbering.Cells().LocalToGlobal(cell);
+        CHECK(numbering.Cells().Owner(global) == owner);
+        CHECK(numbering.Cells().OwnerLocalRow(global) == expectedRow);
+    }
+    const auto projected = C::CartesianActiveSpace<2>::Build(leaves, numbering);
+    const auto projectedRead = projected.AcquireRead();
+    const auto view = projectedRead.View();
+    view.ValidateDevice(R::Device::Host());
+    const auto firstRead = firstFaces.AcquireRead();
+    const auto rawFaces = firstRead.View();
+    const auto active = firstFaces.Project(numbering);
+    const auto activeRead = active.AcquireRead();
+    const auto compactFaces = activeRead.View();
+    I solidParents = 0, periodicIncidences = 0;
+    for (I cell = 0; cell < view.ownedCells; ++cell)
+    {
+        const I leaf = numbering.CellToLeaf(cell);
+        CHECK(view.CellKey(cell) == original.CellKey(leaf));
+        const auto a = compactFaces.CellFaces(cell), b = rawFaces.CellFaces(leaf);
+        REQUIRE(a.size() == b.size());
+        for (I slot = 0; slot < I(a.size()); ++slot)
+        {
+            const auto &item = a[slot];
+            CHECK(item.face == b[slot].face);
+            CHECK(item.slot == b[slot].slot);
+            CHECK(item.back == b[slot].back);
+            CHECK(item.kind == b[slot].kind);
+            CHECK(item.zone == b[slot].zone);
+            CHECK(view.FaceParentSlot(cell, slot) == original.FaceParentSlot(leaf, slot));
+            const auto parent = view.FaceParentSlot(cell, slot);
+            const auto rawOther = original.FaceCells(item.face)[1 - parent];
+            const auto other = view.FaceCells(item.face)[1 - parent];
+            if (rawOther != DNDS::UnInitIndex)
+            {
+                CHECK(view.CellKey(other) == original.CellKey(rawOther));
+                if (numbering.LeafToCell(rawOther) == DNDS::UnInitIndex)
+                {
+                    CHECK(other >= view.localCells);
+                    CHECK_FALSE(compactFaces.IsActive(other));
+                    ++solidParents;
+                }
+                else
+                    CHECK(other == numbering.LeafToCell(rawOther));
+            }
+            if (view.IsPeriodicFace(item.face))
+                ++periodicIncidences;
+            if (item.kind == O::ActiveFaceKind::Neighbor)
+                CHECK(item.neighbor == numbering.LeafToCell(b[slot].neighbor));
+        }
+    }
+    CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(solidParents, mpi.comm) > 0);
+    CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(periodicIncidences, mpi.comm) > 0);
+    const auto allFaces = makeFaces(all);
+    bool missing = false;
+    for (I leaf = 0; leaf < original.localCells; ++leaf)
+        missing |= numbering.LeafToCell(leaf) == DNDS::UnInitIndex;
+    if (missing)
+        CHECK_THROWS(allFaces.Project(numbering));
+    bool firstPresent = false;
+    for (I leaf = 0; leaf < original.localCells; ++leaf)
+        firstPresent |= rawFaces.IsActive(leaf);
+    if (firstPresent)
+        CHECK_THROWS(firstFaces.Project(opposite));
 }
 
 int main(int argc, char **argv)

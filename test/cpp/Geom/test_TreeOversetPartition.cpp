@@ -5,6 +5,10 @@
 #include "Geom/TreeOverset/TreeOversetManager.hpp"
 #include "Geom/TreeOverset/ActiveAssembly.hpp"
 #include "Geom/TreeOverset/ActiveMeshRead.hpp"
+#include "Geom/Setup/EntityHaloBatch.hpp"
+#include "Geom/Setup/IdRowBatch.hpp"
+#include "Geom/Setup/MeshPhases.hpp"
+#include "Geom/Setup/PartitionCounts.hpp"
 #include "Geom/TreeOverset/OversetTransition.hpp"
 #include "Geom/TreeOverset/OversetFaceGeometryPlan.hpp"
 #include "Geom/Unstructured/NativeMeshBuilder.hpp"
@@ -15,10 +19,387 @@
 #include <numeric>
 #include <optional>
 #include <stdexcept>
+#include <string_view>
 
 #include "TreeOversetFixture.hpp"
 
 static DNDS::MPIInfo world;
+
+namespace
+{
+    // Observe real MPI calls between joint admission and the FG capture
+    // checkpoint. The production coordinator has no tracing callback.
+    struct MigrationTrace
+    {
+        MPI_Comm comm = MPI_COMM_NULL;
+        MPI_Request counts = MPI_REQUEST_NULL;
+        int width = 0, starts = 0, earlyWaits = 0;
+        bool membershipInFlight = false, captured = false;
+
+        void Membership(MPI_Comm group)
+        {
+            if (comm == group && counts != MPI_REQUEST_NULL)
+                membershipInFlight = true;
+        }
+    };
+    thread_local MigrationTrace placementTrace;
+
+    // The joined recut posts one transient two-way FG activity payload.
+    // Both Cartesian row request tables must be built before its first
+    // receive retires. No assumption about MPI progress or wall time.
+    struct HandoffTrace
+    {
+        MPI_Comm comm = MPI_COMM_NULL;
+        MPI_Request first = MPI_REQUEST_NULL;
+        int routes = 0;
+        bool retired = false;
+    };
+    thread_local HandoffTrace handoffTrace;
+
+    struct TraceHandoff
+    {
+        explicit TraceHandoff(MPI_Comm comm) { handoffTrace = HandoffTrace{comm}; }
+        ~TraceHandoff() { handoffTrace = {}; }
+    };
+
+    struct TracePlacement
+    {
+        explicit TracePlacement(MPI_Comm comm) { placementTrace = MigrationTrace{comm}; }
+        ~TracePlacement() { placementTrace = {}; }
+    };
+}
+
+extern "C" int MPI_Ialltoall(const void *send, int sendCount, MPI_Datatype sendType, void *receive, int receiveCount,
+                             MPI_Datatype receiveType, MPI_Comm comm, MPI_Request *request)
+{
+    const auto status = PMPI_Ialltoall(send, sendCount, sendType, receive, receiveCount, receiveType, comm, request);
+    if (placementTrace.comm == comm && !placementTrace.width && send == MPI_IN_PLACE && receiveType == DNDS::DNDS_MPI_INDEX)
+    {
+        placementTrace.width = receiveCount;
+        placementTrace.counts = *request;
+    }
+    return status;
+}
+
+extern "C" int MPI_Allgather(const void *send, int sendCount, MPI_Datatype sendType, void *receive, int receiveCount,
+                             MPI_Datatype receiveType, MPI_Comm comm)
+{
+    placementTrace.Membership(comm);
+    return PMPI_Allgather(send, sendCount, sendType, receive, receiveCount, receiveType, comm);
+}
+
+extern "C" int MPI_Iallgather(const void *send, int sendCount, MPI_Datatype sendType, void *receive, int receiveCount,
+                              MPI_Datatype receiveType, MPI_Comm comm, MPI_Request *request)
+{
+    placementTrace.Membership(comm);
+    return PMPI_Iallgather(send, sendCount, sendType, receive, receiveCount, receiveType, comm, request);
+}
+
+extern "C" int MPI_Wait(MPI_Request *request, MPI_Status *status)
+{
+    if (placementTrace.comm != MPI_COMM_NULL && placementTrace.counts == *request)
+        placementTrace.counts = MPI_REQUEST_NULL;
+    return PMPI_Wait(request, status);
+}
+
+extern "C" int MPI_Startall(int count, MPI_Request requests[])
+{
+    if (placementTrace.comm != MPI_COMM_NULL && !placementTrace.captured && count)
+        ++placementTrace.starts;
+    return PMPI_Startall(count, requests);
+}
+
+extern "C" int MPI_Irecv(void *buffer, int count, MPI_Datatype type, int source, int tag, MPI_Comm comm, MPI_Request *request)
+{
+    const int status = PMPI_Irecv(buffer, count, type, source, tag, comm, request);
+    if (handoffTrace.comm == comm && handoffTrace.first == MPI_REQUEST_NULL && !handoffTrace.retired)
+        handoffTrace.first = *request;
+    return status;
+}
+
+extern "C" int MPI_Alltoallv(const void *send, const int sendCounts[], const int sendOffsets[], MPI_Datatype sendType,
+                             void *receive, const int receiveCounts[], const int receiveOffsets[], MPI_Datatype receiveType,
+                             MPI_Comm comm)
+{
+    if (handoffTrace.comm == comm && handoffTrace.first != MPI_REQUEST_NULL)
+        ++handoffTrace.routes;
+    return PMPI_Alltoallv(send, sendCounts, sendOffsets, sendType, receive, receiveCounts, receiveOffsets, receiveType, comm);
+}
+
+extern "C" int MPI_Waitall(int count, MPI_Request requests[], MPI_Status statuses[])
+{
+    if (placementTrace.comm != MPI_COMM_NULL && !placementTrace.captured && placementTrace.starts)
+        ++placementTrace.earlyWaits;
+    if (handoffTrace.first != MPI_REQUEST_NULL && count && std::find(requests, requests + count, handoffTrace.first) != requests + count)
+    {
+        handoffTrace.first = MPI_REQUEST_NULL;
+        handoffTrace.retired = true;
+    }
+    return PMPI_Waitall(count, requests, statuses);
+}
+
+namespace
+{
+    struct PhaseProbe
+    {
+        using Counts = G::Setup::PartitionCounts<2>;
+        int slot;
+        std::vector<int> &trace;
+        Counts counts;
+        void Prepare()
+        {
+            trace.push_back(10 + slot);
+            counts.Prepare(world.size);
+            for (int i = 0; i <= world.rank; ++i)
+                counts.Add(0, world.rank, slot);
+            counts.Add(1, world.rank, world.rank);
+            counts.Seal();
+        }
+        void Consume()
+        {
+            trace.push_back(40 + slot);
+            const auto total = world.size * (world.size + 1) / 2;
+            CHECK(counts.totals[2 * slot] == total);
+            CHECK(counts.inclusive[2 * slot] == (world.rank + 1) * (world.rank + 2) / 2);
+            CHECK(counts.LocalOnly(1));
+            for (int peer = 0; peer < world.size; ++peer)
+                CHECK(counts.incoming[2 * peer] == (world.rank == slot ? peer + 1 : 0));
+        }
+        void Reject()
+        {
+            if (!world.rank && slot == 1)
+                throw std::runtime_error("last member rejected");
+        }
+    };
+
+    struct ProbeBatch
+    {
+        const DNDS::MPIInfo &control;
+        std::vector<std::reference_wrapper<PhaseProbe>> members;
+        std::vector<int> &trace;
+    };
+
+    struct ProbeExchange
+    {
+        PhaseProbe::Counts::Round round;
+        std::vector<int> &trace;
+        static ProbeExchange Submit(ProbeBatch &batch)
+        {
+            ProbeExchange operation{{batch.control, batch.members.size()}, batch.trace};
+            for (PhaseProbe &mesh : batch.members)
+            {
+                batch.trace.push_back(20 + mesh.slot);
+                operation.round.Post(batch.control.comm, mesh.counts);
+            }
+            return operation;
+        }
+        void Wait()
+        {
+            trace.push_back(30);
+            round.Wait();
+        }
+    };
+}
+
+TEST_CASE("Typed mesh phases submit every group before waiting and reject before any post")
+{
+    if (world.size < 2)
+        return;
+    std::vector<int> trace;
+    trace.reserve(14);
+    PhaseProbe a{0, trace, {}}, b{1, trace, {}};
+    ProbeBatch batch{world, {a, b}, trace};
+    using Count = G::Setup::MeshPhase<&PhaseProbe::Prepare, ProbeExchange, &PhaseProbe::Consume>;
+    G::Setup::RunMeshPhases<Count, Count>(batch);
+    const std::vector<int> expected{10, 11, 20, 21, 30, 40, 41, 10, 11, 20, 21, 30, 40, 41};
+    CHECK(trace == expected);
+    trace.clear();
+    using Rejected = G::Setup::MeshPhase<&PhaseProbe::Reject, ProbeExchange>;
+    CHECK_THROWS(G::Setup::RunMeshPhases<Rejected>(batch));
+    CHECK(trace.empty());
+}
+
+TEST_CASE("Grouped persistent IDs match exact rows in independent, reversed and sparse memberships")
+{
+    using I = DNDS::index;
+    using Array = R::Array<I>;
+    using G::Setup::BuildIdRows;
+    using G::Setup::IdRowInput;
+    const auto control = R::CommunicationContext::Duplicate(world.comm);
+    MPI_Comm even = MPI_COMM_NULL;
+    MPI_Comm_split(world.comm, world.rank % 2 ? MPI_UNDEFINED : 0, world.size - world.rank, &even);
+    std::shared_ptr<R::CommunicationContext> subset;
+    if (even != MPI_COMM_NULL)
+    {
+        subset = R::CommunicationContext::Duplicate(even);
+        MPI_Comm_free(&even);
+    }
+
+    // Slot 1 is an overlapping subset. Slots 0 and 2 intentionally use the
+    // same communicator and IDs, with different target orders and data.
+    // Slot 3 is absent everywhere, and slot 4 is a typed empty input.
+    const std::array<std::shared_ptr<R::CommunicationContext>, 5> groups{control, subset, control, {}, control};
+    std::vector<std::optional<IdRowInput>> inputs(groups.size());
+    std::array<Array, 5> source, target, payload;
+    const auto rows = [](int rank, int size)
+    { return size > 1 && rank == 0 ? 0 : 3; };
+    const auto key = [](int owner, I row)
+    { return INT64_MAX - I(4) * owner - row; };
+    for (size_t k = 0; k < groups.size(); ++k)
+        if (groups[k])
+        {
+            const DNDS::MPIInfo member(groups[k]->Communicator());
+            const int owner = (member.rank + 1) % member.size;
+            const int sends = k == 4 ? 0 : rows(member.rank, member.size);
+            const int receives = k == 4 ? 0 : rows(owner, member.size);
+            source[k] = Array(R::RowLayout::Dense(sends, 1));
+            target[k] = Array(R::RowLayout::Dense(receives, 1));
+            payload[k] = Array(R::RowLayout::Dense(sends, 1));
+            auto ids = source[k].Write(), values = payload[k].Write(), requests = target[k].Write();
+            for (I i = 0; i < sends; ++i)
+            {
+                ids.View()(i, 0) = key(member.rank, i);
+                values.View()(i, 0) = I(k) * 100000 + 4 * member.rank + i;
+            }
+            for (I i = 0; i < receives; ++i)
+                requests.View()(i, 0) = key(owner, k == 2 ? i : 2 - i);
+            inputs[k].emplace(IdRowInput{groups[k], source[k], target[k]});
+        }
+    const auto routes = BuildIdRows(world, control, inputs);
+    REQUIRE(routes.size() == groups.size());
+    for (size_t k = 0; k < groups.size(); ++k)
+    {
+        REQUIRE(bool(routes[k]) == bool(groups[k]));
+        if (!routes[k])
+            continue;
+        const DNDS::MPIInfo member(groups[k]->Communicator());
+        const int owner = (member.rank + 1) % member.size;
+        Array result(R::RowLayout::Dense(target[k].RowCount(), 1));
+        R::PayloadPlan(*routes[k], payload[k].Layout(), result.Layout(), R::ElementSchema::For<I>())
+            .Bind(payload[k], result)
+            .Begin()
+            .Wait();
+        const auto read = result.Read();
+        for (I i = 0; i < result.RowCount(); ++i)
+            CHECK(read.View()(i, 0) == I(k) * 100000 + 4 * owner + (k == 2 ? i : 2 - i));
+    }
+}
+
+TEST_CASE("Grouped ID directory rejects malformed keys collectively and permits repeated gathers")
+{
+    using I = DNDS::index;
+    using G::Setup::BuildIdRows;
+    using G::Setup::IdRowInput;
+    const auto control = R::CommunicationContext::Duplicate(world.comm);
+    R::Array<I> source(R::RowLayout::Dense(2, 1)), target(R::RowLayout::Dense(2, 1));
+    {
+        auto ids = source.Write(), requests = target.Write();
+        for (I row = 0; row < 2; ++row)
+            ids.View()(row, 0) = requests.View()(row, 0) = 2 * world.rank + row;
+    }
+    std::vector<std::optional<IdRowInput>> inputs(2);
+    inputs[1].emplace(IdRowInput{control, source, target, false});
+    if (world.rank == 0)
+        target.Write().View()(1, 0) = 2 * world.size;
+    CHECK_THROWS(BuildIdRows(world, control, inputs));
+    if (world.rank == 0)
+        target.Write().View()(1, 0) = 0;
+    CHECK_NOTHROW(BuildIdRows(world, control, inputs));
+    inputs[1]->requireBijection = true;
+    CHECK_THROWS(BuildIdRows(world, control, inputs));
+    inputs[1]->requireBijection = false;
+    if (world.rank == 0)
+        source.Write().View()(1, 0) = world.size > 1 ? 2 : 0;
+    CHECK_THROWS(BuildIdRows(world, control, inputs));
+    if (world.rank == 0)
+    {
+        source.Write().View()(1, 0) = 1;
+        target.Write().View()(1, 0) = 1;
+    }
+    inputs[1]->requireBijection = true;
+    CHECK_NOTHROW(BuildIdRows(world, control, inputs));
+}
+
+TEST_CASE("A joint geometry halo preserves distinct mesh numbering with reversed and absent owners")
+{
+    using Rows = G::Setup::EntityHaloRows<double, 4>;
+    const auto control = R::CommunicationContext::Duplicate(world.comm);
+    std::array<MPI_Comm, 3> communicators{};
+    std::array<std::optional<G::EntitySpace>, 3> spaces;
+    std::vector<std::optional<Rows>> fields(3);
+    for (int i = 0; i < 3; ++i)
+    {
+        const bool member = i != 1 || world.rank % 2 == 0;
+        MPI_Comm_split(world.comm, member ? 0 : MPI_UNDEFINED, i == 0 ? world.size - world.rank : world.rank, &communicators[i]);
+        if (!member)
+            continue;
+        const DNDS::MPIInfo domain(communicators[i]);
+        const auto owned = G::EntitySpace::CreateOwned(G::EntityKind::Node, domain,
+                                                       domain.size > 1 && domain.rank == i % domain.size ? 0 : domain.rank + 2);
+        // Tiny independent oracle. Pull every remote row and check it by
+        // global ID rather than reconstructing the coordinator's offsets.
+        std::vector<DNDS::index> remote;
+        for (DNDS::index row = 0; row < owned.NumGlobal(); ++row)
+            if (owned.Owner(row) != domain.rank)
+                remote.push_back(row);
+        spaces[i].emplace(owned.WithGhosts(std::move(remote)));
+        auto &slot = fields[i].emplace(Rows{*spaces[i], communicators[i], owned.NumOwned() ? (i == 2 ? 4u : 2u) : 0u, {}});
+        for (DNDS::index row = 0; row < owned.NumOwned(); ++row)
+        {
+            const double id = 10000 * i + owned.LocalToGlobal(row);
+            slot.values.push_back({id, -id, id + 1, id + 2});
+        }
+    }
+    G::Setup::EntityHaloBatch::Exchange(control, fields);
+    for (int i = 0; i < 3; ++i)
+    {
+        if (!spaces[i])
+            continue;
+        const auto &slot = *fields[i];
+        CHECK(slot.columns == (i == 2 ? 4 : 2));
+        REQUIRE(slot.values.size() == size_t(spaces[i]->NumLocal()));
+        for (DNDS::index row = 0; row < spaces[i]->NumLocal(); ++row)
+        {
+            const double id = 10000 * i + spaces[i]->LocalToGlobal(row);
+            CHECK(slot.values[row] == std::array<double, 4>{id, -id, id + 1, id + 2});
+        }
+    }
+    // Explicit lookup can request a different subset and ordering from a
+    // published ghost list. Exercise repeated keys, send-only ranks and
+    // one slot absent on every member in this round.
+    using Halo = G::Setup::EntityHaloBatch;
+    std::vector<Halo::IndexLookup> requests(4);
+    std::array<std::vector<DNDS::index>, 3> ownedKeys, pulls;
+    std::vector<DNDS::index> expected;
+    for (int i = 0; i < 3; ++i)
+        if (spaces[i])
+        {
+            const auto &space = *spaces[i];
+            for (DNDS::index row = 0; row < space.NumOwned(); ++row)
+                ownedKeys[i].push_back(10000 * i + space.LocalToGlobal(row));
+            if (world.rank || world.size == 1)
+                pulls[i] = {space.NumGlobal() - 1, 0, space.NumGlobal() - 1};
+            for (auto g : pulls[i])
+                expected.push_back(10000 * i + g);
+            requests[i] = {std::cref(space), communicators[i], std::cref(ownedKeys[i]), std::cref(pulls[i])};
+        }
+    auto lookup = Halo::BeginLookup(control, requests);
+    for (auto &input : ownedKeys)
+        input.clear();
+    for (auto &keys : pulls)
+        keys.clear();
+    const auto replies = lookup.Wait();
+    REQUIRE(replies.RowCount() == expected.size());
+    const auto read = replies.Read();
+    for (size_t i = 0; i < expected.size(); ++i)
+        CHECK(read.View()(i, 0) == expected[i]);
+    fields.clear();
+    for (auto &space : spaces)
+        space.reset();
+    for (auto &comm : communicators)
+        if (comm != MPI_COMM_NULL)
+            MPI_Comm_free(&comm);
+}
 
 static NativeFixture MappedFixture(const DNDS::MPIInfo &mpi)
 {
@@ -251,8 +632,14 @@ TEST_CASE("Unified curve proposal predicts actual native mesh and field redistri
                 initialActivity[size_t(snapshot.cells[row].persistentId - 100)] = read.View()(row, 0);
         }
         DNDS::MPI::AllreduceInPlace<DNDS::MPI::Reduction::Sum>(initialActivity, world.comm);
-        const auto proposal = O::UnifiedPartition<2>::Prepare(initial);
-        const O::PartitionWeights weights;
+        O::PartitionWeights weights;
+        // Break the centered fixture's symmetry on the second pass to
+        // guarantee real BG migration for every multi-rank run.
+        if (order == D::SfcOrdering::Hilbert)
+            weights.solidBase = 1000000;
+        const auto proposal = O::UnifiedPartition<2>::Prepare(initial, weights);
+        if (order == D::SfcOrdering::Hilbert && world.size > 1)
+            REQUIRE(proposal.Cuts() != tree.Directory().Cuts());
         const auto activeFG = weights.foregroundBase + weights.foregroundActive;
         const auto activeBG = weights.backgroundBase + weights.backgroundActive;
         CHECK(activeBG == .75 * activeFG);
@@ -293,7 +680,40 @@ TEST_CASE("Unified curve proposal predicts actual native mesh and field redistri
         CHECK(proposal.Decide(policy, 0, {}, true).action == O::PartitionAction::Repartition);
         const auto targets = O::NativeForegroundTargets(proposal, snapshot);
         const auto sourcePublication = fixture.mesh->CurrentNativeState();
-        auto migrated = O::PrepareNativeMigration(context, 0, fixture.mesh, fixture.fields, targets);
+        const std::vector<O::NativeMigrationInput> inputs{{0, fixture.mesh, fixture.fields, targets}};
+        // Reject once with counts in flight, then after both real payloads
+        // have started. Retrying on the same context must remain possible.
+        auto wrong = targets;
+        if (world.rank == 0)
+            wrong.push_back(-1);
+        CHECK_THROWS(O::UnifiedMigration<2>::Prepare(context, proposal, {{0, fixture.mesh, fixture.fields, wrong}}, 1, true));
+        CHECK_THROWS(O::UnifiedMigration<2>::Prepare(context, proposal, inputs, 1, true, [](std::string_view phase)
+                                                     {
+            if (world.rank == 0 && phase == "cloned")
+                throw std::runtime_error("rejected with pending placement"); }));
+        CHECK(fixture.mesh->CurrentNativeState() == sourcePublication);
+        CheckFields(fixture);
+        auto joined = [&]
+        {
+            const TracePlacement probe(context->Communicator());
+            auto result = O::UnifiedMigration<2>::Prepare(context, proposal, inputs, 1, true, [](std::string_view phase)
+                                                          {
+                if (phase == "cloned")
+                    placementTrace.captured = true; });
+            CHECK(placementTrace.captured);
+            CHECK(placementTrace.membershipInFlight);
+            CHECK(placementTrace.width == 1 + int(bool(result.leaves)));
+            const int starts = int(result.solidMigration.issuedRows > 0) + int(!result.solid.empty()) +
+                               int(result.backgroundMigration.issuedRows > 0) + int(result.leaves && result.tree.OwnedCount());
+            CHECK(placementTrace.starts == starts);
+            CHECK(placementTrace.earlyWaits == 0);
+            return result;
+        }();
+        REQUIRE(joined.foreground.size() == 1);
+        REQUIRE(joined.cells.size() == 1);
+        auto &migrated = joined.foreground.front();
+        CHECK(joined.cells.front().SourceRows() == fixture.mesh->NumCell());
+        CHECK(joined.cells.front().DestinationRows() == migrated.mesh->NumCell());
         CHECK(fixture.mesh->CurrentNativeState() == sourcePublication);
         CHECK(migrated.movedCells == proposal.Migration().foreground);
         CheckFields(fixture);
@@ -301,7 +721,14 @@ TEST_CASE("Unified curve proposal predicts actual native mesh and field redistri
         CheckFields(next);
         const auto nextSnapshot = Capture(next);
         auto nextMaterial = nextSnapshot.cells;
-        const auto nextSolid = proposal.MigrateSolid();
+        G::Setup::ExchangeCounters solidCost, treeCost;
+        const auto nextSolid = proposal.MigrateSolid(&solidCost);
+        REQUIRE(nextSolid.size() == joined.solid.size());
+        for (size_t i = 0; i < nextSolid.size(); ++i)
+            CHECK(O::MaterialPayload::EncodeSolid(nextSolid[i]) == O::MaterialPayload::EncodeSolid(joined.solid[i]));
+        CHECK(joined.solidMigration.issuedRows == solidCost.issuedRows);
+        CHECK(joined.solidMigration.sentBytes == solidCost.sentBytes);
+        CHECK(joined.solidMigration.receivedBytes == solidCost.receivedBytes);
         CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(uint64_t(nextSolid.size()), world.comm) == 2);
         for (const auto &cell : nextSolid)
         {
@@ -311,9 +738,25 @@ TEST_CASE("Unified curve proposal predicts actual native mesh and field redistri
         }
         nextMaterial.insert(nextMaterial.end(), nextSolid.begin(), nextSolid.end());
         std::optional<R::RowTransferPlan> route;
-        const auto nextTree = tree.Repartition(proposal.Cuts(), &route);
+        const auto nextTree = tree.Repartition(proposal.Cuts(), &route, &treeCost);
+        REQUIRE(bool(joined.leaves) == bool(route));
+        CHECK(joined.tree.Directory().Cuts() == nextTree.Directory().Cuts());
+        CHECK(joined.tree.Generation() == nextTree.Generation());
+        REQUIRE(joined.tree.OwnedCount() == nextTree.OwnedCount());
+        for (DNDS::index row = 0; row < nextTree.OwnedCount(); ++row)
+            CHECK(joined.tree.OwnedNode(row) == nextTree.OwnedNode(row));
+        CHECK(joined.backgroundMigration.issuedRows == treeCost.issuedRows);
+        CHECK(joined.backgroundMigration.sentBytes == treeCost.sentBytes);
+        CHECK(joined.backgroundMigration.receivedBytes == treeCost.receivedBytes);
+        if (route)
+        {
+            CHECK(joined.leaves->SendRows() == route->SendRows());
+            CHECK(joined.leaves->ReceiveRows() == route->ReceiveRows());
+        }
+        else
+            CHECK(joined.tree.PublicationIdentity() == tree.PublicationIdentity());
         const auto rebuilt = O::Assembly<2>::Prepare(O::SpatialOverlay<2>::Build(nextTree, {}, nextMaterial, padding, 2), margins);
-        const auto measured = O::UnifiedPartition<2>::Prepare(rebuilt, {}, false);
+        const auto measured = O::UnifiedPartition<2>::Prepare(rebuilt, weights, false);
         CHECK(measured.Current().rankWork == proposal.Candidate().rankWork);
         CHECK(measured.Current().foregroundIncidences == proposal.Current().foregroundIncidences);
         CHECK(measured.Current().remoteForegroundIncidences == proposal.Candidate().remoteForegroundIncidences);
@@ -372,13 +815,288 @@ TEST_CASE("SFC redistribution preserves live foreground transfers on the shared 
         checkExchange(10);
         // Other retired transfers need not release their leases in lockstep.
         const auto held = world.rank == 0 ? shared->Reserve(2) : nullptr;
-        auto migrated = O::PrepareNativeMigration(context, 0, fixture.mesh, fixture.fields, targets);
+        auto joined = O::UnifiedMigration<2>::Prepare(context, proposal, {{0, fixture.mesh, fixture.fields, targets}}, 1, false);
+        CHECK(joined.cells.empty());
+        auto &migrated = joined.foreground.front();
         CHECK(migrated.movedCells == proposal.Migration().foreground);
         if (world.size > 1)
             CHECK(migrated.movedCells > 0);
         CheckFields(fixture);
         CheckFields({migrated.mesh, migrated.fields});
         checkExchange(20);
+    }
+}
+
+TEST_CASE("Overset recuts keep each retained face with an incident cell")
+{
+    if (world.size < 2)
+        return;
+    const auto coupling = R::CommunicationContext::Duplicate(world.comm);
+    auto fixture = Fixture(world, coupling);
+    const auto original = fixture.mesh->Entities(G::EntityKind::Face);
+    REQUIRE(original.NumGlobal() == 56);
+    std::vector<DNDS::index> ids(56);
+    if (world.rank == 0)
+    {
+        REQUIRE(original.NumOwned() == 56);
+        for (DNDS::index i = 0; i < 56; ++i)
+            ids[i] = fixture.mesh->OriginalEntityId(G::EntityKind::Face, i);
+    }
+    MPI_Bcast(ids.data(), 56, DNDS::DNDS_MPI_INDEX, 0, world.comm);
+    std::sort(ids.begin(), ids.end());
+    for (bool split : {false, true})
+    {
+        std::vector<int> targets(size_t(fixture.mesh->NumCell()), 1);
+        if (split)
+            for (size_t i = 0; i < targets.size(); ++i)
+                targets[i] = int((i / 2) % size_t(world.size));
+        auto migrated = O::PrepareNativeMigration(coupling, 0, fixture.mesh, fixture.fields, targets);
+        auto &mesh = *migrated.mesh;
+        auto read = mesh.AcquireRead(G::MeshReadRequirements::CellFlux());
+        const auto view = read.HostView();
+        std::vector<int> seen(ids.size());
+        for (DNDS::index f = 0; f < mesh.NumFace(); ++f)
+        {
+            bool local = false;
+            for (auto c : view.FaceCells(f))
+                local |= c >= 0 && c < mesh.NumCell();
+            CHECK(local);
+            auto id = mesh.OriginalEntityId(G::EntityKind::Face, f);
+            auto pos = std::lower_bound(ids.begin(), ids.end(), id);
+            if (pos != ids.end() && *pos == id)
+                ++seen[size_t(pos - ids.begin())];
+        }
+        DNDS::MPI::AllreduceInPlace<DNDS::MPI::Reduction::Sum>(DNDS::MPI::ContiguousView<int>{seen.data(), seen.size()}, world.comm);
+        CHECK(seen == std::vector<int>(56, 1));
+        if (!split)
+        {
+            CHECK(mesh.Entities(G::EntityKind::Cell).NumLocal() == (world.rank == 1 ? 32 : 0));
+            CHECK(mesh.Entities(G::EntityKind::Face).NumLocal() == (world.rank == 1 ? 56 : 0));
+        }
+        CheckFields({migrated.mesh, migrated.fields});
+        CheckFields(fixture);
+    }
+}
+
+TEST_CASE("Two distributed recuts use independent leader maps and preserve both face closures")
+{
+    if (world.size < 2)
+        return;
+    const auto coupling = R::CommunicationContext::Duplicate(world.comm);
+    auto a = Fixture(world, coupling), b = Fixture(world, coupling);
+    std::vector<int> split(size_t(a.mesh->NumCell()));
+    for (size_t i = 0; i < split.size(); ++i)
+        split[i] = int(i % world.size);
+    const auto first = O::PrepareNativeMigrations(coupling, {{0, a.mesh, a.fields, split}, {1, b.mesh, b.fields, split}});
+    REQUIRE(first.size() == 2);
+    std::vector<int> left(size_t(first[0].mesh->NumCell()), 0);
+    std::vector<int> right(size_t(first[1].mesh->NumCell()), world.size - 1);
+    const auto second = O::PrepareNativeMigrations(coupling, {{0, first[0].mesh, first[0].fields, left},
+                                                              {1, first[1].mesh, first[1].fields, right}});
+    REQUIRE(second.size() == 2);
+    for (size_t i = 0; i < second.size(); ++i)
+    {
+        const bool owner = world.rank == (i ? world.size - 1 : 0);
+        const auto &mesh = *second[i].mesh;
+        CHECK(mesh.Entities(G::EntityKind::Cell).NumLocal() == (owner ? 32 : 0));
+        CHECK(mesh.Entities(G::EntityKind::Face).NumLocal() == (owner ? 56 : 0));
+        CheckFields({first[i].mesh, first[i].fields});
+        CheckFields({second[i].mesh, second[i].fields});
+    }
+}
+
+TEST_CASE("Foreground routes retain reversed disjoint groups with empty members across opposing recuts")
+{
+    const auto coupling = R::CommunicationContext::Duplicate(world.comm);
+    MPI_Comm comm[2] = {MPI_COMM_NULL, MPI_COMM_NULL};
+    for (int b = 0; b < 2; ++b)
+    {
+        // On four ranks use disjoint {2,0}, {3,1}. Extra ranks only serve
+        // coupling operations. On two ranks include a single-rank body.
+        const bool member = world.size < 4 ? (b == 0 || world.rank == 0) : (world.rank == b || world.rank == b + 2);
+        MPI_Comm_split(world.comm, member ? 0 : MPI_UNDEFINED, -world.rank, &comm[b]);
+    }
+    {
+        NativeFixture current[2];
+        for (int b = 0; b < 2; ++b)
+            if (comm[b] != MPI_COMM_NULL)
+                current[b] = Fixture(DNDS::MPIInfo(comm[b]));
+        for (int phase = 0; phase < 2; ++phase)
+        {
+            std::vector<O::NativeMigrationInput> slots;
+            std::vector<int> targets[2];
+            for (int b = 0; b < 2; ++b)
+            {
+                if (const auto &mesh = current[b].mesh)
+                    for (DNDS::index row = 0; row < mesh->NumCell(); ++row)
+                    {
+                        const auto id = mesh->OriginalEntityId(G::EntityKind::Cell, row);
+                        const int low = world.size < 4 ? 0 : b;
+                        const int high = world.size < 4 ? (b ? 0 : world.size - 1) : b + 2;
+                        targets[b].push_back((id + phase) % 2 ? low : high);
+                    }
+                slots.push_back({uint64_t(b), current[b].mesh, current[b].fields, targets[b]});
+            }
+            std::vector<R::RowTransferPlan> routes;
+            const auto moved = O::PrepareNativeMigrations(coupling, slots, {}, 1, std::ref(routes));
+            REQUIRE(routes.size() == 2);
+            std::vector<O::MaterialCell> from(1), to(2);
+            from[0].role = to[0].role = to[1].role = O::MaterialRole::Solid;
+            const auto append = [](auto &cells, const auto &mesh, int b)
+            {
+                if (!mesh)
+                    return;
+                for (DNDS::index i = 0; i < mesh->NumCell(); ++i)
+                {
+                    auto &cell = cells.emplace_back();
+                    cell.body = uint32_t(b);
+                    cell.persistentId = mesh->OriginalEntityId(G::EntityKind::Cell, i);
+                }
+            };
+            for (int b = 0; b < 2; ++b)
+            {
+                append(from, current[b].mesh, b);
+                append(to, moved[b].mesh, b);
+            }
+            const auto flags = [](const auto &cells, int step)
+            {
+                return R::BuildArrayRows<uint8_t>(cells.size(), [](size_t)
+                                                  { return 1; }, [&](size_t i, auto row)
+                                                  { row[0] = (cells[i].persistentId + cells[i].body + step) % 3 == 0; }, 1);
+            };
+            const auto before = flags(from, 0), after = flags(to, 1);
+            const auto begin = [&]
+            { return O::HandoffDetail::ForegroundRound::Submit(coupling, 2, from, before.Read(), to, after.Read(), routes); };
+            // Checked rejection with a fully posted payload must release
+            // all requests before retry on this same coupling namespace.
+            if (!phase)
+            {
+                const TraceHandoff probe(coupling->Communicator());
+                CHECK_THROWS([&]
+                             {
+                    auto pending = begin();
+                    coupling->LocalStage([&]
+                                         { DNDS_check_throw_info(world.rank != 0, "reject background overlap"); }); }());
+                if (from.size() > 1 || to.size() > 2)
+                    CHECK(handoffTrace.retired);
+            }
+            const auto changes = begin().Wait();
+            for (int b = 0; b < 2; ++b)
+            {
+                const auto &change = changes[b];
+                const auto &old = current[b].mesh;
+                const auto &next = moved[b].mesh;
+                CHECK(change.route.SourceRows() == (old ? old->NumCell() : 0));
+                CHECK(change.route.DestinationRows() == (next ? next->NumCell() : 0));
+                std::vector<DNDS::index> gains, losses;
+                if (old)
+                {
+                    for (DNDS::index i = 0; i < old->NumCell(); ++i)
+                        if ((old->OriginalEntityId(G::EntityKind::Cell, i) + b) % 3 == 0)
+                            losses.push_back(i);
+                    for (DNDS::index i = 0; i < next->NumCell(); ++i)
+                        if ((next->OriginalEntityId(G::EntityKind::Cell, i) + b + 1) % 3 == 0)
+                            gains.push_back(i);
+                    CheckFields({next, moved[b].fields});
+                }
+                CHECK(change.gained == gains);
+                CHECK(change.lost == losses);
+                current[b] = {next, moved[b].fields};
+            }
+        }
+    }
+    for (auto &group : comm)
+        if (group != MPI_COMM_NULL)
+            MPI_Comm_free(&group);
+}
+
+TEST_CASE("Native migration checks every schema and reserves all destinations before publication")
+{
+    using Transition = G::PreparedMeshTransition;
+    NativeFixture a = Fixture(world), b = Fixture(world);
+    auto fieldsA = a.fields.Register(), fieldsB = b.fields.Register();
+    G::MeshTransitionHandle first(a.mesh), second(b.mesh);
+    G::ReorderInput map;
+    map.explicitMaps.push_back({G::EntityKind::Cell, std::vector<DNDS::MPI_int>(size_t(a.mesh->NumCell()), (world.rank + 1) % world.size)});
+    REQUIRE(a.mesh->NumCell() == b.mesh->NumCell());
+    REQUIRE_FALSE(fieldsB.empty());
+    std::vector<std::optional<Transition::Request>> requests{
+        Transition::Request{first, map, fieldsA, 1}, Transition::Request{second, map, fieldsB, 1}};
+    if (world.size > 1)
+    {
+        const auto original = fieldsB[0].name;
+        if (world.rank == 0)
+            fieldsB[0].name[0] = 'X';
+        CHECK_THROWS(Transition::PrepareBatch(world, requests));
+        fieldsB[0].name = original;
+        if (world.rank == 0)
+            requests[1]->ghostLayers = 2;
+        CHECK_THROWS(Transition::PrepareBatch(world, requests));
+        requests[1]->ghostLayers = 1;
+    }
+    auto batch = Transition::PrepareBatch(world, requests);
+    // Expire only the second target on a single member. Even the first
+    // mesh and all registered slots must still refer to their old spaces.
+    if (world.rank == 0)
+        second = G::MeshTransitionHandle(b.mesh);
+    CHECK_THROWS(Transition::PublishBatch(world, batch));
+    CHECK(first.Get() == a.mesh);
+    CHECK(second.Get() == b.mesh);
+    CheckFields(a);
+    CheckFields(b);
+}
+
+TEST_CASE("A failed first migration still serves overlapping and disjoint memberships")
+{
+    if (world.size < 2)
+        return;
+    const auto coupling = R::CommunicationContext::Duplicate(world.comm);
+    MPI_Comm comm[2] = {MPI_COMM_NULL, MPI_COMM_NULL};
+    for (bool overlap : {false, true})
+    {
+        const bool member[] = {world.rank == 0, world.rank == 1 || (overlap && world.rank == 0)};
+        for (int d = 0; d < 2; ++d)
+            MPI_Comm_split(world.comm, member[d] ? 0 : MPI_UNDEFINED, -world.rank, &comm[d]);
+        {
+            NativeFixture fixtures[2];
+            std::vector<int> targets[2];
+            std::vector<O::NativeMigrationInput> rows;
+            for (int d = 0; d < 2; ++d)
+            {
+                if (member[d])
+                {
+                    fixtures[d] = Fixture(DNDS::MPIInfo(comm[d]));
+                    targets[d].assign(size_t(fixtures[d].mesh->NumCell()), d);
+                }
+                rows.push_back({uint64_t(7 + d), fixtures[d].mesh, fixtures[d].fields, targets[d]});
+            }
+            int attempts = 0;
+            CHECK_THROWS(O::PrepareNativeMigrations(coupling, rows, [&](const char *phase)
+                                                    {
+                if(std::string(phase)=="reordered")
+                {
+                    ++attempts;
+                    DNDS_check_throw_info(world.rank!=0 || attempts!=1,"injected first group failure");
+                } }));
+            CHECK(attempts == int(member[0]) + int(member[1]));
+            auto output = O::PrepareNativeMigrations(coupling, rows);
+            REQUIRE(output.size() == 2);
+            CHECK(output[0].domainToCoupling == std::vector<int>{0});
+            const std::vector<int> expected = overlap ? std::vector<int>{1, 0} : std::vector<int>{1};
+            CHECK(output[1].domainToCoupling == expected);
+            for (int d = 0; d < 2; ++d)
+            {
+                CHECK(bool(output[d].mesh) == member[d]);
+                if (member[d])
+                {
+                    CheckFields(fixtures[d]);
+                    CheckFields({output[d].mesh, output[d].fields});
+                }
+            }
+        }
+        for (auto &group : comm)
+            if (group != MPI_COMM_NULL)
+                MPI_Comm_free(&group);
     }
 }
 
@@ -610,6 +1328,12 @@ TEST_CASE("Overset manager commits one complete epoch and rejects stale or faile
     {
         const auto active = O::ActiveAssembly<2>::Build(epoch, {{G::BC_ID_DEFAULT_FAR}});
         CHECK_NOTHROW(active.Validate());
+        REQUIRE(active.Foreground().front());
+        const auto &domain = active.Foreground().front()->Cells().Communication();
+        REQUIRE(domain);
+        int relation = MPI_UNEQUAL;
+        REQUIRE(MPI_Comm_compare(domain->Communicator(), epoch.Foreground().front().mesh->getMPI().comm, &relation) == MPI_SUCCESS);
+        CHECK((relation == MPI_IDENT || relation == MPI_CONGRUENT));
         const O::ActiveMeshRead<2> start(active, 0, 0, 1), end(active, 0, 1, 2), bg(active, 1, .5, 3);
         CHECK_THROWS(start.ValidateFor(active, 0, 1, 1));
         const auto a = start.HostView(), b = end.HostView(), background = bg.HostView();
@@ -666,6 +1390,53 @@ TEST_CASE("Overset manager commits one complete epoch and rejects stale or faile
             const auto sent = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(donors.Counters().sentBytes, world.comm);
             const auto received = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(donors.Counters().receivedBytes, world.comm);
             CHECK(sent == received);
+            if (lambda == .5)
+            {
+                // One requester, with every other rank still serving. Limit a
+                // round to one reply and compare with the unrestricted search.
+                const auto samples = layout.QueriesAt(lambda);
+                const int requester = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Min>(
+                    samples.empty() ? world.size : world.rank, world.comm);
+                REQUIRE(requester < world.size);
+                std::vector<O::VolumeQuery> queries;
+                constexpr DNDS::index firstId = (DNDS::index(1) << 54) + 1;
+                if (world.rank == requester)
+                    for (size_t i = 0; i < 3; ++i)
+                    {
+                        queries.push_back(samples[i % samples.size()]);
+                        queries.back().id = firstId + DNDS::index(i);
+                    }
+                constexpr size_t reply = 6 * sizeof(DNDS::index) + 4 * sizeof(DNDS::real);
+                const auto batch = O::VolumeDonorPlan<2>::Prepare(active, std::move(queries), lambda, 101, layout.Id(),
+                                                                  65536, true, 65536 + 3 * sizeof(DNDS::index), reply);
+                CHECK(batch.Counters().traffic.rounds >= 3);
+                CHECK(batch.Counters().traffic.peakRequests <= 1);
+                CHECK(batch.Counters().traffic.peakServed <= 1);
+                CHECK(batch.Counters().traffic.peakReplyBytes <= reply);
+                REQUIRE(batch.Locations().size() == (world.rank == requester ? 3 : 0));
+                REQUIRE(batch.Routes().size() == 2);
+                std::array<DNDS::index, 2> used{};
+                for (size_t i = 0; i < batch.Locations().size(); ++i)
+                {
+                    const auto &expected = donors.Locations().at(i % samples.size());
+                    const auto &got = batch.Locations()[i];
+                    REQUIRE(got.donorDomain == expected.donorDomain);
+                    const auto match = batch.Routes()[got.donorDomain].Get(used[got.donorDomain]++);
+                    CHECK(match.queryId == firstId + DNDS::index(i));
+                    CHECK(match.donorCellId == expected.match.donorCellId);
+                    CHECK(match.donorOwnedCell == expected.match.donorOwnedCell);
+                    CHECK(match.donorRank == expected.match.donorRank);
+                    CHECK(match.donorPoint == expected.match.donorPoint);
+                    CHECK(match.coordinateError == expected.match.coordinateError);
+                }
+                for (size_t lane = 0; lane < used.size(); ++lane)
+                {
+                    const auto &route = batch.Routes()[lane];
+                    CHECK(route.Size() == used[lane]);
+                    CHECK_FALSE(route.HostOnly());
+                    CHECK((route.Identity() == G::DonorRouteIdentity{lane, epoch.Id(), 101, layout.Id()}));
+                }
+            }
         }
         CHECK_THROWS(O::FaceSamplingLayout<2>::Build(active, 18, [](auto, const auto &, auto)
                                                      { return std::vector<O::FacialSamplePoint>{}; }));
@@ -809,7 +1580,7 @@ TEST_CASE("Overset manager commits one complete epoch and rejects stale or faile
     CHECK(manager.Current()->Publication() == final.Publication());
 }
 
-static void CheckSeparatingForegrounds(O::CompetitionMode mode)
+static void CheckSeparatingForegrounds(O::CompetitionMode mode, bool recut = false)
 {
     const auto context = R::CommunicationContext::Duplicate(world.comm);
     const auto tree = D::DistributedDyadicTree<2>::Uniform(context, 7, 5, D::SfcOrdering::Morton);
@@ -821,6 +1592,7 @@ static void CheckSeparatingForegrounds(O::CompetitionMode mode)
     O::OversetSettings settings;
     settings.margins = {{.125, .125}, 1. / 128, 1. / 128, 4096};
     settings.margins.handoff.mode = mode;
+    settings.forceIntervalPartition = recut;
     if (mode != O::CompetitionMode::Disabled)
         settings.margins.handoff.nextGapError = .125;
     settings.partition.loadEnabled = settings.partition.localityEnabled = false;
@@ -843,20 +1615,52 @@ static void CheckSeparatingForegrounds(O::CompetitionMode mode)
     const std::vector<std::vector<int32_t>> zones(2, {G::BC_ID_DEFAULT_FAR});
     const auto source = O::ActiveAssembly<2>::Build(first.Commit(false), zones);
     auto pending = manager.PrepareNext(motion, 2);
+    CHECK(pending.ForegroundMigration().size() == (recut ? 2u : 0u));
     const auto destination = O::ActiveAssembly<2>::Build(pending.Candidate(), zones);
-    const O::OversetTransition<2> transition(pending, source, destination);
+    const auto transition = [&]
+    {
+        const TraceHandoff probe(context->Communicator());
+        O::OversetTransition<2> result(pending, source, destination);
+        if (recut && std::any_of(pending.ForegroundMigration().begin(), pending.ForegroundMigration().end(),
+                                 [](const auto &route)
+                                 { return route.SourceRows() || route.DestinationRows(); }))
+        {
+            CHECK(handoffTrace.retired);
+            CHECK(handoffTrace.routes == 2);
+        }
+        return result;
+    }();
     uint64_t gains = 0;
     for (size_t body = 0; body < 2; ++body)
     {
         const auto &change = transition.Foreground()[body];
         const auto before = source.Foreground()[body]->AcquireRead();
         const auto after = destination.Foreground()[body]->AcquireRead();
-        const auto &snapshot = *destination.AssemblyEpoch().Snapshots()[body];
-        for (size_t row = 0; row < snapshot.cells.size(); ++row)
+        const auto &old = source.AssemblyEpoch().Snapshots()[body]->cells;
+        const auto &next = destination.AssemblyEpoch().Snapshots()[body]->cells;
+        // Independent tiny oracle indexed by fixture ID, never by ownership.
+        std::array<int, 64> activity{};
+        for (size_t row = 0; row < old.size(); ++row)
+            activity.at(old[row].persistentId - 100) = before.HostView().IsActive(row);
+        for (size_t row = 0; row < next.size(); ++row)
+            activity.at(next[row].persistentId - 100 + 32) = after.HostView().IsActive(row);
+        DNDS::MPI::AllreduceInPlace<DNDS::MPI::Reduction::Sum>(activity, world.comm);
+        const auto ids = R::BuildArrayRows<DNDS::index>(old.size(), [](size_t)
+                                                        { return 1; }, [&](size_t i, auto out)
+                                                        { out[0] = old[i].persistentId; }, 1);
+        const auto transferred = G::Setup::Transfer(change.route, ids);
+        const auto read = transferred.Read();
+        for (size_t row = 0; row < next.size(); ++row)
         {
-            const bool oldActive = before.HostView().IsActive(row);
+            CHECK(read.View()(row, 0) == next[row].persistentId);
+            const bool oldActive = activity.at(next[row].persistentId - 100);
             const bool newActive = after.HostView().IsActive(row);
             CHECK(std::binary_search(change.gained.begin(), change.gained.end(), DNDS::index(row)) == (newActive && !oldActive));
+        }
+        for (size_t row = 0; row < old.size(); ++row)
+        {
+            const bool oldActive = before.HostView().IsActive(row);
+            const bool newActive = activity.at(old[row].persistentId - 100 + 32);
             CHECK(std::binary_search(change.lost.begin(), change.lost.end(), DNDS::index(row)) == (oldActive && !newActive));
         }
         gains += change.gained.size();
@@ -896,6 +1700,7 @@ TEST_CASE("Separating foregrounds recover material rows through the old backgrou
 {
     CheckSeparatingForegrounds(O::CompetitionMode::Disabled);
     CheckSeparatingForegrounds(O::CompetitionMode::Observe);
+    CheckSeparatingForegrounds(O::CompetitionMode::Observe, true);
     CheckSeparatingForegrounds(O::CompetitionMode::Suppress);
 }
 

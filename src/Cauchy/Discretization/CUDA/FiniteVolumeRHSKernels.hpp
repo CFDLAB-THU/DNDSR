@@ -44,20 +44,40 @@ namespace DNDS::Cauchy::CUDA
         Runtime::ArrayView<const ACM::SpatialParameters, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> acm;
         Runtime::ArrayView<const ACM::BoundaryParameters, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> acmBC;
         void ValidateDevice(Runtime::Device device) const;
-        DNDS_DEVICE_CALLABLE index FaceBegin(index face) const { return stencil.metric.FaceQuadratureBegin(face); }
-        DNDS_DEVICE_CALLABLE index FaceEnd(index face) const { return stencil.metric.FaceQuadratureEnd(face); }
-        DNDS_DEVICE_CALLABLE real FaceWeight(index point) const { return stencil.metric.GetFaceWeight(point); }
-        DNDS_DEVICE_CALLABLE Geom::tPoint CellCenter(index cell) const { return stencil.metric.GetCellCent(cell); }
-        DNDS_DEVICE_CALLABLE Geom::tPoint CellBarycenter(index cell) const { return stencil.metric.GetCellBary(cell); }
-        DNDS_DEVICE_CALLABLE index LocalCells() const { return stencil.metric.NumCellProc(); }
-        DNDS_DEVICE_CALLABLE FiniteVolumeDetail::SampleRecord FaceSample(index iAux, index iPoint) const
+        DNDS_HD_INLINE index FaceBegin(index face) const { return stencil.metric.FaceQuadratureBegin(face); }
+        DNDS_HD_INLINE index FaceEnd(index face) const { return stencil.metric.FaceQuadratureEnd(face); }
+        DNDS_HD_INLINE real FaceWeight(index face, index point) const { return stencil.metric.GetFaceWeight(face, point); }
+        DNDS_HD_INLINE index FaceIndex(index auxiliary) const { return stencil.stencilFaces(auxiliary, 0); }
+        DNDS_HD_INLINE Geom::tPoint CellCenter(index cell) const { return stencil.metric.GetCellCent(cell); }
+        DNDS_HD_INLINE Geom::tPoint CellBarycenter(index cell) const { return stencil.metric.GetCellBary(cell); }
+        DNDS_HD_INLINE index LocalCells() const { return stencil.metric.NumCellProc(); }
+        DNDS_HD_INLINE FiniteVolumeDetail::SampleRecord FaceSample(index iAux, index iPoint, bool internalCoordinates = true) const
         {
-            const index face = stencil.stencilFaces(iAux, 0);
-            return stencil.RHSFaceSample(face, stencil.EvaluationSide(face), iPoint);
+            const index face = FaceIndex(iAux);
+            if constexpr (std::is_same_v<Stencil, FiniteVolumeStencilView>)
+                return stencil.RHSFaceSample(face, stencil.EvaluationSide(face), iPoint, stencil.PenaltyDistance(face, iPoint), internalCoordinates);
+            else
+                return ResolvedFaceSample(face, stencil.topology.FaceCells(face), iPoint, internalCoordinates);
         }
-        DNDS_DEVICE_CALLABLE FiniteVolumeDetail::SampleRecord FaceAnchor(index iAux) const
+        /// Keep the stencil's routing and quadrature rules when the face and
+        /// both parents have already been resolved by the caller.
+        template <class Parents>
+        DNDS_HD_INLINE FiniteVolumeDetail::SampleRecord ResolvedFaceSample(index face, const Parents &parents, index iPoint,
+                                                                           bool internalCoordinates) const
         {
-            const index face = stencil.stencilFaces(iAux, 0);
+            const int side = stencil.EvaluationSide(face, parents);
+            DNDS_HD_assert(side >= 0);
+            const auto location = stencil.quadratureBoundaryValues ? FaceEvaluationLocation::Quadrature : FaceEvaluationLocation::Center;
+            auto sample = stencil.FaceSampleWithParents(face, side, iPoint, parents, location, false, internalCoordinates);
+            if constexpr (std::is_same_v<Stencil, FiniteVolumeStencilView>)
+                sample.viscousDistance = stencil.PenaltyDistance(face, iPoint);
+            else
+                sample.viscousDistance = stencil.metric.geometry.GetFacePenaltyDistance(face, iPoint, parents);
+            return sample;
+        }
+        DNDS_HD_INLINE FiniteVolumeDetail::SampleRecord FaceAnchor(index iAux) const
+        {
+            const index face = FaceIndex(iAux);
             return FaceSample(iAux, FaceBegin(face));
         }
     };
@@ -89,7 +109,7 @@ namespace DNDS::Cauchy::CUDA
         template <int dim>
         const CartesianRHSGeometry<dim> &CartesianHostDescriptor() const;
         template <int dim>
-        Runtime::ArrayView<const CartesianRHSGeometry<dim>, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> CartesianView() const;
+        Geom::GeometryRows<CartesianRHSGeometry<dim>, 1> CartesianView() const;
         /// Dispatch once at the launch boundary. Stored and arithmetic meshes
         /// share the same physics kernels, staging, reductions and selectors.
         template <class F>
@@ -177,6 +197,8 @@ namespace DNDS::Cauchy::CUDA
         Runtime::PairReadView<real, Runtime::AccessBoundsChecks, ViscousPolicy> viscousData;
         RHSField waveJump, pressureMinimum;
         RHSInput preparedMean;
+        /// Per boundary point. Scalar DES shield or full stationary wall site.
+        RHSInput boundaryData;
         Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, IncomingPolicy> incoming;
         bool hasPreparedMean = false, hasIncoming = false, hasWave = false, hasPressure = false;
         CellCenterViscosityView centerViscosity;
@@ -189,6 +211,8 @@ namespace DNDS::Cauchy::CUDA
                 preparedMean.ValidateDevice(device);
             if (hasIncoming)
                 incoming.ValidateDevice(device);
+            if (boundaryData.RowCount())
+                boundaryData.ValidateDevice(device);
             if (hasWave)
                 waveJump.ValidateDevice(device);
             if (hasPressure)

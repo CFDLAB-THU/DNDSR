@@ -12,11 +12,11 @@ namespace
     using Matrix = S::Matrix;
 
     template <int dim>
-    void Gradients(S::T::D::SfcOrdering ordering, bool adaptive, S::SolidCase kind, bool rotated)
+    void Gradients(S::T::D::SfcOrdering ordering, bool adaptive, S::SolidCase kind, bool rotated, bool unionSpace = false)
     {
         INFO("dimension=", dim, ", ordering=", int(ordering), ", adaptive=", adaptive, ", solid=", int(kind));
         S::Fixture<dim> fixture(ordering, adaptive, kind, rotated);
-        const auto &g = fixture.geometry;
+        const auto g = unionSpace ? S::Fixture<dim>::BuildGeometry(fixture.space, kind, false) : fixture.geometry;
         CHECK(fixture.mask.Faces().NumReceivers() == 0);
         {
             const auto rawRead = fixture.space.Mesh().AcquireRead();
@@ -33,7 +33,7 @@ namespace
                     S::Point outward = S::Point::Zero();
                     for (int axis = 0; axis < dim; ++axis)
                         outward[axis] = (face.back ? 1 : -1) * metric.normal[size_t(axis)];
-                    const auto &faces = g.physical.cells[size_t(cell)];
+                    const auto &faces = g.leafPhysical.cells[size_t(cell)];
                     const auto found = std::find_if(faces.begin(), faces.end(), [&](const auto &expected)
                                                     { return expected.id == face.face; });
                     REQUIRE(found != faces.end());
@@ -49,6 +49,9 @@ namespace
         }
         F::FiniteVolumeMetricOptions options;
         options.wbapMirrorZones = {S::WallZone, 7};
+        if (unionSpace)
+            options.cartesianNumbering = std::make_shared<S::C::CartesianCellNumbering>(
+                S::C::CartesianCellNumbering::Build(fixture.space.Cells(), std::vector<uint8_t>(size_t(fixture.space.Cells().NumOwned()), 1)));
         const auto metrics = F::FiniteVolumePlan::ConstructMetrics(fixture.space, fixture.mask, options);
         S::CheckMask(g, metrics);
         const auto resident = S::TestDevice() == R::Device::Host() ? metrics : metrics.Placed(S::TestDevice(), S::Context());
@@ -208,7 +211,7 @@ namespace
         Matrix input(metrics.NumCellProc(), 4);
         for (I cell = 0; cell < input.rows(); ++cell)
             for (I col = 0; col < 4; ++col)
-                input(cell, col) = .05 * (1 + int(fixture.space.Cells().LocalToGlobal(cell) % 7)) + .03 * col;
+                input(cell, col) = .05 * (1 + int(fixture.space.Cells().LocalToGlobal(g.cellToLeaf[size_t(cell)]) % 7)) + .03 * col;
         Matrix expected = input.topRows(metrics.NumCell());
         for (I cell = 0; cell < metrics.NumCell(); ++cell)
             for (const auto &face : g.physical.cells[size_t(cell)])
@@ -243,7 +246,7 @@ namespace
         S::Upload(history, Matrix::Constant(metrics.NumCell(), 3, S::Sentinel));
         S::Upload(penalty, Matrix::Constant(metrics.NumCell(), 1, S::Sentinel));
         plan.PublishNeighborMaximum(engine, stream, values, {true, true, false, true}, false, false,
-                                    {1, 1, 1, 1}, F::ReconstructionRegion::All, nullptr, 0, history, penalty, {1, 1, 0, false, true});
+                                    {1, 1, 1, 1}, F::ReconstructionRegion::All, {}, 0, history, penalty, {1, 1, 0, false, true});
         engine.Synchronize();
         Matrix expectedHistory(metrics.NumCell(), 3), expectedPenalty(metrics.NumCell(), 1);
         expectedHistory.col(0) = expected.col(0);
@@ -267,6 +270,7 @@ TEST_CASE("Cartesian solid gradient operators never consume hole values and pres
     }
     Gradients<2>(S::T::D::SfcOrdering::Morton, true, S::SolidCase::All, false);
     Gradients<3>(S::T::D::SfcOrdering::Hilbert, false, S::SolidCase::All, true);
+    Gradients<2>(S::T::D::SfcOrdering::Morton, true, S::SolidCase::Low, false, true);
 }
 
 TEST_CASE("Cartesian solid numerical publications distinguish masks while retaining placement identity")
@@ -275,7 +279,7 @@ TEST_CASE("Cartesian solid numerical publications distinguish masks while retain
     const auto otherMask = S::Fixture<2>::BuildMask(fixture.space, S::SolidCase::High);
     const auto metrics = F::FiniteVolumePlan::ConstructMetrics(fixture.space, fixture.mask);
     const auto other = F::FiniteVolumePlan::ConstructMetrics(fixture.space, otherMask);
-    CHECK(metrics.Cells().SameOrder(other.Cells()));
+    CHECK_FALSE(metrics.Cells().SameOrder(other.Cells()));
     CHECK_FALSE(metrics.SameNumericalDomain(other));
     const auto resident = S::TestDevice() == R::Device::Host() ? metrics : metrics.Placed(S::TestDevice(), S::Context());
     CHECK(metrics.SameNumericalDomain(resident));

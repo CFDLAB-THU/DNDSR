@@ -40,6 +40,10 @@ if(DNDS_USE_NCCL)
         INTERFACE_INCLUDE_DIRECTORIES "${DNDS_NCCL_INCLUDE_DIR}")
 endif()
 
+if(DNDS_COMMUNICATION_AUDIT)
+    set_property(SOURCE Diagnostics/Timeline.cpp Runtime/Execution/EagerEngine.cpp Runtime/Communication/NCCLTransfer.cpp
+        APPEND PROPERTY COMPILE_DEFINITIONS DNDS_COMMUNICATION_AUDIT=1)
+endif()
 set(CPPS
 MPI/MPI.cpp
 Core/Defines.cpp

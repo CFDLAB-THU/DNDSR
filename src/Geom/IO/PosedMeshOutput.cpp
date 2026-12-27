@@ -113,13 +113,17 @@ namespace DNDS::Geom
             const auto read = holes.Read();
             for (index row = 0; row < cells; ++row) DNDS_check_throw_info(read.View()(row, 0) <= 1, "posed output holes must be binary");
             nlohmann::json description;
-            for (const auto *list : {&cellArrays, &pointArrays})
-                for (const auto &[name, values] : *list)
+            const auto describe = [&](const VTKHDFArrayList &arrays, const char *key, index rows)
+            {
+                for (const auto &[name, values] : arrays)
                 {
                     DNDS_check_throw_info(values.GetDevice() == Runtime::Device::Host() && !values.Layout().IsVariable() &&
-                        values.Layout().Width() > 0 && values.RowCount() == (list == &cellArrays ? cells : nodes), "posed field rows differ");
-                    description[list == &cellArrays ? "cells" : "nodes"].push_back({name, values.Layout().Width()});
+                        values.Layout().Width() > 0 && values.RowCount() == rows, "posed field rows differ");
+                    description[key].push_back({name, values.Layout().Width()});
                 }
+            };
+            describe(cellArrays, "cells", cells);
+            describe(pointArrays, "nodes", nodes);
             description["pose"] = pose.CanonicalEncoding(); signature = description.dump(); });
         Runtime::Detail::IOAgree(signature, mpi, false);
         // All ranks rebuild together, including an empty rank whose local

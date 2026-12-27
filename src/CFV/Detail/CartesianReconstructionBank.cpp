@@ -80,7 +80,7 @@ namespace DNDS::CFV::Detail
 
         template <int dim>
         void FillFaceTable(R::Array<real> &table, const Math::CartesianTaylorBasisParameters &parameters,
-                           R::ArrayView<const real> rule)
+                           Geom::GeometryRows<real, 4> rule)
         {
             using View = CartesianReconstructionBankView<dim>;
             auto write = table.Write();
@@ -292,7 +292,7 @@ namespace DNDS::CFV::Detail
         const Geom::Elem::Quadrature reference(Geom::Elem::Element{dim == 2 ? Geom::Elem::Line2 : Geom::Elem::Quad4}, settings.intOrder);
         DNDS_check_throw_info(faceRule.RowCount() == reference.GetNumPoints(), "Cartesian bank rule differs from configured quadrature");
         const auto ruleRead = faceRule.Read();
-        const auto inputRule = ruleRead.View();
+        const auto inputRule = Geom::ReadGeometryRows<4>(ruleRead);
         for (index q = 0; q < inputRule.RowCount(); ++q)
         {
             const auto [point, weight] = reference.GetQuadraturePointInfo(int(q));
@@ -330,6 +330,7 @@ namespace DNDS::CFV::Detail
         else
         {
             auto write = zoneTable.Write();
+            const auto entries = write.View<R::FixedRows<3, 3>>();
             index row = 0;
             for (const auto zone : zones)
             {
@@ -340,15 +341,15 @@ namespace DNDS::CFV::Detail
                 if (inserted.second)
                     boundaryWeights.push_back(weights);
                 DNDS_check_throw_info(boundaryWeights.size() <= Signature::MaxBoundaryClasses, "Cartesian reconstruction exceeds the finite BC palette");
-                write.View()(row, 0) = zone;
-                write.View()(row, 1) = int32_t(inserted.first->second);
-                write.View()(row, 2) = mirror;
+                entries(row, 0) = zone;
+                entries(row, 1) = int32_t(inserted.first->second);
+                entries(row, 2) = mirror;
                 ++row;
             }
         }
         const auto zoneRead = zoneTable.Read();
         View encoder;
-        encoder.boundaryZones = zoneRead.View();
+        encoder.boundaryZones = Geom::ReadGeometryRows<3>(zoneRead);
         encoder.activityIdentity = topology.implicitAllActive ? nullptr : topology.activeFaces.publicationIdentity;
 
         struct Requested
@@ -372,7 +373,7 @@ namespace DNDS::CFV::Detail
             for (index slot = 0; slot < incidence.size(); ++slot)
             {
                 const auto face = incidence[slot], other = topology.RawOther(cell, face, rowsize(slot));
-                DNDS_check_throw_info(other == UnInitIndex || (other >= 0 && other < mesh.localCells), "Cartesian reconstruction lacks actual face closure");
+                DNDS_check_throw_info(other == UnInitIndex || (other >= 0 && other < mesh.cellKeys.RowCount()), "Cartesian reconstruction lacks actual face closure");
                 const bool rootBoundary = other == UnInitIndex;
                 const bool boundary = topology.Other(cell, face, rowsize(slot)) == UnInitIndex;
                 const auto role = rootBoundary ? Math::CartesianFaceRole::DomainBoundary : boundary ? Math::CartesianFaceRole::PhysicalSolid
@@ -457,7 +458,7 @@ namespace DNDS::CFV::Detail
         state->rootBasis = R::Array<Math::CartesianTaylorBasisParameters>(R::RowLayout::Dense(1, 1));
         {
             auto write = state->rootBasis.Write();
-            write.View()(0, 0) = parameters;
+            write.template View<R::FixedRows<1, 1>>()(0, 0) = parameters;
         }
         state->rootBasis.SetName("CFV/Cartesian/rootBasis", DNDS_ALLOCATION_SITE());
         const auto tableLayout = R::RowLayout::Dense(View::FaceTemplates * faceRule.RowCount(), modes * (modes + 1));
@@ -479,7 +480,7 @@ namespace DNDS::CFV::Detail
         state->levelInteractions = R::Array<uint32_t>(R::RowLayout::Dense(0, mesh.height + 1));
         {
             auto write = state->rule.Write();
-            const auto values = write.View();
+            const auto values = write.template View<R::FixedRows<4, 4>>();
             for (index q = 0; q < values.RowCount(); ++q)
                 for (int column = 0; column < 4; ++column)
                     values(q, column) = inputRule(q, column);
@@ -767,11 +768,11 @@ namespace DNDS::CFV::Detail
     {
         _view.lookup = _lookup.View();
         _view.levelInteractions = _levelInteractions.View();
-        _view.boundaryZones = _boundaryZones.View();
+        _view.boundaryZones = Geom::ReadGeometryRows<3>(_boundaryZones);
         _view.matrix = _matrix.View();
         _view.inverse = _inverse.View();
         _view.coupling = _coupling.View();
-        _view.rule = _rule.View();
+        _view.rule = Geom::ReadGeometryRows<4>(_rule);
         _view.secondary = _secondary.View();
         _view.levelFactors = _levelFactors.View();
         _view.basis = _state->basis;

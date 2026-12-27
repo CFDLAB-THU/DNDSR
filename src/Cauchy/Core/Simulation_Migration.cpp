@@ -1,4 +1,7 @@
+#include "Cauchy/Discretization/FiniteVolumePreparation.hpp"
+#include "Geom/Setup/PreparationBatch.hpp"
 #include "Cauchy/Core/Simulation.hpp"
+#include "Cauchy/Core/DomainInitialization.hpp"
 #include "Cauchy/Core/ConnectedPressureGauge.hpp"
 #include "Cauchy/Interface/InterfaceCoupling.hpp"
 
@@ -35,59 +38,91 @@ namespace DNDS::Cauchy
     {
         DNDS_check_throw_info(_pendingRedistribution, "missing redistribution request");
         const size_t count = _domains.size();
-        std::vector<std::unique_ptr<PreparedGeometryRedistribution>> geometry(count);
-        std::vector<CFV::DerivedDataTransfer *> transfers(count, nullptr);
-        std::vector<std::unique_ptr<Domain>> candidates(count);
-        std::vector<BoundaryMigrationCache> packets(count);
-        std::vector<std::optional<NonlinearSession>> replacements(count);
-        std::vector<std::vector<CFV::DerivedTransferRecord>> records(count);
-        std::vector<std::optional<FiniteVolume>> discrete(count);
-        std::vector<std::optional<Physics::Chemistry::ChemicalWorkerPool>> workers(count);
-        for (size_t i = 0; i < count; ++i)
-            _placement.ControlContext()->LocalStage([&]
-                                                    {
-            if (const auto &domain = _domains[i])
+        const auto control = _placement.ControlContext();
+        std::vector<index> members;
+        std::vector<std::optional<PreparedGeometryRedistribution::Request>> requests;
+        std::vector<OptionalRef<CFV::DerivedDataTransfer>> transfers;
+        std::vector<std::unique_ptr<Domain>> candidates;
+        std::vector<std::optional<NonlinearSession>> replacements;
+        std::vector<std::vector<CFV::DerivedTransferRecord>> records;
+        std::vector<std::optional<FiniteVolumePreparation::Redistribution>> spatial;
+        std::vector<std::optional<Physics::Chemistry::ChemicalWorkerPool>> workers;
+        control->LocalStage([&]
+                            {
+            DNDS_check_throw_info(sessions.size() == count, "inconsistent nonlinear migration slots");
+            members = _placement.LocalDomains();
+            requests.resize(count);
+            transfers.resize(count);
+            candidates.resize(count);
+            replacements.resize(count);
+            records.resize(count);
+            spatial.resize(count);
+            workers.resize(count);
+            for (auto i : members)
             {
-                domain->DrainEvaluationDependency();
-                geometry[i] = PreparedGeometryRedistribution::Prepare(domain->Discretization().PreparedGeometry(),
-                    _pendingRedistribution->domains[i], _pendingRedistribution->ghostLayers, domain->Discretization().Metrics().Communication());
-                transfers[i] = &geometry[i]->Transfer();
-                candidates[i] = domain->PrepareRedistribution(*transfers[i], packets[i]);
-                discrete[i] = candidates[i]->Discretization();
-                workers[i] = candidates[i]->ChemicalWorkers();
-                if (sessions[i])
-                    replacements[i] = candidates[i]->PrepareGroupSolve();
+                _domains[i]->DrainEvaluationDependency();
+                const auto &fv = _domains[i]->Discretization();
+                requests[i].emplace(PreparedGeometryRedistribution::Request{fv.PreparedGeometry(),
+                    _pendingRedistribution->domains[i], _pendingRedistribution->ghostLayers, fv.Metrics().Communication()});
+            }
+            _rank->Engine().Synchronize(); });
+        auto geometry = PreparedGeometryRedistribution::PrepareBatch(control, requests);
+
+        control->LocalStage([&]
+                            {
+            for (auto i : members)
+            {
+                transfers[i].Emplace(geometry->Transfer(i));
+                const auto &domain = *_domains[i];
+                const auto &fv = domain.Discretization();
+                spatial[i].emplace(FiniteVolumePreparation::Redistribution{
+                    fv, *transfers[i], fv.Settings().execution.redistributionSetup, domain._execution.ComputeStream().Context(), {}});
             } });
+        auto discrete = FiniteVolumePreparation::Redistribute(*control, _rank, std::move(spatial));
+        control->LocalStage([&]
+                            {
+            for (auto i : members)
+            {
+                candidates[i].reset(new Domain(Domain::MigrationTag{}, *_domains[i], *discrete[i], {}));
+                workers[i] = candidates[i]->ChemicalWorkers();
+            } }, "detached domain construction failed on another rank");
         std::unique_ptr<InterfaceCoupling> interfaces;
         if (_interfaces)
-        {
-            interfaces = std::make_unique<InterfaceCoupling>(_config, _placement.ControlContext(), discrete, workers);
-            interfaces->TransferHistory(*_interfaces, [&](index i, const BoundaryInputs &input)
-                                        { return discrete[i]->TransferBoundaryInputs(_domains[i]->Discretization(), input,
-                                                                                     *transfers[i], packets[i], workers[i]); });
-        }
+            interfaces = std::make_unique<InterfaceCoupling>(_config, control, discrete, workers, std::vector<VolumeConnection>{}, 0, _rank);
+        DomainInitialization::Migrate(control, *_rank, _domains, candidates, transfers,
+                                      _interfaces ? OptionalRef<const InterfaceCoupling>(*_interfaces) : nullptr,
+                                      interfaces ? OptionalRef(*interfaces) : nullptr);
+        Geom::Setup::PrepareGroups(control, members, [&](index i)
+                                   {
+            if (sessions[i])
+                replacements[i] = candidates[i]->PrepareGroupSolve(); }, "solver rebinding failed on another group");
+
         auto pressureGauge = _pressureGauge ? _pressureGauge->Rebound(candidates) : nullptr;
-        _placement.ControlContext()->LocalStage([&]
-                                                {
-            for (size_t i = 0; i < count; ++i)
-                if (replacements[i]) sessions[i]->ValidateRebind(*replacements[i]); });
-        for (size_t i = 0; i < count; ++i)
-            if (transfers[i])
+        auto reductions = _controlReductions;
+        control->LocalStage([&]
+                            {
+            for (auto i : members)
+            {
+                DNDS_check_throw_info(bool(sessions[i]) == bool(replacements[i]), "lost a nonlinear session during migration");
+                if (sessions[i])
+                    sessions[i]->PrepareRebind(*replacements[i]);
                 records[i] = transfers[i]->Records();
-        // All numerical owners and interface packets exist before publication.
-        // Mesh handles are detached transaction slots, so failures above leave
-        // every live domain, session and frozen packet usable.
-        for (size_t i = 0; i < count; ++i)
-            if (geometry[i])
-                geometry[i]->Publish();
-        for (size_t i = 0; i < count; ++i)
+            }
+            // As at construction, a singleton domain can borrow its own
+            // reductions only if it covers the complete control membership.
+            if (count == 1 && _placement.Group(0).ranks.size() == size_t(_placement.Size()))
+                reductions = candidates[0]->Discretization().Reductions(); },
+                            "nonlinear migration admission failed on another rank");
+        // Admission has populated only detached controller records. Commit
+        // retains each live session object, its monitors and its cursor.
+        geometry->Publish();
+        for (auto i : members)
             if (replacements[i])
-                sessions[i]->RebindNumerics(std::move(*replacements[i]));
+                sessions[i]->PublishRebind(std::move(*replacements[i]));
         _domains.swap(candidates);
         _interfaces.swap(interfaces);
         _pressureGauge.swap(pressureGauge);
-        if (_domains.size() == 1 && _domains[0])
-            _controlReductions = _domains[0]->Discretization().Reductions();
+        _controlReductions = std::move(reductions);
         _redistributionRecords.swap(records);
         _pendingRedistribution.reset();
     }

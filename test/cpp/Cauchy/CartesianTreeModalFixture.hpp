@@ -21,6 +21,7 @@ namespace CartesianTreeModalTest
     {
         int degree = 2, sweeps = 3, cacheOrder = 1;
         bool cache = true, viscous = false, limiter = false, characteristic = false, positivity = false, noSlip = false;
+        bool compareFaces = false;
     };
     struct Analytic
     {
@@ -39,7 +40,7 @@ namespace CartesianTreeModalTest
     };
     struct Record
     {
-        Matrix residual, warm, finalized, physicalSamples;
+        Matrix residual, warm, finalized, physicalSamples, integratedFlux;
         double update = 0;
         std::pair<I, double> positivity;
         uint64_t faceCacheBytes = 0;

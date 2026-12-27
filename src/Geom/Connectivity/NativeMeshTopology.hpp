@@ -12,6 +12,21 @@ namespace DNDS::Geom
     class NativeMeshTopology
     {
     public:
+        struct Input
+        {
+            MPIInfo mpi;
+            NativeOwnedMeshData owned;
+            bool faces = true, edges = false;
+            std::map<EntityKind, index> generatedIdStarts;
+        };
+
+        /// One stable slot per mesh on the control group. A member with
+        /// zero owned cells supplies its input. A nonmember uses nullopt.
+        /// All returned topology remains detached and owned-only.
+        static std::vector<std::optional<NativeOwnedMeshData>> BuildBatch(
+            const MPIInfo &control, const std::shared_ptr<Runtime::CommunicationContext> &context,
+            std::vector<std::optional<Input>> inputs);
+
         /// Existing requested families are refreshed by exact full-node/image
         /// keys. Surviving IDs and ancestry are retained across owner/order
         /// changes; unmatched new entities allocate above the old high-water.

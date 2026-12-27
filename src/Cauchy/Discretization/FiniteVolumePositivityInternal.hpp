@@ -37,7 +37,7 @@ namespace DNDS::Cauchy
                 const auto values = buffer.View(buffer.GetDevice());
                 using Geometry = std::remove_cv_t<std::remove_reference_t<decltype(values[0])>>;
                 const auto &host = std::get<Geometry>(geometry);
-                const R::ArrayView<const Geometry, R::AccessBoundsChecks, R::FixedRows<1>> view{
+                const Geom::GeometryRows<Geometry, 1> view{
                     values.data(), nullptr, index(values.size()), 1, 1, nullptr, R::RowLayoutKind::Table, buffer.GetDevice()};
                 return fn(ModalPositivityGeometryReference<Geometry>{view, host.ModeCount(), host.VolumeParentCount(), host.maximumCellPoints}); }, *deviceGeometry);
         }
@@ -74,7 +74,7 @@ namespace DNDS::Cauchy
             return value;
         }
         State(std::shared_ptr<const Data> data, const EquationDofs &input,
-              std::optional<Physics::Chemistry::ChemicalWorkerPool> workers)
+              std::optional<Physics::Chemistry::ChemicalWorkerPool> workers, bool bindGlobalStatistics)
             : owner(std::move(data)), prototype(input.NumericAlias()),
               thermal(owner->equation, owner->settings.numerics.densityFloor, owner->settings.numerics.temperatureFloor,
                       owner->settings.numerics.sensibleEnergyFloor, owner->settings.numerics.pressureFloor,
@@ -179,11 +179,16 @@ namespace DNDS::Cauchy
                     R::Array<real>(R::RowLayout::Dense(partials, 1), deviceLocation),
                     R::Array<real>(R::RowLayout::Dense(1, 1), deviceLocation)});
                 device->partialStatus.SetName("Cauchy/modalPP/statusPartials", DNDS_ALLOCATION_SITE());
-                const auto scalar = R::RowLayout::Dense(1, 1);
-                device->total = R::Array<index>(scalar, deviceLocation);
-                device->lowest = R::Array<real>(scalar, deviceLocation);
-                device->countSum = owner->reductions.Bind(device->count, device->total, R::Reduction::Sum);
-                device->minimumValue = owner->reductions.Bind(device->minimum, device->lowest, R::Reduction::Min);
+                // A detached endpoint fit only validates its local status.
+                // It never publishes new solver statistics.
+                if (bindGlobalStatistics)
+                {
+                    const auto scalar = R::RowLayout::Dense(1, 1);
+                    device->total = R::Array<index>(scalar, deviceLocation);
+                    device->lowest = R::Array<real>(scalar, deviceLocation);
+                    device->countSum = owner->reductions.Bind(device->count, device->total, R::Reduction::Sum);
+                    device->minimumValue = owner->reductions.Bind(device->minimum, device->lowest, R::Reduction::Min);
+                }
                 device->status.SetName("Cauchy/modalPP/statusResult", DNDS_ALLOCATION_SITE());
                 device->partialCount.SetName("Cauchy/modalPP/countPartials", DNDS_ALLOCATION_SITE());
                 device->count.SetName("Cauchy/modalPP/count", DNDS_ALLOCATION_SITE());

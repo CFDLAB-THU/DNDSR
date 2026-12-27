@@ -1,12 +1,20 @@
+#include "Cauchy/Config/ImplicitSchedule.hpp"
 #include "Cauchy/Multigrid/PolynomialMultigrid.hpp"
 #include "Cauchy/Core/NumericalFailure.hpp"
 #include "Cauchy/Multigrid/PolynomialMultigridOperations.hpp"
 #include "Cauchy/Geometry/PreparedDomainGeometry.hpp"
 
 #include "Cauchy/Core/DomainExecutionContext.hpp"
+#include "Cauchy/Core/RankExecution.hpp"
+#include "Cauchy/Discretization/FiniteVolumePreparation.hpp"
+#include "Cauchy/Discretization/SpatialBatch.hpp"
+#include "Cauchy/Discretization/SpatialPreparation.hpp"
+#include "Cauchy/Implicit/NonlinearPreparation.hpp"
+#include "Geom/Setup/PreparationBatch.hpp"
 #include "DNDS/MPI/Failure.hpp"
 #include "Cauchy/Implicit/NonlinearIteration.hpp"
 #include "Cauchy/Implicit/NonlinearSolve.hpp"
+#include "Cauchy/Implicit/CorrectionBatch.hpp"
 #include "Cauchy/State/EquationDofAlgebra.hpp"
 #include "Solver/FAS.hpp"
 #include "DNDS/MPI/CollectiveStage.hpp"
@@ -134,12 +142,9 @@ namespace DNDS::Cauchy
                     FiniteVolume level(fine.PreparedGeometry(), settings, fine.Equation());
                     return context.device == R::Device::Host() ? level : level.Placed(context.device, context);
                 }
-                Coarse(DomainSettings settings, const FiniteVolume &fine,
-                       const State &prototype, R::EagerEngine &engine, const R::ExecutionStream &stream,
-                       const std::optional<Physics::Chemistry::ChemicalWorkerPool> &workers,
-                       const std::optional<DomainExecutionContext> &context, std::shared_ptr<const real> pressureGauge,
-                       const Operations &operations)
-                    : discrete(PrepareLevel(settings, fine, stream.Context())), state(Profile::NewState(discrete, prototype))
+                Coarse(FiniteVolume level, const FiniteVolume &fine, const State &prototype,
+                       const Operations &operations, bool collectiveChecks)
+                    : discrete(std::move(level)), state(Profile::NewState(discrete, prototype))
                 {
                     DNDS_check_throw_info(discrete.Metrics().Cells().SameOrder(fine.Metrics().Cells()),
                                           "polynomial FAS levels changed cell identity/order");
@@ -147,7 +152,15 @@ namespace DNDS::Cauchy
                     // A level solver validates its physical background at
                     // construction. Restriction has not run yet: seed the
                     // owned state explicitly instead of exposing zero means.
-                    IdentityTransfer(prototype, state, MPIInfo(discrete.Metrics().Communicator()), operations);
+                    IdentityTransfer(prototype, state, MPIInfo(discrete.Metrics().Communicator()), operations, collectiveChecks);
+                }
+                Coarse(const DomainSettings &settings, const FiniteVolume &fine,
+                       const State &prototype, R::EagerEngine &engine, const R::ExecutionStream &stream,
+                       const std::optional<Physics::Chemistry::ChemicalWorkerPool> &workers,
+                       const std::optional<DomainExecutionContext> &context, std::shared_ptr<const real> pressureGauge,
+                       const Operations &operations)
+                    : Coarse(PrepareLevel(settings, fine, stream.Context()), fine, prototype, operations, true)
+                {
                     reconstruction = discrete.BuildReconstructionState(state);
                     workspace = Profile::BuildWorkspace(discrete, state, workers);
                     if (context)
@@ -190,6 +203,10 @@ namespace DNDS::Cauchy
                 : fine(discrete), state(input), value(Operations::NewVector(input)), fineSolver(solver.RetainForMultigrid()),
                   settings(controls.implicit), mpi(discrete.Metrics().Communicator())
             {
+                // The shared controller agrees the ready set. Algebra and
+                // binding checks inside each level remain entirely local.
+                if (controls.coordinatedLinear)
+                    settings.collectiveChecks = false;
                 settings.ValidateComponents(Operations::ComponentNumber(input));
                 DNDS_check_throw_info(settings.multigrid.levels > 0 && controls.numerics.reconstruction == "variational" &&
                                           controls.numerics.cfv.maxOrder >= 2,
@@ -213,8 +230,7 @@ namespace DNDS::Cauchy
                 // Direct-gradient levels may also reuse their preceding tau
                 // evaluation because they have no iterative VR history.
                 const auto cached = !level || settings.multigrid.reuseCoarseRate ? std::make_shared<SpatialRate>(input, solver) : nullptr;
-                if (cached)
-                    cachedRates.push_back(cached);
+                cachedRates.push_back(cached);
                 if (!level)
                     fineRate = cached;
                 const auto smooth = [this, relax, level, cached](auto &u, const auto &source, index count, const std::vector<index> &components)
@@ -290,7 +306,7 @@ namespace DNDS::Cauchy
                     ++operatorCalls[level];
                 }
             }
-            void BuildCycle()
+            void BuildCycle(bool setupAdmitted = false)
             {
                 const auto &control = settings.multigrid;
                 typename Cycle::AcquireScratch acquireScratch;
@@ -301,14 +317,11 @@ namespace DNDS::Cauchy
                     for (index slot = 0; slot < 4; ++slot)
                         scratchPool->Reserve(prototype);
                     scratchDescriptors.resize(levelDefinitions.size());
+                    // Scratch holds owned residuals and corrections only.
+                    // Smoothers exchange their own state via prepared plans.
                     for (index level = 0; level < index(levelDefinitions.size()); ++level)
-                    {
-                        const auto &fv = level == 0 ? fine : coarse[level - 1]->discrete;
                         for (index slot = 0; slot < 4; ++slot)
-                            scratchDescriptors[level][slot] = scratchPool->Prepare(slot, levelDefinitions[level].state.Space(),
-                                                                                   [&](auto &field)
-                                                                                   { return fv.BindHalo(field); });
-                    }
+                            scratchDescriptors[level][slot] = scratchPool->PrepareOwned(slot, levelDefinitions[level].state.Space());
                     acquireScratch = [this](index level, typename Cycle::ScratchKind kind, index lane)
                     {
                         const index slot = 2 * lane + (kind == Cycle::ScratchKind::Residual ? 1 : 0);
@@ -316,25 +329,12 @@ namespace DNDS::Cauchy
                         return typename Cycle::Scratch{Profile::BindScratch(levelDefinitions[level].state, borrow->Fields()), borrow};
                     };
                 }
-                Multigrid::FASCycleSettings sweeps{control.preSmooth, control.postSmooth, control.coarseSmooth, control.updateComponents};
-                sweeps.preSmoothByLevel.assign(size_t(control.levels), control.preSmooth);
-                sweeps.postSmoothByLevel.assign(size_t(control.levels), control.postSmooth);
-                for (const auto &[name, level] : control.coarseLevelSettings)
-                {
-                    const index number = name == "1" ? 1 : 2;
-                    if (number < control.levels)
-                    {
-                        if (level.preSmooth >= 0)
-                            sweeps.preSmoothByLevel[number] = level.preSmooth;
-                        if (level.postSmooth >= 0)
-                            sweeps.postSmoothByLevel[number] = level.postSmooth;
-                    }
-                    else if (number == control.levels)
-                        sweeps.coarseSmooth = (level.preSmooth < 0 ? control.coarseSmooth : level.preSmooth) +
-                                              (level.postSmooth < 0 ? 0 : level.postSmooth);
-                }
-                cycle = std::make_unique<Cycle>(levelDefinitions, transferDefinitions, std::move(sweeps), [this](const auto &run)
-                                                { RunLocalStage(mpi, settings.collectiveChecks, [&]
+                auto sweeps = LevelSweeps(control);
+                // The cycle validates its own construction through this hook,
+                // before assignment to cycle. The enclosing controller already
+                // agrees that setup. Standalone steps keep their normal checks.
+                cycle = std::make_unique<Cycle>(levelDefinitions, transferDefinitions, std::move(sweeps), [this, setupAdmitted](const auto &run)
+                                                { RunLocalStage(mpi, settings.collectiveChecks && (!setupAdmitted || cycle), [&]
                                                                 {
                         run();
                         // FAS callbacks promise completion, particularly
@@ -347,6 +347,16 @@ namespace DNDS::Cauchy
                        const DomainSettings &controls, const std::optional<Physics::Chemistry::ChemicalWorkerPool> &workers = std::nullopt)
             {
                 operations = Operations(stream, fine.Metrics());
+                for (int level = 0; level < settings.multigrid.levels; ++level)
+                    coarse.push_back(std::make_unique<Coarse>(PolynomialMultigrid::CoarseSettings(controls, level), fine, state,
+                                                              engine, stream, workers, executionOwner, fineSolver.PressureGauge(), operations));
+                FinishBuild(false);
+            }
+            /// Common local installation. All level solvers and their
+            /// resident payload bindings must already own stable addresses.
+            void FinishBuild(bool setupAdmitted)
+            {
+                DNDS_check_throw_info(index(coarse.size()) == settings.multigrid.levels, "incomplete polynomial hierarchy");
                 smootherCFL.assign(size_t(settings.multigrid.levels + 1), settings.pseudoCFL);
                 smootherProfiles.resize(smootherCFL.size());
                 operatorSeconds.resize(smootherCFL.size());
@@ -363,13 +373,12 @@ namespace DNDS::Cauchy
                 {
                     IdentityTransfer(input, output, mpi, operations, checks, true);
                 };
-                for (int level = 0; level < settings.multigrid.levels; ++level)
+                for (const auto &level : coarse)
                 {
-                    auto lower = PolynomialMultigrid::CoarseSettings(controls, level);
+                    const auto &lower = level->discrete.Settings();
                     smootherBaseCFL.push_back(lower.implicit.pseudoCFL);
                     smootherMaxCFL.push_back(lower.implicit.maxPseudoCFL);
-                    coarse.push_back(std::make_unique<Coarse>(lower, fine, state, engine, stream, workers, executionOwner, fineSolver.PressureGauge(), operations));
-                    levelDefinitions.push_back(MakeLevel(coarse.back()->state, *coarse.back()->solver, level + 1));
+                    levelDefinitions.push_back(MakeLevel(level->state, *level->solver, index(levelDefinitions.size())));
                     // These equations use cell-volume-normalized rates. Every
                     // level has the same schema and cell order. Identity
                     // restriction thus commutes with M for both I and the
@@ -379,7 +388,7 @@ namespace DNDS::Cauchy
                     // hole inputs, including full-component FAS cycles.
                     transferDefinitions.push_back({identity, activeIdentity, activeIdentity, true});
                 }
-                BuildCycle();
+                BuildCycle(setupAdmitted);
             }
             void BindEquation(const State &source, real equationMass, real equationScale, real equationTime, int equationStage, real pseudoCFL)
             {
@@ -401,7 +410,8 @@ namespace DNDS::Cauchy
                 else
                     validate();
                 for (auto &cached : cachedRates)
-                    cached->stateStamp.reset();
+                    if (cached)
+                        cached->stateStamp.reset();
                 mass = equationMass;
                 rhsScale = equationScale;
                 time = equationTime;
@@ -410,7 +420,6 @@ namespace DNDS::Cauchy
             auto Measure(const State &source)
             {
                 TimedOperator(fineSolver, state, value, mass, 0, fineRate.get());
-                auto norms = Profile::Norms(state);
                 std::vector<real> sum;
                 const bool acm = fine.Equation().IsACM();
                 const auto accumulate = [&]
@@ -425,6 +434,12 @@ namespace DNDS::Cauchy
                     MPI::LocalStage(mpi, accumulate);
                 else
                     accumulate();
+                return Normalize(sum);
+            }
+            std::vector<real> Normalize(const std::vector<real> &sum)
+            {
+                auto norms = Profile::Norms(state);
+                const bool acm = fine.Equation().IsACM();
                 const real volume = sum[norms.size()];
                 DNDS_check_throw_info(volume > 0 && std::isfinite(volume), "invalid FAS global volume");
                 if (acm)
@@ -436,9 +451,8 @@ namespace DNDS::Cauchy
                 }
                 return norms;
             }
-            Report ApplyCycle(const State &source, real mass, real rhsScale, real time, int stage, real pseudoCFL,
-                              OptionalRef<const State> rate = {}, OptionalRef<const Runtime::Array<real>> derivative = {},
-                              OptionalRef<const std::vector<Multigrid::FASOperation>> steps = {})
+            real BeginCycle(const State &source, real mass, real rhsScale, real time, int stage, real pseudoCFL,
+                            OptionalRef<const State> rate, OptionalRef<const Runtime::Array<real>> derivative)
             {
                 BindEquation(source, mass, rhsScale, time, stage, pseudoCFL);
                 if (!cycle)
@@ -461,6 +475,16 @@ namespace DNDS::Cauchy
                 const real cfl = pseudoCFL == 0 ? settings.pseudoCFL : pseudoCFL;
                 for (index level = 0; level < index(smootherCFL.size()); ++level)
                     smootherCFL[level] = std::min(smootherMaxCFL[level], smootherBaseCFL[level] * (cfl / settings.pseudoCFL));
+                return cfl;
+            }
+            DomainLinearRows VisitRows(const State &source, real mass, real rhsScale, real time, int stage,
+                                       const State &rate, OptionalRef<const Runtime::Array<real>> derivative,
+                                       Report &total, bool correcting, Runtime::SessionAccess::Lease lease = {});
+            Report ApplyCycle(const State &source, real mass, real rhsScale, real time, int stage, real pseudoCFL,
+                              OptionalRef<const State> rate = {}, OptionalRef<const Runtime::Array<real>> derivative = {},
+                              OptionalRef<const std::vector<Multigrid::FASOperation>> steps = {})
+            {
+                const real cfl = BeginCycle(source, mass, rhsScale, time, stage, pseudoCFL, rate, derivative);
                 Report work;
                 work.residual = Profile::Norms(state);
                 work.pseudoCFL = cfl;
@@ -540,20 +564,41 @@ namespace DNDS::Cauchy
                 fineSolver.BindControllerState(solveControl);
                 auto residual = std::make_shared<std::vector<real>>(
                     Profile::Norms(state));
+                auto lease = std::make_shared<SpatialLease>();
+                auto read = std::make_shared<std::function<std::vector<real>()>>();
+                // The finest equation is a member of the ordinary spatial
+                // batch. Preserve its exact rate and derivative for FAS.
+                auto input = [this, lease]() -> SpatialResidual
+                {
+                    OptionalRef<Runtime::Array<real>> derivative;
+                    if (fineRate->derivative)
+                        derivative.Emplace(*fineRate->derivative);
+                    return fineSolver.SpatialRows(*lease, state, this->time, derivative);
+                };
+                auto produce = [this, lease, read, source = source.NumericAlias()](LocalNormSlots &slots)
+                {
+                    fineSolver.FinishSpatialRows(*lease, state, this->time, fineRate->rate,
+                                                 std::ref(value), this->mass, this->rhsScale);
+                    fineRate->publishedDerivative = {};
+                    if (fineRate->derivative)
+                        fineRate->publishedDerivative.Emplace(*fineRate->derivative);
+                    fineRate->stateStamp.emplace(state);
+                    fineRate->time = this->time;
+                    fineRate->scale = this->rhsScale;
+                    *read = fineSolver.ProduceRateNorm(source, settings.normOrder, slots[0], 0, std::cref(value),
+                                                       fine.Equation().IsACM() ? OptionalRef<const State>(fineRate->rate) : OptionalRef<const State>{});
+                };
                 Report initial;
                 initial.residual = *residual;
                 return NonlinearSession::Prepare(
                     setup, stage,
-                    {std::move(solveControl), std::move(initial),
-                     fineSolver.ReconstructionTolerance(),
-                     [this, residual, source = source.NumericAlias()]
+                    {std::move(solveControl), std::move(initial), fineSolver.ReconstructionTolerance(), [this, residual, source = source.NumericAlias()]
                      { *residual = Measure(source); },
-                     [residual](auto &norms)
-                     { norms = *residual; },
+                     [this, residual, read](auto &norms)
+                     { norms = *read ? Normalize(std::exchange(*read, {})()) : *residual; },
                      [this]
                      { return fineSolver.ReconstructionStats(); },
-                     [this, source = source.NumericAlias(), mass, rhsScale, time,
-                      stage](int coupledStage, auto &total, bool applyCorrection)
+                     [this, source = source.NumericAlias(), mass, rhsScale, time, stage](int coupledStage, auto &total, bool applyCorrection)
                      {
                          if (!applyCorrection)
                              return;
@@ -567,8 +612,20 @@ namespace DNDS::Cauchy
                                         total.pseudoCFL,
                                         std::cref(fineRate->rate), fineRate->publishedDerivative));
                      },
-                     std::move(lifetime), [this]
-                     { return std::array<real, 2>{continuityRMS, 0}; }});
+                     std::move(lifetime),
+                     [this]
+                     { return std::array<real, 2>{continuityRMS, 0}; },
+                     [this, source = source.NumericAlias(), mass, rhsScale, time, stage](auto &total, bool correcting)
+                     {
+                         if (correcting)
+                             fineRate->stateStamp->Check(state, true);
+                         return VisitRows(source, mass, rhsScale, time, stage, fineRate->rate,
+                                          fineRate->publishedDerivative, total, correcting);
+                     },
+                     {},
+                     {},
+                     input,
+                     produce});
             }
             void SetBoundaryInputs(const BoundaryInputs &input)
             {
@@ -581,6 +638,368 @@ namespace DNDS::Cauchy
     {
         using PolynomialHierarchy::PolynomialHierarchy;
     };
+
+    std::vector<std::unique_ptr<PolynomialMultigrid>> NonlinearPreparation::BuildHierarchies(
+        const std::shared_ptr<R::CommunicationContext> &control, RankExecution &rank,
+        const std::vector<std::optional<Input>> &inputs, const std::vector<std::unique_ptr<NonlinearSolver>> &fine)
+    {
+        using Hierarchy = PolynomialMultigrid::Data;
+        const MPIInfo mpi(control->Communicator());
+        // The endpoint, midpoint and all direct-gradient levels use the
+        // same fine geometry and means for setup. None depends on another
+        // level's output. Flatten them into one common provider schedule.
+        std::array<int, 2> schedule{};
+        for (const auto &input : inputs)
+            if (input && input->settings.implicit.multigrid.levels)
+            {
+                schedule[0] = std::max(schedule[0], input->settings.implicit.multigrid.levels);
+                schedule[1] = int(rank.Device() != R::Device::Host());
+            }
+        MPI::AllreduceInPlace<MPI::Reduction::Max>(schedule, mpi.comm);
+        const auto depth = size_t(schedule[0]);
+        std::vector<std::unique_ptr<PolynomialMultigrid>> result;
+        std::vector<std::optional<FiniteVolumePreparation::Input>> plans;
+        std::vector<size_t> members;
+        MPI::LocalStage(mpi, [&]
+                        {
+            DNDS_check_throw_info(inputs.size() == fine.size() && depth <= 2, "invalid polynomial setup slots or depth");
+            result.resize(inputs.size());
+            plans.resize(inputs.size() * depth);
+            for (size_t i = 0; i < inputs.size(); ++i)
+                if (const auto &input = inputs[i]; input && input->settings.implicit.multigrid.levels)
+                {
+                    DNDS_check_throw_info(fine[i] && !input->settings.rankLocalLinear && input->context.Rank().get() == &rank,
+                                          "polynomial hierarchy requires an admitted independent solver");
+                    auto h = std::make_shared<Hierarchy>(input->plan, input->state, *fine[i], input->settings);
+                    h->executionOwner.emplace(input->context);
+                    h->operations = PolynomialMultigridOperations(input->context.ComputeStream(), h->fine.Metrics());
+                    for (int l = 0; l < h->settings.multigrid.levels; ++l)
+                    {
+                        const auto k = i * depth + l;
+                        plans[k].emplace(FiniteVolumePreparation::Input{
+                            h->fine.PreparedGeometry(), PolynomialMultigrid::CoarseSettings(input->settings, l),
+                            h->fine.Equation(), {}, rank.PayloadWorker(input->settings.execution)});
+                        members.push_back(k);
+                    }
+                    result[i].reset(new PolynomialMultigrid(std::move(h)));
+                } }, "polynomial hierarchy inputs failed on another rank");
+        if (!depth)
+            return result;
+        auto levels = FiniteVolumePreparation::Build(*control, rank, std::move(plans));
+        // Device placement can initialize a numerical transport. CUDA
+        // pMG is single-domain. Control-only ranks still join admission.
+        if (schedule[1])
+            Geom::Setup::PrepareGroups(mpi, members, [&](size_t k)
+                                       {
+                const auto &owner = inputs[k / depth]->context;
+                levels[k] = levels[k]->Placed(rank.Device(), owner.ComputeStream().Context(), owner.Rank()); }, "polynomial level placement failed on another group");
+
+        std::vector<std::optional<SpatialPreparation::Input>> fields;
+        MPI::LocalStage(mpi, [&]
+                        {
+            fields.resize(levels.size());
+            for (auto k : members)
+            {
+                auto &h = *result[k / depth]->_data;
+                h.coarse.push_back(std::make_unique<Hierarchy::Coarse>(std::move(*levels[k]), h.fine, h.state, h.operations, false));
+                auto &level = *h.coarse.back();
+                fields[k].emplace(SpatialPreparation::Input{level.discrete, level.state, h.executionOwner->ChemicalWorkers()});
+            } }, "polynomial coarse state seeding failed on another rank");
+        auto spatial = SpatialPreparation::Build(mpi, fields);
+        std::vector<std::optional<Input>> requests;
+        MPI::LocalStage(mpi, [&]
+                        {
+            requests.resize(levels.size());
+            for (auto k : members)
+            {
+                auto &h = *result[k / depth]->_data;
+                auto &level = *h.coarse.at(k % depth);
+                const auto &settings = level.discrete.Settings();
+                const auto components = settings.implicit.ResolveResidualComponents(level.discrete.Equation().IsACM());
+                level.reconstruction = std::move(spatial[k].reconstruction);
+                level.workspace = std::move(spatial[k].workspace);
+                requests[k].emplace(Input{level.discrete, level.state, level.reconstruction, level.workspace, *h.executionOwner,
+                    settings, Algebra::ComponentSelection(level.state.ComponentNumber(), level.state.Schema().ResolveComponents(components)),
+                    h.fineSolver.PressureGauge()});
+            } }, "polynomial smoother inputs failed on another rank");
+        auto solvers = Build(control, rank, requests);
+        MPI::LocalStage(mpi, [&]
+                        {
+            for (auto k : members)
+                result[k / depth]->_data->coarse.at(k % depth)->solver = std::move(solvers[k]);
+            for (auto &hierarchy : result)
+                if (hierarchy)
+                    hierarchy->_data->FinishBuild(true); }, "polynomial cycle preparation failed on another rank");
+        return result;
+    }
+
+    /// Domain-local portion of a V-cycle. No method on a visit starts
+    /// communication. The cycle owns temporary fields through the exact
+    /// consuming transition. Only one smoother or evaluation is live.
+    class PolynomialVisit final
+    {
+        using Hierarchy = PolynomialHierarchy<EquationProfile>;
+        using Cycle = Hierarchy::Cycle;
+        using Request = Cycle::Request;
+        Hierarchy &h;
+        NonlinearIterationReport work;
+        NonlinearIterationReport &total;
+        Runtime::SessionAccess::Lease session;
+        std::unique_ptr<Cycle::Visit> cursor;
+        SpatialLease evaluation;
+        bool pending = false;
+        real started = 0;
+        NonlinearSolver &Solver()
+        {
+            const auto level = cursor->LevelIndex();
+            return level ? *h.coarse.at(level - 1)->solver : h.fineSolver;
+        }
+        Hierarchy::SpatialRate *Cached() const
+        {
+            const auto l = cursor->LevelIndex();
+            // The fine level's tau evaluation does not seed a new rate.
+            return (!l && cursor->Next() != Request::Smooth) ? nullptr : h.cachedRates.at(l).get();
+        }
+        void Check(Request kind, index level) const
+        {
+            DNDS_check_throw_info(cursor->Next() == kind && cursor->LevelIndex() == level,
+                                  "polynomial traversal diverged from the shared schedule");
+        }
+
+    public:
+        PolynomialVisit(Hierarchy &h, const EquationDofs &source, real cfl, NonlinearIterationReport &total, Runtime::SessionAccess::Lease session)
+            : h(h), total(total), session(std::move(session)), cursor(h.cycle->Begin(source))
+        {
+            work.pseudoCFL = cfl;
+        }
+        index Depth() const { return index(h.coarse.size()); }
+        index Count() const { return cursor->Count(); }
+        bool Done() const { return cursor->Next() == Request::Complete; }
+        std::optional<SpatialResidual> Input(index level, bool smooth, bool fine)
+        {
+            Check(smooth ? Request::Smooth : fine ? Request::FineValue
+                                                  : Request::CoarseValue,
+                  level);
+            auto *cached = Cached();
+            if (smooth && cached && cached->stateStamp)
+                return {};
+            OptionalRef<R::Array<real>> derivative;
+            if (cached && cached->derivative)
+                derivative.Emplace(*cached->derivative);
+            pending = true;
+            if (h.profileEnabled)
+                started = MPI_Wtime();
+            return Solver().LevelRows(evaluation, cursor->State(), h.time, smooth, derivative);
+        }
+        void Publish()
+        {
+            if (!pending)
+                return;
+            pending = false;
+            const auto level = cursor->LevelIndex();
+            const bool smooth = cursor->Next() == Request::Smooth;
+            auto *cached = smooth ? nullptr : Cached();
+            OptionalRef<EquationDofs> value, rate;
+            if (!smooth)
+                value.Emplace(cursor->Value());
+            if (cached)
+                rate.Emplace(cached->rate);
+            Solver().FinishLevel(evaluation, cursor->State(), h.time, value, rate,
+                                 !smooth && cursor->IdentityTau() ? 0 : h.mass, h.rhsScale);
+            if (cached)
+            {
+                cached->publishedDerivative = {};
+                if (cached->derivative)
+                    cached->publishedDerivative.Emplace(*cached->derivative);
+                cached->stateStamp.emplace(cursor->State());
+                cached->time = h.time;
+                cached->scale = h.rhsScale;
+            }
+            if (h.profileEnabled)
+            {
+                h.operatorSeconds[level] += MPI_Wtime() - started;
+                ++h.operatorCalls[level];
+            }
+            if (!smooth)
+                cursor->Advance();
+        }
+        DomainLinearRows Smooth(index level)
+        {
+            Check(Request::Smooth, level);
+            NonlinearSolveControl control{1, h.smootherCFL[level], {}, h.settings.multigrid.updateComponents};
+            auto *cached = Cached();
+            OptionalRef<const EquationDofs> rate;
+            OptionalRef<const R::Array<real>> derivative;
+            if (cached && cached->stateStamp)
+            {
+                cached->stateStamp->Check(cursor->State(), true);
+                DNDS_check_throw_info(cached->time == h.time && cached->scale == h.rhsScale, "invalid smoother rate epoch");
+                rate.Emplace(cached->rate);
+                derivative = cached->publishedDerivative;
+                if (h.profileEnabled)
+                    ++h.cachedRateUses[level];
+            }
+            auto result = Solver().PrepareGroupCorrection(cursor->State(), cursor->Source(), h.mass, h.rhsScale, h.time, h.stage,
+                                                          std::move(control), rate, derivative, work, true);
+            if (cached)
+                cached->stateStamp.reset();
+            return result;
+        }
+        void FinishSmooth(index count)
+        {
+            DNDS_check_throw_info(count >= Count(), "incomplete smoother schedule");
+            cursor->Advance(Count());
+        }
+        DomainLinearRows Prolong(index level)
+        {
+            Check(Request::Update, level);
+            if (auto *cached = Cached())
+                cached->stateStamp.reset();
+            return Solver().ProlongationRows(cursor->State(), h.settings.multigrid.damping,
+                                             h.settings.multigrid.updateComponents, h.time, work);
+        }
+        const EquationDofs &Increment() const { return cursor->Correction(); }
+        void FinishUpdate()
+        {
+            h.operations.Synchronize();
+            cursor->Advance();
+        }
+        void Finish()
+        {
+            work.multigridCycles = work.iterations = 1;
+            work.levelCorrections = cursor->Report().corrections;
+            NonlinearDetail::AccumulateWork(total, work);
+        }
+    };
+
+    template <class Profile>
+    DomainLinearRows PolynomialHierarchy<Profile>::VisitRows(const State &source, real mass, real scale, real time, int stage,
+                                                             const State &rate, OptionalRef<const Runtime::Array<real>> derivative,
+                                                             Report &total, bool correcting, Runtime::SessionAccess::Lease lease)
+    {
+        auto rows = fineSolver.HeldRows(state, scale);
+        if (correcting)
+        {
+            const auto cfl = BeginCycle(source, mass, scale, time, stage, total.pseudoCFL, std::cref(rate), derivative);
+            rows.cycle = std::make_shared<PolynomialVisit>(*this, source, cfl, total, std::move(lease));
+        }
+        return rows;
+    }
+    DomainLinearRows PolynomialMultigrid::PrepareVisit(const EquationDofs &source, real mass, real scale, real time, int stage,
+                                                       const EquationDofs &rate, OptionalRef<const R::Array<real>> derivative,
+                                                       NonlinearIterationReport &total, bool correcting)
+    {
+        return _data->VisitRows(source, mass, scale, time, stage, rate, derivative, total, correcting,
+                                _data->fineSolver.ReserveForMultigrid());
+    }
+
+    PolynomialBatch::PolynomialBatch(const SimulationConfig &config) : _checked(config.CheckLocalBatches())
+    {
+        const auto &control = config.Domains().front().settings.implicit.multigrid;
+        auto schedule = LevelSweeps(control);
+        down = std::move(schedule.preSmoothByLevel);
+        up = std::move(schedule.postSmoothByLevel);
+        down.push_back(control.levels ? schedule.coarseSmooth : 1);
+        up.push_back(0);
+    }
+
+    /// All members traverse the admitted schedule. A completed system can
+    /// still be held while another system finishes its own nonlinear solve.
+    void PolynomialBatch::Execute(const std::vector<DomainLinearRows> &rows, const std::vector<index> &slots,
+                                  SpatialBatch &spatial, CorrectionBatch &corrections, const Smoother &solve) const
+    {
+        const MPIInfo mpi(spatial.ControlCommunicator());
+        const auto local = [&](auto &&run)
+        {
+            RunLocalStage(mpi, _checked, std::forward<decltype(run)>(run), "polynomial level preparation failed");
+        };
+        enum class Phase
+        {
+            Descent,
+            FineValue,
+            CoarseValue,
+            Ascent
+        };
+        auto evaluate = [&](index level, Phase phase, index pass)
+        {
+            std::vector<SpatialResidual> inputs;
+            std::vector<index> ready;
+            const bool fine = phase == Phase::FineValue, ascending = phase == Phase::Ascent;
+            const bool smooth = phase == Phase::Descent || ascending;
+            local([&]
+                  {
+            for(size_t k=0;k<rows.size();++k)
+            {
+                const auto &v=rows[k].cycle;
+                if(!v || v->Done() || v->Depth()<level+index(fine||ascending)) continue;
+                if(smooth && pass>=v->Count()) continue;
+                if(auto input=v->Input(level,smooth,fine))
+                {
+                    inputs.push_back(*input);
+                    ready.push_back(slots.at(k));
+                }
+            } });
+            spatial.EvaluateLevel(inputs, ready, level);
+            local([&]
+                  { for(const auto &r:rows) if(r.cycle) r.cycle->Publish(); });
+        };
+        auto smooth = [&](index level, index count, Phase phase)
+        {
+            const bool ascending = phase == Phase::Ascent;
+            for (index pass = 0; pass < count; ++pass)
+            {
+                evaluate(level, phase, pass);
+                std::vector<DomainLinearRows> requests;
+                local([&]
+                      {
+                for(const auto &r:rows)
+                {
+                    if(auto &v=r.cycle;v && !v->Done() && v->Depth()>=level+index(ascending) && pass<v->Count())
+                        requests.push_back(v->Smooth(level));
+                    else if(!ascending && !level && !pass && !r.cycle)
+                        requests.push_back(r);
+                    else
+                        requests.push_back(r.Held());
+                } });
+                solve(requests, level);
+            }
+            local([&]
+                  {
+            for(const auto &r:rows)
+                if(auto &v=r.cycle;v && !v->Done() && v->Depth()>=level+index(ascending))
+                    v->FinishSmooth(count); });
+        };
+        for (index level = 0; level <= Depth(); ++level)
+        {
+            smooth(level, down[level], Phase::Descent);
+            if (level == Depth())
+                break;
+            evaluate(level, Phase::FineValue, 0);
+            evaluate(level + 1, Phase::CoarseValue, 0);
+        }
+        for (index level = Depth() - 1; level >= 0; --level)
+        {
+            std::vector<DomainLinearRows> update;
+            std::vector<const EquationDofs *> increments;
+            local([&]
+                  {
+            for(const auto &r:rows)
+            {
+                auto &v=r.cycle;
+                const bool active=v && v->Depth()>level && !v->Done();
+                update.push_back(active ? v->Prolong(level) : r.Held());
+                increments.push_back(active ? &v->Increment() : nullptr);
+            } });
+            corrections.Apply(update, increments);
+            local([&]
+                  {
+            for(const auto &r:rows)
+                if(auto &v=r.cycle;v && v->Depth()>level && !v->Done()) v->FinishUpdate(); });
+            smooth(level, up[level], Phase::Ascent);
+        }
+        local([&]
+              {for(const auto &r:rows) if(r.cycle) r.cycle->Finish(); });
+    }
 
     DomainSettings PolynomialMultigrid::CoarseSettings(const DomainSettings &fine, index level)
     {
@@ -681,6 +1100,17 @@ namespace DNDS::Cauchy
         auto session = _data->fineSolver.ReserveForMultigrid();
         return _data->ApplyCycle(source, mass, rhsScale, time, stage, pseudoCFL, rate, derivative);
     }
+    void PolynomialMultigrid::UpdateLinearLimits(const ImplicitSettings &fine)
+    {
+        for (size_t i = 0; i < _data->coarse.size(); ++i)
+        {
+            auto &level = *_data->coarse[i];
+            auto controls = level.discrete.Settings().implicit;
+            controls.linear = fine.ResolveCoarseLevel(index(i + 1)).linear;
+            level.solver->UpdateImplicitSettings(controls);
+        }
+    }
+
     index PolynomialMultigrid::CoarseLevelCount() const
     {
         return index(_data->coarse.size());

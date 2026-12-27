@@ -62,13 +62,12 @@ namespace DNDS::Cauchy
     /// Prepare in the canonical face frame, identical on either cell visit.
     /// Means must already have their required halo; this helper communicates
     /// nothing and owns no face-sized storage.
-    template <class Stencil, class Means>
-    DNDS_DEVICE_CALLABLE NumericalResult<CompactGradientCharacteristics> PrepareCompactGradientFace(
-        const Stencil &stencil, Means means, index first,
-        index face, PerfectGas gas, bool checkInverse) noexcept
+    template <class Stencil, class Means, class Parents>
+    DNDS_HD_INLINE NumericalResult<CompactGradientCharacteristics> PrepareCompactGradientFace(
+        const Stencil &stencil, Means means, index first, index face, PerfectGas gas,
+        bool checkInverse, const Parents &parents) noexcept
     {
-        const auto parents = stencil.topology.FaceCells(face);
-        const int side = stencil.EvaluationSide(face);
+        const int side = stencil.EvaluationSide(face, parents);
         if (side < 0)
             return NumericalStatus{NumericalError::InvalidInput};
         const index own = parents[side], other = parents[1 - side];
@@ -93,6 +92,13 @@ namespace DNDS::Cauchy
         const auto normal = stencil.FluxFaceNormal(face, side);
         return CompactGradientCharacteristics::TryPrepare(gas, left, right,
                                                           {normal[0], normal[1], normal[2]}, checkInverse);
+    }
+
+    template <class Stencil, class Means>
+    DNDS_HD_INLINE NumericalResult<CompactGradientCharacteristics> PrepareCompactGradientFace(
+        const Stencil &stencil, Means means, index first, index face, PerfectGas gas, bool checkInverse) noexcept
+    {
+        return PrepareCompactGradientFace(stencil, means, first, face, gas, checkInverse, stencil.topology.FaceCells(face));
     }
 
     template <class Means, class Stencil = FiniteVolumeStencilView>

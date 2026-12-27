@@ -34,17 +34,17 @@ namespace DNDS::Cauchy::CUDA
         };
         struct RepeatedMean
         {
-            PPInput values;
+            const PPInput &values;
             index cell;
             DNDS_DEVICE_CALLABLE real operator()(index, index component) const { return values(cell, component); }
         };
-        DNDS_DEVICE_CALLABLE bool ReferenceGood(PPInput values, index q, const ThermalView &bounds)
+        DNDS_DEVICE_CALLABLE bool ReferenceGood(const PPInput &values, index q, const ThermalView &bounds)
         {
             const ThermalAdmissibilityDetail::PointRow<PPInput> point{values, q};
             return bounds.RawThermallyAdmissible(point) && bounds.ClippedReferenceAdmissible(point);
         }
         template <Operation Op>
-        DNDS_DEVICE_CALLABLE NumericalStatus Process(PolynomialPositivityRequest r, Fields f, index iCell) noexcept
+        DNDS_DEVICE_CALLABLE NumericalStatus Process(const PolynomialPositivityRequest &r, const Fields &f, index iCell) noexcept
         {
             const auto &p = r.policy;
             const index begin = r.offsets(iCell, 0), end = r.offsets(iCell + 1, 0);
@@ -162,14 +162,14 @@ namespace DNDS::Cauchy::CUDA
             return {};
         }
         template <Operation Op>
-        __global__ void Cells(PolynomialPositivityRequest r, Fields fields)
+        __global__ void Cells(const __grid_constant__ PolynomialPositivityRequest r, const __grid_constant__ Fields fields)
         {
             for (index iCell = index(blockIdx.x) * blockDim.x + threadIdx.x; iCell < r.means.RowCount(); iCell += index(gridDim.x) * blockDim.x)
                 r.status(iCell, 0) = Process<Op>(r, fields, iCell);
         }
         template <int Components>
-        __global__ void PhysicalStep(PPInput mean, PPInput rhs, R::ArrayView<const real, false, R::FixedRows<1>> cells,
-                                     ThermalView thermal, real dt, real relax, real scale, int power, PPScalarOutput alpha, PPStatus status)
+        __global__ void PhysicalStep(const __grid_constant__ PPInput mean, const __grid_constant__ PPInput rhs, const __grid_constant__ R::ArrayView<const real, false, R::FixedRows<1>> cells,
+                                     const __grid_constant__ ThermalView thermal, real dt, real relax, real scale, int power, const __grid_constant__ PPScalarOutput alpha, const __grid_constant__ PPStatus status)
         {
             for (index iCell = index(blockIdx.x) * blockDim.x + threadIdx.x; iCell < mean.RowCount(); iCell += index(gridDim.x) * blockDim.x)
             {

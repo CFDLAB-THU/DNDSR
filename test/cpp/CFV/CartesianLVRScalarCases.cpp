@@ -244,9 +244,9 @@ namespace
                 }
             auto retained = std::make_unique<F::LimitedVRPlan>(F::LimitedVRPlan::Prepare(metrics).Placed(placed, context));
             retained->NeighborMaximum(engine, stream, dg, output, active, true, true, caps,
-                                      F::ReconstructionRegion::Core, &prior, 3);
+                                      F::ReconstructionRegion::Core, std::cref(prior), 3);
             retained->NeighborMaximum(engine, stream, dg, output, active, true, true, caps,
-                                      F::ReconstructionRegion::HaloDependent, &prior, 3);
+                                      F::ReconstructionRegion::HaloDependent, std::cref(prior), 3);
             retained.reset();
             engine.Synchronize();
             const auto merged = Maximum(reference, int(width), active, true, true, caps, 3);
@@ -258,7 +258,7 @@ namespace
             {
                 history.CopyFrom(previous, context).Wait();
                 plan.PublishNeighborMaximum(engine, stream, dg, active, true, true, caps, F::ReconstructionRegion::All,
-                                            &prior, 3, history, penalty, update);
+                                            std::cref(prior), 3, history, penalty, update);
                 engine.Synchronize();
                 auto expectedHistory = reference.prior;
                 std::vector<Row> expectedPenalty(expectedHistory.size());
@@ -284,7 +284,7 @@ namespace
             if (metrics.NumCell())
                 CHECK_THROWS(plan.NeighborMaximum(engine, stream, dg, dg, active, false));
             CHECK_THROWS(plan.PublishNeighborMaximum(engine, stream, dg, active, true, true, caps,
-                                                     F::ReconstructionRegion::All, &prior, 4, history, penalty, {}));
+                                                     F::ReconstructionRegion::All, std::cref(prior), 4, history, penalty, {}));
             // Failed entry validation does not poison the reusable plan/stream.
             plan.BuildExtremumSeeds(engine, stream, ds, dg, prior, output, settings);
             engine.Synchronize();

@@ -7,6 +7,7 @@
 #include "Cauchy/IO/OutputStaging.hpp"
 #include "DNDS/Serializer/SerializerH5.hpp"
 #include "DNDS/MPI/CollectiveStage.hpp"
+#include "DNDS/Runtime/Array/RowBuilder.hpp"
 
 namespace DNDS::Cauchy
 {
@@ -70,6 +71,33 @@ namespace DNDS::Cauchy
         _data->fields.emplace_back("statistics", std::move(values));
     }
 
+    void PreparedCheckpoint::SelectRows(const std::vector<index> &rows)
+    {
+        auto &data = *_data;
+        const auto sourceRows = data.ids.RowCount();
+        const auto select = [&](const auto &source)
+        {
+            using T = typename std::decay_t<decltype(source)>::value_type;
+            DNDS_check_throw_info(source.GetDevice() == Runtime::Device::Host() && source.RowCount() == sourceRows,
+                                  "checkpoint endpoint payload has inconsistent row count");
+            const auto read = source.Read();
+            return Runtime::BuildArrayRows<T>(rows.size(), [&](size_t i)
+                                              { return size_t(source.RowSize(rows[i])); }, [&](size_t i, auto output)
+                                              {
+                const auto input = read.BorrowRow(rows[i]);
+                std::copy(input.begin(), input.end(), output.begin()); }, source.Layout().IsVariable() ? std::optional<size_t>{} : std::optional<size_t>{size_t(source.Layout().Width())});
+        };
+        for (const auto row : rows)
+            DNDS_check_throw_info(row >= 0 && row < sourceRows, "invalid checkpoint endpoint row");
+        for (auto &entry : data.fields)
+            entry.second = select(entry.second);
+        if (data.mesh.activity)
+            data.mesh.activity = select(*data.mesh.activity);
+        if (data.mesh.pressureComponents)
+            data.mesh.pressureComponents = select(*data.mesh.pressureComponents);
+        data.ids = select(data.ids);
+    }
+
     bool PreparedCheckpoint::Detached() const { return !_data->pin; }
     void PreparedCheckpoint::Write(const std::string &path, const Json &resolved, const Json &outputController) const
     {
@@ -88,8 +116,7 @@ namespace DNDS::Cauchy
         if (data.internal)
             serializer->WriteInt("cauchy_internal_format", 1);
         serializer->WriteString("resolved_config", resolved.dump());
-        auto metadata = data.metadata;
-        metadata["mesh_hashes"] = CheckpointMetadata::GlobalMeshHashes(data.mesh, mpi);
+        const auto &metadata = data.metadata;
         serializer->WriteString("metadata_json", metadata.dump());
         if (!outputController.is_null() && metadata.at("restart_scope") != "latest_iterate")
             serializer->WriteString("output_controller_json", outputController.dump());
@@ -100,6 +127,12 @@ namespace DNDS::Cauchy
         Runtime::WriteArray(data.ids, serializer, "cell_ids", mpi);
         if (data.mesh.activity)
             Runtime::WriteArray(*data.mesh.activity, serializer, "overset_activity", mpi);
+        if (data.mesh.leafActivity)
+        {
+            DNDS_check_throw_info(data.mesh.leafIds, "leaf activity lacks identities");
+            Runtime::WriteArray(*data.mesh.leafIds, serializer, "overset_leaf_ids", mpi);
+            Runtime::WriteArray(*data.mesh.leafActivity, serializer, "overset_leaf_activity", mpi);
+        }
         if (data.mesh.pressureComponents)
             Runtime::WriteArray(*data.mesh.pressureComponents, serializer, "pressure_components", mpi);
         if (data.mesh.archive)

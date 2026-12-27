@@ -11,7 +11,7 @@ namespace
             T::Fixture<dim> fixture(scenario == 0, scenario == 2 ? T::Solid::All : scenario == 0 ? T::Solid::Low
                                                                                                  : T::Solid::None,
                                     dim - 1, false, false, scenario == 0 ? 2 : 0);
-            const auto &g = fixture.geometry;
+            const auto g = T::CompactGeometry(fixture.geometry);
             if (!scenario)
                 T::CheckTwoActiveSizes(fixture);
             for (bool acm : {false, true})
@@ -20,6 +20,23 @@ namespace
                 const auto settings = T::Settings(g, acm);
                 const T::C::FiniteVolume host(T::C::PreparedDomainGeometry(fixture.space, fixture.mask), settings,
                                               T::C::EquationSystem::Resolve(settings.equation));
+                // Check the published numbering against the independently
+                // classified material leaves, including excluded holes.
+                const auto &numbering = host.PreparedGeometry().CartesianNumbering();
+                T::I expectedCell = 0;
+                for (T::I leaf = 0; leaf < T::I(fixture.geometry.active.size()); ++leaf)
+                {
+                    const auto cell = numbering.LeafToCell(leaf);
+                    if (fixture.geometry.active[size_t(leaf)])
+                    {
+                        REQUIRE(cell == expectedCell);
+                        CHECK(numbering.CellToLeaf(cell) == leaf);
+                        ++expectedCell;
+                    }
+                    else
+                        CHECK(cell == DNDS::UnInitIndex);
+                }
+                CHECK(expectedCell == host.Metrics().NumCellProc());
                 {
                     const auto read = host.Metrics().AcquireRead();
                     read.VisitCells([&](const auto &cells)
@@ -40,7 +57,7 @@ namespace
                     T::Upload(state.CoupledField().Owned(), values, lane.Context());
                     T::Upload(residual.CoupledField().Owned(), rhs, lane.Context());
                     T::C::MeanStateCheck predicate(plan.Metrics(), plan.PrepareAdmissibility(), lane.Context());
-                    CHECK(bool(predicate.Evaluate(engine, lane, state)));
+                    CHECK(bool(predicate.Evaluate({engine, lane}, state)));
                     CHECK(plan.Admissible(state));
                     // An invalid active row is still rejected; holes are not a
                     // license to omit the complete-equation predicate.
@@ -48,10 +65,10 @@ namespace
                     for (T::I cell = 0; cell < invalid.rows(); ++cell)
                         if (g.active[size_t(cell)]) { invalid(cell, 0) = acm ? T::Poison : -1; break; }
                     T::Upload(state.CoupledField().Owned(), invalid, lane.Context());
-                    CHECK(bool(predicate.Evaluate(engine, lane, state)) == (T::ActiveCount(g) == 0));
+                    CHECK(bool(predicate.Evaluate({engine, lane}, state)) == (T::ActiveCount(g) == 0));
                     CHECK(plan.Admissible(state) == (T::Global(T::ActiveCount(g)) == 0));
                     T::Upload(state.CoupledField().Owned(), values, lane.Context());
-                    CHECK(bool(predicate.Evaluate(engine, lane, state)));
+                    CHECK(bool(predicate.Evaluate({engine, lane}, state)));
 
                     T::C::StateDiagnostics diagnostics(plan.Metrics(), plan.Equation(), lane.Context());
                     std::vector<double> expected(14, 0);
@@ -99,7 +116,7 @@ namespace
                     for (T::I cell = 0; cell < values.rows(); ++cell)
                         if (g.active[size_t(cell)]) dt = std::min(dt, .71 * T::Volume(g, cell) / sums(cell, 0));
                     T::C::TimeStageOperators stages(plan.Metrics(), lane.Context());
-                    CHECK(stages.MinimumStableStep(engine, lane, spectral, .71) == doctest::Approx(dt).epsilon(3e-12)); });
+                    CHECK(stages.MinimumStableStep({engine, lane}, spectral, .71) == doctest::Approx(dt).epsilon(3e-12)); });
             }
         }
     }
@@ -108,7 +125,7 @@ namespace
     void Initialization()
     {
         T::Fixture<dim> fixture(true, T::Solid::Low, dim - 1, true);
-        const auto &g = fixture.geometry;
+        const auto g = T::CompactGeometry(fixture.geometry);
         for (bool acm : {false, true})
         {
             auto settings = T::Settings(g, acm);
@@ -157,7 +174,7 @@ namespace
     void Profiles()
     {
         T::Fixture<dim> fixture(true, T::Solid::Low, dim - 1, true);
-        const auto &g = fixture.geometry;
+        const auto g = T::CompactGeometry(fixture.geometry);
         const auto settings = T::Settings(g, false);
         const T::C::FiniteVolume host(T::C::PreparedDomainGeometry(fixture.space, fixture.mask), settings,
                                       T::C::EquationSystem::Resolve(settings.equation));
@@ -215,7 +232,7 @@ namespace
             auto placed = T::Field(plan, layout);
             T::Upload(placed.CoupledField().Owned(), T::PoisonHoles(g, expected), lane.Context());
             T::C::MeanStateCheck check(plan.Metrics(), plan.PrepareAdmissibility(), lane.Context());
-            CHECK(bool(check.Evaluate(engine, lane, placed)));
+            CHECK(bool(check.Evaluate({engine, lane}, placed)));
             auto constant = T::PoisonHoles(g, baseline);
             for (T::I cell = 0; cell < constant.rows(); ++cell)
                 if (g.active[size_t(cell)])
@@ -232,6 +249,26 @@ TEST_CASE("Cartesian cell consumers use active arithmetic volumes with neutral e
 {
     StateConsumers<2>();
     StateConsumers<3>();
+}
+TEST_CASE("Cartesian FV admission rejects a prescribed trajectory without sampling it")
+{
+    T::Fixture<2> fixture(true, T::Solid::Low, 1, true);
+    auto settings = T::Settings(T::CompactGeometry(fixture.geometry), false);
+    auto motion = std::make_shared<T::C::PrescribedTrajectory>();
+    int calls = 0;
+    motion->revision = 1;
+    motion->sample = [&](double)
+    {
+        ++calls;
+        return T::C::RigidKinematics{};
+    };
+    motion->travelUpper = [](double, double, double)
+    { return 0.; };
+    settings.motion.trajectory = motion;
+    const auto equation = T::C::EquationSystem::Resolve(settings.equation);
+    const T::C::PreparedDomainGeometry geometry(fixture.space, fixture.mask);
+    CHECK_THROWS(T::C::FiniteVolume(geometry, settings, equation));
+    CHECK(calls == 0);
 }
 TEST_CASE("Cartesian conservative initialization seeds holes and averages active spatial overrides")
 {

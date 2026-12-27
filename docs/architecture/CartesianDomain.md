@@ -8,7 +8,7 @@ solid publication remain accessible through `PreparedDomainGeometry`.
 
 This page describes a stationary single domain with ACM or compressible
 equations. Every Cartesian domain has an activity publication, including
-the all-active case. In [TreeOverset](../guides/cauchy_multidomain.md#treeoverset-on-the-cpu)
+the all-active case. In [TreeOverset](../guides/cauchy_multidomain.md#treeoverset)
 the Cartesian background and the unstructured foregrounds both carry hole
 masks. That mode performs adaptation, transfer and reassembly together at
 an accepted time. Ordinary ownership redistribution below preserves the
@@ -20,9 +20,11 @@ centers at each stage and uses dependent ghost traces at full Cartesian faces.
 
 ## Generate a static mesh
 
-Both the Geom executable and Cauchy use
-`Geom::Cartesian::BuildStaticMesh<dim>`. Build the targets `cartesian_mesh`
-and `cauchy_solver`. From the build directory, the following commands write
+Cauchy passes all participating Cartesian inputs to
+[`StaticMeshBatch::Build`](../../src/Geom/Cartesian/StaticMeshBatch.hpp).
+The Geom executable calls the one-slot adapter `BuildStaticMesh<dim>`.
+Build the targets `cartesian_mesh` and `cauchy_solver`.
+From the build directory, the following commands write
 the same two geometry groups described below. The first also exports a
 VTKHDF view with cell side `h`, `Hole` and `kind` (0 fluid, 1 active forcing
 band, 2 solid hole).
@@ -64,6 +66,36 @@ Final solid records, forcing bands and guard checks are computed on the
 finished mesh. This static construction requires closed walls and repeats
 classification when building a new mesh.
 
+## Numerical rows and material leaves
+
+The complete tree remains the authority for geometry, adaptation, ownership
+and solid records. `Geom::Cartesian::CartesianCellNumbering` publishes the
+numerical cell space once activity has been settled. On a stationary tree
+this space contains the active owned cells followed by their numerical ghost
+closure. The same rule applies to a fitted TreeOverset background during
+one interval. Unstructured foregrounds keep their existing field ordering.
+
+Use `CellToLeaf` for material queries and `LeafToCell` for the reverse
+conversion. The latter returns `UnInitIndex` outside the support. Remote
+addresses refer to the owning rank's numerical rows. Reuse of the material
+numbering requires distributed agreement on identity, including ghosts.
+An empty numerical owner still participates in setup and transfers.
+
+`CartesianActiveSpace` retains the material publication on the host.
+Its numerical publication shares the unchanged face tables and selects
+its cell tables before device placement. Its projected view puts the
+numerical cells first and may retain additional geometric
+parents for measures and boundary orientation. A geometric neighbor alone
+does not authorize reading a field. Use the active face incidence for
+numerical neighbors. Cell means, modal coefficients, histories, algebra
+and field halos use the numerical space. Face tables, masks, the tree and
+transition workspaces have their own sizes.
+
+For [moving IBM](CartesianImmersedWall.md#history-and-implicit-stages)
+the rows cover the union of required samples. Only the current stage's
+fluid subset has independent equations. This distinction matters at both
+an intermediate exposure and the accepted endpoint.
+
 ## Admission and pressure components
 
 Domain construction requires positive global active volume. Empty local ranks
@@ -93,7 +125,14 @@ unchanged. A full Cartesian checkpoint contains:
 | --- | --- |
 | `cartesian_tree` | Existing compact leaf-key archive, root map, hierarchy/ordering/periodic policy and hole flags |
 | `cartesian_solid` | Exact owned leaf keys, solid records and resolved physical-face zones |
-| Existing state sections | Means, histories and the other fields selected by the existing restart policy |
+| Existing state sections | Numerical cell IDs, means, histories and other selected fields |
+
+New checkpoints tag the field ordering as
+`cartesian_field_rows = compact_morton_v1`. The reader matches persistent
+IDs and checks the full geometry, including leaves absent from the fields.
+For a legacy dense checkpoint it can ignore surplus source IDs while still
+requiring every requested target. A compact restart requires the matching
+ID set. Restart on different cuts can change a rank-local preconditioner.
 
 The two geometry sections form one snapshot. Partial pairs, differing keys
 or levels, and inconsistent hole flags are rejected. Reads use serializer
@@ -139,8 +178,9 @@ for the destination publication.
 ## Output and retained ownership
 
 Output fields retain the activity publication through CPU/CUDA execution.
-Inactive rows preserve raw stored fields while derived output columns are
-neutral; poisoned hole states are not passed to the equation of state.
+Cartesian visualization expands detached fields into material order for
+the writer. Hole values are NaN, including for a stored interval slot
+that is inactive at the endpoint. No hole state enters the equation of state.
 `output.visualizationIncludeHoles` controls VTK visibility and defaults to
 false. It does not change solver numbering or remove archived cells.
 

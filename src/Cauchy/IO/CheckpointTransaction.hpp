@@ -19,6 +19,7 @@ namespace DNDS::Cauchy::IO
         std::optional<Runtime::Array<index>> pressureComponents;
         StateEpoch epoch;
         std::unique_ptr<EquationTimeStepper> stepper;
+        std::optional<DomainCoupledStageOperator> middle;
         std::optional<Runtime::Array<real>> guess, limitedVRHistory;
         std::optional<EquationDofs> equationGuess;
         std::optional<EquationDofs::ReadScope> source;

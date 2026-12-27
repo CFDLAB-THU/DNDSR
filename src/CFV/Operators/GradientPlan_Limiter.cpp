@@ -83,8 +83,8 @@ namespace DNDS::CFV
         DNDS_check_throw_info(workspace.deviceStatus.GetDevice() == Device() && workspace.deviceStatus.RowCount() == 1 &&
                                   workspace.deviceStatus.Layout().Kind() == R::RowLayoutKind::Table && workspace.deviceStatus.Layout().Width() == 1,
                               "gradient device validation status shape differs");
-        for (const auto *array : {&transform.forward, &transform.inverse})
-            DNDS_check_throw_info(!Algebra::Detail::Overlaps(array->Storage(), workspace.deviceStatus.Storage()), "characteristic matrices alias validation status");
+        for (const R::Array<real> &array : {std::cref(transform.forward), std::cref(transform.inverse)})
+            DNDS_check_throw_info(!Algebra::Detail::Overlaps(array.Storage(), workspace.deviceStatus.Storage()), "characteristic matrices alias validation status");
         if (IsCartesian())
         {
             Detail::SubmitCartesianGradientValidateCharacteristics(_data->Cartesian(), _data->metrics, engine, stream, transform, workspace);
@@ -145,9 +145,9 @@ namespace DNDS::CFV
         const index components = width / dim;
         _data->metrics.ValidateField(input, width);
         _data->metrics.ValidateField(output, width);
-        for (const auto *array : {&input.Owned(), &input.Ghost()})
-            DNDS_check_throw_info(output.Owned().Identity() != array->Identity() &&
-                                      !Algebra::Detail::Overlaps(output.Owned().Storage(), array->Storage()),
+        for (const R::Array<real> &array : {std::cref(input.Owned()), std::cref(input.Ghost())})
+            DNDS_check_throw_info(output.Owned().Identity() != array.Identity() &&
+                                      !Algebra::Detail::Overlaps(output.Owned().Storage(), array.Storage()),
                                   "gradient limiter output overlaps its input");
         const auto disjoint = [&](const R::Array<real> &array)
         {
@@ -177,8 +177,8 @@ namespace DNDS::CFV
             }
         }
         if (Device().space == R::MemorySpace::CUDA && !IsCartesian())
-            for (const auto *array : {&input.Owned(), &input.Ghost(), &output.Owned()})
-                DNDS_check_throw_info(array->Layout().Kind() == R::RowLayoutKind::Table, "CUDA gradient limiter requires combined AoS fields");
+            for (const R::Array<real> &array : {std::cref(input.Owned()), std::cref(input.Ghost()), std::cref(output.Owned())})
+                DNDS_check_throw_info(array.Layout().Kind() == R::RowLayoutKind::Table, "CUDA gradient limiter requires combined AoS fields");
     }
     void GradientPlan::LimitWBAP3(const FVField &input, FVField &output, const std::vector<index> &periodicVectorStarts,
                                   GradientFaceCharacteristicTransformRef transform, ReconstructionRegion region,
@@ -232,9 +232,9 @@ namespace DNDS::CFV
             DNDS_check_throw_info(workspace.deviceStatus.GetDevice() == Device() && workspace.deviceStatus.RowCount() == 1 &&
                                       workspace.deviceStatus.Layout().Kind() == R::RowLayoutKind::Table && workspace.deviceStatus.Layout().Width() == 1,
                                   "gradient limiter device status shape differs");
-        for (const auto *array : std::initializer_list<const R::Array<real> *>{&input.Owned(), &input.Ghost(), &output.Owned(), &forward, &inverse, &activation})
-            DNDS_check_throw_info(workspace.limiterScratch.Identity() != array->Identity() &&
-                                      !Algebra::Detail::Overlaps(workspace.limiterScratch.Storage(), array->Storage()),
+        for (const R::Array<real> &array : {std::cref(input.Owned()), std::cref(input.Ghost()), std::cref(output.Owned()), std::cref(forward), std::cref(inverse), std::cref(activation)})
+            DNDS_check_throw_info(workspace.limiterScratch.Identity() != array.Identity() &&
+                                      !Algebra::Detail::Overlaps(workspace.limiterScratch.Storage(), array.Storage()),
                                   "gradient limiter scratch aliases an operand");
         if (IsCartesian())
         {

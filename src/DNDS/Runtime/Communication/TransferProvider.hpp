@@ -1,6 +1,7 @@
 #pragma once
 
 #include "DNDS/Runtime/Storage/Buffer.hpp"
+#include <string>
 
 namespace DNDS::Runtime
 {
@@ -42,6 +43,18 @@ namespace DNDS::Runtime
     public:
         virtual ~TransferProvider() = default;
         virtual const char *Name() const = 0;
+
+    private:
+        friend class FixedBindingBatch;
+        /// Optional fixed-table batch protocol. Return the exact, nonempty
+        /// identifier shared by all members of this provider instance.
+        /// Both methods are rank-local, including on validation failure.
+        /// Providers without this contract still use collective Bind.
+        virtual std::string BatchIdentity() const { return {}; }
+        virtual std::shared_ptr<Detail::TransferProviderBinding> BindLocal(
+            const TransferPayload &, Buffer, Buffer, TransferTransport, const TransferOptions &) const { return {}; }
+
+    public:
         virtual std::shared_ptr<Detail::TransferProviderBinding> Bind(
             const TransferPayload &, Buffer source, Buffer destination,
             std::shared_ptr<const Reducer>, TransferTransport, const TransferOptions &, bool layoutsValid) const = 0;

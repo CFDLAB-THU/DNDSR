@@ -23,8 +23,16 @@ namespace DNDS::Cauchy
             std::optional<R::ExecutionStream> stream;
             std::shared_ptr<R::EagerEngine> engine;
             R::ExecutionContext context;
-            RestoreExecution(std::optional<R::ExecutionStream> lane, R::Device device)
-                : stream(std::move(lane)), context(stream ? stream->Context() : R::ExecutionContext::Host())
+            bool laneOnly;
+            void Join() const
+            {
+                if (laneOnly)
+                    stream->Record().WaitHost();
+                else
+                    engine->Synchronize();
+            }
+            RestoreExecution(std::optional<R::ExecutionStream> lane, R::Device device, bool ordered = false)
+                : stream(std::move(lane)), context(stream ? stream->Context() : R::ExecutionContext::Host()), laneOnly(ordered)
             {
                 DNDS_check_throw_info(context.device == device, "reconstruction restoration requires an explicit matching device stream");
                 if (stream)
@@ -32,7 +40,7 @@ namespace DNDS::Cauchy
                     // LockEngine returns a retaining runtime handle. C++17
                     // guaranteed elision constructs it without copying engine.
                     engine.reset(new R::EagerEngine(stream->LockEngine()));
-                    engine->Synchronize();
+                    Join();
                 }
             }
             void Run(R::StreamLauncher::Work work) const
@@ -40,7 +48,7 @@ namespace DNDS::Cauchy
                 if (engine)
                 {
                     engine->Submit(*stream, std::move(work));
-                    engine->Synchronize();
+                    Join();
                 }
                 else
                     work(context);
@@ -65,6 +73,14 @@ namespace DNDS::Cauchy
 #else
                 DNDS_check_throw_info(false, "CUDA reconstruction restore is not compiled");
 #endif
+            }
+            void CheckHistory(const R::Array<real>::ReadLease &history, const CFV::LimitedVRSettings &settings)
+            {
+                const auto values = history.View<R::UniformTableRows>();
+                DNDS_check_throw_info(values.Width() == settings.HistoryWidth(), "LVR history width differs");
+                Check({values, 0, 2}, true, {settings.alphaMax, settings.contactAlphaMax});
+                if (values.Width() == 3)
+                    Check({values, 2, 1}, true, {settings.weakAlphaMax, 0});
             }
             void Check(EquationBlockArrayView<const real> values, bool capped = false, std::array<real, 2> caps = {})
             {
@@ -113,6 +129,18 @@ namespace DNDS::Cauchy
     {
         auto restore = ReserveReconstructionRestoreImpl(state, guess, limitedVRHistory, {}, true, {}, stream);
         restore.Commit();
+        MarkRestoredGuess(state);
+    }
+    void FiniteVolume::RestoreLocalReconstructionGuess(ReconstructionState &state, const EquationDofs &guess,
+                                                       OptionalRef<const Runtime::Array<real>> limitedVRHistory,
+                                                       const R::ExecutionStream &stream) const
+    {
+        auto restore = ReserveReconstructionRestoreImpl(state, guess, limitedVRHistory, {}, false, {}, stream);
+        restore.Commit();
+        MarkRestoredGuess(state);
+    }
+    void FiniteVolume::MarkRestoredGuess(ReconstructionState &state) const
+    {
         if (_data->settings.numerics.limiter == "WBAP" || _data->limitedVRGeometry ||
             _data->settings.numerics.positivity)
         {
@@ -128,7 +156,8 @@ namespace DNDS::Cauchy
         state.newLimitedVRStage = true;
     }
     void FiniteVolume::CopyReconstructionState(ReconstructionState &destination,
-                                               const ReconstructionState &source, std::optional<R::ExecutionStream> stream) const
+                                               const ReconstructionState &source, std::optional<R::ExecutionStream> stream,
+                                               bool collectiveChecks) const
     {
         DNDS_check_throw_info(&destination != &source && destination.owner == _data && source.owner == _data,
                               "reconstruction state copy requires distinct states from this finite-volume plan");
@@ -137,16 +166,42 @@ namespace DNDS::Cauchy
         const auto history = source.limitedVRHistory
                                  ? OptionalRef<const R::Array<real>>(*source.limitedVRHistory)
                                  : OptionalRef<const R::Array<real>>{};
-        auto restore = ReserveReconstructionRestoreImpl(destination, source.WarmValues(), history, {}, true,
+        auto restore = ReserveReconstructionRestoreImpl(destination, source.WarmValues(), history, {}, collectiveChecks,
                                                         OptionalRef<const EquationDofs>(source.FinalizedValues()), stream);
         restore.Commit();
         destination.PublishFinalized();
     }
+    void FiniteVolume::ValidateLocalReconstructionState(const ReconstructionState &state, const EquationDofs &warm,
+                                                        const EquationDofs &finalized, OptionalRef<const Runtime::Array<real>> history,
+                                                        const R::ExecutionStream &stream) const
+    {
+        DNDS_check_throw_info(state.owner == _data && state.coefficients && bool(history) == bool(state.limitedVRHistory),
+                              "exact reconstruction storage differs from the active plan");
+        RestoreExecution run(stream, Device(), true);
+        RestoreValidation validation(run, Metrics().NumCell(), std::make_shared<CFV::FiniteVolumeRead>(Metrics().AcquireRead(run.context)));
+        const auto check = [&](const EquationDofs &values)
+        {
+            state.WarmValues().RequireCompatible(values);
+            const auto read = values.ReadOwned(run.context);
+            for (index i = 0; i < values.BlockNumber(); ++i)
+                validation.Check(read.Block(i).owned);
+        };
+        check(warm);
+        if (state.distinctFinalized)
+            check(finalized);
+        if (history)
+        {
+            DNDS_check_throw_info(!history->Layout().IsVariable() && history->RowCount() == Metrics().NumCell(),
+                                  "exact LVR history shape differs");
+            validation.CheckHistory(history->Read(run.context), _data->settings.numerics.limitedVR);
+        }
+    }
     void FiniteVolume::RestoreReconstructionState(ReconstructionState &state,
                                                   const EquationDofs &warm, const EquationDofs &finalized,
-                                                  OptionalRef<const Runtime::Array<real>> limitedVRHistory, std::optional<R::ExecutionStream> stream) const
+                                                  OptionalRef<const Runtime::Array<real>> limitedVRHistory, std::optional<R::ExecutionStream> stream,
+                                                  bool collectiveChecks) const
     {
-        auto restore = ReserveReconstructionRestoreImpl(state, warm, limitedVRHistory, {}, true,
+        auto restore = ReserveReconstructionRestoreImpl(state, warm, limitedVRHistory, {}, collectiveChecks,
                                                         OptionalRef<const EquationDofs>(finalized), stream);
         restore.Commit();
         state.newLimitedVRStage = !limitedVRHistory;
@@ -168,8 +223,13 @@ namespace DNDS::Cauchy
     {
         const auto validate = [&]
         { DNDS_check_throw_info(bool(state), "null equation reconstruction state"); };
-        R::CommunicationDetail::LocalStage(Metrics().Communicator(), collectiveChecks && _data->settings.implicit.collectiveChecks,
-                                           validate, "reconstruction workspace validation failed");
+        // External admission must let the caller collect local exceptions.
+        // Unchecked standalone communication would abort on local rejection.
+        if (collectiveChecks)
+            R::CommunicationDetail::LocalStage(Metrics().Communicator(), _data->settings.implicit.collectiveChecks,
+                                               validate, "reconstruction workspace validation failed");
+        else
+            validate();
         auto &reference = *state;
         return ReserveReconstructionRestoreImpl(reference, guess, limitedVRHistory, std::move(state), collectiveChecks, {}, stream);
     }
@@ -181,8 +241,11 @@ namespace DNDS::Cauchy
         const auto *historyInput = limitedVRHistory.Get();
         const auto stage = [&](const auto &run)
         {
-            R::CommunicationDetail::LocalStage(Metrics().Communicator(), collectiveChecks && _data->settings.implicit.collectiveChecks,
-                                               run, "reconstruction restore preparation failed");
+            if (collectiveChecks)
+                R::CommunicationDetail::LocalStage(Metrics().Communicator(), _data->settings.implicit.collectiveChecks,
+                                                   run, "reconstruction restore preparation failed");
+            else
+                run();
         };
         struct Reservation
         {
@@ -213,7 +276,10 @@ namespace DNDS::Cauchy
         stage([&]
               {
                 reservation = std::make_shared<Reservation>();
-                reservation->execution = std::make_shared<RestoreExecution>(stream, Device());
+                // An externally admitted reservation follows its controller's
+                // producer lane. Validate and copy on that prefix without
+                // draining unrelated communication or compute streams.
+                reservation->execution = std::make_shared<RestoreExecution>(stream, Device(), !collectiveChecks);
                 const auto context = reservation->execution->context;
                 reservation->geometry = std::make_shared<CFV::FiniteVolumeRead>(Metrics().AcquireRead(context));
                 RestoreValidation validation(*reservation->execution, Metrics().NumCell(), reservation->geometry);
@@ -263,12 +329,7 @@ namespace DNDS::Cauchy
                     DNDS_check_throw_info(!Algebra::Detail::Overlaps(historyInput->Storage(), state.limitedVRHistory->Storage()),
                                           "LVR history aliases its destination");
                     reservation->historySource.emplace(historyInput->Read(context));
-                    const auto values = reservation->historySource->View<R::UniformTableRows>();
-                    const std::array<real, 2> caps{_data->settings.numerics.limitedVR.alphaMax,
-                                                   _data->settings.numerics.limitedVR.contactAlphaMax};
-                    validation.Check({values, 0, 2}, true, caps);
-                    if (values.Width() == 3)
-                        validation.Check({values, 2, 1}, true, {_data->settings.numerics.limitedVR.weakAlphaMax, 0});
+                    validation.CheckHistory(*reservation->historySource, _data->settings.numerics.limitedVR);
                 }
                 std::vector<EquationBlockArrayView<const real>> inputRows, fluxInputRows;
                 std::vector<EquationBlockArrayView<real>> outputRows, fluxOutputRows;

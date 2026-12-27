@@ -54,6 +54,6 @@ namespace DNDS::CFV
                     else
                         Detail::LaunchCartesianPolynomialSamples(context, plan, means, coefficients, result, derivative);
 #endif
-                    retained->Complete(R::Completion::Record(context)); }, R::ReadAs<R::FixedRows<1>>(_cells), R::ReadAs<R::FixedRows<1>>(_outputRows), R::ReadAs<R::FixedRows<3>>(_points), R::ReadAs<R::UniformTableRows>(mean.Owned()), R::ReadAs<R::UniformTableRows>(_needsGhost ? mean.Ghost() : _empty), R::ReadAs<R::UniformTableRows>(coefficients.Owned()), R::ReadAs<R::UniformTableRows>(_needsGhost ? coefficients.Ghost() : _empty), R::WriteAs<R::UniformTableRows>(output)); });
+                    retained->Complete(R::Completion::Record(context)); }, R::ReadAs<R::FixedRows<1, 1>>(_cells), R::ReadAs<R::FixedRows<1, 1>>(_outputRows), R::ReadAs<R::FixedRows<3, 3>>(_points), R::ReadAs<R::UniformTableRows>(mean.Owned()), R::ReadAs<R::UniformTableRows>(_needsGhost ? mean.Ghost() : _empty), R::ReadAs<R::UniformTableRows>(coefficients.Owned()), R::ReadAs<R::UniformTableRows>(_needsGhost ? coefficients.Ghost() : _empty), R::WriteAs<R::UniformTableRows>(output)); });
     }
 }

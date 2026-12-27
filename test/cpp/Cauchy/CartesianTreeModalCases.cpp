@@ -21,18 +21,18 @@ namespace
                 // Cartesian derivative table for viscous fluxes.
                 mode.cacheOrder = degree == 3 ? 0 : 1;
                 const M::Analytic polynomial(fixture.geometry, degree, acm);
-                const auto cached = M::Run(source, fixture.geometry, acm, mode, 0, M::Seed::Analytic);
-                M::CheckAnalytic(cached, fixture.geometry, polynomial, mode.viscous);
+                const auto cached = M::Run(source, M::CompactGeometry(fixture.geometry), acm, mode, 0, M::Seed::Analytic);
+                M::CheckAnalytic(cached, M::CompactGeometry(fixture.geometry), polynomial, mode.viscous);
                 auto uncachedMode = mode;
                 uncachedMode.cache = false;
-                const auto uncached = M::Run(source, fixture.geometry, acm, uncachedMode, 1, M::Seed::Analytic);
+                const auto uncached = M::Run(source, M::CompactGeometry(fixture.geometry), acm, uncachedMode, 1, M::Seed::Analytic);
                 M::Compare(cached, uncached, true, 3e-10);
-                M::CheckAnalytic(uncached, fixture.geometry, polynomial, mode.viscous);
+                M::CheckAnalytic(uncached, M::CompactGeometry(fixture.geometry), polynomial, mode.viscous);
                 if (M::TestDevice() != M::R::Device::Host())
                 {
-                    const auto gpu = M::Run(source, fixture.geometry, acm, mode, 2, M::Seed::Analytic);
+                    const auto gpu = M::Run(source, M::CompactGeometry(fixture.geometry), acm, mode, 2, M::Seed::Analytic);
                     M::Compare(gpu, cached, true, 5e-9);
-                    M::CheckAnalytic(gpu, fixture.geometry, polynomial, mode.viscous);
+                    M::CheckAnalytic(gpu, M::CompactGeometry(fixture.geometry), polynomial, mode.viscous);
                 }
             }
         }
@@ -64,20 +64,20 @@ namespace
                 // The center-only U comparison descriptor carries no face
                 // adjacency. Resolve the real boundary-zone union once from
                 // the independent physical fixture and pass it to both plans.
-                const auto treeCPU = M::Run(source, fixture.geometry, settings, acm, mode, 0);
+                const auto treeCPU = M::Run(source, M::CompactGeometry(fixture.geometry), settings, acm, mode, 0);
                 const auto storedCPU = M::Run(stored, u, settings, acm, mode, 0);
-                M::CompareActive(treeCPU, storedCPU, fixture.geometry, u, 4e-7);
+                M::CompareActive(treeCPU, storedCPU, M::CompactGeometry(fixture.geometry), u, 4e-7);
                 auto off = mode;
                 off.cache = false;
                 const auto offSettings = M::Settings(fixture.geometry, acm, off);
                 M::Compare(M::Run(stored, u, offSettings, acm, off, 1), storedCPU, true, 5e-9);
                 if (M::TestDevice() != M::R::Device::Host())
                 {
-                    const auto treeGPU = M::Run(source, fixture.geometry, settings, acm, mode, 2);
+                    const auto treeGPU = M::Run(source, M::CompactGeometry(fixture.geometry), settings, acm, mode, 2);
                     const auto storedGPU = M::Run(stored, u, settings, acm, mode, 2);
                     M::Compare(treeGPU, treeCPU, true, 2e-7);
                     M::Compare(storedGPU, storedCPU, true, 2e-7);
-                    M::CompareActive(treeGPU, storedGPU, fixture.geometry, u, 4e-7);
+                    M::CompareActive(treeGPU, storedGPU, M::CompactGeometry(fixture.geometry), u, 4e-7);
                 }
             }
         }
@@ -106,15 +106,15 @@ namespace
                 mode.noSlip = scenario == 1;
                 mode.limiter = scenario == 2;
                 mode.characteristic = scenario == 2 && !acm;
-                const auto cpu = M::Run(source, fixture.geometry, acm, mode, 0, M::Seed::Perturbed);
+                const auto cpu = M::Run(source, M::CompactGeometry(fixture.geometry), acm, mode, 0, M::Seed::Perturbed);
                 CHECK(std::isfinite(cpu.update));
                 CHECK(cpu.update > 0);
                 auto off = mode;
                 off.cache = false;
-                const auto worker = M::Run(source, fixture.geometry, acm, off, 1, M::Seed::Perturbed);
+                const auto worker = M::Run(source, M::CompactGeometry(fixture.geometry), acm, off, 1, M::Seed::Perturbed);
                 M::Compare(worker, cpu, true, 2e-8);
                 if (M::TestDevice() != M::R::Device::Host())
-                    M::Compare(M::Run(source, fixture.geometry, acm, mode, 2, M::Seed::Perturbed), cpu, true, 2e-7);
+                    M::Compare(M::Run(source, M::CompactGeometry(fixture.geometry), acm, mode, 2, M::Seed::Perturbed), cpu, true, 2e-7);
             }
         }
     }
@@ -133,17 +133,17 @@ namespace
             mode.positivity = true;
             // Keep the legacy immediate public PP API and its supplied output
             // sentinel contract, alongside the managed CPU/CUDA schedule.
-            const auto immediate = M::Run(source, fixture.geometry, false, mode, 0, M::Seed::Positivity, true);
-            M::CheckAdmissible(immediate, fixture.geometry, degree);
-            const auto cpu = M::Run(source, fixture.geometry, false, mode, 1, M::Seed::Positivity);
-            M::CheckAdmissible(cpu, fixture.geometry, degree);
+            const auto immediate = M::Run(source, M::CompactGeometry(fixture.geometry), false, mode, 0, M::Seed::Positivity, true);
+            M::CheckAdmissible(immediate, M::CompactGeometry(fixture.geometry), degree);
+            const auto cpu = M::Run(source, M::CompactGeometry(fixture.geometry), false, mode, 1, M::Seed::Positivity);
+            M::CheckAdmissible(cpu, M::CompactGeometry(fixture.geometry), degree);
             M::Check(immediate.physicalSamples, cpu.physicalSamples, 2e-9);
             CHECK(immediate.positivity.first == cpu.positivity.first);
             CHECK(immediate.positivity.second == doctest::Approx(cpu.positivity.second).epsilon(2e-9));
             if (M::TestDevice() != M::R::Device::Host())
             {
-                const auto gpu = M::Run(source, fixture.geometry, false, mode, 2, M::Seed::Positivity);
-                M::CheckAdmissible(gpu, fixture.geometry, degree);
+                const auto gpu = M::Run(source, M::CompactGeometry(fixture.geometry), false, mode, 2, M::Seed::Positivity);
+                M::CheckAdmissible(gpu, M::CompactGeometry(fixture.geometry), degree);
                 M::Compare(gpu, cpu, true, 2e-8);
             }
         }
@@ -166,8 +166,8 @@ namespace
                 mode.sweeps = 1;
                 mode.viscous = true;
                 mode.positivity = !acm;
-                const auto cpu = M::Run(source, fixture.geometry, acm, mode, 0, M::Seed::Rest);
-                const auto other = M::Run(source, fixture.geometry, acm, mode, 2, M::Seed::Rest);
+                const auto cpu = M::Run(source, M::CompactGeometry(fixture.geometry), acm, mode, 0, M::Seed::Rest);
+                const auto other = M::Run(source, M::CompactGeometry(fixture.geometry), acm, mode, 2, M::Seed::Rest);
                 M::Compare(other, cpu);
                 M::Check(cpu.residual, M::Matrix::Zero(cpu.residual.rows(), cpu.residual.cols()), 3e-10);
                 CHECK(cpu.positivity.first == 0);
@@ -190,7 +190,7 @@ namespace
             const auto settings = M::Settings(fixture.geometry, false, mode);
             const M::C::FiniteVolume plan(M::C::PreparedDomainGeometry(fixture.space, fixture.mask), settings,
                                           M::C::EquationSystem::Resolve(settings.equation));
-            const auto bytes = M::CheckCache(plan, fixture.geometry, 3);
+            const auto bytes = M::CheckCache(plan, M::CompactGeometry(fixture.geometry), 3);
             if (!scenario)
                 reference = bytes;
             CHECK(bytes == reference);

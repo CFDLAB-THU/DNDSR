@@ -48,8 +48,8 @@ namespace DNDS::CFV::Detail
         }
         void Place(Runtime::ExecutionContext context, const std::string &prefix)
         {
-            for (auto *rows : {&all, &core, &dependent})
-                rows->indices = rows->indices.To(context.device, context);
+            for (CellRegionRows &rows : {std::ref(all), std::ref(core), std::ref(dependent)})
+                rows.indices = rows.indices.To(context.device, context);
             core.indices.SetName(prefix + "/core", DNDS_ALLOCATION_SITE());
             dependent.indices.SetName(prefix + "/dependent", DNDS_ALLOCATION_SITE());
         }

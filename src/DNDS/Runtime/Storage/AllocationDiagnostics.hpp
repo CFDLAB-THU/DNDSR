@@ -88,7 +88,7 @@ namespace DNDS::Runtime
 #    define DNDS_ALLOCATION_CALLER __func__
 #endif
 #define DNDS_ALLOCATION_SITE()                                         \
-    ([](const char *caller) -> const ::DNDS::Runtime::AllocationSite & \
+    ([](const auto &caller) -> const ::DNDS::Runtime::AllocationSite & \
      { \
          static const auto &site = ::DNDS::Runtime::Detail::RetainAllocationSite(__FILE__, caller, __LINE__); \
          return site; }(DNDS_ALLOCATION_CALLER))

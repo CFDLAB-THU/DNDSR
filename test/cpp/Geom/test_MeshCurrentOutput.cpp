@@ -9,12 +9,14 @@
 #include "Geom/Compat/NativeMeshLegacyArchive.hpp"
 #include "MeshFacadeOverlapFixture.hpp"
 #include "NativePeriodicFixtures.hpp"
+#include "DNDS/Runtime/Communication/CommunicationContext.hpp"
 #include "DNDS/Serializer/SerializerJSON.hpp"
 #include "DNDS/Serializer/HDF5Compression.hpp"
 #include <hdf5.h>
 #include <filesystem>
 #include <future>
 #include <map>
+#include <optional>
 #include <fstream>
 #include <sstream>
 #include <unistd.h>
@@ -26,11 +28,12 @@ using namespace DNDS::Geom;
 // collectives. Each writer executes the same sequence on every rank; a bad
 // source-communicator call is counted and fails after the worker joins.
 static thread_local MPI_Comm watchedSource = MPI_COMM_NULL;
+static thread_local MPI_Comm watchedSubgroup = MPI_COMM_NULL;
 static thread_local int sourceReductions = 0;
 extern "C" int MPI_Allreduce(const void *send, void *receive, int count,
                              MPI_Datatype datatype, MPI_Op op, MPI_Comm comm)
 {
-    if (watchedSource != MPI_COMM_NULL && comm == watchedSource)
+    if (comm != MPI_COMM_NULL && (comm == watchedSource || comm == watchedSubgroup))
         ++sourceReductions;
     return PMPI_Allreduce(send, receive, count, datatype, op, comm);
 }
@@ -211,6 +214,138 @@ TEST_CASE("Prepared VTKHDF worker keeps reductions on its output communicator")
         std::filesystem::remove(base + ".vtkhdf");
     }
     MPI_Barrier(mpi.comm);
+}
+
+// Independent oracle for TwoCells. Volume and surface have the same four
+// source nodes on the last rank and append the two x-translated occurrences.
+// This also checks standalone Build if it delegates to the batch.
+static void CheckTwoCellLayout(const NativeMeshOutput &layout, const MPIInfo &mpi, bool surface)
+{
+    using I = DNDS::index;
+    const bool ownsNodes = mpi.rank == mpi.size - 1;
+    const std::vector<I> rows = ownsNodes ? std::vector<I>{0, 1, 2, 3, 0, 2} : std::vector<I>{};
+    CHECK(layout.globalNodes == 6);
+    CHECK(layout.globalCells == (surface ? 4 : 2));
+    CHECK(layout.globalConnectivity == 8);
+    CHECK(layout.nodeOffset == 0);
+    CHECK(layout.pointSourceRows == rows);
+    REQUIRE(layout.coordinates.RowCount() == rows.size());
+    const auto points = layout.coordinates.Read();
+    for (size_t i = 0; i < rows.size(); ++i)
+    {
+        CHECK(points.View()(i, 0) == (i < 4 ? .5 * (i % 2) : 1.));
+        CHECK(points.View()(i, 1) == rows[i] / 2);
+        CHECK(points.View()(i, 2) == 0);
+    }
+
+    // Volume cells live on ranks 0 and min(1, np-1), while all four
+    // exterior lines live on rank np/2. The two seams are internal.
+    const I first = surface ? (mpi.rank > mpi.size / 2 ? 4 : 0) : std::min(2, mpi.rank);
+    const I count = surface ? (mpi.rank == mpi.size / 2 ? 4 : 0) : (mpi.rank == 0) + (mpi.rank == std::min(1, mpi.size - 1));
+    const I width = surface ? 2 : 4;
+    CHECK(layout.cellOffset == first);
+    CHECK(layout.types == std::vector<uint8_t>(count, surface ? 3 : 9));
+    REQUIRE(layout.offsets.size() == size_t(count + 1));
+    for (I i = 0; i <= count; ++i)
+        CHECK(layout.offsets[i] == width * (first + i));
+    const std::vector<I> labels = surface ? std::vector<I>{0, 1, 1, 4, 3, 2, 5, 3}
+                                          : std::vector<I>{0, 1, 3, 2, 1, 4, 5, 3};
+    CHECK(layout.connectivity == std::vector<I>(labels.begin() + width * first, labels.begin() + width * (first + count)));
+}
+
+TEST_CASE("Batched volume and boundary output preserves source rows and periodic images across overlapping groups")
+{
+    using Output = NativeMeshOutput;
+    const MPIInfo mpi(MPI_COMM_WORLD);
+    const auto context = Runtime::CommunicationContext::Duplicate(mpi.comm);
+    const MPIInfo control(context->Communicator());
+    const int color = mpi.rank % 2;
+    MPI_Comm part = MPI_COMM_NULL;
+    MPI_Comm_split(mpi.comm, color, mpi.size - 1 - mpi.rank, &part);
+    {
+        const MPIInfo group(part);
+        // The two cells, periodic images and external boundaries have
+        // independent owners. The second mesh leaves a subgroup peer empty.
+        auto primary = ConstructNativeMesh(NativePeriodicFixtures::TwoCells(mpi));
+        auto periodic = UnstructuredMesh::FromNative(mpi, PrepareNativeMeshTopology(*primary, mpi));
+        auto square = OverlapTest::BuildNativeFixture(group, true, 6).mesh;
+        std::vector<std::optional<Output::Input>> inputs(7);
+        std::vector<std::optional<Output>> expected(inputs.size());
+        const auto add = [&](const UnstructuredMesh &mesh, const MPIInfo &members, size_t volume, size_t surface)
+        {
+            auto state = mesh.CurrentNativeState();
+            inputs[volume].emplace(Output::Input{*state, members});
+            inputs[surface].emplace(Output::Input{*state, members, true});
+            expected[volume].emplace(Output::Build(*state, members));
+            auto boundary = mesh.ExtractBoundary();
+            auto extracted = boundary->CurrentNativeState();
+            expected[surface].emplace(Output::Build(*extracted, members));
+
+            // The old writer takes point fields on the compact extracted
+            // mesh. The batch consumes the original volume fields, including
+            // for repeated images. Use persistent ancestry to translate.
+            std::map<DNDS::index, DNDS::index> byId;
+            for (DNDS::index node = 0; node < mesh.NumNode(); ++node)
+                byId.emplace(mesh.OriginalEntityId(EntityKind::Node, node), node);
+            auto parents = extracted->Provenance().value().sourceIds.at(EntityKind::Node).Read();
+            for (auto &row : expected[surface]->pointSourceRows)
+                row = byId.at(parents.View()(row, 0));
+        };
+        add(*periodic, mpi, 0, 4);
+        add(*square, group, 5 + color, 1 + color);
+        CHECK(expected[1 + color]->globalNodes == 24);
+        CHECK(expected[5 + color]->globalNodes == 49);
+
+        if (mpi.size > 1)
+        {
+            // The source identity is identical. Only the output role differs.
+            // Reject the mismatch before any periodic payload can be posted.
+            inputs[4]->boundary = mpi.rank != 0;
+            CHECK_THROWS(Output::BuildBatch(control, context, inputs));
+            inputs[4]->boundary = true;
+        }
+        std::vector<std::optional<Output>> result;
+        {
+            struct ClearWatch
+            {
+                ~ClearWatch() { watchedSource = watchedSubgroup = MPI_COMM_NULL; }
+            } clear;
+            watchedSource = mpi.comm;
+            watchedSubgroup = part;
+            sourceReductions = 0;
+            result = Output::BuildBatch(control, context, inputs);
+        }
+        CHECK(sourceReductions == 0);
+        REQUIRE(result.size() == expected.size());
+        CheckTwoCellLayout(result[0].value(), mpi, false);
+        CheckTwoCellLayout(result[4].value(), mpi, true);
+        for (size_t slot = 0; slot < expected.size(); ++slot)
+        {
+            CAPTURE(slot);
+            REQUIRE(result[slot].has_value() == expected[slot].has_value());
+            if (!expected[slot])
+                continue;
+            const auto &a = *result[slot], &b = *expected[slot];
+            CHECK(a.globalCells == b.globalCells);
+            CHECK(a.globalNodes == b.globalNodes);
+            CHECK(a.globalConnectivity == b.globalConnectivity);
+            CHECK(a.nodeOffset == b.nodeOffset);
+            CHECK(a.cellOffset == b.cellOffset);
+            CHECK(a.offsets == b.offsets);
+            CHECK(a.connectivity == b.connectivity);
+            CHECK(a.types == b.types);
+            CHECK(a.pointSourceRows == b.pointSourceRows);
+            REQUIRE(a.coordinates.RowCount() == b.coordinates.RowCount());
+            const auto actual = a.coordinates.Read(), reference = b.coordinates.Read();
+            for (size_t row = 0; row < a.coordinates.RowCount(); ++row)
+            {
+                REQUIRE(actual.View().RowSize(row) == 3);
+                for (size_t d = 0; d < 3; ++d)
+                    CHECK(actual.View()(row, d) == reference.View()(row, d));
+            }
+        }
+    }
+    MPI_Comm_free(&part);
 }
 
 TEST_CASE("Native VTKHDF owns output buffers without legacy mesh conversion")

@@ -1,6 +1,7 @@
 #include "Cauchy/Config/BuildFeatures.hpp"
 #include "Cauchy/Config/LinearProvider.hpp"
 #include "Cauchy/Config/SimulationConfig.hpp"
+#include "Cauchy/Config/WallSampling.hpp"
 #include "Cauchy/Input/StateInput.hpp"
 #include "Cauchy/IO/HDFOutputCompression.hpp"
 #include "DNDS/Config/JsonSchema.hpp"
@@ -73,33 +74,7 @@ namespace DNDS::Cauchy
         DNDS_check_throw_info(settings.execution.device != "cuda" || settings.execution.deviceOrdinal >= 0,
                               "invalid CUDA device ordinal");
         const auto &numerics = settings.numerics;
-        const auto &wallModel = numerics.wallModel;
-        if (wallModel.search.enabled || !wallModel.archive.empty())
-        {
-            if (wallModel.search.enabled)
-            {
-                DNDS_check_throw_info(wallModel.archive.empty(), "choose either native wall-ray search or a legacy archive");
-                wallModel.search.Validate();
-            }
-            const auto weightValid = [](std::optional<real> weight)
-            { return !weight || (std::isfinite(*weight) && *weight >= 0 && *weight <= 1); };
-            DNDS_check_throw_info(std::isfinite(wallModel.referenceLength) && wallModel.referenceLength > 0 &&
-                                      std::isfinite(wallModel.heatFluxFloor) && wallModel.heatFluxFloor > 0 &&
-                                      weightValid(wallModel.eta) && weightValid(wallModel.lambda),
-                                  "wallModel needs finite positive reference scales and weights in [0,1]");
-            const bool fu = wallModel.eta == 0 && wallModel.lambda == 0;
-            const bool supportedReconstruction = numerics.reconstruction == "gradient" ||
-                                                 (numerics.reconstruction == "variational" &&
-                                                  (fu || (numerics.limiter == "LVR" && numerics.limitedVR.Active())));
-            DNDS_check_throw_info(!settings.execution.overlap &&
-                                      settings.mesh.dimension == 3 && equation.system == "compressible" &&
-                                      equation.eos == "perfectGas" && equation.rans.model == "none" && equation.viscosity > 0 &&
-                                      equation.transport != "inviscid" && supportedReconstruction &&
-                                      numerics.viscousGradient == "polynomial" && !numerics.firstOrderConvection &&
-                                      numerics.isothermalWallInviscidMirror && !numerics.noRsOnWall &&
-                                      settings.implicit.multigrid.levels == 0,
-                                  "wallModel needs nonoverlapping 3-D perfect-gas Navier–Stokes, conservative viscosity, and isothermal wall mirroring; mixed variational reconstruction requires LVR's limited P1 gradient");
-        }
+        ValidateWallSampling(settings);
         DNDS_check_throw_info(std::isfinite(numerics.wallDistanceFloor) && numerics.wallDistanceFloor >= 0,
                               "wallDistanceFloor must be finite and nonnegative");
         DNDS_check_throw_info(numerics.vrBoundaryValue == "physicalTrace" || numerics.vrBoundaryValue == "physicalMirrored",

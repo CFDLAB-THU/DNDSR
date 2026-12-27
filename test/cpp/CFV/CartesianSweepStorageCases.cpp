@@ -1,6 +1,7 @@
 #include "doctest.h"
 #include "CartesianPolynomialFixture.hpp"
 #include "Geom/Cartesian/CartesianSolid.hpp"
+#include "Geom/Cartesian/CartesianCellNumbering.hpp"
 #include "DNDS/Runtime/Execution/CUDAExecution.hpp"
 #include "CFV/Detail/ReconstructionDeviceKernels.hpp"
 #include <map>
@@ -288,7 +289,7 @@ namespace
             previous = current;
         }
     }
-    void ExcludedInputs()
+    void ExcludedInputs(bool unionSpace)
     {
         const auto device = CartesianLimitedSweepTest::TestDevice();
         const auto context = device == R::Device::Host() ? R::ExecutionContext::Host() : R::ExecutionContext::CUDA(device.ordinal);
@@ -303,6 +304,9 @@ namespace
         settings.storage.representation = "raw";
         F::FiniteVolumeMetricOptions options;
         options.integrationOrder = settings.intOrder;
+        if (unionSpace)
+            options.cartesianNumbering = std::make_shared<P::T::C::CartesianCellNumbering>(
+                P::T::C::CartesianCellNumbering::Build(space.Cells(), std::vector<uint8_t>(size_t(space.Cells().NumOwned()), 1)));
         const auto metrics = F::FiniteVolumePlan::ConstructMetrics(space, mask, options);
         const auto host = F::VariationalReconstructionPlan::ConstructRecCoeff(metrics, settings, P::V::Capabilities());
         const auto placedMetrics = device == R::Device::Host() ? metrics : metrics.Placed(device, context);
@@ -325,13 +329,18 @@ namespace
         {
             const auto read = space.Mesh().AcquireRead();
             const auto mesh = read.HostView();
+            for (I leaf = 0; leaf < mesh.ownedCells; ++leaf)
+            {
+                const auto center = mesh.CellCenter(leaf);
+                inactive += center[0] + .5 * mesh.CellSide(leaf) <= 0;
+            }
             for (I cell = 0; cell < metrics.NumCell(); ++cell)
             {
-                const auto center = mesh.CellCenter(cell);
-                const bool hole = center[0] + .5 * mesh.CellSide(cell) <= 0;
+                const auto leaf = metrics.CartesianNumbering().CellToLeaf(cell);
+                const auto center = mesh.CellCenter(leaf);
+                const bool hole = center[0] + .5 * mesh.CellSide(leaf) <= 0;
                 if (hole)
                 {
-                    ++inactive;
                     old.row(cell).setConstant(poison);
                     goal.row(cell).setConstant(poison);
                     penalty(cell, 0) = poison;
@@ -395,5 +404,6 @@ TEST_CASE("Cartesian shared sweep storage is bounded by represented classes rath
 }
 TEST_CASE("Cartesian cooperative limited sweeps exclude physical inputs at alpha one and preserve holes")
 {
-    ExcludedInputs();
+    ExcludedInputs(false);
+    ExcludedInputs(true);
 }

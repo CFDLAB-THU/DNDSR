@@ -3,6 +3,7 @@
 #include "Cauchy/Implicit/NonlinearSolver.hpp"
 #include "Cauchy/Implicit/IterationChecks.hpp"
 #include "Cauchy/Implicit/NonlinearNormSum.hpp"
+#include "Cauchy/Discretization/SpatialBatch.hpp"
 #include <future>
 #include "Cauchy/Implicit/PositivityReduction.hpp"
 #include "Cauchy/Implicit/ResidualConvergence.hpp"
@@ -23,6 +24,24 @@ namespace C = DNDS::Cauchy;
 namespace R = DNDS::Runtime;
 namespace A = DNDS::Algebra;
 static DNDS::MPIInfo mpi;
+namespace
+{
+    std::atomic<bool> countIterationVotes{false};
+    std::atomic<int> iterationVotes{0};
+}
+extern "C" int MPI_Allreduce(const void *in, void *out, int count, MPI_Datatype type, MPI_Op op, MPI_Comm comm)
+{
+    if (countIterationVotes)
+        ++iterationVotes;
+    return PMPI_Allreduce(in, out, count, type, op, comm);
+}
+extern "C" int MPI_Iallreduce(const void *in, void *out, int count, MPI_Datatype type, MPI_Op op, MPI_Comm comm, MPI_Request *request)
+{
+    if (countIterationVotes)
+        ++iterationVotes;
+    return PMPI_Iallreduce(in, out, count, type, op, comm, request);
+}
+
 static C::EquationDofs Bind(const C::FiniteVolume &fv, const DNDS::CFV::FVField &field)
 {
     return C::EquationDofs::Coupled(fv.Equation().Schema(), field);
@@ -40,6 +59,114 @@ static C::NonlinearSolver MakeSolver(const C::FiniteVolume &fv, C::EquationDofs 
             A::ComponentSelection(state.ComponentNumber(),
                                   state.Schema().ResolveComponents(settings.implicit.ResolveResidualComponents(settings.equation.system == "incompressibleACM")))};
 }
+TEST_CASE("A standalone residual callback cannot run inside a coordinated nonlinear group")
+{
+    const auto schema = C::EquationSystem::Resolve(C::EquationSettings{}).Schema();
+    C::NonlinearSolveSetup setup(C::ImplicitSettings{}, schema, mpi.rank, "singleStageImplicit", {});
+    int calls = 0;
+    C::NonlinearProblem problem;
+    problem.evaluate = [&]
+    { ++calls; };
+    problem.measure = [](auto &) {};
+    problem.reconstruction = []
+    { return std::make_pair(0, 0.); };
+    problem.advanceStage = [](int, auto &, bool) {};
+    auto first = C::NonlinearSession::Prepare(setup, 0, problem);
+    auto second = C::NonlinearSession::Prepare(setup, 0, problem);
+    C::NonlinearSolveGroup group;
+    group.policy = setup.policy;
+    group.communication = R::CommunicationContext::Duplicate(mpi.comm);
+    if (!mpi.rank)
+        group.domains.emplace_back(first);
+    CHECK_THROWS_WITH_AS(C::SolveNonlinearGroup(group), doctest::Contains("coordinated residuals"), std::exception);
+    // An invalid custom policy cannot bypass the guard via the session.
+    group.communication.reset();
+    group.domains = {first, second};
+    group.BeginIteration();
+    CHECK_THROWS(group.ObserveAll());
+    CHECK_THROWS(first.Observe());
+    CHECK_THROWS(second.SubmitObservation());
+    CHECK(calls == 0);
+}
+
+TEST_CASE("Checked nonlinear entry agrees iteration bounds and local rejection together")
+{
+    C::NonlinearSolveGroup group;
+    group.communication = R::CommunicationContext::Duplicate(mpi.comm);
+    group.collectiveChecks = true;
+    iterationVotes = 0;
+    countIterationVotes = true;
+    const auto first = group.BeginIteration();
+    countIterationVotes = false;
+    CHECK(first == 0);
+    CHECK(iterationVotes.load() == 1);
+
+    // A control-only rank has no domain record, but it must observe an
+    // invalid local session on a peer through the same checked boundary.
+    C::NonlinearSession invalid;
+    if (!mpi.rank)
+        group.domains.emplace_back(invalid);
+    CHECK_THROWS(group.BeginIteration());
+    group.domains.clear();
+    if (mpi.size > 1)
+    {
+        if (!mpi.rank)
+            group.PublishIteration(false);
+        CHECK_THROWS(group.BeginIteration());
+    }
+}
+
+TEST_CASE("A rejected norm producer or slot shape leaves the reduction reusable")
+{
+    const auto control = R::CommunicationContext::Duplicate(mpi.comm);
+    C::RankExecution rank(R::Device::Host(), 0, true);
+    C::NumericalParticipants participants(control, rank.Device(), false);
+    C::PackedSums table(participants, rank.Device(), {{1, mpi.size}});
+    R::Array<DNDS::real> valid(R::RowLayout::Dense(1, 1)), invalid(R::RowLayout::Dense(1, 2));
+    valid.Write().View()(0, 0) = mpi.rank + 1;
+    const auto combine = [&](bool badShape, std::exception_ptr failure)
+    {
+        std::vector<C::PackedSums::Contribution> parts{{0, badShape ? invalid : valid}};
+        C::PackedSums::CombineBatch(*control, &table, rank, parts, failure);
+    };
+    CHECK_THROWS(combine(mpi.rank == 0, {}));
+    std::exception_ptr failure;
+    if (!mpi.rank)
+        failure = std::make_exception_ptr(std::runtime_error("rejected local norm"));
+    CHECK_THROWS(combine(false, failure));
+    combine(false, {});
+    CHECK(table.Read(0)[0] == mpi.size * (mpi.size + 1) / 2);
+}
+
+TEST_CASE("A checked gradient rejection retires the posted mean halo before retry")
+{
+    C::DomainSettings settings;
+    settings.numerics.reconstruction = "gradient";
+    settings.numerics.positivity = false;
+    settings.implicit.collectiveChecks = true;
+    settings.execution.transferPreflight = "collective";
+    const auto mesh = CauchyTest::PeriodicQuads(mpi, 4);
+    C::FiniteVolume fv(mesh, settings, C::EquationSystem::Resolve(settings.equation));
+    auto field = fv.Metrics().BuildField(5);
+    InitializeFlow5(fv, field, {1, .1, 0, 0, 1});
+    auto state = Bind(fv, field);
+    auto gradients = fv.BuildMeanGradients(state);
+    auto values = fv.BuildAuxiliaryValues({true, true, false, false, true});
+    C::RankExecution rank(R::Device::Host(), 0, true);
+    C::SpatialBatch batch(rank, fv);
+    std::vector<C::SpectralInput> inputs;
+    inputs.push_back({fv, state.NumericAlias(), values, {}, std::ref(gradients), {}, {}, 0});
+    // The immutable mean routes remain valid. Only the later gradient
+    // producer on rank zero sees a replaced workspace.
+    const auto fields = gradients.fields;
+    if (!mpi.rank)
+        gradients.fields.clear();
+    CHECK_THROWS(batch.PrepareSpectral(inputs));
+    gradients.fields = fields;
+    batch.PrepareSpectral(inputs);
+    fv.ValidateAuxValues(state, values);
+}
+
 TEST_CASE("The nonlinear norm submits its domain sum while the worker producer is pending")
 {
     R::EagerEngine engine(1);
@@ -150,7 +277,7 @@ TEST_CASE("Cell geometry reduces pseudo-time in larger cells across periodic and
                                         C::AdmissibilityPolicy(equation, n.densityFloor, n.temperatureFloor,
                                                                n.sensibleEnergyFloor, n.pressureFloor),
                                         stream.Context());
-        operators.PreparePseudoTime(engine, stream, mean, defect, spectral, inverse, {}, {cfl});
+        operators.PreparePseudoTime({engine, stream}, mean, defect, spectral, inverse, {}, {cfl});
         const auto time = inverse.Read();
         for (index iCell = 0; iCell < metrics.NumCell(); ++iCell)
         {

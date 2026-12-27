@@ -78,6 +78,7 @@ namespace DNDS::Cauchy
         Json _configuration;
         const int _rank;
         const index _domainCount;
+        const bool _supportsIterationBoundary;
         std::atomic<bool> _stop{false};
         std::atomic<int> _stopBoundary{int(ControlBoundary::Auto)};
 

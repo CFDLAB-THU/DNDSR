@@ -271,6 +271,7 @@ namespace DNDS::Cauchy::CPU
         bool linearizeBoundary = true;
         JacobianAssemblyMap mapping{};
         bool rowMajorBlocks = false;
+        RHSScalarView shiftedWallCenters{};
     };
     using EquationJacobianPreparation = EquationJacobianPreparationT<FiniteVolumeStencilView>;
     /// Initialize mass/rotation and freeze face signals before source addition.

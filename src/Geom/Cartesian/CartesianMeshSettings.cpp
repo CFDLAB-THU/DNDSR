@@ -28,6 +28,12 @@ namespace DNDS::Geom::CartesianInput
     void CartesianMeshSettings::Validate(int dimension) const
     {
         DNDS_check_throw_info(dimension == 2 || dimension == 3, "Cartesian mesh dimension must be 2 or 3");
+        DNDS_check_throw_info(wall.distribution == "metis" || wall.distribution == "even", "invalid Cartesian wall distribution");
+        DNDS_check_throw_info(partitionTarget == "domain" || partitionTarget == "wall" || partitionTarget == "sizedBackground", "invalid Cartesian partition output target");
+        DNDS_check_throw_info(sizingRoute == "source" || sizingRoute == "backgroundOwner", "invalid Cartesian sizing route");
+        DNDS_check_throw_info((construction.redistribution == "adaptive" || construction.redistribution == "always" || construction.redistribution == "never") && std::isfinite(construction.imbalanceTolerance) && construction.imbalanceTolerance >= 0 && construction.maximumLocalLeaves >= 0, "invalid Cartesian construction controls");
+        for (const auto &source : meshSizeSources)
+            DNDS_check_throw_info(!source.file.empty() && (source.metric == "volume" || source.metric == "maximumEdge" || source.metric == "diameter" || source.metric == "minimumChord") && source.averageMinPasses >= 0 && std::isfinite(source.multiplier) && source.multiplier > 0 && std::isfinite(source.padding) && source.padding >= 0, "invalid Cartesian mesh sizing source");
         DNDS_check_throw_info(height >= 0 && height <= 63 / dimension && maximumLevel >= 0 && maximumLevel <= height,
                               "invalid Cartesian logical height or maximum refinement level");
         DNDS_check_throw_info(std::isfinite(side) && side > 0 && std::isfinite(baseSize) && baseSize > 0 &&
@@ -48,6 +54,11 @@ namespace DNDS::Geom::CartesianInput
         DNDS_check_throw_info(dimension != 2 || (origin[2] == 0 && axes[0][2] == 0 && axes[1][2] == 0 && axes[2][0] == 0 && axes[2][1] == 0 && axes[2][2] == 1),
                               "2D Cartesian root must preserve the XY plane");
         DNDS_check_throw_info(dimension != 2 || !periodicAxes[2], "2D Cartesian periodicity must preserve the XY plane");
+        DNDS_check_throw_info(wall.symmetrySide >= -1 && wall.symmetrySide < 2 * dimension &&
+                                  std::isfinite(wall.symmetryTolerance) && wall.symmetryTolerance >= 0,
+                              "invalid Cartesian wall symmetry side or tolerance");
+        if (wall.symmetrySide >= 0)
+            DNDS_check_throw_info(!periodicAxes[wall.symmetrySide / 2], "Cartesian wall symmetry side must be nonperiodic");
         for (int axis = 0; axis < dimension; ++axis)
             if (!periodicAxes[axis])
                 DNDS_check_throw_info(boundaryZones[2 * axis] >= 0 && boundaryZones[2 * axis + 1] >= 0,
@@ -67,6 +78,15 @@ namespace DNDS::Geom::CartesianInput
                                   "Cartesian solids require unique nonnegative IDs and positive zones");
         }
         DNDS_check_throw_info(wall.file.empty() == wall.bodies.empty(), "bare-BC wall file and nonempty body selection must be supplied together");
+        DNDS_check_throw_info(archive.empty() || (partitionTarget != "sizedBackground" && solids.empty() && meshSizeSources.empty() &&
+                                                  sizeRegions.empty() && sizingExclusions.empty()),
+                              "a prebuilt Cartesian archive owns the leaf geometry and cannot use sizing sources or analytic solids");
+        DNDS_check_throw_info(wallRefinement.maximumLevel >= -1 && wallRefinement.maximumPasses > 0 &&
+                                  wallRefinement.fluxOrder > 0 && wallRefinement.reconstructionOrder > 0,
+                              "invalid stationary IBM wall refinement bounds");
+        DNDS_check_throw_info(wallRefinement.maximumLevel < 0 || (solids.empty() && wall.bodies.size() == 1 &&
+                                                                  (!archive.empty() || wallRefinement.maximumLevel <= height)),
+                              "stationary IBM wall refinement needs one imported body and a level within the tree lattice");
         DNDS_check_throw_info(wall.readerRank >= 0 && wall.maximumRequestsPerRound > 0 && wall.maximumFacetsPerRound > 0,
                               "invalid Cartesian wall reader or communication credits");
         for (const auto &input : wall.bodies)

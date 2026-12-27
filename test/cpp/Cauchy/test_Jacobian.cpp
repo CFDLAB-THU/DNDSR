@@ -3,6 +3,7 @@
 #include "Cauchy/Discretization/FiniteVolume.hpp"
 #include "Cauchy/Implicit/CPU/JacobianKernels.hpp"
 #include "Cauchy/Implicit/CPU/ACMJacobianKernels.hpp"
+#include "Cauchy/Boundary/ACMBoundary.hpp"
 #include "Cauchy/Physics/PhysicalFlux.hpp"
 #include "Geom/Unstructured/UnstructuredMesh.hpp"
 #include "../CFV/ReconstructionFixture.hpp"
@@ -12,6 +13,20 @@
 namespace C = DNDS::Cauchy;
 namespace R = DNDS::Runtime;
 static DNDS::MPIInfo mpi;
+
+TEST_CASE("ACM boundary rejects extra transported components in a mechanical block")
+{
+    const C::ACM::Parameters physics{};
+    const std::array<DNDS::real, 3> normal{1, 0, 0}, wall{};
+    const std::array<DNDS::real, 4> inside{1, 0, 0, 1};
+    std::array<DNDS::real, 6> prescribed{};
+    std::array<DNDS::real, 4> result{};
+    CHECK_FALSE(C::ACM::Exterior(physics, C::BoundaryKind::Farfield, inside, prescribed, wall, normal, result, 5));
+    CHECK(result[0] == 0);
+    CHECK(C::ACM::Exterior(physics, C::BoundaryKind::NoSlipWall, inside, prescribed, wall, normal, result, 4));
+    CHECK(result[0] == -1);
+}
+
 namespace
 {
     C::EquationDofs Bind(const C::FiniteVolume &fv, const DNDS::CFV::FVField &field)

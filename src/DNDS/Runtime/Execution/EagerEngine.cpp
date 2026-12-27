@@ -1,4 +1,5 @@
 #include "DNDS/Runtime/Execution/EagerEngine.hpp"
+#include "DNDS/Diagnostics/CommunicationAudit.hpp"
 #include "DNDS/MPI/Failure.hpp"
 #include <condition_variable>
 #include <deque>
@@ -9,6 +10,9 @@
 
 namespace DNDS::Runtime
 {
+#ifdef DNDS_COMMUNICATION_AUDIT
+    namespace Audit = Diagnostics::CommunicationAudit;
+#endif
     void StreamEvent::State::NotifyCompletion() const
     {
         std::vector<std::function<void()>> notifications;
@@ -25,6 +29,13 @@ namespace DNDS::Runtime
     void StreamEvent::State::OnCompletion(std::function<void()> notify) const
     {
         DNDS_check_throw_info(notify, "empty completion notification");
+#ifdef DNDS_COMMUNICATION_AUDIT
+        notify = [origin = Audit::Current(), action = std::move(notify)]
+        {
+            const Audit::Scope callback(origin, Audit::Activity::Callback);
+            action();
+        };
+#endif
         {
             std::lock_guard<std::mutex> lock(_notificationMutex);
             if (!_completed)
@@ -85,6 +96,9 @@ namespace DNDS::Runtime
             StreamLauncher::Retirement retire;
             std::shared_ptr<std::atomic<bool>> dependencyCompleted;
             ExecutionContext context;
+#ifdef DNDS_COMMUNICATION_AUDIT
+            Audit::Origin origin = Audit::Current();
+#endif
         };
         struct CPULane
         {
@@ -142,6 +156,9 @@ namespace DNDS::Runtime
                     explicit ActiveLane(const CPULane *lane) { executingCPULane = lane; }
                     ~ActiveLane() { executingCPULane = previous; }
                 } active(lane.get());
+#ifdef DNDS_COMMUNICATION_AUDIT
+                const Audit::Scope callback(command.origin, Audit::Activity::Callback);
+#endif
                 std::exception_ptr error;
                 try
                 {
@@ -234,19 +251,37 @@ namespace DNDS::Runtime
                     explicit ProgressScope(bool &value) : active(value) { active = true; }
                     ~ProgressScope() { active = false; }
                 } scope(_progressingDependencies);
-                std::vector<StreamEvent> events;
+                struct Dependency
+                {
+                    StreamEvent event;
+#ifdef DNDS_COMMUNICATION_AUDIT
+                    Audit::Origin origin;
+#endif
+                    explicit Dependency(const CPUCommand &command)
+                        : event(command.dependency)
+#ifdef DNDS_COMMUNICATION_AUDIT
+                          ,
+                          origin(command.origin)
+#endif
+                    {
+                    }
+                };
+                std::vector<Dependency> events;
                 {
                     std::lock_guard<std::mutex> lock(_mutex);
                     for (const auto &weak : _lanes)
                         if (auto lane = weak.lock())
                             for (const auto &command : lane->commands)
                                 if (command.wait && !command.dependencyCompleted->load())
-                                    events.push_back(command.dependency);
+                                    events.emplace_back(command);
                 }
                 for (const auto &event : events)
                     try
                     {
-                        event.Ready();
+#ifdef DNDS_COMMUNICATION_AUDIT
+                        const Audit::Scope progress(event.origin, Audit::Activity::Progress);
+#endif
+                        event.event.Ready();
                     }
                     catch (...)
                     {
@@ -375,9 +410,32 @@ namespace DNDS::Runtime
             }
             void Wait(const std::shared_ptr<CPULane> &lane, uint64_t prefix)
             {
+                if (Ready(lane, prefix))
+                    return;
+                // A recorded prefix is immutable. Only an unresolved import
+                // within it can require controller progress. A worker running
+                // ordinary compute must not make the caller poll unrelated
+                // foreign events. For real imports retain fair progress across
+                // lanes, since the peer may consume them in another order.
+                bool imports = false;
+                {
+                    std::lock_guard<std::mutex> lock(_mutex);
+                    auto position = lane->completed + uint64_t(lane->running);
+                    for (const auto &command : lane->commands)
+                    {
+                        if (position++ >= prefix)
+                            break;
+                        if (command.wait && !command.dependencyCompleted->load())
+                        {
+                            imports = true;
+                            break;
+                        }
+                    }
+                }
                 while (!Ready(lane, prefix))
                 {
-                    ProgressDependencies();
+                    if (imports)
+                        ProgressDependencies();
                     if (_workers.empty() && Step())
                         continue;
                     // Controller waits drive foreign backend progress. Worker
@@ -473,13 +531,33 @@ namespace DNDS::Runtime
         const std::thread::id controller = std::this_thread::get_id();
         std::shared_ptr<CPUExecutor> host;
         std::vector<std::shared_ptr<StreamLauncher>> streams;
-        std::vector<std::shared_ptr<ExecutionProgress>> pending;
+        struct Pending
+        {
+            std::shared_ptr<ExecutionProgress> operation;
+#ifdef DNDS_COMMUNICATION_AUDIT
+            Audit::Origin origin = Audit::Current();
+#endif
+            bool Poll() const
+            {
+#ifdef DNDS_COMMUNICATION_AUDIT
+                const Audit::Scope progress(origin, Audit::Activity::Progress);
+#endif
+                return operation->Poll();
+            }
+        };
+        std::vector<Pending> pending;
         std::vector<std::shared_ptr<const void>> retainedUntilDrain;
         std::shared_ptr<AccessTrackingContext> tracking;
         std::mutex mutex;
         bool draining = false;
         std::atomic<size_t> openBorrows{0};
         explicit ExecutionRuntime(size_t threads) : host(std::make_shared<CPUExecutor>(threads)) {}
+        // The controller, streams and registered progress refer to one stable
+        // runtime. Only handles to that identity may be shared.
+        ExecutionRuntime(const ExecutionRuntime &) = delete;
+        ExecutionRuntime &operator=(const ExecutionRuntime &) = delete;
+        ExecutionRuntime(ExecutionRuntime &&) = delete;
+        ExecutionRuntime &operator=(ExecutionRuntime &&) = delete;
         void CheckOpen() const
         {
             DNDS_check_throw_info(phase.load() == Phase::Open, "execution context is closing or closed");
@@ -496,7 +574,9 @@ namespace DNDS::Runtime
                 std::lock_guard<std::mutex> lock(mutex);
                 CheckOpen();
                 DNDS_check_throw_info(!draining, "cannot register external work during synchronization");
-                DNDS_check_throw_info(std::find(pending.begin(), pending.end(), operation) == pending.end(), "operation already registered");
+                DNDS_check_throw_info(std::none_of(pending.begin(), pending.end(), [&](const Pending &entry)
+                                                   { return entry.operation == operation; }),
+                                      "operation already registered");
                 draining = true;
             }
             try
@@ -506,11 +586,11 @@ namespace DNDS::Runtime
                 // rather than accumulating one owner per solver iteration.
                 // Poll is nonblocking and no registry lock spans backend code.
                 for (auto it = pending.begin(); it != pending.end();)
-                    if ((*it)->Poll())
+                    if (it->Poll())
                         it = pending.erase(it);
                     else
                         ++it;
-                pending.push_back(std::move(operation));
+                pending.push_back({std::move(operation)});
             }
             catch (...)
             {
@@ -722,7 +802,7 @@ namespace DNDS::Runtime
                     bool done = false;
                     try
                     {
-                        done = (*it)->Poll();
+                        done = it->Poll();
                     }
                     catch (...)
                     {
@@ -785,7 +865,7 @@ namespace DNDS::Runtime
                     bool done = false;
                     try
                     {
-                        done = (*it)->Poll();
+                        done = it->Poll();
                     }
                     catch (...)
                     {

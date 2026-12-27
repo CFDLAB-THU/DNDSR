@@ -283,6 +283,47 @@
                 "type": "number",
                 "default": 0.0,
                 "description": "Additional absolute uncertainty in the supplied wall distances"
+              },
+              "wallDistanceSource": {
+                "type": "string",
+                "default": "required",
+                "description": "Wall-bearing FG requires explicit preprocess or archive input",
+                "enum": [
+                  "required",
+                  "preprocess",
+                  "archive"
+                ]
+              },
+              "wallDistanceArchive": {
+                "type": "string",
+                "default": "",
+                "description": "Keyed material wall HDF5 sidecar. Required input in archive mode, optional output in preprocess mode"
+              },
+              "sizeMultiplier": {
+                "type": "number",
+                "default": 1.0,
+                "description": "Positive multiplier on the material cell size for background refinement"
+              },
+              "sizePadding": {
+                "type": "number",
+                "default": 0.0,
+                "description": "Extra physical padding beyond the certified interval displacement"
+              },
+              "averageMinPasses": {
+                "type": "integer",
+                "default": 0,
+                "description": "Synchronous conservative neighbor smoothing passes"
+              },
+              "sizeField": {
+                "type": "string",
+                "default": "diameter",
+                "description": "P1 material length used by background refinement",
+                "enum": [
+                  "diameter",
+                  "minimumChord",
+                  "volume",
+                  "maximumEdge"
+                ]
               }
             }
           }
@@ -299,7 +340,17 @@
         "forceCuts": {
           "type": "boolean",
           "default": false,
-          "description": "Apply the proposed weighted cuts regardless of current load"
+          "description": "Force weighted cuts on initial assembly"
+        },
+        "forceIntervalCuts": {
+          "type": "boolean",
+          "default": false,
+          "description": "Force weighted cuts at each new mesh interval"
+        },
+        "foregroundSizing": {
+          "type": "boolean",
+          "default": true,
+          "description": "Use posed foreground cells in addition to analytical background sizing"
         },
         "foregroundPolicy": {
           "type": "string",
@@ -387,7 +438,7 @@
         "rankLocal"
       ],
       "default": "auto",
-      "description": "Auto selects rankLocal for compatible implicit CPU interface systems, including DITR, and perDomain otherwise"
+      "description": "Implicit domains share the linear solver and polynomial cycle schedule. Auto selects rankLocal for supported connected systems and perDomain for separate matrices."
     },
     "profiles": {
       "type": "object",
@@ -721,7 +772,32 @@
               "enabled": {
                 "type": "boolean",
                 "default": false,
-                "description": "Center-based ghost extension for rigid walls on a CPU Cartesian domain"
+                "description": "Immersed wall on a Cartesian domain. Stationary reconstruction supports CPU and CUDA, projected motion requires CPU."
+              },
+              "method": {
+                "type": "string",
+                "default": "auto",
+                "description": "Stationary reconstruction or reference projected fit. Auto retains projected motion",
+                "enum": [
+                  "auto",
+                  "reconstruction",
+                  "projected"
+                ]
+              },
+              "wallPenalty": {
+                "type": "number",
+                "default": 1.0,
+                "description": "Nonnegative VR point-penalty multiplier per immersed owner"
+              },
+              "absoluteCutoff": {
+                "type": "number",
+                "default": 1e-13,
+                "description": "Absolute singular-value floor for scaled direct P1 wall fits"
+              },
+              "activeToInactiveWeight": {
+                "type": "number",
+                "default": 20.0,
+                "description": "SFC placement cost of an active center relative to an inactive leaf"
               },
               "motion": {
                 "type": "object",
@@ -926,7 +1002,7 @@
               "transferPreflight": {
                 "type": "string",
                 "default": "collective",
-                "description": "MPI launch validation: collective (default) or abortOnFailure (local checks, fatal MPI abort, no per-launch global agreement); setup remains collective"
+                "description": "Batch admission with the master enabled. An explicit collective request enables the master when omitted. abortOnFailure uses local checks and fatal abort. Setup remains collective"
               },
               "hostThreads": {
                 "type": "integer",
@@ -1093,6 +1169,113 @@
                 "additionalProperties": false,
                 "description": "Cartesian root, analytical sizing and closed solid ingress",
                 "properties": {
+                  "partitionTarget": {
+                    "type": "string",
+                    "default": "domain",
+                    "description": "Partition-only output target",
+                    "enum": [
+                      "domain",
+                      "wall",
+                      "sizedBackground"
+                    ]
+                  },
+                  "archive": {
+                    "type": "string",
+                    "default": "",
+                    "description": "Prebuilt native Cartesian tree and solid archive. The archive provides the frame, leaf topology and outer zones"
+                  },
+                  "meshSizeSources": {
+                    "type": "array",
+                    "description": "Passive P1 volume sizing sources",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "file": {
+                          "type": "string",
+                          "default": "",
+                          "description": "P1 volume source file"
+                        },
+                        "metric": {
+                          "type": "string",
+                          "default": "volume",
+                          "description": "Material cell size metric",
+                          "enum": [
+                            "volume",
+                            "maximumEdge",
+                            "diameter",
+                            "minimumChord"
+                          ]
+                        },
+                        "motion": {
+                          "type": "string",
+                          "default": "",
+                          "description": "Named foreground or immersed-body motion binding; empty means stationary"
+                        },
+                        "averageMinPasses": {
+                          "type": "integer",
+                          "default": 0,
+                          "description": "Synchronous conservative neighbor smoothing passes"
+                        },
+                        "multiplier": {
+                          "type": "number",
+                          "default": 1.0,
+                          "description": "Positive material size multiplier"
+                        },
+                        "padding": {
+                          "type": "number",
+                          "default": 0.0,
+                          "description": "Nonnegative physical support padding"
+                        },
+                        "repartition": {
+                          "type": "boolean",
+                          "default": false,
+                          "description": "Recut a native archive even when the writer rank count matches"
+                        },
+                        "boundaryIds": {
+                          "type": "object",
+                          "default": {},
+                          "description": "CGNS boundary name to zone mapping"
+                        }
+                      }
+                    }
+                  },
+                  "sizingRoute": {
+                    "type": "string",
+                    "default": "backgroundOwner",
+                    "description": "Distributed sizing reduction route",
+                    "enum": [
+                      "backgroundOwner",
+                      "source"
+                    ]
+                  },
+                  "construction": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "description": "Construction redistribution controls",
+                    "properties": {
+                      "redistribution": {
+                        "type": "string",
+                        "default": "adaptive",
+                        "description": "Construction redistribution policy",
+                        "enum": [
+                          "adaptive",
+                          "always",
+                          "never"
+                        ]
+                      },
+                      "imbalanceTolerance": {
+                        "type": "number",
+                        "default": 0.4,
+                        "description": "Permitted fractional imbalance for adaptive recuts"
+                      },
+                      "maximumLocalLeaves": {
+                        "type": "integer",
+                        "default": 0,
+                        "description": "Optional local leaf limit; zero disables the limit"
+                      }
+                    }
+                  },
                   "excludeSolidInteriorFromSizing": {
                     "type": "boolean",
                     "default": false,
@@ -1442,7 +1625,41 @@
                       "file": {
                         "type": "string",
                         "default": "",
-                        "description": "Bare-BC CGNS input: closed 2D BAR2 lines or 3D TRI3/QUAD4 shell"
+                        "description": "Closed wall, or selected half wall at a symmetry plane, in CGNS or native wall HDF5; symmetry requires BAR2/TRI3"
+                      },
+                      "distribution": {
+                        "type": "string",
+                        "default": "metis",
+                        "description": "Fresh wall graph partition or equal source counts",
+                        "enum": [
+                          "metis",
+                          "even"
+                        ]
+                      },
+                      "repartition": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Repartition a distributed wall archive on import"
+                      },
+                      "checkSelfIntersections": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Run exact facet intersection checks when importing selected CGNS wall bodies"
+                      },
+                      "requireInteriorFaceVisibility": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Check paths from both active cell centers to interior face quadrature points for the stationary IBM wall"
+                      },
+                      "symmetrySide": {
+                        "type": "integer",
+                        "default": -1,
+                        "description": "Logical root symmetry side: -1 disables, otherwise lower/upper sides in axis order"
+                      },
+                      "symmetryTolerance": {
+                        "type": "number",
+                        "default": 0.0,
+                        "description": "Explicit nonnegative seam tolerance in physical length units; zero uses roundoff allowance"
                       },
                       "readerRank": {
                         "type": "integer",
@@ -1516,6 +1733,33 @@
                       }
                     }
                   },
+                  "wallRefinement": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "description": "Optional stationary immersed-wall face refinement for one imported body",
+                    "properties": {
+                      "maximumLevel": {
+                        "type": "integer",
+                        "default": -1,
+                        "description": "Maximum level for stationary IBM face refinement. Negative one disables it"
+                      },
+                      "maximumPasses": {
+                        "type": "integer",
+                        "default": 16,
+                        "description": "Maximum number of refine and balance passes before rechecking the final mesh"
+                      },
+                      "fluxOrder": {
+                        "type": "integer",
+                        "default": 1,
+                        "description": "Face flux quadrature order for standalone mesh preparation; Cauchy uses its configured rule"
+                      },
+                      "reconstructionOrder": {
+                        "type": "integer",
+                        "default": 1,
+                        "description": "Face reconstruction quadrature order for standalone mesh preparation; Cauchy uses its configured rule"
+                      }
+                    }
+                  },
                   "maximumHoleVolumeFraction": {
                     "type": "number",
                     "default": 0.95,
@@ -1553,6 +1797,60 @@
                 "type": "string",
                 "default": "",
                 "description": "Output archive base or .dnds.h5 path for partition-only runs; empty uses Euler mesh naming"
+              },
+              "wallSearch": {
+                "type": "object",
+                "additionalProperties": false,
+                "description": "Material nodal wall search transport",
+                "properties": {
+                  "backend": {
+                    "type": "string",
+                    "default": "automatic",
+                    "description": "Wall search transport",
+                    "enum": [
+                      "automatic",
+                      "legacyReplicated",
+                      "pointQuery",
+                      "distributedBVH"
+                    ]
+                  },
+                  "prefixDepth": {
+                    "type": "integer",
+                    "default": 2,
+                    "description": "Published BVH child levels after the root"
+                  },
+                  "replyDepth": {
+                    "type": "integer",
+                    "default": 2,
+                    "description": "Additional child levels per subtree reply"
+                  },
+                  "requestBytes": {
+                    "type": "integer",
+                    "default": 65536,
+                    "description": "Maximum outgoing or incoming request payload per round"
+                  },
+                  "replyBytes": {
+                    "type": "integer",
+                    "default": 1048576,
+                    "description": "Maximum outgoing or incoming reply payload per round"
+                  },
+                  "prefixBytes": {
+                    "type": "integer",
+                    "default": 67108864,
+                    "description": "Maximum gathered BVH prefix payload per rank"
+                  }
+                }
+              },
+              "wallDistExecution": {
+                "type": "integer",
+                "default": 0,
+                "description": "Wall search batches, 0 concurrent, 1 serial, larger values interleaved",
+                "minimum": 0.0
+              },
+              "includeSlipWallDistance": {
+                "type": "boolean",
+                "default": false,
+                "description": "Include slip walls in numerical wall distance in addition to no-slip walls"
               },
               "partitionWallDistance": {
                 "type": "boolean",
@@ -1976,6 +2274,21 @@
                         "type": "integer",
                         "default": 5,
                         "description": "Maximum retained stations per ray, keeping up to three nearest, then separated adjacent pairs in log height. Zero retains all."
+                      },
+                      "sampling": {
+                        "type": "string",
+                        "default": "cellCenters",
+                        "description": "cellCenters (default), fixedReconstruction (finalized P2/Q3) or fixedRay (bounded interpolation). Fixed modes require stationary Cartesian IBM with eta=lambda=0."
+                      },
+                      "heights": {
+                        "type": "array",
+                        "default": [],
+                        "description": "Strictly increasing fixed normal distances divided by referenceLength. Replaces the stations budget in fixed modes."
+                      },
+                      "maxThirdDistance": {
+                        "type": "number",
+                        "default": 1.0,
+                        "description": "Maximum distance from a fixedRay target to the third support point divided by referenceLength. Zero selects linear interpolation."
                       }
                     }
                   },
@@ -2822,8 +3135,8 @@
               },
               "collectiveChecks": {
                 "type": "boolean",
-                "default": true,
-                "description": "Optional solver and Runtime halo safety agreements, default on; false also disables extra halo freshness audits. Routing/protocol and numerical collectives remain. Runtime local launch failure then aborts instead of rank-asymmetric recovery"
+                "default": false,
+                "description": "Optional solver and halo agreements. Simulation defaults to local checks. Explicit false overrides halo audit and collective transfer requests. Required protocol and numerical decisions remain collective"
               },
               "immediateNumericalChecks": {
                 "type": "boolean",
@@ -4444,7 +4757,32 @@
             "enabled": {
               "type": "boolean",
               "default": false,
-              "description": "Center-based ghost extension for rigid walls on a CPU Cartesian domain"
+              "description": "Immersed wall on a Cartesian domain. Stationary reconstruction supports CPU and CUDA, projected motion requires CPU."
+            },
+            "method": {
+              "type": "string",
+              "default": "auto",
+              "description": "Stationary reconstruction or reference projected fit. Auto retains projected motion",
+              "enum": [
+                "auto",
+                "reconstruction",
+                "projected"
+              ]
+            },
+            "wallPenalty": {
+              "type": "number",
+              "default": 1.0,
+              "description": "Nonnegative VR point-penalty multiplier per immersed owner"
+            },
+            "absoluteCutoff": {
+              "type": "number",
+              "default": 1e-13,
+              "description": "Absolute singular-value floor for scaled direct P1 wall fits"
+            },
+            "activeToInactiveWeight": {
+              "type": "number",
+              "default": 20.0,
+              "description": "SFC placement cost of an active center relative to an inactive leaf"
             },
             "motion": {
               "type": "object",
@@ -4649,7 +4987,7 @@
             "transferPreflight": {
               "type": "string",
               "default": "collective",
-              "description": "MPI launch validation: collective (default) or abortOnFailure (local checks, fatal MPI abort, no per-launch global agreement); setup remains collective"
+              "description": "Batch admission with the master enabled. An explicit collective request enables the master when omitted. abortOnFailure uses local checks and fatal abort. Setup remains collective"
             },
             "hostThreads": {
               "type": "integer",
@@ -4816,6 +5154,113 @@
               "additionalProperties": false,
               "description": "Cartesian root, analytical sizing and closed solid ingress",
               "properties": {
+                "partitionTarget": {
+                  "type": "string",
+                  "default": "domain",
+                  "description": "Partition-only output target",
+                  "enum": [
+                    "domain",
+                    "wall",
+                    "sizedBackground"
+                  ]
+                },
+                "archive": {
+                  "type": "string",
+                  "default": "",
+                  "description": "Prebuilt native Cartesian tree and solid archive. The archive provides the frame, leaf topology and outer zones"
+                },
+                "meshSizeSources": {
+                  "type": "array",
+                  "description": "Passive P1 volume sizing sources",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "file": {
+                        "type": "string",
+                        "default": "",
+                        "description": "P1 volume source file"
+                      },
+                      "metric": {
+                        "type": "string",
+                        "default": "volume",
+                        "description": "Material cell size metric",
+                        "enum": [
+                          "volume",
+                          "maximumEdge",
+                          "diameter",
+                          "minimumChord"
+                        ]
+                      },
+                      "motion": {
+                        "type": "string",
+                        "default": "",
+                        "description": "Named foreground or immersed-body motion binding; empty means stationary"
+                      },
+                      "averageMinPasses": {
+                        "type": "integer",
+                        "default": 0,
+                        "description": "Synchronous conservative neighbor smoothing passes"
+                      },
+                      "multiplier": {
+                        "type": "number",
+                        "default": 1.0,
+                        "description": "Positive material size multiplier"
+                      },
+                      "padding": {
+                        "type": "number",
+                        "default": 0.0,
+                        "description": "Nonnegative physical support padding"
+                      },
+                      "repartition": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Recut a native archive even when the writer rank count matches"
+                      },
+                      "boundaryIds": {
+                        "type": "object",
+                        "default": {},
+                        "description": "CGNS boundary name to zone mapping"
+                      }
+                    }
+                  }
+                },
+                "sizingRoute": {
+                  "type": "string",
+                  "default": "backgroundOwner",
+                  "description": "Distributed sizing reduction route",
+                  "enum": [
+                    "backgroundOwner",
+                    "source"
+                  ]
+                },
+                "construction": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "description": "Construction redistribution controls",
+                  "properties": {
+                    "redistribution": {
+                      "type": "string",
+                      "default": "adaptive",
+                      "description": "Construction redistribution policy",
+                      "enum": [
+                        "adaptive",
+                        "always",
+                        "never"
+                      ]
+                    },
+                    "imbalanceTolerance": {
+                      "type": "number",
+                      "default": 0.4,
+                      "description": "Permitted fractional imbalance for adaptive recuts"
+                    },
+                    "maximumLocalLeaves": {
+                      "type": "integer",
+                      "default": 0,
+                      "description": "Optional local leaf limit; zero disables the limit"
+                    }
+                  }
+                },
                 "excludeSolidInteriorFromSizing": {
                   "type": "boolean",
                   "default": false,
@@ -5165,7 +5610,41 @@
                     "file": {
                       "type": "string",
                       "default": "",
-                      "description": "Bare-BC CGNS input: closed 2D BAR2 lines or 3D TRI3/QUAD4 shell"
+                      "description": "Closed wall, or selected half wall at a symmetry plane, in CGNS or native wall HDF5; symmetry requires BAR2/TRI3"
+                    },
+                    "distribution": {
+                      "type": "string",
+                      "default": "metis",
+                      "description": "Fresh wall graph partition or equal source counts",
+                      "enum": [
+                        "metis",
+                        "even"
+                      ]
+                    },
+                    "repartition": {
+                      "type": "boolean",
+                      "default": false,
+                      "description": "Repartition a distributed wall archive on import"
+                    },
+                    "checkSelfIntersections": {
+                      "type": "boolean",
+                      "default": false,
+                      "description": "Run exact facet intersection checks when importing selected CGNS wall bodies"
+                    },
+                    "requireInteriorFaceVisibility": {
+                      "type": "boolean",
+                      "default": false,
+                      "description": "Check paths from both active cell centers to interior face quadrature points for the stationary IBM wall"
+                    },
+                    "symmetrySide": {
+                      "type": "integer",
+                      "default": -1,
+                      "description": "Logical root symmetry side: -1 disables, otherwise lower/upper sides in axis order"
+                    },
+                    "symmetryTolerance": {
+                      "type": "number",
+                      "default": 0.0,
+                      "description": "Explicit nonnegative seam tolerance in physical length units; zero uses roundoff allowance"
                     },
                     "readerRank": {
                       "type": "integer",
@@ -5239,6 +5718,33 @@
                     }
                   }
                 },
+                "wallRefinement": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "description": "Optional stationary immersed-wall face refinement for one imported body",
+                  "properties": {
+                    "maximumLevel": {
+                      "type": "integer",
+                      "default": -1,
+                      "description": "Maximum level for stationary IBM face refinement. Negative one disables it"
+                    },
+                    "maximumPasses": {
+                      "type": "integer",
+                      "default": 16,
+                      "description": "Maximum number of refine and balance passes before rechecking the final mesh"
+                    },
+                    "fluxOrder": {
+                      "type": "integer",
+                      "default": 1,
+                      "description": "Face flux quadrature order for standalone mesh preparation; Cauchy uses its configured rule"
+                    },
+                    "reconstructionOrder": {
+                      "type": "integer",
+                      "default": 1,
+                      "description": "Face reconstruction quadrature order for standalone mesh preparation; Cauchy uses its configured rule"
+                    }
+                  }
+                },
                 "maximumHoleVolumeFraction": {
                   "type": "number",
                   "default": 0.95,
@@ -5276,6 +5782,60 @@
               "type": "string",
               "default": "",
               "description": "Output archive base or .dnds.h5 path for partition-only runs; empty uses Euler mesh naming"
+            },
+            "wallSearch": {
+              "type": "object",
+              "additionalProperties": false,
+              "description": "Material nodal wall search transport",
+              "properties": {
+                "backend": {
+                  "type": "string",
+                  "default": "automatic",
+                  "description": "Wall search transport",
+                  "enum": [
+                    "automatic",
+                    "legacyReplicated",
+                    "pointQuery",
+                    "distributedBVH"
+                  ]
+                },
+                "prefixDepth": {
+                  "type": "integer",
+                  "default": 2,
+                  "description": "Published BVH child levels after the root"
+                },
+                "replyDepth": {
+                  "type": "integer",
+                  "default": 2,
+                  "description": "Additional child levels per subtree reply"
+                },
+                "requestBytes": {
+                  "type": "integer",
+                  "default": 65536,
+                  "description": "Maximum outgoing or incoming request payload per round"
+                },
+                "replyBytes": {
+                  "type": "integer",
+                  "default": 1048576,
+                  "description": "Maximum outgoing or incoming reply payload per round"
+                },
+                "prefixBytes": {
+                  "type": "integer",
+                  "default": 67108864,
+                  "description": "Maximum gathered BVH prefix payload per rank"
+                }
+              }
+            },
+            "wallDistExecution": {
+              "type": "integer",
+              "default": 0,
+              "description": "Wall search batches, 0 concurrent, 1 serial, larger values interleaved",
+              "minimum": 0.0
+            },
+            "includeSlipWallDistance": {
+              "type": "boolean",
+              "default": false,
+              "description": "Include slip walls in numerical wall distance in addition to no-slip walls"
             },
             "partitionWallDistance": {
               "type": "boolean",
@@ -5699,6 +6259,21 @@
                       "type": "integer",
                       "default": 5,
                       "description": "Maximum retained stations per ray, keeping up to three nearest, then separated adjacent pairs in log height. Zero retains all."
+                    },
+                    "sampling": {
+                      "type": "string",
+                      "default": "cellCenters",
+                      "description": "cellCenters (default), fixedReconstruction (finalized P2/Q3) or fixedRay (bounded interpolation). Fixed modes require stationary Cartesian IBM with eta=lambda=0."
+                    },
+                    "heights": {
+                      "type": "array",
+                      "default": [],
+                      "description": "Strictly increasing fixed normal distances divided by referenceLength. Replaces the stations budget in fixed modes."
+                    },
+                    "maxThirdDistance": {
+                      "type": "number",
+                      "default": 1.0,
+                      "description": "Maximum distance from a fixedRay target to the third support point divided by referenceLength. Zero selects linear interpolation."
                     }
                   }
                 },
@@ -6545,8 +7120,8 @@
             },
             "collectiveChecks": {
               "type": "boolean",
-              "default": true,
-              "description": "Optional solver and Runtime halo safety agreements, default on; false also disables extra halo freshness audits. Routing/protocol and numerical collectives remain. Runtime local launch failure then aborts instead of rank-asymmetric recovery"
+              "default": false,
+              "description": "Optional solver and halo agreements. Simulation defaults to local checks. Explicit false overrides halo audit and collective transfer requests. Required protocol and numerical decisions remain collective"
             },
             "immediateNumericalChecks": {
               "type": "boolean",
@@ -8192,7 +8767,32 @@
                   "enabled": {
                     "type": "boolean",
                     "default": false,
-                    "description": "Center-based ghost extension for rigid walls on a CPU Cartesian domain"
+                    "description": "Immersed wall on a Cartesian domain. Stationary reconstruction supports CPU and CUDA, projected motion requires CPU."
+                  },
+                  "method": {
+                    "type": "string",
+                    "default": "auto",
+                    "description": "Stationary reconstruction or reference projected fit. Auto retains projected motion",
+                    "enum": [
+                      "auto",
+                      "reconstruction",
+                      "projected"
+                    ]
+                  },
+                  "wallPenalty": {
+                    "type": "number",
+                    "default": 1.0,
+                    "description": "Nonnegative VR point-penalty multiplier per immersed owner"
+                  },
+                  "absoluteCutoff": {
+                    "type": "number",
+                    "default": 1e-13,
+                    "description": "Absolute singular-value floor for scaled direct P1 wall fits"
+                  },
+                  "activeToInactiveWeight": {
+                    "type": "number",
+                    "default": 20.0,
+                    "description": "SFC placement cost of an active center relative to an inactive leaf"
                   },
                   "motion": {
                     "type": "object",
@@ -8397,7 +8997,7 @@
                   "transferPreflight": {
                     "type": "string",
                     "default": "collective",
-                    "description": "MPI launch validation: collective (default) or abortOnFailure (local checks, fatal MPI abort, no per-launch global agreement); setup remains collective"
+                    "description": "Batch admission with the master enabled. An explicit collective request enables the master when omitted. abortOnFailure uses local checks and fatal abort. Setup remains collective"
                   },
                   "hostThreads": {
                     "type": "integer",
@@ -8564,6 +9164,113 @@
                     "additionalProperties": false,
                     "description": "Cartesian root, analytical sizing and closed solid ingress",
                     "properties": {
+                      "partitionTarget": {
+                        "type": "string",
+                        "default": "domain",
+                        "description": "Partition-only output target",
+                        "enum": [
+                          "domain",
+                          "wall",
+                          "sizedBackground"
+                        ]
+                      },
+                      "archive": {
+                        "type": "string",
+                        "default": "",
+                        "description": "Prebuilt native Cartesian tree and solid archive. The archive provides the frame, leaf topology and outer zones"
+                      },
+                      "meshSizeSources": {
+                        "type": "array",
+                        "description": "Passive P1 volume sizing sources",
+                        "items": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "properties": {
+                            "file": {
+                              "type": "string",
+                              "default": "",
+                              "description": "P1 volume source file"
+                            },
+                            "metric": {
+                              "type": "string",
+                              "default": "volume",
+                              "description": "Material cell size metric",
+                              "enum": [
+                                "volume",
+                                "maximumEdge",
+                                "diameter",
+                                "minimumChord"
+                              ]
+                            },
+                            "motion": {
+                              "type": "string",
+                              "default": "",
+                              "description": "Named foreground or immersed-body motion binding; empty means stationary"
+                            },
+                            "averageMinPasses": {
+                              "type": "integer",
+                              "default": 0,
+                              "description": "Synchronous conservative neighbor smoothing passes"
+                            },
+                            "multiplier": {
+                              "type": "number",
+                              "default": 1.0,
+                              "description": "Positive material size multiplier"
+                            },
+                            "padding": {
+                              "type": "number",
+                              "default": 0.0,
+                              "description": "Nonnegative physical support padding"
+                            },
+                            "repartition": {
+                              "type": "boolean",
+                              "default": false,
+                              "description": "Recut a native archive even when the writer rank count matches"
+                            },
+                            "boundaryIds": {
+                              "type": "object",
+                              "default": {},
+                              "description": "CGNS boundary name to zone mapping"
+                            }
+                          }
+                        }
+                      },
+                      "sizingRoute": {
+                        "type": "string",
+                        "default": "backgroundOwner",
+                        "description": "Distributed sizing reduction route",
+                        "enum": [
+                          "backgroundOwner",
+                          "source"
+                        ]
+                      },
+                      "construction": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "description": "Construction redistribution controls",
+                        "properties": {
+                          "redistribution": {
+                            "type": "string",
+                            "default": "adaptive",
+                            "description": "Construction redistribution policy",
+                            "enum": [
+                              "adaptive",
+                              "always",
+                              "never"
+                            ]
+                          },
+                          "imbalanceTolerance": {
+                            "type": "number",
+                            "default": 0.4,
+                            "description": "Permitted fractional imbalance for adaptive recuts"
+                          },
+                          "maximumLocalLeaves": {
+                            "type": "integer",
+                            "default": 0,
+                            "description": "Optional local leaf limit; zero disables the limit"
+                          }
+                        }
+                      },
                       "excludeSolidInteriorFromSizing": {
                         "type": "boolean",
                         "default": false,
@@ -8913,7 +9620,41 @@
                           "file": {
                             "type": "string",
                             "default": "",
-                            "description": "Bare-BC CGNS input: closed 2D BAR2 lines or 3D TRI3/QUAD4 shell"
+                            "description": "Closed wall, or selected half wall at a symmetry plane, in CGNS or native wall HDF5; symmetry requires BAR2/TRI3"
+                          },
+                          "distribution": {
+                            "type": "string",
+                            "default": "metis",
+                            "description": "Fresh wall graph partition or equal source counts",
+                            "enum": [
+                              "metis",
+                              "even"
+                            ]
+                          },
+                          "repartition": {
+                            "type": "boolean",
+                            "default": false,
+                            "description": "Repartition a distributed wall archive on import"
+                          },
+                          "checkSelfIntersections": {
+                            "type": "boolean",
+                            "default": false,
+                            "description": "Run exact facet intersection checks when importing selected CGNS wall bodies"
+                          },
+                          "requireInteriorFaceVisibility": {
+                            "type": "boolean",
+                            "default": false,
+                            "description": "Check paths from both active cell centers to interior face quadrature points for the stationary IBM wall"
+                          },
+                          "symmetrySide": {
+                            "type": "integer",
+                            "default": -1,
+                            "description": "Logical root symmetry side: -1 disables, otherwise lower/upper sides in axis order"
+                          },
+                          "symmetryTolerance": {
+                            "type": "number",
+                            "default": 0.0,
+                            "description": "Explicit nonnegative seam tolerance in physical length units; zero uses roundoff allowance"
                           },
                           "readerRank": {
                             "type": "integer",
@@ -8987,6 +9728,33 @@
                           }
                         }
                       },
+                      "wallRefinement": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "description": "Optional stationary immersed-wall face refinement for one imported body",
+                        "properties": {
+                          "maximumLevel": {
+                            "type": "integer",
+                            "default": -1,
+                            "description": "Maximum level for stationary IBM face refinement. Negative one disables it"
+                          },
+                          "maximumPasses": {
+                            "type": "integer",
+                            "default": 16,
+                            "description": "Maximum number of refine and balance passes before rechecking the final mesh"
+                          },
+                          "fluxOrder": {
+                            "type": "integer",
+                            "default": 1,
+                            "description": "Face flux quadrature order for standalone mesh preparation; Cauchy uses its configured rule"
+                          },
+                          "reconstructionOrder": {
+                            "type": "integer",
+                            "default": 1,
+                            "description": "Face reconstruction quadrature order for standalone mesh preparation; Cauchy uses its configured rule"
+                          }
+                        }
+                      },
                       "maximumHoleVolumeFraction": {
                         "type": "number",
                         "default": 0.95,
@@ -9024,6 +9792,60 @@
                     "type": "string",
                     "default": "",
                     "description": "Output archive base or .dnds.h5 path for partition-only runs; empty uses Euler mesh naming"
+                  },
+                  "wallSearch": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "description": "Material nodal wall search transport",
+                    "properties": {
+                      "backend": {
+                        "type": "string",
+                        "default": "automatic",
+                        "description": "Wall search transport",
+                        "enum": [
+                          "automatic",
+                          "legacyReplicated",
+                          "pointQuery",
+                          "distributedBVH"
+                        ]
+                      },
+                      "prefixDepth": {
+                        "type": "integer",
+                        "default": 2,
+                        "description": "Published BVH child levels after the root"
+                      },
+                      "replyDepth": {
+                        "type": "integer",
+                        "default": 2,
+                        "description": "Additional child levels per subtree reply"
+                      },
+                      "requestBytes": {
+                        "type": "integer",
+                        "default": 65536,
+                        "description": "Maximum outgoing or incoming request payload per round"
+                      },
+                      "replyBytes": {
+                        "type": "integer",
+                        "default": 1048576,
+                        "description": "Maximum outgoing or incoming reply payload per round"
+                      },
+                      "prefixBytes": {
+                        "type": "integer",
+                        "default": 67108864,
+                        "description": "Maximum gathered BVH prefix payload per rank"
+                      }
+                    }
+                  },
+                  "wallDistExecution": {
+                    "type": "integer",
+                    "default": 0,
+                    "description": "Wall search batches, 0 concurrent, 1 serial, larger values interleaved",
+                    "minimum": 0.0
+                  },
+                  "includeSlipWallDistance": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Include slip walls in numerical wall distance in addition to no-slip walls"
                   },
                   "partitionWallDistance": {
                     "type": "boolean",
@@ -9447,6 +10269,21 @@
                             "type": "integer",
                             "default": 5,
                             "description": "Maximum retained stations per ray, keeping up to three nearest, then separated adjacent pairs in log height. Zero retains all."
+                          },
+                          "sampling": {
+                            "type": "string",
+                            "default": "cellCenters",
+                            "description": "cellCenters (default), fixedReconstruction (finalized P2/Q3) or fixedRay (bounded interpolation). Fixed modes require stationary Cartesian IBM with eta=lambda=0."
+                          },
+                          "heights": {
+                            "type": "array",
+                            "default": [],
+                            "description": "Strictly increasing fixed normal distances divided by referenceLength. Replaces the stations budget in fixed modes."
+                          },
+                          "maxThirdDistance": {
+                            "type": "number",
+                            "default": 1.0,
+                            "description": "Maximum distance from a fixedRay target to the third support point divided by referenceLength. Zero selects linear interpolation."
                           }
                         }
                       },
@@ -10293,8 +11130,8 @@
                   },
                   "collectiveChecks": {
                     "type": "boolean",
-                    "default": true,
-                    "description": "Optional solver and Runtime halo safety agreements, default on; false also disables extra halo freshness audits. Routing/protocol and numerical collectives remain. Runtime local launch failure then aborts instead of rank-asymmetric recovery"
+                    "default": false,
+                    "description": "Optional solver and halo agreements. Simulation defaults to local checks. Explicit false overrides halo audit and collective transfer requests. Required protocol and numerical decisions remain collective"
                   },
                   "immediateNumericalChecks": {
                     "type": "boolean",
@@ -11822,6 +12659,11 @@
           "default": -1,
           "description": "Accepted-step visualization cadence; -1 inherits checkpointInterval and zero disables it"
         },
+        "immersedWall": {
+          "type": "boolean",
+          "default": false,
+          "description": "Include physical immersed surface loads in accepted visualizations as a separate _ibm.vtkhdf file."
+        },
         "checkpointSnapshots": {
           "type": "array",
           "description": "Extra checkpoint locations independent of periodic cadence",
@@ -12069,6 +12911,11 @@
               "type": "integer",
               "default": -1,
               "description": "Nonlinear-iteration visualization cadence; -1 inherits checkpointInterval and zero disables it"
+            },
+            "immersedWallInterval": {
+              "type": "integer",
+              "default": 0,
+              "description": "Physical immersed-wall output every N nonlinear iterations. Zero disables it independently of accepted-step output."
             }
           }
         },

@@ -31,7 +31,7 @@ namespace
         const auto mesh = read.HostView();
         G::Elem::Element element{dim == 2 ? G::Elem::Quad4 : G::Elem::Hex8};
         for (I cell = 0; cell < mesh.ownedCells; ++cell)
-            if (fixture.geometry.active[size_t(cell)])
+            if (fixture.geometry.leafActive[size_t(cell)])
             {
                 const auto key = mesh.CellKey(cell);
                 const I latticeSide = I(1) << (mesh.height - key.level);
@@ -209,11 +209,14 @@ namespace
     void Sampling()
     {
         S::Fixture<dim> fixture(S::T::D::SfcOrdering::Hilbert, false, S::SolidCase::High, true);
-        const auto metrics = F::FiniteVolumePlan::ConstructMetrics(fixture.space, fixture.mask);
+        F::FiniteVolumeMetricOptions options;
+        options.cartesianNumbering = std::make_shared<S::C::CartesianCellNumbering>(
+            S::C::CartesianCellNumbering::Build(fixture.space.Cells(), std::vector<uint8_t>(size_t(fixture.space.Cells().NumOwned()), 1)));
+        const auto metrics = F::FiniteVolumePlan::ConstructMetrics(fixture.space, fixture.mask, options);
         const auto reconstruction = F::VariationalReconstructionPlan::ConstructRecCoeff(metrics, S::Q::Settings(2));
         const auto resident = S::TestDevice() == R::Device::Host() ? metrics : metrics.Placed(S::TestDevice(), S::Context());
         const auto placed = S::TestDevice() == R::Device::Host() ? reconstruction : reconstruction.Place(S::TestDevice(), S::Context(), {}, &resident);
-        const auto &g = fixture.geometry;
+        const auto g = S::Fixture<dim>::BuildGeometry(fixture.space, S::SolidCase::High, false);
         auto means = resident.BuildField(3), coefficients = placed.BuildCoefficients(3);
         S::Upload(means, S::Poison(g, Matrix::Ones(metrics.NumCellProc(), 3)));
         S::Upload(coefficients, S::Poison(g, Matrix::Zero(metrics.NumCellProc(), 3 * placed.NRecDOF())));

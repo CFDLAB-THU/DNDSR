@@ -1,5 +1,6 @@
 #include "Cauchy/Discretization/CPU/FiniteVolumeBoundaryKernels.hpp"
 #include "Cauchy/Discretization/RANSReconstruction.hpp"
+#include "Cauchy/Boundary/ShiftedWall.hpp"
 #include "CFV/CPU/ReconstructionBasisKernels.hpp"
 #include "Physics/EvaluationStatus.hpp"
 #include "Cauchy/Physics/PerfectGasPoint.hpp"
@@ -44,6 +45,9 @@ namespace DNDS::Cauchy::CPU
                 const index iPoint = request.centers ? iBoundaryFace : range.quadratureBegin + iLocalPoint;
                 const auto sample = BoundaryTracePoint(request.stencil, range, iBoundaryFace, iLocalPoint, request.centers);
                 const auto &condition = conditions[sample.zoneSlot];
+                const bool shifted = request.rans.components && request.shifted.data &&
+                                     iPoint < request.shifted.RowCount() &&
+                                     request.shifted(iPoint, ShiftedWall::Law) >= 0;
                 Gather(request.means, sample.cell, cellMean);
                 point = cellMean;
                 if (request.polynomial)
@@ -58,7 +62,7 @@ namespace DNDS::Cauchy::CPU
                              j < request.means[iBlock].ComponentNumber(); ++j)
                             for (int mode = 0; mode < request.modes; ++mode)
                                 point[size_t(request.logicalFirst[iBlock] + j)] +=
-                                    row[j * request.modes + mode] * basis(0, mode);
+                                    row[j * request.modes + mode] * (shifted ? request.shifted(iPoint, ShiftedWall::Basis + mode) : basis(0, mode));
                     }
                 }
                 // PP POLICY -- VR's warm iterate is deliberately unlimited. Like
@@ -79,7 +83,7 @@ namespace DNDS::Cauchy::CPU
                     { return boundary.TryEvaluate(
                           point, condition, sample.interfaceRow, sample.normal,
                           sample.location, evaluator, request.frame, request.time,
-                          request.stateKind,
+                          shifted ? BoundaryPointStateKind::FaceTrace : request.stateKind,
                           OptionalRef<const std::vector<real>>(cellMean),
                           request.rans.components == 2
                               ? request.wallDistance.cellMean(sample.cell, 0)
@@ -213,7 +217,7 @@ namespace DNDS::Cauchy::CPU
     }
 
     NumericalStatus ValidateInterfacePacketRanges(Algebra::DofComponentView<const real> rows,
-                                                  Runtime::ArrayView<const BoundaryFaceRange, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> ranges,
+                                                  Runtime::ArrayView<const BoundaryFaceRange, Runtime::AccessBoundsChecks, Runtime::FixedRows<1, 1>> ranges,
                                                   bool centers, AdmissibilityView admissibility) noexcept
     {
         return OMP::ForRowsStatus(0, ranges.RowCount(), [&](index iFace) -> NumericalStatus
@@ -232,7 +236,7 @@ namespace DNDS::Cauchy::CPU
     }
     template <class Stencil>
     Vector3 AccumulateBoundaryForce(Stencil stencil,
-                                    Runtime::ArrayView<const BoundaryFaceRange, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> ranges,
+                                    Runtime::ArrayView<const BoundaryFaceRange, Runtime::AccessBoundsChecks, Runtime::FixedRows<1, 1>> ranges,
                                     Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::FixedRows<3>> values,
                                     SpanView<const int> zones, SpanView<Vector3> workerSums)
     {
@@ -278,8 +282,8 @@ namespace DNDS::Cauchy::CPU
     template NumericalStatus FillBoundaryTraces(const BoundaryTraceRequestT<CartesianFiniteVolumeStencilView<3>> &, SpanView<const BoundaryCondition>, const BoundaryPointOperator &, PointEvaluator &) noexcept;
     template NumericalStatus FillBoundaryTraces(const BoundaryTraceRequestT<CartesianFiniteVolumeStencilView<3>> &, SpanView<const BoundaryCondition>, const BoundaryPointOperator &, SpanView<BoundaryTraceWorkerScratch>) noexcept;
 
-    template Vector3 AccumulateBoundaryForce(FiniteVolumeStencilView, Runtime::ArrayView<const BoundaryFaceRange, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>, Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::FixedRows<3>>, SpanView<const int>, SpanView<Vector3>);
-    template Vector3 AccumulateBoundaryForce(CartesianFiniteVolumeStencilView<2>, Runtime::ArrayView<const BoundaryFaceRange, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>, Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::FixedRows<3>>, SpanView<const int>, SpanView<Vector3>);
-    template Vector3 AccumulateBoundaryForce(CartesianFiniteVolumeStencilView<3>, Runtime::ArrayView<const BoundaryFaceRange, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>, Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::FixedRows<3>>, SpanView<const int>, SpanView<Vector3>);
+    template Vector3 AccumulateBoundaryForce(FiniteVolumeStencilView, Runtime::ArrayView<const BoundaryFaceRange, Runtime::AccessBoundsChecks, Runtime::FixedRows<1, 1>>, Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::FixedRows<3>>, SpanView<const int>, SpanView<Vector3>);
+    template Vector3 AccumulateBoundaryForce(CartesianFiniteVolumeStencilView<2>, Runtime::ArrayView<const BoundaryFaceRange, Runtime::AccessBoundsChecks, Runtime::FixedRows<1, 1>>, Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::FixedRows<3>>, SpanView<const int>, SpanView<Vector3>);
+    template Vector3 AccumulateBoundaryForce(CartesianFiniteVolumeStencilView<3>, Runtime::ArrayView<const BoundaryFaceRange, Runtime::AccessBoundsChecks, Runtime::FixedRows<1, 1>>, Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::FixedRows<3>>, SpanView<const int>, SpanView<Vector3>);
 
 }

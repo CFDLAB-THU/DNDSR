@@ -18,6 +18,7 @@
 namespace DNDS::Cauchy
 {
     class PreparedDomainGeometry;
+    struct RankLinearGeometry;
     /// Long-lived physical/discretization definition of one domain. Mutable
     /// solution history and backend scratch deliberately do not live here.
     struct DomainProblem
@@ -26,15 +27,20 @@ namespace DNDS::Cauchy
         EquationSystem equation;
         FiniteVolume finiteVolume;
         std::optional<AdmissibilityPolicy> admissibility;
+        std::shared_ptr<const RankLinearGeometry> linearGeometry;
 
         DomainProblem(std::string name, ssp<Geom::UnstructuredMesh> mesh,
                       const DomainSettings &settings, const TimeSettings &time,
                       EquationSystem equation, Diagnostics::SetupProgress progress = {});
         DomainProblem(std::string name, PreparedDomainGeometry geometry,
                       const DomainSettings &settings, const TimeSettings &time,
-                      EquationSystem equation, Diagnostics::SetupProgress progress = {});
+                      EquationSystem equation, Diagnostics::SetupProgress progress = {},
+                      std::shared_ptr<Runtime::CommunicationWorker> worker = {});
         DomainProblem(std::string domainName, EquationSystem physics, FiniteVolume spatial)
             : name(std::move(domainName)), equation(std::move(physics)), finiteVolume(std::move(spatial)) {}
+
+        /// Spatial source selection must match for standalone and grouped construction.
+        static DomainSettings SpatialSettings(const DomainSettings &, const TimeSettings &);
     };
 
     /// Restart-relevant mutable numerical state. Every member either appears
@@ -50,6 +56,7 @@ namespace DNDS::Cauchy
         /// Owned rows [anchor domain, persistent anchor cell, physical, target bits].
         /// Replaced atomically on restart. Negative domain marks a hole.
         std::optional<Runtime::Array<index>> pressureComponents;
+        /// Bound after placement by the setup controller, or restored by migration.
         std::shared_ptr<FiniteVolume::ReconstructionState> reconstruction;
         std::optional<EquationDofs> reconstructionBackup;
         std::optional<Runtime::Array<real>> limitedVRBackup;
@@ -66,6 +73,11 @@ namespace DNDS::Cauchy
         int coordinatedStage = 0;
         bool coordinatedPrepared = false;
 
+    private:
+        static EquationDofs BuildState(const FiniteVolume &, const EquationSystem &, const DomainSettings &,
+                                       const std::optional<Physics::Chemistry::ChemicalWorkerPool> &, const std::vector<real> &);
+
+    public:
         DomainState(const DomainProblem &problem, const DomainSettings &settings,
                     const std::optional<Physics::Chemistry::ChemicalWorkerPool> &workers,
                     const std::vector<real> &initialConservative,
@@ -85,21 +97,16 @@ namespace DNDS::Cauchy
         std::array<real, 2> times{};
     };
 
-    /// Two-stage nonlinear operator bundle consumed by the registered DITR
-    /// update policy. Durable midpoint/end reconstruction state remains owned
-    /// by Domain/time-method storage; these callables are synchronous borrows.
+    /// Prepared DITR midpoint. The owner supplies the solver and the
+    /// reconstruction binding together. Corrections use the same controller
+    /// as endpoint rows, with no stored callback that can start a solve.
     struct DomainCoupledStageOperator
     {
-        std::function<void(EquationDofs &, EquationDofs &, real, int stage, index iteration)> evaluate;
-        std::function<NonlinearIterationReport(
-            const ODE::CoupledStageEquation<EquationDofs> &,
-            const EquationDofs &, real)>
-            correct;
-        std::function<std::pair<int, real>()> reconstruction;
+        Runtime::ArrayStorage::Shared owner;
         std::function<void(const BoundaryInputs &)> bindBoundary;
         std::shared_ptr<FiniteVolume::ReconstructionState> state;
-        std::function<void(const ImplicitSettings &)> updateSettings;
         std::shared_ptr<NonlinearSolver> solver;
+        std::shared_ptr<PolynomialMultigrid> multigrid;
     };
 
     /// Shared packet-handle publication, retained by queued receiver bindings.
@@ -135,9 +142,6 @@ namespace DNDS::Cauchy
         std::optional<EquationDofs> timePPResidual;
         std::shared_ptr<DomainInterfaceState> interfaces =
             std::make_shared<DomainInterfaceState>();
-        std::function<DomainCoupledStageOperator(EquationDofs &)>
-            coupledFactory;
-        Runtime::ArrayStorage::Shared coupledMiddleOwner;
         uint64_t coupledPreparedTrial = std::numeric_limits<uint64_t>::max();
         std::optional<EquationDofs> coupledResidual;
         /// DITR retains two rates across alternating corrections. Their source
@@ -152,13 +156,17 @@ namespace DNDS::Cauchy
         std::unique_ptr<NonlinearSolveSetup> nonlinearSetup;
         DomainExecutionContext context;
 
-        /// Construction-only placement happens after host setup/initialization
-        /// and before workspace binding. Thereafter problem/state bindings are
-        /// stable; no numerical-loop migration or host fallback is permitted.
+        /// Common capture policy for grouped setup and migration.
+        static FiniteVolume::WorkspaceOptions WorkspaceSettings(const DomainSettings &);
+
+        /// Construction-only placement follows host initialization. Initial
+        /// and replacement domains defer workspace binding to the controller.
+        /// Migration supplies a previously placed state. Domain bindings are
+        /// then stable throughout numerical iterations.
         DomainExecution(DomainProblem &problem, DomainState &state,
                         const ExecutionSettings &settings,
                         std::optional<Physics::Chemistry::ChemicalWorkerPool> workers,
-                        Diagnostics::SetupProgress progress = {}, bool alreadyPlaced = false);
+                        Diagnostics::SetupProgress progress = {}, bool alreadyPlaced = false, std::shared_ptr<RankExecution> rank = {});
 
         Runtime::EagerEngine &Engine() const { return context.Engine(); }
         DomainExecutionContext &Context() { return context; }

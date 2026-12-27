@@ -91,62 +91,74 @@ namespace DNDS::Cauchy
         }
         catch (const Json::exception &)
         {
-            MPI::AbortIfSolverFailure("Cauchy equation archive validation failed");
+            // Keep malformed JSON distinct from an incompatible optional
+            // guess in production. The checkpoint controller reports it.
+            if (MPI::SolverFailureScopeActive())
+                throw;
             return false;
         }
     }
+    StateArchive::Ingress::Ingress(const StateArchive &source, EquationDofs &destination, const Runtime::RowTransferPlan &route,
+                                   Runtime::ExecutionContext execution)
+        : _source(source), _destination(destination), _execution(execution)
+    {
+        DNDS_check_throw_info(source.Compatible(destination) && source.fields[0].RowCount() == route.SourceRows() &&
+                                  index(destination.Space().OwnedRows()) == route.DestinationRows(),
+                              "checkpoint equation fields or row mapping differ");
+        if (destination.Device() != Runtime::Device::Host())
+        {
+            DNDS_check_throw_info(execution.device == destination.Device(), "checkpoint upload context differs from destination");
+            _host.emplace(EquationDofOperations::NewVectorOn(destination, Runtime::Device::Host()));
+            _host->Fields().SetName("Cauchy/checkpoint/ingress", DNDS_ALLOCATION_SITE());
+        }
+        auto &target = _host ? *_host : destination;
+        _direct = source.storage == DescribeEquationStorage(target);
+        for (index i = 0; i < index(source.fields.size()); ++i)
+            if (_direct)
+                _targets.push_back(target.PhysicalField(i).Owned());
+            else
+                _targets.emplace_back(Runtime::RowLayout::Dense(route.DestinationRows(), source.fields[i].Layout().Width()));
+    }
+
+    void StateArchive::Ingress::Finish()
+    {
+        auto &target = _host ? *_host : _destination;
+        if (!_direct)
+        {
+            auto write = target.WriteOwned();
+            for (index iBlock = 0; iBlock < target.BlockNumber(); ++iBlock)
+            {
+                const auto &block = _source.storage.at("blocks").at(iBlock);
+                const auto read = _targets[block.at("field").get<index>()].Read();
+                const auto input = read.View<Runtime::UniformTableRows>();
+                const auto output = write.Block(iBlock);
+                const index first = block.at("first").get<index>();
+                for (index iCell = 0; iCell < index(target.Space().OwnedRows()); ++iCell)
+                    for (index j = 0; j < output.ComponentNumber(); ++j)
+                        output(iCell, j) = input(iCell, first + j);
+            }
+        }
+        if (_host)
+            for (index iField = 0; iField < _destination.PhysicalFieldNumber(); ++iField)
+                _destination.PhysicalField(iField).Owned().CopyFrom(_host->PhysicalField(iField).Owned(), _execution).Wait();
+    }
+
     void StateArchive::Restore(EquationDofs &destination, const Runtime::RowTransferPlan &route,
                                const std::shared_ptr<Runtime::CommunicationContext> &context, Runtime::ExecutionContext execution) const
     {
         const MPIInfo mpi(route.Communicator());
+        std::optional<Ingress> ingress;
         MPI::LocalStage(mpi, [&]
-                        { DNDS_check_throw_info(Compatible(destination) && fields[0].RowCount() == route.SourceRows() &&
-                                                    index(destination.Space().OwnedRows()) == route.DestinationRows(),
-                                                "checkpoint equation fields or row mapping differ"); });
-        if (destination.Device() != Runtime::Device::Host())
+                        { ingress.emplace(*this, destination, route, execution); });
+        for (size_t i = 0; i < fields.size(); ++i)
         {
-            std::optional<EquationDofs> host;
-            MPI::LocalStage(mpi, [&]
-                            {
-                DNDS_check_throw_info(execution.device == destination.Device(), "checkpoint upload context differs from destination");
-                host.emplace(EquationDofOperations::NewVectorOn(destination, Runtime::Device::Host()));
-                host->Fields().SetName("Cauchy/checkpoint/ingress", DNDS_ALLOCATION_SITE()); });
-            Restore(*host, route, context);
-            MPI::LocalStage(mpi, [&]
-                            {
-                for (index iField = 0; iField < destination.PhysicalFieldNumber(); ++iField)
-                    destination.PhysicalField(iField).Owned().CopyFrom(host->PhysicalField(iField).Owned(), execution).Wait(); });
-            return;
-        }
-        const bool direct = storage == DescribeEquationStorage(destination);
-        std::vector<Runtime::Array<real>> mapped;
-        MPI::LocalStage(mpi, [&]
-                        {
-            if (!direct)
-                for (const auto &field : fields)
-                    mapped.emplace_back(Runtime::RowLayout::Dense(route.DestinationRows(), field.Layout().Width())); });
-        for (index iField = 0; iField < index(fields.size()); ++iField)
-        {
-            auto &target = direct ? destination.PhysicalField(iField).Owned() : mapped[iField];
-            Runtime::PayloadPlan(route, fields[iField].Layout(), target.Layout(), Runtime::ElementSchema::Arithmetic<real>())
-                .Bind(fields[iField], target, Runtime::TransferTransport::Direct, {Runtime::TransferMode::Transient, context, 0})
+            const auto &target = ingress->Target(i);
+            Runtime::PayloadPlan(route, fields[i].Layout(), target.Layout(), Runtime::ElementSchema::Arithmetic<real>())
+                .Bind(fields[i], target, Runtime::TransferTransport::Direct, {Runtime::TransferMode::Transient, context, 0})
                 .Begin()
                 .Wait();
         }
         MPI::LocalStage(mpi, [&]
-                        {
-                if (direct) return;
-                auto write = destination.WriteOwned();
-                for (index iBlock = 0; iBlock < destination.BlockNumber(); ++iBlock)
-                {
-                    const auto &block = storage.at("blocks").at(iBlock);
-                    const auto read = mapped[block.at("field").get<index>()].Read();
-                    const auto input = read.View<Runtime::UniformTableRows>();
-                    const auto output = write.Block(iBlock);
-                    const index first = block.at("first").get<index>();
-                    for (index iCell = 0; iCell < route.DestinationRows(); ++iCell)
-                        for (index j = 0; j < output.ComponentNumber(); ++j)
-                            output(iCell, j) = input(iCell, first + j);
-                } });
+                        { ingress->Finish(); });
     }
 }

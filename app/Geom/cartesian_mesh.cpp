@@ -1,5 +1,7 @@
+#include <cstdlib>
 #include "Geom/Cartesian/StaticMesh.hpp"
 #include "Geom/Cartesian/CartesianSolidSnapshot.hpp"
+#include "Geom/IO/BoundaryCGNS.hpp"
 #include "DNDS/Serializer/SerializerH5.hpp"
 #include "Geom/Setup/RecordBatch.hpp"
 #include <filesystem>
@@ -18,8 +20,9 @@ namespace
     void Complete(Json &input, const Json &defaults)
     {
         DNDS_check_throw_info(input.is_object(), "expected Cartesian configuration object");
-        for (const auto &[key, value] : input.items())
-            DNDS_check_throw_info(defaults.contains(key), "unknown Cartesian setting " + key);
+        if (!defaults.empty())
+            for (const auto &[key, value] : input.items())
+                DNDS_check_throw_info(defaults.contains(key), "unknown Cartesian setting " + key);
         for (const auto &[key, value] : defaults.items())
         {
             if (!input.contains(key))
@@ -37,6 +40,8 @@ namespace
         DNDS_check_throw_info(mesh.value("kind", "cartesian") == "cartesian", "expected Cartesian mesh input");
         auto data = mesh.at("cartesian");
         Complete(data, Input::CartesianMeshSettings{});
+        for (auto &source : data.at("meshSizeSources"))
+            Complete(source, Input::CartesianMeshSourceSettings{});
         for (auto &region : data.at("sizeRegions"))
             Complete(region, Input::CartesianSizeRegionSettings{});
         for (auto &solid : data.at("solids"))
@@ -54,7 +59,7 @@ namespace
     void Generate(const Input::CartesianMeshSettings &settings, const std::string &base,
                   const std::shared_ptr<Runtime::CommunicationContext> &context, bool visualize)
     {
-        auto source = C::BuildStaticMesh<dim>(settings, context);
+        auto source = C::BuildStaticMesh<dim>(settings, context, {}, std::getenv("DNDS_CAUCHY_PROFILE_CARTESIAN_SETUP") != nullptr);
         const auto &mesh = source.space.Mesh();
         const auto &tree = mesh.Topology();
         MPIInfo mpi(context->Communicator());
@@ -89,8 +94,8 @@ namespace
         Input::CartesianMeshSettings settings;
         context->LocalStage([&]
                             {
-            DNDS_check_throw_info((argc == 3 || (argc == 4 && std::string(argv[3]) == "--vtkhdf")) && *argv[2],
-                                  "usage: cartesian_mesh.exe mesh.json OUTPUT_BASE [--vtkhdf]");
+            DNDS_check_throw_info((argc == 3 || (argc == 4 && (std::string(argv[3]) == "--vtkhdf" || std::string(argv[3]) == "--wall"))) && *argv[2],
+                                  "usage: cartesian_mesh.exe mesh.json OUTPUT_BASE [--vtkhdf|--wall]");
             Json input;
             std::ifstream(argv[1]) >> input;
             const auto &mesh = input.contains("defaults") ? input.at("defaults").at("mesh") : input;
@@ -100,12 +105,25 @@ namespace
             const std::filesystem::path base(argv[2]);
             for (const auto &path : {base.string() + ".dnds.h5", base.string() + ".vtkhdf"})
                 if (std::filesystem::exists(path))
+                {
+                    for(const auto &source:settings.meshSizeSources)
+                        DNDS_check_throw_info(!std::filesystem::exists(source.file) || !std::filesystem::equivalent(path,source.file),
+                                              "mesh output aliases a passive source");
                     DNDS_check_throw_info(!std::filesystem::equivalent(path, argv[1]) &&
-                        (settings.wall.file.empty() || !std::filesystem::equivalent(path, settings.wall.file)),
+                        (settings.wall.file.empty() || !std::filesystem::equivalent(path, settings.wall.file)) &&
+                        (settings.archive.empty() || !std::filesystem::equivalent(path, settings.archive)),
                         "mesh output aliases an input file");
+                }
             if (!MPIInfo(MPI_COMM_WORLD).rank && base.has_parent_path())
                 std::filesystem::create_directories(base.parent_path()); });
-        Geom::Setup::AgreeControl(context, Json::array({dim, argv[2], argc}).dump());
+        Geom::Setup::AgreeControl(context, Json::array({dim, argv[2], argc == 4 ? argv[3] : ""}).dump());
+        if (argc == 4 && std::string(argv[3]) == "--wall")
+        {
+            context->Preflight(!settings.wall.file.empty(), "--wall requires a wall input");
+            auto wall = C::ReadCartesianWallSource(dim, settings.wall, context);
+            Geom::WriteBoundaryArchive(wall, std::string(argv[2]) + ".dnds.h5");
+            return;
+        }
         if (dim == 2)
             Generate<2>(settings, argv[2], context, argc == 4);
         else

@@ -203,9 +203,10 @@ TEST_CASE("RequirePairwiseDisjoint catches aliased outputs and output-vs-input o
     R::Array<double> a(R::RowLayout::Dense(4, 2));
     R::Array<double> b(R::RowLayout::Dense(4, 2));
     R::Array<double> c(R::RowLayout::Dense(4, 2));
-    CHECK_NOTHROW(DNDS::Algebra::Detail::RequirePairwiseDisjoint({&a, static_cast<const R::Array<double> *>(nullptr)}, {&b, &c}));
-    CHECK_THROWS(DNDS::Algebra::Detail::RequirePairwiseDisjoint({&a, &a}, {&b}));
-    CHECK_THROWS(DNDS::Algebra::Detail::RequirePairwiseDisjoint({&a}, {&b, &a}));
+    const DNDS::OptionalRef<const R::Array<double>> out(a), first(b), second(c);
+    CHECK_NOTHROW(DNDS::Algebra::Detail::RequirePairwiseDisjoint({out, {}}, {first, second}));
+    CHECK_THROWS(DNDS::Algebra::Detail::RequirePairwiseDisjoint({out, out}, {first}));
+    CHECK_THROWS(DNDS::Algebra::Detail::RequirePairwiseDisjoint({out}, {first, out}));
 }
 
 TEST_CASE("OMP::ExclusivePrefixRowsWithThreads handles requested threads exceeding available threads")

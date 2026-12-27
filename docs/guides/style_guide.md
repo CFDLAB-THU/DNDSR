@@ -72,6 +72,22 @@ coordinated UT may catch and recover when peers are safe. See the
 [distributed exception contract](../architecture/RuntimeCallerContract.md#distributed-exceptions)
 for preflight and numerical retry rules.
 
+### Host pointers and borrowed objects
+
+Use a reference for a required argument and `OptionalRef<T>` for an
+optional synchronous borrow. Store required, rebindable borrows as
+`std::reference_wrapper<T>`. For a contiguous buffer use `SpanView<T>`
+with its length. Pass the owning handle when work can outlive the
+caller. Neither a span nor an optional reference extends a lifetime.
+
+Bare pointers in new host interfaces, records, callback signatures and
+globals require a low-level justification. Prefer the supported value
+or borrow type even when a pointer would usually be non-null. Keep raw
+buffer, ABI and low-level exceptions local to each declaration and give
+the reason with `DNDS_RAW_POINTER`. See the
+[Clang pointer check](../../scripts/diagnostics/runtime_check/README.md#raw-pointers-in-host-c-interfaces)
+for its scope, inventory and CI commands.
+
 ### Templates and Eigen
 
 - Prefer `Eigen::Matrix<real, ...>` with the project's `real` type.

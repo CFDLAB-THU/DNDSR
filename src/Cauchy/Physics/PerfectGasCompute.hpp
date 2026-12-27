@@ -41,7 +41,7 @@ namespace DNDS::Cauchy
     /// independently for each selected solver. All RHS kernel mappings use
     /// this dispatch, including reduced dissipation precision.
     template <class DissipationScalar = real, class Scalar>
-    DNDS_DEVICE_CALLABLE inline Riemann::FluxResultT<Scalar> EvaluatePerfectGasRiemann(
+    DNDS_HD_INLINE Riemann::FluxResultT<Scalar> EvaluatePerfectGasRiemann(
         const PerfectGasT<Scalar> &gas, Riemann::Solver solver,
         const Riemann::AcousticStateT<Scalar> &left, const Riemann::AcousticStateT<Scalar> &right,
         const Riemann::AcousticStateT<Scalar> &leftMean, const Riemann::AcousticStateT<Scalar> &rightMean,
@@ -74,8 +74,8 @@ namespace DNDS::Cauchy
     DNDS_DEVICE_CALLABLE inline NumericalResult<Riemann::FluxResult> TryPerfectGasRiemannCompute(
         const PerfectGas &gas, Riemann::Solver solver, const FlowState &left, const FlowState &right,
         const FlowState &leftMean, const FlowState &rightMean, const Vector3 &normal,
-        const Vector3 &gridVelocity = {}, const Riemann::FluxSettings &settings = {},
-        const Vector3 *faceNormal = nullptr) noexcept
+        const Vector3 &gridVelocity, const Riemann::FluxSettings &settings,
+        const Vector3 &faceNormal) noexcept
     {
         const auto typedGas = CastPerfectGas<Scalar>(gas);
         const auto typedLeft = PerfectGasComputeDetail::Acoustic(typedGas, PerfectGasComputeDetail::Convert<Scalar>(left));
@@ -98,10 +98,21 @@ namespace DNDS::Cauchy
         }
         const auto typedNormal = PerfectGasComputeDetail::Convert<Scalar>(normal);
         const auto typedGrid = PerfectGasComputeDetail::Convert<Scalar>(gridVelocity);
-        const auto typedFaceNormal = faceNormal ? PerfectGasComputeDetail::Convert<Scalar>(*faceNormal) : typedNormal;
+        const auto typedFaceNormal = PerfectGasComputeDetail::Convert<Scalar>(faceNormal);
         return PerfectGasComputeDetail::Finish(EvaluatePerfectGasRiemann(
             typedGas, solver, typedLeft.value, typedRight.value, typedLeftMean, typedRightMean, typedNormal, typedGrid, typedFaceNormal,
             Riemann::ComputeDetail::Convert<Scalar>(settings)));
+    }
+
+    /// Use the quadrature normal when the face has no separate rotation axis.
+    template <class Scalar>
+    DNDS_DEVICE_CALLABLE inline NumericalResult<Riemann::FluxResult> TryPerfectGasRiemannCompute(
+        const PerfectGas &gas, Riemann::Solver solver, const FlowState &left, const FlowState &right,
+        const FlowState &leftMean, const FlowState &rightMean, const Vector3 &normal,
+        const Vector3 &gridVelocity = {}, const Riemann::FluxSettings &settings = {}) noexcept
+    {
+        return TryPerfectGasRiemannCompute<Scalar>(gas, solver, left, right, leftMean, rightMean, normal,
+                                                   gridVelocity, settings, normal);
     }
 
     /** @brief Full flow5 molecular diffusion in a selected kernel-local scalar.

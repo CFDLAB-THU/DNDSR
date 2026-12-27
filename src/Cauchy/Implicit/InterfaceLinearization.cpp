@@ -1,79 +1,49 @@
 #include "Cauchy/Implicit/InterfaceLinearization.hpp"
-#include "Cauchy/Implicit/ACMJacobianRow.hpp"
-#include "Cauchy/Physics/PerfectGasCharacteristics.hpp"
-#include "Cauchy/Physics/PerfectGasCompute.hpp"
+#include "Cauchy/Implicit/InterfaceBlocks.hpp"
 #include "Cauchy/Physics/PointProperties.hpp"
 #include "Cauchy/Physics/PhysicalFlux.hpp"
-#include <numeric>
 
 namespace DNDS::Cauchy
 {
+    InterfaceMetric InterfaceLinearization::Metric() const
+    {
+        InterfaceMetric metric{normal, grid, measure, {}};
+        std::copy_n(donorToReceiver.data(), 9, metric.rotation.begin());
+        return metric;
+    }
+
+    InterfacePhysics InterfaceLinearization::Parameters(const FiniteVolume &fv, bool roeDissipation)
+    {
+        InterfacePhysics p;
+        p.acm = fv.Equation().IsACM();
+        if (p.acm)
+        {
+            p.artificial = fv.Equation().ACMParameters();
+            p.artificial.roe = fv.Settings().numerics.flux == "Roe";
+        }
+        else
+        {
+            p.gas = fv.Equation().Gas();
+            p.roe = roeDissipation;
+            if (p.roe)
+            {
+                const auto &numerics = fv.Settings().numerics;
+                p.solver = Riemann::RiemannFlux::Resolve(numerics.flux).Kind();
+                p.settings = numerics.riemann.KernelSettings(p.solver);
+            }
+        }
+        return p;
+    }
+
     template <int N>
     InterfaceLinearization::Blocks<N> InterfaceLinearization::Evaluate(
         const FiniteVolume &fv, const std::array<real, N> &left, std::array<real, N> right,
         real residualScale, real convection, real diffusion, bool roeDissipation) const
     {
-        static_assert(N >= 4 && N <= 6);
-        const bool acm = fv.Equation().IsACM();
-        DNDS_check_throw_info(acm || N == 5, "invalid fixed interface equation");
-        const int first = acm ? 0 : 1;
-        Eigen::Map<Geom::tPoint> vector(right.data() + first);
-        vector = (donorToReceiver * vector).eval();
-        const auto gridNormal = std::inner_product(grid.begin(), grid.end(), normal.begin(), real(0));
         Blocks<N> blocks;
-        auto &[diagonal, other] = blocks;
-        if (acm)
-        {
-            auto physics = fv.Equation().ACMParameters();
-            physics.roe = fv.Settings().numerics.flux == "Roe";
-            const auto flux = [&](const auto &l, const auto &r, auto &value)
-            {
-                ACM::NumericalFlux(physics, l, r, normal, value, N, gridNormal);
-                for (int j = 0; j < N; ++j)
-                    if (j != 3)
-                        value[j] -= .5 * diffusion * (r[j] - l[j]);
-                return NumericalStatus{};
-            };
-            const real scale = residualScale * measure;
-            const auto lhs = ACM::AddACMFluxDerivative<N>(left, scale, [&](const auto &q, auto &v)
-                                                          { return flux(q, right, v); }, diagonal);
-            const auto rhs = ACM::AddACMFluxDerivative<N>(right, scale, [&](const auto &q, auto &v)
-                                                          { return flux(left, q, v); }, other);
-            DNDS_check_throw_info(lhs && rhs, "nonfinite rank interface ACM derivative");
-        }
-        else if constexpr (N == 5)
-        {
-            using Matrix = Eigen::Matrix<real, 5, 5>;
-            const auto &gas = fv.Equation().Gas();
-            Matrix dissipation = Matrix::Identity() * (convection + diffusion);
-            if (roeDissipation)
-            {
-                const auto basis = TryPerfectGasCharacteristics(gas, left, right, normal);
-                DNDS_check_throw_info(basis && !basis.value.componentwiseFallback, "invalid rank interface Roe states");
-                const auto acoustic = [&](const FlowState &state)
-                {
-                    const real p = gas.Pressure(state);
-                    return Riemann::AcousticState{{state, p}, std::sqrt(gas.gamma * p / state[0])};
-                };
-                const auto l = acoustic(left), r = acoustic(right);
-                const auto &numerics = fv.Settings().numerics;
-                const auto kind = Riemann::RiemannFlux::Resolve(numerics.flux).Kind();
-                const auto signals = EvaluatePerfectGasRiemann(gas, kind, l, r, l, r, normal,
-                                                               grid, normal, numerics.riemann.KernelSettings(kind));
-                Eigen::Matrix<real, 5, 1> speeds;
-                speeds << signals.contact, signals.contact, signals.contact, signals.acousticPlus, signals.acousticMinus;
-                dissipation = Eigen::Map<const Matrix>(basis.value.inverse.data()) * speeds.asDiagonal() *
-                              Eigen::Map<const Matrix>(basis.value.forward.data());
-                dissipation.diagonal().array() += diffusion;
-            }
-            const auto derivative = gas.FluxJacobian(right, normal);
-            const real scale = .5 * residualScale * measure;
-            diagonal += scale * dissipation;
-            other += scale * (Eigen::Map<const Matrix>(derivative.data()) - dissipation);
-            other.diagonal().array() -= scale * gridNormal;
-        }
-        other.template middleCols<3>(first) = (other.template middleCols<3>(first) * donorToReceiver).eval();
-        DNDS_check_throw_info(diagonal.allFinite() && other.allFinite(), "nonfinite rank interface block");
+        DNDS_check_throw_info(Metric().Evaluate<N>(Parameters(fv, roeDissipation), left, right, residualScale,
+                                                   convection, diffusion, blocks.diagonal, blocks.other),
+                              "invalid rank interface derivative");
         return blocks;
     }
 

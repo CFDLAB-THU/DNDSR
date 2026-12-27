@@ -14,7 +14,7 @@ namespace DNDS::CFV::Detail
         template <int dim>
         struct Arguments
         {
-            R::ArrayView<const CartesianReconstructionLaunchView<dim>> descriptor;
+            Geom::GeometryRows<CartesianReconstructionLaunchView<dim>, 1> descriptor;
             R::PairReadView<real> input;
             R::ArrayView<const real> rhs, boundary;
             R::ArrayView<real> output;
@@ -22,28 +22,15 @@ namespace DNDS::CFV::Detail
             explicit Arguments(const CartesianLinearView<dim> &v)
                 : descriptor(v.launchDescriptor), input(v.input), rhs(v.rhs), boundary(v.boundary),
                   output(v.output), components(v.components), nq(v.nq) {}
-            DNDS_DEVICE_CALLABLE CartesianLinearView<dim> Expand() const
+            DNDS_HD_INLINE CartesianLinearOperands<dim> Borrow() const
             {
-                const auto &shared = descriptor(0, 0);
-                CartesianLinearView<dim> v;
-                v.geometry = shared.geometry;
-                v.bank = shared.bank;
-                v.boundaryFaces = shared.boundaryFaces;
-                v.radialParameters = shared.radialParameters;
-                v.radialBoundaryWeights = shared.radialBoundaryWeights;
-                v.input = input;
-                v.rhs = rhs;
-                v.boundary = boundary;
-                v.output = output;
-                v.components = components;
-                v.nq = nq;
-                return v;
+                return {descriptor(0, 0), *this};
             }
         };
         template <int dim, CartesianLinearOperation operation>
-        __global__ void Evaluate(Arguments<dim> arguments, R::ArrayView<int> status)
+        __global__ void Evaluate(const __grid_constant__ Arguments<dim> arguments, R::ArrayView<int> status)
         {
-            const auto view = arguments.Expand();
+            const auto view = arguments.Borrow();
             for (index row = index(blockIdx.x) * blockDim.x + threadIdx.x; row < view.geometry.mesh.ownedCells; row += index(gridDim.x) * blockDim.x)
                 if (!view.template Evaluate<operation>(row))
                     atomicExch(&status(0, 0), 1);

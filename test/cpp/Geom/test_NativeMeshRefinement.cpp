@@ -1,6 +1,8 @@
 #define DOCTEST_CONFIG_IMPLEMENT
 #include "doctest.h"
 #include "Geom/Refinement/NativeMeshRefinement.hpp"
+#include "Geom/Refinement/NativeMeshExtraction.hpp"
+#include "Geom/Refinement/OwnedRefinement.hpp"
 #include "Geom/Transition/NativeMeshAssembler.hpp"
 #include "Geom/Transition/NativeMeshTransition.hpp"
 #include "Geom/IO/NativeMeshArchive.hpp"
@@ -16,6 +18,27 @@ namespace G = DNDS::Geom;
 namespace R = DNDS::Runtime;
 using I = DNDS::index;
 
+static thread_local size_t refinementSubgroupCalls = 0;
+static thread_local bool observeRefinement = false;
+static void ObserveRefinementCollective(MPI_Comm comm)
+{
+    if (!observeRefinement)
+        return;
+    int relation = MPI_UNEQUAL;
+    PMPI_Comm_compare(comm, MPI_COMM_WORLD, &relation);
+    refinementSubgroupCalls += relation != MPI_IDENT && relation != MPI_CONGRUENT;
+}
+extern "C" int MPI_Allreduce(const void *send, void *receive, int count, MPI_Datatype type, MPI_Op op, MPI_Comm comm)
+{
+    ObserveRefinementCollective(comm);
+    return PMPI_Allreduce(send, receive, count, type, op, comm);
+}
+extern "C" int MPI_Allgather(const void *send, int n, MPI_Datatype type, void *receive, int m, MPI_Datatype other, MPI_Comm comm)
+{
+    ObserveRefinementCollective(comm);
+    return PMPI_Allgather(send, n, type, receive, m, other, comm);
+}
+
 namespace
 {
     R::Array<I> Rows(const std::vector<std::vector<I>> &rows)
@@ -29,7 +52,8 @@ namespace
         }
         return R::Array<I>::FromSharedStorage(builder.Commit());
     }
-    std::shared_ptr<const G::NativeMeshState> Fixture(const DNDS::MPIInfo &mpi, const std::vector<G::Elem::ElemType> &types, bool withBoundary = false, bool emptyPeers = false, bool sparseIds = false)
+    std::shared_ptr<const G::NativeMeshState> Fixture(const DNDS::MPIInfo &mpi, const std::vector<G::Elem::ElemType> &types,
+                                                      bool withBoundary = false, bool emptyPeers = false, bool sparseIds = false, bool nextOwner = false)
     {
         const auto localTypes = emptyPeers && mpi.rank != 0 ? std::vector<G::Elem::ElemType>{} : types;
         I count = 0;
@@ -53,7 +77,8 @@ namespace
                     using T = decltype(traits);
                     for (int node = 0; node < T::numNodes; ++node)
                     {
-                        cones.back().push_back(nodes.LocalToGlobal(offset + node));
+                        cones.back().push_back(nextOwner ? count * ((mpi.rank + 1) % mpi.size) + offset + node
+                                                        : nodes.LocalToGlobal(offset + node));
                         for (size_t component = 0; component < 3; ++component)
                             coords.View()(size_t(offset + node), component) = T::standardCoords[size_t(3 * node) + component] +
                                 (component == 0 ? 5 * (mpi.rank + int(cell) * mpi.size) : 0);
@@ -142,6 +167,176 @@ TEST_CASE("Owned elevation retains legacy original labels independently of curre
         CHECK(final->NumOwned(G::EntityKind::Cell) == 4);
         CHECK(final->NumOwned(G::EntityKind::Bnd) == 2);
     }
+}
+
+TEST_CASE("Owned elevation and bisection batch remote cones across overlapping and disjoint groups")
+{
+    const DNDS::MPIInfo control(MPI_COMM_WORLD);
+    auto context = R::CommunicationContext::Duplicate(control.comm);
+    MPI_Comm reversed = MPI_COMM_NULL, subset = MPI_COMM_NULL;
+    MPI_Comm_split(control.comm, 0, -control.rank, &reversed);
+    MPI_Comm_split(control.comm, control.rank % 2, -control.rank, &subset);
+    {
+        const DNDS::MPIInfo volume(reversed), plane(subset);
+        const auto side = size_t(control.rank % 2);
+        // Every tetrahedron borrows all four vertices from its next rank.
+        // On each plane, one owner has cells and the other members are empty.
+        const auto tet = Fixture(volume, {G::Elem::Tet4}, true, false, true, true);
+        const auto quad = Fixture(plane, {G::Elem::Quad4}, true, true, true);
+        const auto volumeSource = G::NativeMeshAssembler::CaptureOwned(*tet, volume);
+        const auto planeSource = G::NativeMeshAssembler::CaptureOwned(*quad, plane);
+        G::RefinementInputs linear(4);
+        linear[side].emplace(G::OwnedRefinementInput{planeSource, plane, {1, true}, true});
+        linear[2].emplace(G::OwnedRefinementInput{volumeSource, volume, {1, true}, true});
+
+        const auto before = refinementSubgroupCalls;
+        observeRefinement = true;
+        const auto elevated = G::ElevateOwnedBatch(control, context, linear);
+        observeRefinement = false;
+        CHECK(refinementSubgroupCalls == before);
+        REQUIRE(elevated[side]);
+        REQUIRE(elevated[2]);
+        CHECK_FALSE(elevated[1 - side]);
+        CHECK_FALSE(elevated[3]);
+        CHECK(elevated[2]->owned.spaces.at(G::EntityKind::Node).NumGlobal() == 10 * volume.size);
+        CHECK(elevated[side]->owned.spaces.at(G::EntityKind::Node).NumGlobal() == 9);
+
+        G::RefinementInputs quadratic(4);
+        quadratic[side].emplace(G::OwnedRefinementInput{elevated[side]->owned, plane, {1, true}});
+        quadratic[2].emplace(G::OwnedRefinementInput{elevated[2]->owned, volume, {1, true}});
+        // One independent subset still has linear elements. Reject after
+        // the shared pull and retry without republishing the source.
+        if (!side)
+            quadratic[side].emplace(*linear[side]);
+        CHECK_THROWS(G::BisectOwnedBatch(control, context, quadratic));
+        quadratic[side].emplace(G::OwnedRefinementInput{elevated[side]->owned, plane, {1, true}});
+        const auto afterRejection = refinementSubgroupCalls;
+        observeRefinement = true;
+        const auto children = G::BisectOwnedBatch(control, context, quadratic);
+        observeRefinement = false;
+        CHECK(refinementSubgroupCalls == afterRejection);
+        CHECK_FALSE(children[1 - side]);
+        CHECK_FALSE(children[3]);
+        for (auto k : {side, size_t(2)})
+        {
+            REQUIRE(children[k]);
+            const auto &child = *children[k];
+            const auto &parent = elevated[k]->owned;
+            CHECK(child.provenance.sourceNamespace == parent.identity.meshNamespace);
+            CHECK(child.owned.identity.meshNamespace != child.provenance.sourceNamespace);
+            CHECK(child.owned.spaces.at(G::EntityKind::Cell).NumGlobal() == (k == 2 ? 8 * volume.size : 4));
+            CHECK(child.owned.spaces.at(G::EntityKind::Bnd).NumGlobal() == (k == 2 ? 4 * volume.size : 2));
+            for (const auto kind : {G::EntityKind::Node, G::EntityKind::Cell, G::EntityKind::Bnd})
+            {
+                const auto &space = child.owned.spaces.at(kind);
+                CHECK(space.NumGhost() == 0);
+                const auto ids = parent.ids.at(kind).Read();
+                const auto ancestry = child.provenance.sourceIds.at(kind).Read();
+                const I count = kind == G::EntityKind::Node ? 1 : (kind == G::EntityKind::Cell ? 4 : 2) * (k == 2 ? 2 : 1);
+                CHECK(space.NumOwned() == count * parent.spaces.at(kind).NumOwned());
+                for (I row = 0; row < space.NumOwned(); ++row)
+                    CHECK(ancestry.View()(row, 0) == ids.View()(row / count, 0));
+            }
+        }
+
+        // Odd ranks supply no mesh but still drive both common protocols.
+        G::RefinementInputs onlyEven(1);
+        if (!side)
+            onlyEven[0].emplace(*linear[side]);
+        auto active = G::ElevateOwnedBatch(control, context, onlyEven);
+        CHECK(bool(active[0]) == !side);
+        if (!side)
+            onlyEven[0].emplace(G::OwnedRefinementInput{active[0]->owned, plane, {1, true}});
+        const auto refined = G::BisectOwnedBatch(control, context, onlyEven);
+        CHECK(bool(refined[0]) == !side);
+    }
+    MPI_Comm_free(&subset);
+    MPI_Comm_free(&reversed);
+}
+
+TEST_CASE("Boundary extraction batches shared node discovery and ghost ancestry without subgroup collectives")
+{
+    const DNDS::MPIInfo control(MPI_COMM_WORLD);
+    auto context = R::CommunicationContext::Duplicate(control.comm);
+    MPI_Comm reversed = MPI_COMM_NULL, subset = MPI_COMM_NULL;
+    MPI_Comm_split(control.comm, 0, -control.rank, &reversed);
+    MPI_Comm_split(control.comm, control.rank % 2, -control.rank, &subset);
+    {
+        const DNDS::MPIInfo volume(reversed), plane(subset);
+        const auto side = size_t(control.rank % 2);
+        // Each tetrahedron uses the next rank's vertices. The two other
+        // meshes have only one cell each and leave all other members empty.
+        auto tet = G::UnstructuredMesh::FromNative(volume, Fixture(volume, {G::Elem::Tet4}, true, false, true, true));
+        auto quad = G::UnstructuredMesh::FromNative(plane, Fixture(plane, {G::Elem::Quad4}, true, true, true));
+        G::UnstructuredMesh surface(volume, 2), curve(plane, 1);
+        using Batch = G::BoundaryExtractionBatch;
+        std::vector<std::optional<Batch::Input>> requests(4);
+        requests[side].emplace(Batch::Input{*quad, curve});
+        requests[2].emplace(Batch::Input{*tet, surface});
+        const auto before = refinementSubgroupCalls;
+        observeRefinement = true;
+        Batch::Apply(control, context, requests);
+        observeRefinement = false;
+        CHECK(refinementSubgroupCalls == before);
+        CHECK(surface.NumCell() == 1);
+        CHECK(surface.NumNode() == 3);
+        CHECK(surface.NumNodeGhost() == (volume.size > 1 ? 3 : 0));
+        CHECK(curve.NumCell() == (plane.rank == 0 ? 1 : 0));
+        CHECK(curve.NumNode() == (plane.rank == 0 ? 2 : 0));
+        const auto check = [](const auto &source, const auto &boundary)
+        {
+            auto state = boundary.CurrentNativeState();
+            REQUIRE(state->Provenance());
+            CHECK(state->Provenance()->sourceNamespace == source.CurrentNativeState()->MeshNamespace());
+            REQUIRE(boundary.node2parentNode.size() == size_t(boundary.NumNodeProc()));
+            REQUIRE(source.node2bndNode.size() == size_t(source.NumNodeProc()));
+            REQUIRE(boundary.cell2parentCell.size() == size_t(boundary.NumCell()));
+            for (I row = 0; row < boundary.NumNodeProc(); ++row)
+            {
+                const auto parent = boundary.node2parentNode[size_t(row)];
+                REQUIRE(parent >= 0);
+                REQUIRE(parent < source.NumNodeProc());
+                CHECK(source.node2bndNode[size_t(parent)] == row);
+                CHECK((source.Coord(parent) - boundary.Coord(row)).norm() == 0);
+            }
+            for (I row = 0; row < boundary.NumCell(); ++row)
+            {
+                CHECK(boundary.cell2parentCell[size_t(row)] == row);
+                const auto child = boundary.CellNodes(row);
+                const auto parent = source.BoundaryNodes(row);
+                REQUIRE(child.size() == parent.size());
+                for (size_t j = 0; j < child.size(); ++j)
+                    CHECK(boundary.node2parentNode.at(size_t(child[j])) == parent[j]);
+            }
+        };
+        check(*tet, surface);
+        check(*quad, curve);
+
+        const auto oldSurface = surface.CurrentNativeState(), oldCurve = curve.CurrentNativeState();
+        const auto surfaceStamp = surface.versions.Stamp(), curveStamp = curve.versions.Stamp();
+        const auto oldTetCache = tet->node2bndNode, oldQuadCache = quad->node2bndNode;
+        std::optional<G::MeshReadAccess> busy;
+        if (control.rank == 0)
+            busy.emplace(curve.AcquireRead());
+        CHECK_THROWS(Batch::Apply(control, context, requests));
+        busy.reset();
+        requests[3].emplace(*requests[2]);
+        CHECK_THROWS(Batch::Apply(control, context, requests));
+        requests[3].reset();
+        CHECK(surfaceStamp.Valid());
+        CHECK(curveStamp.Valid());
+        CHECK(surface.CurrentNativeState() == oldSurface);
+        CHECK(curve.CurrentNativeState() == oldCurve);
+        CHECK(tet->node2bndNode == oldTetCache);
+        CHECK(quad->node2bndNode == oldQuadCache);
+        Batch::Apply(control, context, requests);
+        CHECK_FALSE(surfaceStamp.Valid());
+        CHECK_FALSE(curveStamp.Valid());
+        check(*tet, surface);
+        check(*quad, curve);
+    }
+    MPI_Comm_free(&subset);
+    MPI_Comm_free(&reversed);
 }
 
 TEST_CASE("Native O2 bisection preserves independent exact child cones volume and durable parent IDs")

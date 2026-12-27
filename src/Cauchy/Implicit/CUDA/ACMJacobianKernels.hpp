@@ -1,4 +1,5 @@
 #pragma once
+#include "Cauchy/Implicit/JacobianAssemblyMap.hpp"
 #include "Cauchy/Config/LocalRows.hpp"
 #include "Cauchy/Discretization/EquationPhysicsProfile.hpp"
 
@@ -22,7 +23,7 @@ namespace DNDS::Cauchy::CUDA
                 return row < owned.RowCount() ? owned(row, j) : ghost(row - owned.RowCount(), j);
             }
         } input;
-        Runtime::ArrayView<const Stencil, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> stencil;
+        Geom::GeometryRows<Stencil, 1> stencil;
         struct BoundaryCollection
         {
             Runtime::ArrayView<const ACM::BoundaryParameters, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> rows;
@@ -41,6 +42,9 @@ namespace DNDS::Cauchy::CUDA
         RigidFrameParameters frame;
         LinearReadRows incoming;
         bool sourcePrepared = false;
+        JacobianAssemblyMap mapping{};
+        VectorReadRows localSource{};
+        LinearReadRows shiftedWallCenters{};
     };
     using ACMJacobianInput = ACMJacobianInputT<FiniteVolumeStencilView>;
     using ACMJacobianStatusRows = Runtime::ArrayView<NumericalStatus, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>;

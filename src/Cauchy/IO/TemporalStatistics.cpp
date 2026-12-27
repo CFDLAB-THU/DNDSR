@@ -2,8 +2,10 @@
 #include "Cauchy/IO/TemporalStatistics.hpp"
 #include "Cauchy/IO/BoundaryOutputPlan.hpp"
 #include "Cauchy/Core/Domain.hpp"
+#include "Cauchy/Core/DomainInitialization.hpp"
 #include "DNDS/Core/OMP.hpp"
 #include "DNDS/MPI/CollectiveStage.hpp"
+#include <algorithm>
 #include <cmath>
 #include <unordered_map>
 #include <unordered_set>
@@ -77,8 +79,10 @@ namespace DNDS::Cauchy
             if constexpr (!std::is_same_v<std::decay_t<decltype(source)>, ssp<Geom::UnstructuredMesh>>)
             {
                 const auto &tree = source.space.Mesh().Topology();
-                for (index i = 0; i < tree.OwnedCount(); ++i)
-                    _level[i] = tree.OwnedNode(i).level;
+                DNDS_check_throw_info(source.numbering && source.numbering->Cells().NumOwned() == index(_level.size()),
+                                      "statistics require Cartesian numerical numbering");
+                for (index i = 0; i < index(_level.size()); ++i)
+                    _level[i] = tree.OwnedNode(source.numbering->CellToLeaf(i)).level;
                 if (!mask)
                     mask = &source.solid.Faces();
             }
@@ -86,8 +90,13 @@ namespace DNDS::Cauchy
             {
                 const auto read = mask->AcquireRead();
                 const auto view = read.HostView();
-                for (index i = 0; i < view.ownedCells; ++i)
-                    _active[i] = view.IsActive(i);
+                for (index i = 0; i < index(_active.size()); ++i)
+                {
+                    index leaf = i;
+                    if constexpr (!std::is_same_v<std::decay_t<decltype(source)>, ssp<Geom::UnstructuredMesh>>)
+                        leaf = source.numbering->CellToLeaf(i);
+                    _active[i] = view.IsActive(leaf);
+                }
             } });
         if (boundary)
         {
@@ -108,6 +117,23 @@ namespace DNDS::Cauchy
                 _faces.push_back({row.cell, row.zone, {x[0], x[1], x[2]}});
             }
         }
+        Allocate(fv.Device() != R::Device::Host() || fv.Settings().execution.hostThreads > 0 || OMP::DistributedThreads() > 1);
+    }
+
+    TemporalStatistics::TemporalStatistics(const TemporalStatistics &layout, EmptyLayout)
+        : _settings(layout._settings), _acm(layout._acm), _favre(layout._favre), _components(layout._components),
+          _level(layout._level), _active(layout._active), _faces(layout._faces), _fluxNames(layout._fluxNames)
+    {
+        Allocate(bool(layout._queue));
+    }
+
+    std::shared_ptr<TemporalStatistics> TemporalStatistics::Fresh() const
+    {
+        return std::make_shared<TemporalStatistics>(*this, EmptyLayout{});
+    }
+
+    void TemporalStatistics::Allocate(bool asynchronous)
+    {
         if (_settings.volume)
             _cells = Table(index(_active.size()), Extra + (!_acm && !_favre ? 9 : 0), "cellMoments");
         _boundary = Table(index(_faces.size()), FaceWidth + _components, "faceMoments");
@@ -119,7 +145,7 @@ namespace DNDS::Cauchy
                 for (index j = 0; j < rows.Width(); ++j)
                     rows(i, j) = 0;
         }
-        if (fv.Device() != R::Device::Host() || fv.Settings().execution.hostThreads > 0 || OMP::DistributedThreads() > 1)
+        if (asynchronous)
             _queue = std::make_unique<OutputQueue>([](std::exception_ptr) {}, 1);
     }
 
@@ -237,7 +263,7 @@ namespace DNDS::Cauchy
         {
             return Json{{"samples", c.samples}, {"duration", c.duration}, {"weight", c.weight}, {"lastTime", c.last}};
         };
-        return {{"version", 1}, {"policy", Policy()}, {"volume", clock(_volumeClock)}, {"boundary", clock(_faceClock)}, {"lastStep", _lastStep}, {"lastFluxTime", _lastFlux.evaluationTime}, {"acm", _acm}, {"fluxTrial", _lastFlux.epoch.trial}, {"fluxStage", _lastFlux.epoch.stage}, {"fluxCoupledStage", _lastFlux.epoch.coupledStage}, {"fluxCouplingIteration", _lastFlux.epoch.couplingIteration}, {"fluxIteration", _lastFlux.iteration}};
+        return {{"version", 1}, {"policy", Policy()}, {"volume", clock(_volumeClock)}, {"boundary", clock(_faceClock)}, {"boundarySampling", "acceptedEndpoint"}, {"lastStep", _lastStep}, {"lastFluxTime", _lastFlux.evaluationTime}, {"acm", _acm}, {"fluxTrial", _lastFlux.epoch.trial}, {"fluxStage", _lastFlux.epoch.stage}, {"fluxCoupledStage", _lastFlux.epoch.coupledStage}, {"fluxCouplingIteration", _lastFlux.epoch.couplingIteration}, {"fluxIteration", _lastFlux.iteration}};
     }
 
     void TemporalStatistics::SnapshotVolume(StatisticsFrame &result) const
@@ -379,31 +405,18 @@ namespace DNDS::Cauchy
         return {Metadata(), std::move(values)};
     }
 
-    void TemporalStatistics::Restore(const Json &metadata, const R::Array<real> &src, const R::RowTransferPlan &route)
+    void TemporalStatistics::RestoreLocal(const Json &metadata, const R::Array<real> &values)
     {
-        const auto comm = route.Context();
-        const MPIInfo mpi(comm->Communicator());
         // Archives written before the volume selector always recorded cells.
         auto saved = metadata.at("policy");
         if (!saved.contains("volume"))
             saved["volume"] = true;
+        DNDS_check_throw_info(metadata.at("boundary").at("samples") == 0 ||
+                                  metadata.value("boundarySampling", std::string{}) == "acceptedEndpoint",
+                              "old boundary statistics may contain stage fluxes; use output.statistics.resetOnRestart to reset both windows");
         DNDS_check_throw_info(metadata.at("version") == 1 && metadata.at("acm") == _acm &&
                                   nlohmann::json(saved) == nlohmann::json(Policy()),
                               "incompatible statistics checkpoint policy, use resetOnRestart to discard it");
-        const auto layout = route.DestinationLayout(src.Layout());
-        R::Array<real> values;
-        MPI::LocalStage(mpi, [&]
-                        { values = R::Array<real>(layout); });
-        R::PayloadPlan(route, src.Layout(), values.Layout(), R::ElementSchema::For<real>())
-            .Bind(src, values, R::TransferTransport::Direct, {R::TransferMode::Transient, comm, 0})
-            .Begin()
-            .Wait();
-        MPI::LocalStage(mpi, [&]
-                        { Unpack(metadata, values); });
-    }
-
-    void TemporalStatistics::Unpack(const Json &metadata, const R::Array<real> &values)
-    {
         const auto load = [](const Json &entry)
         {
             Clock c{entry.at("samples").get<index>(), entry.at("duration").get<real>(), entry.at("weight").get<real>(), entry.at("lastTime").get<real>()};
@@ -466,20 +479,41 @@ namespace DNDS::Cauchy
         }
     }
 
-    void Domain::InitializeStatistics()
+    bool DomainInitialization::BindStatistics(const MPIInfo &control, const std::vector<Input> &local)
     {
-        const auto &fv = _problem.finiteVolume;
-        const auto &settings = fv.Settings().statistics;
-        if (!settings.enabled)
-            return;
-        settings.Validate(_timeSettings.steady);
-        const auto boundary = settings.boundary ? fv.StatisticsBoundary() : nullptr;
-        MPI::LocalStage(MPIInfo(fv.Metrics().Communicator()), [&]
-                        { _statistics = std::make_shared<TemporalStatistics>(fv, _state.accepted.ComponentNumber(), boundary); });
+        // Even a rank without a local recorder must join a subsequent
+        // migration batch. All face samples use owned-parent FV order.
+        const bool needed = std::any_of(local.begin(), local.end(), [](const Input &input)
+                                        { return input.domain.Discretization().Settings().statistics.enabled; });
+        if (!MPI::AllreduceValue<MPI::Reduction::Max>(int(needed), control.comm))
+            return false;
+        MPI::LocalStage(control, [&]
+                        {
+            for (const auto &input : local)
+            {
+                auto &domain = input.domain;
+                const auto &fv = domain.Discretization();
+                const auto &settings = fv.Settings().statistics;
+                if (!settings.enabled)
+                    continue;
+                const auto start = MPI_Wtime();
+                settings.Validate(domain._timeSettings.steady);
+                const auto rows = settings.boundary ? fv.PrepareBoundarySamples() : nullptr;
+                domain._statistics = std::make_shared<TemporalStatistics>(fv, domain._state.accepted.ComponentNumber(), rows);
+                if (input.seconds)
+                    *input.seconds += MPI_Wtime() - start;
+            } }, "statistics setup failed on another rank");
+        return true;
+    }
+
+    void DomainInitialization::ResetStatistics(Domain &domain)
+    {
+        BindStatistics(MPIInfo(domain.Communicator()), {{0, domain, {}, nullptr}});
     }
 
     void Domain::RecordStatistics(real previousTime)
     {
+        DNDS_check_throw_info(_statistics, "statistics sample requested without an active recorder");
         const auto &fv = _problem.finiteVolume;
         DNDS_check_throw_info(fv.PreparedGeometry().IsCurrent(), "statistics require fixed mesh topology and hole mask");
         const auto origin = fv.Settings().statistics.boundary ? VisualizationFluxOrigin(false) : std::nullopt;
@@ -487,7 +521,7 @@ namespace DNDS::Cauchy
                             [&](OutputStaging &staging, auto &fields, auto &flux)
                             { fv.CaptureHostFields(_state.accepted, *_execution.workspace, bool(origin), _execution.ChemicalWorkers(),
                                                    _execution.Engine(), _execution.ComputeStream(), staging,
-                                                   fv.Settings().statistics.volume ? &fields : nullptr, flux); });
+                                                   fv.Settings().statistics.volume ? OptionalRef<Runtime::Array<real>>(fields) : nullptr, flux); });
     }
 
     std::optional<StatisticsFrame> Domain::ReadStatistics() const
@@ -505,7 +539,7 @@ namespace DNDS::Cauchy
         if (_statistics)
         {
             _statistics->Drain();
-            InitializeStatistics();
+            DomainInitialization::ResetStatistics(*this);
         }
     }
 }

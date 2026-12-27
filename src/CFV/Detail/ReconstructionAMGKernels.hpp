@@ -1,5 +1,6 @@
 #pragma once
 #include "DNDS/Config/IndexWidths.hpp"
+#include "Geom/Access/GeometryRows.hpp"
 
 #include "DNDS/Runtime/Array/ArrayView.hpp"
 #include "DNDS/Runtime/Storage/Buffer.hpp"
@@ -38,7 +39,7 @@ namespace DNDS::CFV::Detail
                                                R::ArrayView<const CartesianReconstructionAMGGeometry<dim>>,
                                                R::ArrayView<const real> mean, R::ArrayView<const real> input,
                                                R::ArrayView<const real> boundary, R::ArrayView<real> defect);
-    void ScatterCartesianReconstructionAMGComponent(R::ExecutionContext, R::ArrayView<const uint8_t> active,
+    void ScatterCartesianReconstructionAMGComponent(R::ExecutionContext, Geom::GeometryRows<uint8_t, 1> active,
                                                     R::ArrayView<const real> input, R::ArrayView<const real> packed,
                                                     R::ArrayView<real> output, index component, int modes);
 }

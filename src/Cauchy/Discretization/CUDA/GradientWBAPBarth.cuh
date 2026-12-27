@@ -52,7 +52,7 @@ __global__ __launch_bounds__(Threads) void ComponentGroupGradient(GradientLimite
                 centerShared[lane * 3 + d] = center[d];
         }
         __syncwarp(mask);
-        const auto faces = stencil.topology.CellFaces(cell);
+        const auto faces = GradientFaces(stencil, cell);
         if (faces.size() > 8)
         {
             if (lane == 0)
@@ -65,9 +65,7 @@ __global__ __launch_bounds__(Threads) void ComponentGroupGradient(GradientLimite
         for (int s = lane; s < int(faces.size()); s += Group)
         {
             auto &data = sharedFaces[s];
-            data.face = faces[s];
-            data.neighbor = stencil.topology.CellFaceOther(cell, data.face, s);
-            data.side = stencil.topology.CellIsFaceBack(cell, data.face, s) ? 0 : 1;
+            LoadGradientIncidence(stencil, cell, faces, s, data);
             const bool mirror = data.neighbor == UnInitIndex && stencil.MirrorsBoundary(data.face);
             if (mirror)
                 data.neighbor = cell;
@@ -77,9 +75,7 @@ __global__ __launch_bounds__(Threads) void ComponentGroupGradient(GradientLimite
             for (int d = 0; d < 3; ++d)
                 for (int k = 0; k < 3; ++k)
                     data.rotation[d * 3 + k] = rotation(d, k);
-            const auto displacement = Geom::tPoint(stencil.metric.periodic.FacePoint(data.face, data.side,
-                                                                                     stencil.metric.GetFaceCent(data.face)) -
-                                                   stencil.metric.GetCellBary(cell));
+            const auto displacement = stencil.GradientDisplacement(cell, data.face, data.side);
             for (int d = 0; d < 3; ++d)
                 data.displacement[d] = displacement[d];
             for (int j = 0; j < 6; ++j)

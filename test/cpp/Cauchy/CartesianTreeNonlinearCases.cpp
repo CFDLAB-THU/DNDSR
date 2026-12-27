@@ -1,3 +1,5 @@
+#include "Cauchy/Implicit/ScalarPressureControl.hpp"
+#include "Cauchy/Implicit/CartesianPseudoTimeScale.hpp"
 #include "CartesianTreeCellFixture.hpp"
 
 namespace
@@ -11,7 +13,7 @@ namespace
             T::Fixture<dim> fixture(scenario == 0, scenario == 2 ? T::Solid::All : scenario == 0 ? T::Solid::Low
                                                                                                  : T::Solid::None,
                                     dim - 1, false, false, scenario == 0 ? 2 : 0);
-            const auto &g = fixture.geometry;
+            const auto g = T::CompactGeometry(fixture.geometry);
             if (!scenario)
                 T::CheckTwoActiveSizes(fixture);
             for (bool acm : {false, true})
@@ -32,8 +34,8 @@ namespace
                     T::Upload(rhs.CoupledField().Owned(), r, lane.Context());
                     T::Upload(constant.CoupledField().Owned(), b, lane.Context());
                     T::Upload(increment.CoupledField().Owned(), d, lane.Context());
-                    T::C::NonlinearOperators operators(plan.Metrics(), plan.PrepareAdmissibility(), lane.Context());
-                    CHECK_NOTHROW(operators.ValidateMeans(engine, lane, mean));
+                    T::C::NonlinearOperators operators(plan.Metrics(), plan.PrepareAdmissibility(), lane.Context(), T::C::PreparePseudoTimeScale(plan,lane.Context()));
+                    CHECK_NOTHROW(operators.ValidateMeans({engine, lane}, mean));
                     std::vector<double> scale(size_t(width + 1), 0);
                     for (T::I cell = 0; cell < rows; ++cell)
                         if (g.active[size_t(cell)])
@@ -42,7 +44,7 @@ namespace
                             for (T::I col = 0; col < width; ++col) scale[size_t(col)] += v * std::abs(u(cell, col));
                             scale[size_t(width)] += v;
                         }
-                    T::CheckVector(operators.MeasureMeanState(engine, lane, mean), scale);
+                    T::CheckVector(operators.MeasureMeanState({engine, lane}, mean), scale);
                     std::vector<uint8_t> selection(size_t(width), 1);
                     selection[1] = 0;
                     for (int norm : {1, 2})
@@ -65,7 +67,7 @@ namespace
                                 if (acm) sums[size_t(width + 1)] += r(cell, 3) * r(cell, 3) / v;
                             }
                         T::Upload(output.CoupledField().Owned(), T::Matrix::Constant(rows, width, T::Sentinel), lane.Context());
-                        T::CheckVector(operators.AssembleDefect(engine, lane, mean, rhs, constant, output, .31, .73,
+                        T::CheckVector(operators.AssembleDefect({engine, lane}, mean, rhs, constant, output, .31, .73,
                                                                {selection.data(), width}, norm, true), sums);
                         T::CheckRows(g, output.CoupledField().Owned(), expected);
                         std::fill(sums.begin(), sums.end(), 0);
@@ -81,7 +83,7 @@ namespace
                                 sums[size_t(width)] += v;
                                 if (acm) sums[size_t(width + 1)] += v * r(cell, 3) * r(cell, 3);
                             }
-                        T::CheckVector(operators.MeasureRateNorm(engine, lane, rhs, norm, std::cref(constant),
+                        T::CheckVector(operators.MeasureRateNorm({engine, lane}, rhs, norm, std::cref(constant),
                                                                acm ? DNDS::OptionalRef<const T::C::EquationDofs>(rhs) : DNDS::OptionalRef<const T::C::EquationDofs>{}), sums);
                     }
                     T::Matrix expectedRate = T::Matrix::Zero(rows, width), expectedEquation = expectedRate;
@@ -92,12 +94,12 @@ namespace
                                 expectedRate(cell, col) = r(cell, col) / T::Volume(g, cell);
                                 expectedEquation(cell, col) = (acm && col == 3 ? 0 : .31 * u(cell, col)) - .73 * expectedRate(cell, col);
                             }
-                    operators.SubmitEquation(engine, lane, mean, rhs, output, std::ref(rate), .31, .73);
+                    operators.SubmitEquation({engine, lane}, mean, rhs, output, std::ref(rate), .31, .73);
                     engine.Synchronize();
                     T::CheckRows(g, output.CoupledField().Owned(), expectedEquation);
                     T::CheckRows(g, rate.CoupledField().Owned(), expectedRate);
-                    operators.SubmitScaleRate(engine, lane, rhs, output, false);
-                    operators.SubmitScaleRate(engine, lane, output, rate, true);
+                    operators.SubmitScaleRate({engine, lane}, rhs, output, false);
+                    operators.SubmitScaleRate({engine, lane}, output, rate, true);
                     engine.Synchronize();
                     T::CheckRows(g, output.CoupledField().Owned(), expectedRate);
                     T::CheckRows(g, rate.CoupledField().Owned(), r);
@@ -105,7 +107,7 @@ namespace
                     // A new candidate copies the reference hole bytes, without
                     // evaluating a physical state or increment in those rows.
                     T::Upload(candidate.CoupledField().Owned(), T::Matrix::Constant(rows, width, T::Sentinel), lane.Context());
-                    const auto corrected = operators.ApplyCorrection(engine, lane, mean, increment, candidate,
+                    const auto corrected = operators.ApplyCorrection({engine, lane}, mean, increment, candidate,
                                                                       {selection.data(), width}, {.7, .9, 2, false});
                     engine.Synchronize();
                     T::Matrix expectedCandidate = u;
@@ -126,7 +128,7 @@ namespace
                     T::Upload(output.CoupledField().Owned(), d, lane.Context());
                     // ACM has no thermal positivity policy or deferred RHS
                     // alpha. Its spectral pseudo-time still uses active volume.
-                    const auto limited = operators.PreparePseudoTime(engine, lane, mean, output, spectral, inverse,
+                    const auto limited = operators.PreparePseudoTime({engine, lane}, mean, output, spectral, inverse,
                         acm ? DNDS::OptionalRef<T::R::Array<double>>{} : DNDS::OptionalRef<T::R::Array<double>>(alpha),
                         {1.7, 1, .9, 2, !acm, false});
                     // ACM submits without a host reduction observation, even
@@ -141,7 +143,7 @@ namespace
                     if (!acm)
                     {
                         T::CheckRows(g, alpha, T::Matrix::Ones(rows, 1), 1);
-                        operators.SubmitAgreedRHSAlpha(engine, lane, alpha, inverse, output, 1, T::C::AlphaReduction::MinimumAll, false);
+                        operators.SubmitAgreedRHSAlpha({engine, lane}, alpha, inverse, output, 1, T::C::AlphaReduction::MinimumAll, false);
                         engine.Synchronize();
                         T::CheckRows(g, inverse, expectedInverse);
                     } });
@@ -157,7 +159,7 @@ namespace
             T::Fixture<dim> fixture(scenario == 0, scenario == 2 ? T::Solid::All : scenario == 0 ? T::Solid::Low
                                                                                                  : T::Solid::None,
                                     dim - 1, false, false, scenario ? 0 : 2);
-            const auto &g = fixture.geometry;
+            const auto g = T::CompactGeometry(fixture.geometry);
             const auto settings = T::Settings(g, true);
             const T::C::FiniteVolume host(T::C::PreparedDomainGeometry(fixture.space, fixture.mask), settings,
                                           T::C::EquationSystem::Resolve(settings.equation));
@@ -174,6 +176,7 @@ namespace
                         {
                 auto state = T::Field(plan, layout);
                 T::C::NonlinearOperators operators(plan.Metrics(), plan.PrepareAdmissibility(), lane.Context());
+                T::C::ScalarPressureControl pressure(plan);
                 for (bool queued : {false, true})
                 {
                     // Finite hole sentinels reveal accidental gauge shifts;
@@ -187,20 +190,20 @@ namespace
                         DNDS::MPIInfo(MPI_COMM_WORLD).size, lane, lane) : std::shared_ptr<T::C::NonlinearNormSum>{};
                     if (!sums[1])
                     {
-                        CHECK_THROWS(operators.PressureMean(engine, lane, state));
-                        CHECK_THROWS(operators.ProjectPressureMean(engine, lane, state, -.27, slot));
+                        CHECK_THROWS(pressure.Mean(operators,engine, lane, state));
+                        CHECK_THROWS(pressure.Project(operators,engine, lane, state, -.27, slot));
                         engine.Synchronize();
                         T::Check(T::Read(state.CoupledField().Owned()), seeded);
                         continue;
                     }
-                    CHECK(operators.PressureMean(engine, lane, state) == doctest::Approx(sums[0] / sums[1]).epsilon(3e-12));
-                    operators.ProjectPressureMean(engine, lane, state, -.27, slot);
+                    CHECK(pressure.Mean(operators,engine, lane, state) == doctest::Approx(sums[0] / sums[1]).epsilon(3e-12));
+                    pressure.Project(operators,engine, lane, state, -.27, slot);
                     engine.Synchronize();
                     auto expected = initial;
                     for (T::I row = 0; row < expected.rows(); ++row)
                         if (g.active[size_t(row)]) expected(row, 3) += -.27 - sums[0] / sums[1];
                     T::CheckRows(g, state.CoupledField().Owned(), expected, T::Sentinel);
-                    CHECK(operators.PressureMean(engine, lane, state) == doctest::Approx(-.27).epsilon(3e-12));
+                    CHECK(pressure.Mean(operators,engine, lane, state) == doctest::Approx(-.27).epsilon(3e-12));
                 } });
         }
     }
@@ -213,7 +216,7 @@ namespace
             T::Fixture<dim> fixture(scenario == 0, scenario == 2 ? T::Solid::All : scenario == 0 ? T::Solid::Low
                                                                                                  : T::Solid::None,
                                     dim - 1, false, false, scenario ? 0 : 2);
-            const auto &g = fixture.geometry;
+            const auto g = T::CompactGeometry(fixture.geometry);
             const auto settings = T::Settings(g, false);
             const T::C::FiniteVolume host(T::C::PreparedDomainGeometry(fixture.space, fixture.mask), settings,
                                           T::C::EquationSystem::Resolve(settings.equation));
@@ -236,14 +239,14 @@ namespace
                     T::Upload(stage.CoupledField().Owned(), seed, lane.Context());
                     if (alpha == 1)
                     {
-                        const auto blend = stages.MeasureBlend(engine, lane, initial, stage, high, low,
+                        const auto blend = stages.MeasureBlend({engine, lane}, initial, stage, high, low,
                                                                 plan.ThermalConstraints(), coefficients);
                         CHECK(blend.alpha == 1);
                         CHECK(blend.limited == 0);
                         CHECK(blend.safe[0] == 1);
                         CHECK(blend.safe[1] == 1);
                     }
-                    stages.UpdateFlow(engine, lane, initial, high, stage,
+                    stages.UpdateFlow({engine, lane}, initial, high, stage,
                                       alpha == 1 ? DNDS::OptionalRef<const T::C::EquationDofs>{} : std::cref(low), alpha, coefficients);
                     auto expected = seed;
                     for (T::I cell = 0; cell < seed.rows(); ++cell)
@@ -252,7 +255,7 @@ namespace
                     T::CheckRows(g, stage.CoupledField().Owned(), expected, T::Poison);
                     T::CheckHoleCopy(g, stage.CoupledField().Owned(), u);
                 }
-                const auto limit = stages.LimitPhysicalStep(engine, lane, initial, high, plan.PrepareAdmissibility(), .017, .9, 1, 2);
+                const auto limit = stages.LimitPhysicalStep({engine, lane}, initial, high, plan.PrepareAdmissibility(), .017, .9, 1, 2);
                 CHECK(limit.dt == .017);
                 CHECK(limit.minimumAlpha == 1);
                 CHECK(limit.limitedCells == 0);
@@ -261,7 +264,7 @@ namespace
                 if (lane.Context().device == T::R::Device::Host())
                 {
                     T::Upload(stage.CoupledField().Owned(), seed, lane.Context());
-                    stages.UpdateExtended(engine, lane, initial, high, stage, plan.PrepareAdmissibility().RANS(), coefficients);
+                    stages.UpdateExtended({engine, lane}, initial, high, stage, plan.PrepareAdmissibility().RANS(), coefficients);
                     engine.Synchronize();
                     auto expected = seed;
                     for (T::I cell = 0; cell < seed.rows(); ++cell)

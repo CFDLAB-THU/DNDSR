@@ -1,55 +1,114 @@
 #pragma once
-#include "Cauchy/Discretization/FiniteVolume.hpp"
+#include "Cauchy/Core/FieldTransferRound.hpp"
+#include "Cauchy/Discretization/SpatialPreparation.hpp"
 #include "CFV/Transition/DerivedDataTransfer.hpp"
+#include <type_traits>
 
 namespace DNDS::Cauchy
 {
-    /// Live cell fields preserve physical grouping, row layout and component
-    /// meaning. Each payload travels directly from its old owner into its new
-    /// owner; all ghost fields are refilled by the destination FV route.
+    /// Allocate a detached partition with the same physical grouping, logical
+    /// component map and per-field storage policy. No payload is transferred.
     class FieldMigration
     {
-        const FiniteVolume *_destination;
-        CFV::DerivedDataTransfer *_transfer;
+        const FiniteVolume &_destination;
 
     public:
-        FieldMigration(const FiniteVolume &destination, CFV::DerivedDataTransfer &transfer)
-            : _destination(&destination), _transfer(&transfer) {}
+        explicit FieldMigration(const FiniteVolume &destination) : _destination(destination) {}
         EquationDofs Allocate(const EquationDofs &source) const
         {
-            Algebra::DofBundle fields(_destination->Metrics().Space());
+            Algebra::DofBundle fields(_destination.Metrics().Space());
             for (index i = 0; i < source.PhysicalFieldNumber(); ++i)
-                fields.Add(source.Fields().Name(i), _destination->Metrics().BuildField(source.PhysicalField(i).Owned().Layout()));
+                fields.Add(source.Fields().Name(i), _destination.Metrics().BuildField(source.PhysicalField(i).Owned().Layout()));
             return source.RebindPartition(std::move(fields));
         }
-        void Copy(EquationDofs &destination, const EquationDofs &source) const
+    };
+
+    /// Construction and Add are local. Admit them together across the control
+    /// group before Execute. Retain the plans, transfers and detached destination
+    /// fields at stable addresses until completion. Empty owners declare the
+    /// same fields in the same order as their peers. Nonmembers leave slots empty.
+    class FieldMigrationBatch
+    {
+        struct Record
+        {
+            CFV::DerivedDataTransfer &transfer;
+            std::string name;
+            uint64_t bytes;
+        };
+        const Runtime::CommunicationContext &_control;
+        RankExecution &_rank;
+        Runtime::FixedBindingBatch::Requests _owned;
+        std::vector<std::vector<SpatialPreparation::Halo>> _halos;
+        std::vector<Record> _records;
+
+    public:
+        FieldMigrationBatch(const Runtime::CommunicationContext &control, RankExecution &rank, size_t slots)
+            : _control(control), _rank(rank), _owned(slots), _halos(slots) {}
+
+        /// Bare cell arrays have no halo. Pressure component labels remain on
+        /// the host even when the numerical fields share a CUDA rank.
+        template <class T>
+        void Add(size_t slot, const FiniteVolume &plan, CFV::DerivedDataTransfer &transfer,
+                 Runtime::Array<T> &destination, const Runtime::Array<T> &source, const std::string &name)
+        {
+            static_assert(std::is_same_v<T, real> || std::is_same_v<T, index>);
+            const auto &route = transfer.Cells();
+            DNDS_check_throw_info(slot < _owned.size() && !name.empty() && route.DestinationRows() == plan.Metrics().NumCell(),
+                                  "invalid migration slot, field name or destination cell route");
+            const auto width = source.Layout().Width();
+            const auto bytes = IndexBounds::Multiply<uint64_t>(route.DestinationRows(),
+                                                               IndexBounds::Multiply<uint64_t>(width, sizeof(T), "derived row bytes"), "derived cell bytes");
+            Runtime::TransferOptions options;
+            options.channel = "Cauchy/migration/" + name;
+            const bool host = source.GetDevice() == Runtime::Device::Host() && destination.GetDevice() == Runtime::Device::Host();
+            const auto transport = host ? Runtime::TransferTransport::Direct : Runtime::TransferTransport::HostPacked;
+            _owned[slot].emplace_back(route, source, destination, transport, std::move(options));
+            _records.push_back({transfer, name, bytes});
+        }
+
+        void Add(size_t slot, const FiniteVolume &plan, CFV::DerivedDataTransfer &transfer,
+                 EquationDofs &destination, const EquationDofs &source)
         {
             source.Validate();
             destination.RequireSchema(source.Schema());
             DNDS_check_throw_info(destination.PhysicalFieldNumber() == source.PhysicalFieldNumber(), "migration changed equation field grouping");
+            for (index i = 0; i < source.BlockNumber(); ++i)
+            {
+                const auto old = source.LocateBlock(i), target = destination.LocateBlock(i);
+                DNDS_check_throw_info(old.physicalField == target.physicalField && old.firstComponent == target.firstComponent,
+                                      "migration changed logical component mapping");
+            }
             for (index i = 0; i < source.PhysicalFieldNumber(); ++i)
             {
                 auto &target = destination.PhysicalField(i);
                 const auto &old = source.PhysicalField(i);
                 DNDS_check_throw_info(target.Width() == old.Width() && destination.Fields().Name(i) == source.Fields().Name(i),
                                       "migration changed field width or physical name");
-                _transfer->CopyCells(old.Owned(), target.Owned(), old.Width(), source.Fields().Name(i));
-                _destination->BindHalo(target).Begin({_destination->Device(), nullptr}).Wait();
+                Add(slot, plan, transfer, target.Owned(), old.Owned(), source.Fields().Name(i));
+                _halos[slot].push_back({plan, target});
             }
         }
-        EquationDofs Move(const EquationDofs &source) const
+
+        /// Compile both schedules before touching candidate values. Each round
+        /// submits every local group before waiting. Failed admission drops the
+        /// temporary bindings and their tag reservations without recording a move.
+        void Execute()
         {
-            auto result = Allocate(source);
-            Copy(result, source);
-            return result;
-        }
-        Runtime::Array<real> Move(const Runtime::Array<real> &source, const std::string &name) const
-        {
-            const auto layout = source.Layout().WithRowCount(_destination->Metrics().NumCell());
-            Runtime::Array<real> result(layout, _destination->Device());
-            _transfer->CopyCells(source, result, layout.Width(), name);
-            result.SetName(name, DNDS_ALLOCATION_SITE());
-            return result;
+            const MPIInfo control(_control.Communicator());
+            auto owned = Runtime::FixedBindingBatch::Prepare(control, _owned);
+            auto halos = SpatialPreparation::BindHalos(control, _halos);
+            ExchangeFieldRound(_control, _rank, owned);
+            ExchangeFieldRound(_control, _rank, halos);
+            _control.LocalStage([&]
+                                {
+                for (auto &record : _records)
+                    record.transfer.Record(std::move(record.name), record.bytes, true); },
+                                "migration records failed on another rank");
+            _records.clear();
+            for (auto &slot : _owned)
+                slot.clear();
+            for (auto &slot : _halos)
+                slot.clear();
         }
     };
 }

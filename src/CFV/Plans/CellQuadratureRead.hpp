@@ -18,31 +18,31 @@ namespace DNDS::CFV
         Runtime::ArrayView<const real, false, Runtime::FixedRows<1>> weights;
         bool coordinates = false, weighted = false;
         const uint8_t *active = nullptr;
-        DNDS_DEVICE_CALLABLE index ParentCount() const { return layout.ParentCount(); }
-        DNDS_DEVICE_CALLABLE index TotalSamples() const { return layout.TotalSamples(); }
-        DNDS_DEVICE_CALLABLE index Begin(index cell) const
+        DNDS_HD_INLINE index ParentCount() const { return layout.ParentCount(); }
+        DNDS_HD_INLINE index TotalSamples() const { return layout.TotalSamples(); }
+        DNDS_HD_INLINE index Begin(index cell) const
         {
             DNDS_HD_assert(cell >= 0 && cell < ParentCount());
             return layout.Begin(cell);
         }
-        DNDS_DEVICE_CALLABLE index End(index cell) const
+        DNDS_HD_INLINE index End(index cell) const
         {
             DNDS_HD_assert(cell >= 0 && cell < ParentCount());
             return layout.End(cell);
         }
-        DNDS_DEVICE_CALLABLE bool HasCoordinates() const { return coordinates; }
-        DNDS_DEVICE_CALLABLE bool HasWeights() const { return weighted; }
-        DNDS_DEVICE_CALLABLE bool IsActive(index cell) const
+        DNDS_HD_INLINE bool HasCoordinates() const { return coordinates; }
+        DNDS_HD_INLINE bool HasWeights() const { return weighted; }
+        DNDS_HD_INLINE bool IsActive(index cell) const
         {
             DNDS_HD_assert(cell >= 0 && cell < ParentCount());
             return !active || active[cell] != 0;
         }
-        DNDS_DEVICE_CALLABLE Geom::tPoint GetPoint(index q) const
+        DNDS_HD_INLINE Geom::tPoint GetPoint(index q) const
         {
             DNDS_HD_assert(coordinates && q >= 0 && q < TotalSamples());
             return {points(q, 0), points(q, 1), points(q, 2)};
         }
-        DNDS_DEVICE_CALLABLE real GetWeight(index q) const
+        DNDS_HD_INLINE real GetWeight(index q) const
         {
             DNDS_HD_assert(weighted && q >= 0 && q < TotalSamples());
             return weights(q, 0);
@@ -61,30 +61,30 @@ namespace DNDS::CFV
     struct CartesianCellQuadratureView
     {
         CartesianCellGeometryView<dim> geometry;
-        Runtime::ArrayView<const real, false, Runtime::FixedRows<4>> rule;
-        Runtime::ArrayView<const uint8_t> active;
+        Geom::GeometryRows<real, 4, false> rule;
+        Geom::GeometryRows<uint8_t, 1> active;
         UniformQuadratureView<> layout;
         bool coordinates = false, weighted = false;
-        DNDS_DEVICE_CALLABLE index ParentCount() const { return layout.ParentCount(); }
-        DNDS_DEVICE_CALLABLE index TotalSamples() const { return layout.TotalSamples(); }
-        DNDS_DEVICE_CALLABLE index Begin(index cell) const
+        DNDS_HD_INLINE index ParentCount() const { return layout.ParentCount(); }
+        DNDS_HD_INLINE index TotalSamples() const { return layout.TotalSamples(); }
+        DNDS_HD_INLINE index Begin(index cell) const
         {
             DNDS_HD_assert(cell >= 0 && cell < ParentCount());
             return layout.Begin(cell);
         }
-        DNDS_DEVICE_CALLABLE index End(index cell) const
+        DNDS_HD_INLINE index End(index cell) const
         {
             DNDS_HD_assert(cell >= 0 && cell < ParentCount());
             return layout.End(cell);
         }
-        DNDS_DEVICE_CALLABLE bool HasCoordinates() const { return coordinates; }
-        DNDS_DEVICE_CALLABLE bool HasWeights() const { return weighted; }
-        DNDS_DEVICE_CALLABLE bool IsActive(index cell) const
+        DNDS_HD_INLINE bool HasCoordinates() const { return coordinates; }
+        DNDS_HD_INLINE bool HasWeights() const { return weighted; }
+        DNDS_HD_INLINE bool IsActive(index cell) const
         {
             DNDS_HD_assert(cell >= 0 && cell < ParentCount());
             return active(cell, 0) != 0;
         }
-        DNDS_DEVICE_CALLABLE std::array<real, 3> ReferencePoint(index q) const
+        DNDS_HD_INLINE std::array<real, 3> ReferencePoint(index q) const
         {
             DNDS_HD_assert(q >= 0 && q < TotalSamples());
             const auto ordinal = q % rule.RowCount();

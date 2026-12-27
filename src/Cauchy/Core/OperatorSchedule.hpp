@@ -2,7 +2,7 @@
 
 #include "CFV/Plans/FiniteVolumePlan.hpp"
 #include "DNDS/MPI/Failure.hpp"
-#include "DNDS/Runtime/Communication/RowTransfer.hpp"
+#include "DNDS/Runtime/Communication/MPIProgress.hpp"
 #include "DNDS/Runtime/Execution/EagerArray.hpp"
 #include "DNDS/Runtime/Execution/EagerEngine.hpp"
 #include <exception>
@@ -109,8 +109,7 @@ namespace DNDS::Cauchy
         }
         void Await(std::vector<Runtime::TransferOperation> &operations) const
         {
-            for (auto &operation : operations)
-                operation.EnqueueWait(_compute);
+            Runtime::MPIProgress::EnqueueWait(_compute, operations);
             operations.clear();
         }
         void Await(std::vector<Runtime::StreamEvent> &events) const

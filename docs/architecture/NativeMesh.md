@@ -332,9 +332,10 @@ collective; callbacks must not enter collectives or mutate the source. Python `t
 
 `BuildNodeWallDist` preserves the established geometric search/integration mathematics using native queries. Its result is a node-bound owned/ghost vector pair;
 publishing it shares the coordinate allocation and preserves its geometry epoch.
-The existing nearest-wall search still gathers the wall triangle coordinates.
-That replicated surface-search scratch is a separate limitation from sparse
-mesh ghost construction, which never allocates by the global entity count.
+The default generic backend gathers represented wall coordinates. The
+[wall search options](../guides/cartesian_construction.md#wall-distance-search)
+also provide distributed point queries and a prefix-based BVH pull.
+Selection, representation and uncertainty policy remain caller controlled.
 
 `NativeMeshOutput` holds only output buffers and maps periodic image points back
 to their source point-field rows. Distributed VTKHDF output uses the supplied

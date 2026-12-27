@@ -49,14 +49,15 @@ namespace DNDS::Geom::Cartesian
         const auto batch = Setup::ExchangeRecords(context, records, peers);
         context->LocalStage([&]
                             {
-            const auto rows = batch.rows.Read();
+            const auto read = batch.rows.Read();
+            const auto rows = ReadGeometryRows<4>(read);
             index dest = 0;
             const auto range = destination.Directory().RankInterval(destination.Rank());
             uint64_t cursor = range.begin;
             for (int rank = 0; rank < source.Size(); ++rank)
                 for (index i = batch.sourceOffsets[rank]; i < batch.sourceOffsets[rank + 1]; ++i)
                 {
-                    const auto record = rows.BorrowRow(i);
+                    const auto record = rows[i];
                     const auto key = source.Codec().NodeAt(record[0], unsigned(record[1]));
                     const auto old = source.Codec().Interval(key);
                     const auto stop = std::min(old.end, range.end);

@@ -64,6 +64,10 @@ Keep project skills in `.opencode/skills/`, shared by OpenCode and Codex.
 `.agents/skills` and the legacy `.codex/skills` are symlinks to that same
 directory; edit the shared source, not separate harness-specific copies.
 
+For domain operators and their CFV or Geom providers wired into Cauchy,
+use [cauchy-domain-operator](.opencode/skills/cauchy-domain-operator/SKILL.md).
+Keep local computation separate from cross-rank submission and completion.
+
 ## Project Structure
 
 - `src/` — C++ and Python source, organized by module:

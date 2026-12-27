@@ -7,7 +7,7 @@
 namespace DNDS::Cauchy
 {
     /// Collective accepted-boundary request. Size sources are local to the
-    /// calling coupling rank and describe the complete new physical field.
+    /// calling coupling rank and normally tighten the configured field.
     struct OversetUpdateRequest
     {
         std::optional<Geom::TreeOverset::BackgroundSizeUpdate> size;
@@ -23,12 +23,15 @@ namespace DNDS::Cauchy
         bool localRowSeed = false;
         /// Exercise the same startup gate with BDF1 for studies.
         bool verifyInitialRate = false;
+        /// Explicit native override for a complete independent provider.
+        bool replaceSizing = false;
     };
 
     /// Material regions follow the accepted clock. Empty preserves the
     /// static or externally supplied background.
     std::optional<CartesianMeshSettings> PosedBackgroundSizing(const SimulationConfig &, real time);
-    OversetUpdateRequest ConfiguredOversetUpdate(const SimulationConfig &, real time, uint64_t version);
+    std::optional<Geom::TreeOverset::BackgroundSizeUpdate> ResolveOversetSizing(
+        const SimulationConfig &, real time, uint64_t version, const OversetUpdateRequest & = {}, bool legacy = false);
 
     using OversetSources = std::vector<std::optional<PreparedDomainGeometry>>;
     using OversetTransfer = std::variant<CFV::CellAverageTransferPlan<2>, CFV::CellAverageTransferPlan<3>>;

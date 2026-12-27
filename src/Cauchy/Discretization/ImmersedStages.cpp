@@ -1,6 +1,11 @@
+#include "Cauchy/Geometry/MaterialMotion.hpp"
+#include "Geom/Cartesian/MaterialSizing.hpp"
 #include "ImmersedWall.hpp"
 #include "CFV/Transition/CellAverageTransfer.hpp"
 #include "Geom/Cartesian/StaticMesh.hpp"
+#include "Geom/Cartesian/ImmersedGeometry.hpp"
+#include "Geom/Setup/ControlRecord.hpp"
+#include "Geom/Cartesian/CartesianSolidSnapshot.hpp"
 #include "Solver/TimeIntegration/DIRKTableau.hpp"
 
 namespace DNDS::Cauchy
@@ -14,57 +19,57 @@ namespace DNDS::Cauchy
         using Context = ImmersedWall::Context;
         using Poses = std::vector<ImmersedWall::Stage>;
 
-        /// Material catalog offset or -1 for fluid. No sampled distance field.
-        struct Phase
-        {
-            Poses poses;
-            std::vector<int> owner;
-        };
-
+        // Cost the numerical center activity, not whole-box certificates.
+        // Return no route when the existing cuts already meet the trigger.
         template <int dim>
-        Phase Classify(const ImmersedWall &wall, const C::CartesianCellSpace<dim> &space, real time, real travel = 0)
+        std::optional<std::pair<C::CartesianCellSpace<dim>, Runtime::RowTransferPlan>> Place(
+            const C::CartesianCellSpace<dim> &space, const std::vector<uint8_t> &active, real ratio)
         {
             const auto &tree = space.Mesh().Topology();
             const auto &context = tree.Context();
-            Phase phase{wall.At(time, context), std::vector<int>(size_t(tree.OwnedCount()), -1)};
-            const auto &root = space.Mesh().Root();
-            std::vector<index> counts(wall.bodies.size());
-            for (size_t i = 0; i < wall.bodies.size(); ++i)
-            {
-                const auto &surface = wall.bodies[i].surface;
-                const auto &pose = phase.poses[i].pose;
-                const auto [center, radius] = surface.BoundingBall(pose);
-                C::Point<dim> point;
-                std::copy_n(center.data(), dim, point.begin());
-                for (auto x : root.Normalized(point))
-                    DNDS_check_throw_info(std::min(x, 1 - x) * root.side > radius + travel,
-                                          "immersed wall travel envelope touches a Cartesian outer boundary");
-                for (size_t j = 0; j < i; ++j)
-                {
-                    const auto [other, r] = wall.bodies[j].surface.BoundingBall(phase.poses[j].pose);
-                    DNDS_check_throw_info((center - other).norm() > radius + r + 2 * travel + CFV::ImmersedExtension::SupportRadius * wall.finest,
-                                          "insufficient clearance for the swept immersed donor neighborhood");
-                }
-                const auto fluid = surface.Classify(space, pose);
-                context->LocalStage([&]
-                                    {
-                    for (size_t k = 0; k < fluid.size(); ++k)
-                        if (!fluid[k])
-                        {
-                            DNDS_check_throw_info(phase.owner[k] == -1, "overlapping immersed center masks");
-                            phase.owner[k] = int(i);
-                            ++counts[i];
-                        } });
-            }
-            MPI::AllreduceInPlace<MPI::Reduction::Sum, index>({counts.data(), counts.size()}, context->Communicator());
-            for (index count : counts)
-                DNDS_check_throw_info(count > 0, "immersed body does not cover a cell center");
-            return phase;
+            Geom::Setup::AgreeControl(context, std::array<uint64_t, 1>{C::SolidDetail::Bits(ratio)});
+            std::vector<double> weights;
+            context->LocalStage([&]
+                                {
+                DNDS_check_throw_info(std::isfinite(ratio) && ratio >= 1, "invalid IBM placement ratio");
+                DNDS_check_throw_info(active.size() == size_t(tree.OwnedCount()), "IBM placement activity size differs from the tree");
+                weights.reserve(active.size());
+                for (auto flag : active) weights.push_back(flag ? ratio : 1.0); });
+            const double local = std::accumulate(weights.begin(), weights.end(), 0.0);
+            const double total = MPI::AllreduceValue<MPI::Reduction::Sum>(local, context->Communicator());
+            const double peak = MPI::AllreduceValue<MPI::Reduction::Max>(local, context->Communicator());
+            DNDS_check_throw_info(std::isfinite(total), "IBM placement weights exceed the distributed weight range");
+            if (peak <= 1.1 * total / tree.Size() + ratio)
+                return {};
+            const auto cuts = tree.WeightedCuts(weights);
+            std::optional<Runtime::RowTransferPlan> route;
+            auto next = tree.Repartition(cuts, &route);
+            if (!route)
+                return {};
+            auto target = C::CartesianCellSpace<dim>::Build(space.Mesh().Rebuilt(std::move(next)));
+            return std::make_pair(std::move(target), std::move(*route));
         }
 
         template <int dim>
-        C::CartesianSolidMask<dim> Mask(const C::CartesianCellSpace<dim> &space, const ImmersedWall &wall,
-                                        const Phase &phase, const CartesianMeshSettings &settings, uint64_t generation)
+        C::CartesianSolidMask<dim> RouteMask(const C::CartesianCellSpace<dim> &source,
+                                             const C::CartesianSolidMask<dim> &mask,
+                                             const C::CartesianCellSpace<dim> &target,
+                                             const Runtime::RowTransferPlan &route)
+        {
+            return C::CartesianSolidSnapshot<dim>::Capture(source, mask).Routed(route, target).Replay(target);
+        }
+
+        std::vector<C::ImmersedGeometryBody> GeometryBodies(const ImmersedWall &wall, const Poses &poses)
+        {
+            std::vector<C::ImmersedGeometryBody> bodies;
+            for (size_t i = 0; i < wall.bodies.size(); ++i)
+                bodies.push_back({std::cref(wall.bodies[i].surface), poses[i].pose});
+            return bodies;
+        }
+
+        template <int dim>
+        C::CartesianSolidMask<dim> Mask(const C::ImmersedGeometry<dim> &geometry, size_t sample,
+                                        const CartesianMeshSettings &settings, uint64_t generation)
         {
             C::SolidGuardSettings guards;
             guards.generation = generation;
@@ -72,14 +77,7 @@ namespace DNDS::Cauchy
             guards.minimumActiveVolumeFraction = settings.minimumActiveVolumeFraction;
             for (const auto &p : settings.requiredFluidProbes)
                 guards.requiredFluidProbes.emplace_back(tPointConstMap(p.data()));
-            std::vector<C::SolidCellRecord> records(phase.owner.size());
-            for (size_t i = 0; i < records.size(); ++i)
-                if (phase.owner[i] >= 0)
-                {
-                    const auto &body = wall.bodies.at(phase.owner[i]).surface;
-                    records[i] = {body.Body(), body.Zone(), C::SolidCellKind::Hole};
-                }
-            return C::CartesianSolidMask<dim>::PrepareImmersed(space, records, std::move(guards));
+            return geometry.Mask(sample, std::move(guards));
         }
 
         template <int dim>
@@ -104,8 +102,9 @@ namespace DNDS::Cauchy
         // equation. This includes temporary gains even if endpoint masks agree.
         template <int dim>
         ImmersedStage Extension(const C::CartesianCellSpace<dim> &space, const C::CellActivity &active,
-                                const ImmersedWall &wall, const Phase &phase, const std::vector<uint8_t> &needed,
-                                ImmersedUpdate &update, bool means, bool rates)
+                                const ImmersedWall &wall, const Poses &poses, const std::vector<int> &owner,
+                                const std::vector<uint8_t> &needed,
+                                const C::CartesianCellNumbering &numbering, ImmersedUpdate &update, bool means, bool rates)
         {
             const auto &context = space.Mesh().Topology().Context();
             const auto comm = context->Communicator();
@@ -113,7 +112,7 @@ namespace DNDS::Cauchy
             result.viscosity = wall.viscosity;
             index count = 0;
             for (size_t i = 0; i < needed.size(); ++i)
-                count += needed[i] && phase.owner[i] >= 0;
+                count += needed[i] && owner[i] >= 0;
             count = MPI::AllreduceValue<MPI::Reduction::Sum>(count, comm);
             if (!count)
                 return result;
@@ -124,31 +123,39 @@ namespace DNDS::Cauchy
             std::vector<CFV::ImmersedSite> sites;
             const auto read = space.Mesh().AcquireRead();
             const auto view = read.HostView();
-            for (size_t b = 0; b < wall.bodies.size(); ++b)
-            {
-                std::vector<tPoint> points;
-                std::vector<real> sizes;
-                for (size_t i = 0; i < needed.size(); ++i)
-                    if (needed[i] && phase.owner[i] == int(b))
+            std::vector<ImmersedWall::Projection> queries;
+            context->LocalStage([&]
+                                {
+                queries.resize(wall.bodies.size());
+                for (size_t b = 0; b < wall.bodies.size(); ++b)
+                {
+                    auto &query = queries[b];
+                    for (size_t i = 0; i < needed.size(); ++i)
+                        if (needed[i] && owner[i] == int(b))
+                        {
+                            const auto row = numbering.LeafToCell(index(i));
+                            DNDS_check_throw_info(row >= 0, "immersed extension target missing union row");
+                            result.rows.push_back(row);
+                            const auto x = view.CellCenter(index(i));
+                            tPoint point = tPoint::Zero();
+                            std::copy(x.begin(), x.end(), point.data());
+                            query.points.push_back(point);
+                            query.ranges.push_back(view.CellSide(index(i)));
+                        }
+                } });
+            wall.Project(poses, queries, context);
+            context->LocalStage([&]
+                                {
+                for (size_t b = 0; b < queries.size(); ++b)
+                {
+                    const auto &query = queries[b];
+                    for (size_t i = 0; i < query.points.size(); ++i)
                     {
-                        result.rows.push_back(index(i));
-                        const auto x = view.CellCenter(index(i));
-                        tPoint point = tPoint::Zero();
-                        std::copy(x.begin(), x.end(), point.data());
-                        points.push_back(point);
-                        sizes.push_back(view.CellSide(index(i)));
+                        sites.push_back(poses[b].Site(query.hits[i], query.points[i], query.ranges[i], query.ranges[i]));
+                        wall.CheckSupport(poses, b, sites.back());
                     }
-                const auto &stage = phase.poses[b];
-                const auto hits = wall.bodies[b].surface.Project(stage.pose, points, sizes);
-                context->LocalStage([&]
-                                    {
-                    for (size_t i = 0; i < points.size(); ++i)
-                    {
-                        sites.push_back(stage.Site(hits[i], points[i], sizes[i], sizes[i]));
-                        wall.CheckSupport(phase.poses, b, sites.back());
-                    } });
-            }
-            result.extension.emplace(CFV::ImmersedExtension::Prepare(space, active, sites));
+                } });
+            result.extension.emplace(CFV::ImmersedExtension::Prepare(space, active, sites, &numbering));
             update.remoteHistoryDonors += MPI::AllreduceValue<MPI::Reduction::Sum>(result.extension->Counters().remoteDonors, comm);
             return result;
         }
@@ -157,24 +164,12 @@ namespace DNDS::Cauchy
         // old pose the overlap of any fluid and solid leaf must be empty.
         template <int dim>
         void Transfer(const CartesianDomainSource<dim> &old, const C::CartesianCellSpace<dim> &space,
-                      const C::CellActivity &active, const Array &accepted, const ImmersedWall::Sample &sample,
+                      const C::CellActivity &active, const C::CartesianCellNumbering &numbering,
+                      const Array &accepted, const ImmersedWall::Sample &sample,
                       ImmersedWall::Replacement &out, ImmersedUpdate &update)
         {
             const auto &from = old.solid.Activity();
             const auto &context = space.Mesh().Topology().Context();
-            if (space.Cells().SameOrder(old.space.Cells()))
-            {
-                context->LocalStage([&]
-                                    {
-                    DNDS_check_throw_info(active.Flags() == from.Flags(), "old immersed mask changed without a tree transition");
-                    out.history = Array(Runtime::RowLayout::Dense(accepted.RowCount(), 4));
-                    const auto read = accepted.Read();
-                    auto write = out.history.Write();
-                    for (index i = 0; i < accepted.RowCount(); ++i)
-                        for (int j = 0; j < 4; ++j)
-                            write.View()(i, j) = from.Flags()[i] ? read.View()(i, j) : 0; });
-                return;
-            }
             const C::CartesianTransition<dim> change(old.space, space, &from, &active);
             std::array<index, 3> counts{};
             context->LocalStage([&]
@@ -199,9 +194,11 @@ namespace DNDS::Cauchy
             update.migrated = counts[2];
             // Restrict full boxes by volume. The direct P1 polynomial is
             // affine so its child average equals its centroid value.
-            const auto plan = CFV::CellAverageTransferPlan<dim>::Prepare(change, 1);
-            out.history = plan.Apply({accepted}, 4, [&](size_t, const auto &route)
-                                     { return sample(route); })
+            const auto plan = CFV::CellAverageTransferPlan<dim>::Prepare(change, 1, old.numbering.get(), &numbering);
+            sample.prepare();
+            out.history = plan.TryApply({accepted}, 4, [&](size_t, const auto &route)
+                                        { return sample.local(route); }, {}, {}, CFV::CellAverageTransferPlan<dim>::SampleOrder::Donor)
+                              .value()
                               .front();
             if (out.initialRate)
                 out.initialRate = plan.Apply({out.initialRate}, 4).front();
@@ -221,23 +218,23 @@ namespace DNDS::Cauchy
         }
     }
 
-    std::vector<CFV::ImmersedValue> ImmersedStage::Extend(const Array &means, Array *rate) const
+    std::vector<CFV::ImmersedValue> ImmersedStage::Extend(const Array &means, OptionalRef<Array> rate) const
     {
         if (!extension)
             return {};
-        auto values = extension->Apply(means, viscosity);
-        if (rate)
+        if (!rate)
+            return extension->Apply(means, viscosity);
+        auto result = extension->ApplyWithMomentumRate(means, *rate, viscosity);
+        const auto &momentum = result.second;
+        DNDS_check_throw_info(rows.size() == momentum.size(), "immersed stage target count changed");
+        auto write = rate->Write();
+        for (size_t i = 0; i < rows.size(); ++i)
         {
-            const auto momentum = extension->ApplyMomentumRate(*rate, values);
-            auto write = rate->Write();
-            for (size_t i = 0; i < rows.size(); ++i)
-            {
-                for (int j = 0; j < 3; ++j)
-                    write.View()(rows[i], j) = momentum[i][j];
-                write.View()(rows[i], 3) = 0;
-            }
+            for (int j = 0; j < 3; ++j)
+                write.View()(rows[i], j) = momentum[i][j];
+            write.View()(rows[i], 3) = 0;
         }
-        return values;
+        return std::move(result.first);
     }
 
     void ImmersedStage::WriteMeans(Array &means, const std::vector<CFV::ImmersedValue> &values) const
@@ -251,6 +248,31 @@ namespace DNDS::Cauchy
                 write.View()(rows[i], j) = values.at(i).velocity[j];
             write.View()(rows[i], 3) = values.at(i).pressure;
         }
+    }
+
+    C::SourceMotion ImmersedWall::PassiveMotion(const DomainSettings &settings, real begin, real end)
+    {
+        return [&settings, begin, end](const std::string &binding, real radius)
+        {
+            const auto &control = settings.immersedWall;
+            DNDS_check_throw_info(control.enabled && control.followBand > 0, "a moving passive source requires IBM followBand");
+            for (const auto &solid : settings.mesh.cartesian.solids)
+                if (binding == std::to_string(solid.id))
+                    return MaterialMotion(control.Motion(solid.id), settings.mesh.dimension, begin, end, radius);
+            DNDS_check_throw_info(false, "unknown passive IBM body " + binding);
+            return C::SourcePose{};
+        };
+    }
+
+    real ImmersedWall::MinimumPassiveCap(const DomainSettings &settings)
+    {
+        if (!settings.immersedWall.enabled || settings.immersedWall.followBand <= 0)
+            return 0;
+        const auto &cart = settings.mesh.cartesian;
+        auto h = cart.side;
+        for (int level = 0; level < cart.maximumLevel && h > cart.wallResolution; ++level)
+            h *= .5;
+        return h;
     }
 
     CartesianMeshSettings ImmersedWall::Sizing(const DomainSettings &settings, real time)
@@ -276,7 +298,7 @@ namespace DNDS::Cauchy
     }
 
     PreparedDomainGeometry ImmersedWall::Initialize(const PreparedDomainGeometry &input, const DomainSettings &settings,
-                                                    real time, ImmersedUpdate &update)
+                                                    real time, ImmersedUpdate &update, bool place)
     {
         DNDS_check_throw_info(input.IsCartesian() && !input.Activity(), "immersed wall requires bare Cartesian geometry");
         return input.VisitSource([&](const auto &source) -> PreparedDomainGeometry
@@ -285,31 +307,80 @@ namespace DNDS::Cauchy
                 throw std::logic_error("immersed wall on unstructured mesh");
             else
             {
-                const auto &space = source.space;
-                const auto &context = space.Mesh().Topology().Context();
+                auto space = source.space;
+                const auto context = space.Mesh().Topology().Context();
                 const auto &cart = settings.mesh.cartesian;
                 const auto &control = settings.immersedWall;
                 const int dim = settings.mesh.dimension;
                 auto wall = std::make_shared<ImmersedWall>();
-                for (size_t i = 0; i < std::max<size_t>(1, cart.solids.size()); ++i)
+                auto passive=input.PassiveSizing();
+                if(!passive && !cart.meshSizeSources.empty())
                 {
-                    auto single = cart;
-                    if (!cart.solids.empty()) single.solids = {cart.solids[i]};
-                    auto surface = C::ImmersedSurface::Prepare(dim, context, single);
-                    const auto &law = control.Motion(surface.Body());
-                    const real radius = surface.RadiusAbout(tPointConstMap(law.center.data()));
-                    const bool centered = !cart.solids.empty() && cart.solids[i].region.center == law.center;
-                    wall->bodies.push_back({std::move(surface), RigidMotion(law, dim), radius, centered});
+                    passive=std::make_shared<C::PreparedMeshSizing>(dim,cart,context);
+                    const auto restored=passive->Contributions(PassiveMotion(settings,time,time));
+                    context->LocalStage([&]{
+                        for(const auto &source:restored)DNDS_check_throw_info(source.cap>=MinimumPassiveCap(settings),
+                            "restored passive source would change IBM travel scale");
+                    });
                 }
+                const bool stationaryImport = input.ImportedWall() && control.Stationary();
+                auto surfaces = C::ImmersedSurface::PrepareCatalog(dim, context, cart, input.ImportedWall(), stationaryImport);
+                if (stationaryImport)
+                    wall->stationary.emplace(C::StationaryWallSupport::Prepare(space, source.solid, *input.ImportedWall(),
+                        surfaces.front().Body(), surfaces.front().Zone(), size_t(cart.wall.maximumFacetsPerRound)));
+                context->LocalStage([&]
+                                    {
+                    for (size_t i = 0; i < surfaces.size(); ++i)
+                    {
+                        auto &surface = surfaces[i];
+                        const auto &law = control.Motion(surface.Body());
+                        const real radius = surface.RadiusAbout(tPointConstMap(law.center.data()));
+                        const bool centered = !cart.solids.empty() && cart.solids[i].region.center == law.center;
+                        wall->bodies.push_back({std::move(surface), RigidMotion(law, dim), radius, centered});
+                    } });
                 wall->finest = Finest(space);
                 wall->viscosity = settings.equation.viscosity;
                 wall->maximumTravel = control.maximumTravelFraction * wall->finest;
                 DNDS_check_throw_info(!control.followBand || wall->finest <= cart.wallResolution, "unresolved moving wall band");
-                const auto phase = Classify(*wall, space, time);
-                auto mask = Mask(space, *wall, phase, cart, 1);
+                if (wall->stationary)
+                {
+                    const auto &surface = wall->bodies.front().surface;
+                    std::vector<uint8_t> fluid;
+                    context->LocalStage([&] {
+                        for (const auto &record : wall->stationary->Centers())
+                            fluid.push_back(record.IsActive());
+                    });
+                    auto mask = surface.Mask(space, fluid, 1);
+                    if (place)
+                        if (auto change = Place(space, mask.Activity().Flags(), control.activeToInactiveWeight))
+                        {
+                            auto solid = RouteMask(space, source.solid, change->first, change->second);
+                            mask = RouteMask(space, mask, change->first, change->second);
+                            space = std::move(change->first);
+                            wall->stationary.emplace(C::StationaryWallSupport::Prepare(space, solid, *input.ImportedWall(),
+                                surface.Body(), surface.Zone(), size_t(cart.wall.maximumFacetsPerRound)));
+                        }
+                    wall->stationary->ValidateFaces(space, mask, settings.numerics.RHSIntegrationOrder(), settings.numerics.cfv.intOrder,
+                                                    cart.wall.requireInteriorFaceVisibility);
+                    wall->stationary->ReleaseSetup(settings.equation.rans.model != "none");
+                    update.finestSide = wall->finest;
+                    Count(mask, update);
+                    return PreparedDomainGeometry(space, std::move(mask), std::move(wall),nullptr,input.ImportedWall(),passive);
+                }
+                const auto poses = wall->At(time, context);
+                const C::ImmersedGeometry geometry(space,
+                    std::vector<std::vector<C::ImmersedGeometryBody>>{GeometryBodies(*wall, poses)},
+                    std::vector<real>{0}, CFV::ImmersedExtension::SupportRadius * wall->finest);
+                auto mask = Mask(geometry, 0, cart, 1);
+                if (place)
+                    if (auto change = Place(space, mask.Activity().Flags(), control.activeToInactiveWeight))
+                    {
+                        mask = RouteMask(space, mask, change->first, change->second);
+                        space = std::move(change->first);
+                    }
                 update.finestSide = wall->finest;
                 Count(mask, update);
-                return PreparedDomainGeometry(space, std::move(mask), std::move(wall));
+                return PreparedDomainGeometry(space, std::move(mask), std::move(wall),nullptr,input.ImportedWall(),passive);
             } });
     }
 
@@ -318,6 +389,15 @@ namespace DNDS::Cauchy
         const std::function<Array()> &oldRate, const Sample &sample, real begin, real dt, real end,
         const TimeSettings &time, ImmersedUpdate &update) const
     {
+        if (stationary)
+        {
+            update.finestSide = finest;
+            geometry.VisitSource([&](const auto &source)
+                                 {
+                if constexpr (!std::is_same_v<std::decay_t<decltype(source)>, ssp<Geom::UnstructuredMesh>>)
+                    Count(source.solid, update); });
+            return {};
+        }
         const bool backwardEuler = time.method == "bdf1", coupled = time.method == "ditr";
         return geometry.VisitSource([&](const auto &source) -> std::optional<Replacement>
                                     {
@@ -330,95 +410,160 @@ namespace DNDS::Cauchy
                 const auto comm = context->Communicator();
                 const auto times = StageTimes(begin, dt, end, time);
                 update.finestSide = finest;
-                for (const auto &body : bodies)
-                {
-                    real bound = 0;
-                    context->LocalStage([&]
-                                        {
-                        bound = body.motion.TravelUpper(begin, std::max(begin + dt, end), body.radius);
+                Geom::Setup::ControlRecord bounds;
+                context->LocalStage([&]
+                                    {
+                    bounds.Append(bodies.size());
+                    for (const auto &body : bodies)
+                    {
+                        const real bound = body.motion.TravelUpper(begin, std::max(begin + dt, end), body.radius);
                         DNDS_check_throw_info(bound <= maximumTravel * (1 + 1e-12),
                                               "immersed wall travel exceeds maximumTravelFraction of the finest tree leaf");
                         for (real t : times) body.motion.ValidateTravelSample(begin, t, body.radius, bound);
                         body.motion.ValidateTravelSample(begin, begin + dt, body.radius, bound);
-                    });
-                    Geom::Setup::AgreeControl(context, std::array<uint64_t, 1>{C::SolidDetail::Bits(bound)});
-                    update.travelBound = std::max(update.travelBound, bound);
-                }
+                        bounds.Append(uint64_t(body.surface.Body()));
+                        bounds.Append(C::SolidDetail::Bits(bound));
+                        update.travelBound = std::max(update.travelBound, bound);
+                    } });
+                bounds.Agree(context);
                 const auto &cart = settings.mesh.cartesian;
                 if (settings.immersedWall.followBand > 0)
                 {
                     CartesianMeshSettings posed;
                     context->LocalStage([&] { posed = Sizing(settings, end); });
-                    space = C::UpdateAnalyticalSizing(space, posed);
+                    space = C::UpdateAnalyticalSizing(space, posed,geometry.PassiveSizing().get(),PassiveMotion(settings,begin,end), false);
                     DNDS_check_throw_info(Finest(space) == finest, "moving wall sizing changed the finest travel scale");
                 }
-                const bool regrid = !space.Cells().SameOrder(source.space.Cells());
-                std::vector<Phase> phases;
-                for (real t : times)
-                    phases.push_back(Classify(*this, space, t, t == begin ? update.travelBound : 0));
-                const auto &start = phases.front(), &last = phases.back();
-                // The driver may snap the accepted clock by a few ulps.
-                // An exact center tie can give a different equation set
-                // at the tableau's unsnapped time. Never mix the two.
+                const auto poses = Stages(times, context);
+                std::vector<std::vector<C::ImmersedGeometryBody>> samples;
+                std::vector<real> travel;
+                context->LocalStage([&]
+                                    {
+                    for (size_t j = 0; j < times.size(); ++j)
+                    {
+                        samples.push_back(GeometryBodies(*this, poses[j]));
+                        travel.push_back(times[j] == begin ? update.travelBound : 0);
+                    } });
+                const auto makeInterval = [&](const auto &candidate)
+                {
+                    return C::ImmersedGeometry(candidate, samples, travel,
+                                               CFV::ImmersedExtension::SupportRadius * finest);
+                };
+                auto intervalStorage = makeInterval(space);
+                if (auto change = Place(space, intervalStorage.Support(), settings.immersedWall.activeToInactiveWeight))
+                {
+                    space = std::move(change->first);
+                    intervalStorage = makeInterval(space);
+                }
+                const auto &interval = intervalStorage;
+                const bool regrid = MPI::AllreduceValue<MPI::Reduction::Max>(
+                    int(!space.Cells().SameOrder(source.space.Cells())), comm);
+                const auto &start = interval.Phase(0).owner, &last = interval.Phase(interval.Samples() - 1).owner;
+                // Preserve the exact endpoint tie check at the unsnapped time.
                 if (end != begin + dt)
                 {
-                    const auto raw = Classify(*this, space, begin + dt);
+                    const auto rawPoses = At(begin + dt, context);
+                    const auto raw = C::ClassifyImmersedGeometry(space, GeometryBodies(*this, rawPoses), 0,
+                                                                 CFV::ImmersedExtension::SupportRadius * finest);
                     context->LocalStage([&]
-                                        { DNDS_check_throw_info(raw.owner == last.owner, "exact output time crosses an immersed center. Use the exact target interval"); });
+                                        { DNDS_check_throw_info(raw.owner == last, "exact output time crosses an immersed center. Use the exact target interval"); });
                 }
-                const auto n = start.owner.size();
-                std::vector<uint8_t> initial(n), needed(n);
+                const auto n = start.size();
+                const auto &initial = interval.Activity(0);
+                const auto &support = interval.Support();
+                std::vector<uint8_t> needed(n);
                 for (size_t row = 0; row < n; ++row)
                 {
-                    initial[row] = start.owner[row] < 0;
-                    update.fresh += !initial[row] && last.owner[row] < 0;
-                    update.retired += initial[row] && last.owner[row] >= 0;
-                    for (size_t j = 1; j < phases.size(); ++j)
-                        needed[row] |= phases[j].owner[row] < 0;
+                    update.fresh += !initial[row] && last[row] < 0;
+                    update.retired += initial[row] && last[row] >= 0;
+                    for (size_t j = 1; j < interval.Samples(); ++j)
+                        needed[row] |= interval.Activity(j)[row];
                 }
                 update.fresh = MPI::AllreduceValue<MPI::Reduction::Sum>(update.fresh, comm);
                 update.retired = MPI::AllreduceValue<MPI::Reduction::Sum>(update.retired, comm);
-                std::vector<int> different(phases.size());
-                for (size_t j = 0; j + 1 < phases.size(); ++j)
-                    different[j] = phases[j].owner != last.owner;
+                std::vector<int> different(interval.Samples());
+                for (size_t j = 0; j + 1 < interval.Samples(); ++j)
+                    different[j] = interval.Phase(j).owner != last;
                 MPI::AllreduceInPlace<MPI::Reduction::Max, int>({different.data(), different.size()}, comm);
                 update.stageMaskChanges = std::accumulate(different.begin() + 1, different.end(), index(0));
-                if (!regrid && !different.front() && !update.stageMaskChanges)
+                int supportChanged = regrid;
+                if (!regrid)
+                {
+                    context->LocalStage([&] {
+                        DNDS_check_throw_info(source.numbering, "immersed source missing numerical numbering");
+                        for (size_t row = 0; row < n; ++row)
+                            supportChanged |= (source.numbering->LeafToCell(index(row)) >= 0) != bool(support[row]);
+                    });
+                    supportChanged = MPI::AllreduceValue<MPI::Reduction::Max>(supportChanged, comm);
+                }
+                if (!regrid && !supportChanged && !different.front() && !update.stageMaskChanges)
                 {
                     Count(source.solid, update);
                     return std::nullopt;
                 }
+                const auto numbering = interval.BuildNumbering();
                 const auto generation = source.solid.Generation() + 1;
-                auto mask = Mask(space, *this, last, cart, generation);
+                auto mask = Mask(interval, interval.Samples() - 1, cart, generation);
                 Count(mask, update);
-                Replacement out{PreparedDomainGeometry(space, mask, geometry.Immersed()), {}, {}, {}};
+                Replacement out{PreparedDomainGeometry(space, mask, geometry.Immersed(),nullptr,geometry.ImportedWall(),geometry.PassiveSizing()).WithCartesianNumbering(numbering), {}, {}, {}};
                 if (!backwardEuler)
                     out.initialRate.emplace(oldRate());
                 const C::CellActivity atStart(space.Cells(), initial);
-                Transfer(source, space, atStart, accepted, sample, out, update);
-                const auto prior = Extension(space, atStart, *this, start, needed, update, true, !backwardEuler);
-                const auto history = prior.Extend(out.history, out.initialRate ? &*out.initialRate : nullptr);
+                if (regrid)
+                    Transfer(source, space, atStart, numbering, accepted, sample, out, update);
+                else
+                    context->LocalStage([&]
+                    {
+                        // An unchanged tree needs only a local gather. Carry the
+                        // start-fluid rows and leave fresh rows for extension.
+                        DNDS_check_throw_info(initial == source.solid.Activity().Flags(),
+                                              "immersed start mask differs from accepted endpoint");
+                        const auto copy = [&](const Array &input)
+                        {
+                            DNDS_check_throw_info(input.RowCount() == source.numbering->Cells().NumOwned() &&
+                                                  input.Layout().Width() == 4, "immersed history row layout changed");
+                            Array result(Runtime::RowLayout::Dense(numbering.Cells().NumOwned(), 4));
+                            const auto read = input.Read();
+                            auto write = result.Write();
+                            const auto in = read.View();
+                            const auto dst = write.View();
+                            for (index cell = 0; cell < result.RowCount(); ++cell)
+                            {
+                                const auto leaf = numbering.CellToLeaf(cell);
+                                const auto row = source.numbering->LeafToCell(leaf);
+                                DNDS_check_throw_info(!initial[leaf] || (row >= 0 && row < input.RowCount()),
+                                                      "immersed start-fluid leaf has no accepted history");
+                                for (int k = 0; k < 4; ++k)
+                                    dst(cell, k) = initial[leaf] ? in(row, k) : 0;
+                            }
+                            return result;
+                        };
+                        out.history = copy(accepted);
+                        if (out.initialRate)
+                            out.initialRate = copy(*out.initialRate);
+                    });
+                const auto prior = Extension(space, atStart, *this, poses.front(), start, needed, numbering, update, true, !backwardEuler);
+                const auto history = prior.Extend(out.history, out.initialRate ? OptionalRef<Array>(*out.initialRate) : nullptr);
                 prior.WriteMeans(out.history, history);
                 if (backwardEuler)
                     return out;
 
                 // DIRK consumes earlier rates in method order. DITR also
                 // consumes the other stage on every nonlinear sweep.
-                out.stages.resize(coupled ? 2 : phases.size());
-                for (size_t j = 1; j < phases.size(); ++j)
+                out.stages.resize(coupled ? 2 : interval.Samples());
+                for (size_t j = 1; j < interval.Samples(); ++j)
                 {
-                    const auto &phase = phases[j];
-                    auto active = different[j] ? Mask(space, *this, phase, cart, generation + j) : mask;
+                    auto active = different[j] ? Mask(interval, j, cart, generation + j) : mask;
                     std::fill(needed.begin(), needed.end(), 0);
-                    for (size_t k = coupled ? 1 : j + 1; k < phases.size(); ++k)
+                    for (size_t k = coupled ? 1 : j + 1; k < interval.Samples(); ++k)
                         if (k != j)
                             for (size_t row = 0; row < n; ++row)
-                                needed[row] |= phases[k].owner[row] < 0;
+                                needed[row] |= interval.Activity(k)[row];
                     auto &entry = out.stages[coupled ? j - 1 : j];
-                    entry = Extension(space, active.Activity(), *this, phase, needed, update,
-                                      coupled && j + 1 == phases.size(), true);
+                    entry = Extension(space, active.Activity(), *this, poses[j], interval.Phase(j).owner, needed, numbering, update,
+                                      coupled && j + 1 == interval.Samples(), true);
                     if (different[j])
-                        entry.geometry.emplace(space, std::move(active), geometry.Immersed());
+                        entry.geometry = PreparedDomainGeometry(space, std::move(active), geometry.Immersed(), nullptr, geometry.ImportedWall(), geometry.PassiveSizing()).WithCartesianNumbering(numbering);
                 }
                 return out;
             } });

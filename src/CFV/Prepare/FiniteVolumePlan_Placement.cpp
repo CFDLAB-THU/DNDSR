@@ -797,10 +797,10 @@ namespace DNDS::CFV
             return;
         DNDS_check_throw_info(transform.forwardIdentity == transform.forward.Identity() && transform.inverseIdentity == transform.inverse.Identity(),
                               "queued characteristic buffers were replaced");
-        for (const auto *array : {&transform.forward, &transform.inverse})
+        for (const R::Array<real> &array : {std::cref(transform.forward), std::cref(transform.inverse)})
         {
-            ValidateArray(*array, Device(), _device->faces, transform.count * transform.count);
-            DNDS_check_throw_info(!Algebra::Detail::Overlaps(array->Storage(), work.deviceStatus.Storage()), "characteristic matrices alias validation status");
+            ValidateArray(array, Device(), _device->faces, transform.count * transform.count);
+            DNDS_check_throw_info(!Algebra::Detail::Overlaps(array.Storage(), work.deviceStatus.Storage()), "characteristic matrices alias validation status");
         }
         R::SubmitArrays(engine, stream, [first = transform.first, count = transform.count](R::ExecutionContext c, auto left, auto right, auto status)
                         { Detail::LaunchValidateCharacteristics(c, {left, right, first, count}, status); }, R::Read(transform.forward), R::Read(transform.inverse), R::ReadWrite(work.deviceStatus));
@@ -835,8 +835,8 @@ namespace DNDS::CFV
                                   "forced V2 sweep requires 4..7 components; use FP64V2 or FP64 for general component counts");
         ValidateDeviceField(*this, mean, work.components);
         ValidateDeviceField(*this, input, work.components * _device->view.n);
-        for (const auto *array : {&mean.Owned(), &mean.Ghost(), &input.Owned(), &input.Ghost(), &boundary.values})
-            DNDS_check_throw_info(!Algebra::Detail::Overlaps(array->Storage(), work.temporary.Owned().Storage()), "device Jacobi output aliases an input");
+        for (const R::Array<real> &array : {std::cref(mean.Owned()), std::cref(mean.Ghost()), std::cref(input.Owned()), std::cref(input.Ghost()), std::cref(boundary.values)})
+            DNDS_check_throw_info(!Algebra::Detail::Overlaps(array.Storage(), work.temporary.Owned().Storage()), "device Jacobi output aliases an input");
         DNDS_check_throw_info(mean.Space().Same(input.Space()) && input.Space().Same(work.temporary.Space()), "device fields belong to different spaces");
         DNDS_check_throw_info(boundary.plan == _identity, "device boundary plan mismatch");
         ValidateArray(boundary.values, Device(), NumBoundaryQuadrature(), work.components);
@@ -914,9 +914,9 @@ namespace DNDS::CFV
         DNDS_check_throw_info(boundary.plan == _identity, "limited Jacobi boundary plan mismatch");
         ValidateArray(boundary.values, Device(), NumBoundaryQuadrature(), work.components);
         ValidateArray(alpha, Device(), input.Owned().RowCount(), 1);
-        for (const auto *array : {&mean.Owned(), &mean.Ghost(), &input.Owned(), &input.Ghost(),
-                                  &boundary.values, &target.Owned(), &target.Ghost(), &alpha})
-            DNDS_check_throw_info(!Algebra::Detail::Overlaps(array->Storage(), work.temporary.Owned().Storage()),
+        for (const R::Array<real> &array : {std::cref(mean.Owned()), std::cref(mean.Ghost()), std::cref(input.Owned()), std::cref(input.Ghost()),
+                                            std::cref(boundary.values), std::cref(target.Owned()), std::cref(target.Ghost()), std::cref(alpha)})
+            DNDS_check_throw_info(!Algebra::Detail::Overlaps(array.Storage(), work.temporary.Owned().Storage()),
                                   "limited Jacobi output aliases an input");
         const auto selection = Selection(*_device, region);
         auto pin = _device;
@@ -952,15 +952,15 @@ namespace DNDS::CFV
     void VariationalReconstructionPlan::SubmitDeviceLimiterWBAP_3OrderTo(
         R::EagerEngine &engine, const R::ExecutionStream &stream, const FVField &coefficients,
         ReconstructionWorkspace &work, int order,
-        FaceCharacteristicTransformRef transform, ReconstructionRegion region, const R::Array<real> *indicator,
+        FaceCharacteristicTransformRef transform, ReconstructionRegion region, OptionalRef<const R::Array<real>> indicator,
         real threshold) const
     {
         Require(ReconstructionOperation::WBAP);
         ValidateDeviceStream(*this, stream);
         ValidateDeviceWorkspace(_device, work, coefficients);
         DNDS_check_throw_info(order >= 1 && order <= Settings().maxOrder && std::isfinite(threshold), "invalid device limiter order/threshold");
-        for (const auto *input : std::array<const R::Array<real> *, 3>{&coefficients.Owned(), &coefficients.Ghost(), &work.scratch})
-            DNDS_check_throw_info(!Algebra::Detail::Overlaps(input->Storage(), work.temporary.Owned().Storage()), "device limiter output aliases its input/scratch");
+        for (const R::Array<real> &input : {std::cref(coefficients.Owned()), std::cref(coefficients.Ghost()), std::cref(work.scratch)})
+            DNDS_check_throw_info(!Algebra::Detail::Overlaps(input.Storage(), work.temporary.Owned().Storage()), "device limiter output aliases its input/scratch");
         DNDS_check_throw_info(!Algebra::Detail::Overlaps(coefficients.Owned().Storage(), work.scratch.Storage()) &&
                                   !Algebra::Detail::Overlaps(coefficients.Ghost().Storage(), work.scratch.Storage()),
                               "device limiter scratch aliases coefficients");
@@ -989,9 +989,9 @@ namespace DNDS::CFV
                                   "device characteristic data changed/unfinalized");
             ValidateArray(selectedTransform->forward, Device(), _device->faces, selectedTransform->count * selectedTransform->count);
             ValidateArray(selectedTransform->inverse, Device(), _device->faces, selectedTransform->count * selectedTransform->count);
-            for (const auto *input : {&selectedTransform->forward, &selectedTransform->inverse})
-                DNDS_check_throw_info(!Algebra::Detail::Overlaps(input->Storage(), work.temporary.Owned().Storage()) &&
-                                          !Algebra::Detail::Overlaps(input->Storage(), work.scratch.Storage()),
+            for (const R::Array<real> &input : {std::cref(selectedTransform->forward), std::cref(selectedTransform->inverse)})
+                DNDS_check_throw_info(!Algebra::Detail::Overlaps(input.Storage(), work.temporary.Owned().Storage()) &&
+                                          !Algebra::Detail::Overlaps(input.Storage(), work.scratch.Storage()),
                                       "device transform aliases mutable output/scratch");
         }
         auto pin = _device;

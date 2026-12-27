@@ -1,3 +1,4 @@
+#include "DNDS/Runtime/Execution/LocalCompute.hpp"
 #include "CFV/Plans/GradientPlan.hpp"
 #include "CFV/Detail/GradientKernels.hpp"
 #include "CFV/Detail/CartesianGradient.hpp"
@@ -41,7 +42,7 @@ namespace DNDS::CFV
             R::EagerEngine engine;
             const auto stream = Device() == R::Device::Host() ? engine.CreateCPUStream()
                                                               : engine.CreateStream(std::make_shared<R::CUDALauncher>(Device().ordinal));
-            ConvertFields(engine, stream, source, destination, reconstruction, toCoefficients, ghost);
+            ConvertFields(R::LocalCompute(engine, stream), source, destination, reconstruction, toCoefficients, ghost);
             engine.Close();
             return;
         }
@@ -52,7 +53,7 @@ namespace DNDS::CFV
 #else
             R::EagerEngine engine;
             const auto stream = engine.CreateStream(std::make_shared<R::CUDALauncher>(Device().ordinal));
-            ConvertFields(engine, stream, source, destination, reconstruction, toCoefficients, ghost);
+            ConvertFields(R::LocalCompute(engine, stream), source, destination, reconstruction, toCoefficients, ghost);
             engine.Close();
 #endif
             return;
@@ -63,7 +64,7 @@ namespace DNDS::CFV
         Detail::ConvertGradient(geometry.View().cellScale, input.View<R::UniformTableRows>(), output.View<R::UniformTableRows>(),
                                 ghost ? _data->metrics.NumCell() : 0, _data->metrics.Dimension(), reconstruction.NRecDOF(), toCoefficients);
     }
-    void GradientPlan::ConvertFields(R::EagerEngine &engine, const R::ExecutionStream &stream,
+    void GradientPlan::ConvertFields(const R::LocalCompute &compute,
                                      const FVField &source, FVField &destination, const VariationalReconstructionPlan &reconstruction,
                                      bool toCoefficients, bool ghost, index firstComponent, index componentCount) const
     {
@@ -72,13 +73,13 @@ namespace DNDS::CFV
         if (componentCount == -1)
             componentCount = components;
         DNDS_check_throw_info(firstComponent >= 0 && firstComponent <= components && componentCount >= 0 && componentCount <= components - firstComponent, "gradient conversion component range");
-        DNDS_check_throw_info(stream.Context().device == Device(), "gradient conversion stream placement differs");
+        DNDS_check_throw_info(compute.Context().device == Device(), "gradient conversion stream placement differs");
 #ifndef DNDS_USE_CUDA
         DNDS_check_throw_info(Device() == R::Device::Host(), "CUDA gradient conversion is not built");
 #endif
         if (IsCartesian())
         {
-            Detail::SubmitCartesianGradientConversion(_data->Cartesian(), _data->metrics, engine, stream,
+            Detail::SubmitCartesianGradientConversion(_data->Cartesian(), _data->metrics, compute,
                                                       source, destination, reconstruction.NRecDOF(), toCoefficients, ghost, firstComponent, componentCount);
             return;
         }
@@ -88,16 +89,16 @@ namespace DNDS::CFV
         auto &rows = ghost ? destination.Ghost() : destination.Owned();
         const auto outputOperand = componentCount == components ? R::WriteAs<R::UniformTableRows>(rows)
                                                                 : R::ReadWriteAs<R::UniformTableRows>(rows);
-        R::SubmitArrays(engine, stream, [geometry, dimension, firstCell, modes, toCoefficients, firstComponent, componentCount](R::ExecutionContext context, auto cells, auto input, auto output)
-                        {
-                            if (context.device == R::Device::Host())
-                                Detail::ConvertGradient(cells, input, output, firstCell, dimension, modes, toCoefficients, firstComponent, componentCount);
+        compute.SubmitArrays([geometry, dimension, firstCell, modes, toCoefficients, firstComponent, componentCount](R::ExecutionContext context, auto cells, auto input, auto output)
+                             {
+                                 if (context.device == R::Device::Host())
+                                     Detail::ConvertGradient(cells, input, output, firstCell, dimension, modes, toCoefficients, firstComponent, componentCount);
 #ifdef DNDS_USE_CUDA
-                            else
-                                Detail::LaunchGradientConversion(context, cells, input, output, firstCell, dimension, modes, toCoefficients, firstComponent, componentCount);
+                                 else
+                                     Detail::LaunchGradientConversion(context, cells, input, output, firstCell, dimension, modes, toCoefficients, firstComponent, componentCount);
 #endif
-                        },
-                        R::ReadAs<R::FixedRows<1>>(_data->metrics.CellScales()), R::ReadAs<R::UniformTableRows>(ghost ? source.Ghost() : source.Owned()), outputOperand);
+                             },
+                             R::ReadAs<R::FixedRows<1>>(_data->metrics.CellScales()), R::ReadAs<R::UniformTableRows>(ghost ? source.Ghost() : source.Owned()), outputOperand);
     }
     void GradientPlan::ConvertToCoefficients(const FVField &gradient, const VariationalReconstructionPlan &reconstruction, FVField &coefficients) const
     {
@@ -106,13 +107,18 @@ namespace DNDS::CFV
     void GradientPlan::ConvertToCoefficients(R::EagerEngine &engine, const R::ExecutionStream &stream,
                                              const FVField &gradient, const VariationalReconstructionPlan &reconstruction, FVField &coefficients) const
     {
-        ConvertFields(engine, stream, gradient, coefficients, reconstruction, true, false);
+        ConvertToCoefficients(R::LocalCompute(engine, stream), gradient, reconstruction, coefficients);
+    }
+    void GradientPlan::ConvertToCoefficients(const R::LocalCompute &compute,
+                                             const FVField &gradient, const VariationalReconstructionPlan &reconstruction, FVField &coefficients) const
+    {
+        ConvertFields(compute, gradient, coefficients, reconstruction, true, false);
     }
     void GradientPlan::SetLinearCoefficients(R::EagerEngine &engine, const R::ExecutionStream &stream, const FVField &gradient,
                                              const VariationalReconstructionPlan &plan, FVField &coefficients,
                                              index firstComponent, index componentCount) const
     {
-        ConvertFields(engine, stream, gradient, coefficients, plan, true, false, firstComponent, componentCount);
+        ConvertFields(R::LocalCompute(engine, stream), gradient, coefficients, plan, true, false, firstComponent, componentCount);
     }
     void GradientPlan::ExtractLinearGradients(const FVField &coefficients, const VariationalReconstructionPlan &reconstruction, FVField &gradient, bool ghost) const
     {
@@ -121,6 +127,6 @@ namespace DNDS::CFV
     void GradientPlan::ExtractLinearGradients(R::EagerEngine &engine, const R::ExecutionStream &stream,
                                               const FVField &coefficients, const VariationalReconstructionPlan &reconstruction, FVField &gradient, bool ghost) const
     {
-        ConvertFields(engine, stream, coefficients, gradient, reconstruction, false, ghost);
+        ConvertFields(R::LocalCompute(engine, stream), coefficients, gradient, reconstruction, false, ghost);
     }
 }

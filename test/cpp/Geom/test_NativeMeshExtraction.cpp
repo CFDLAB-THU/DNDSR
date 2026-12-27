@@ -76,7 +76,8 @@ namespace
         input.ids.emplace(G::EntityKind::Bnd, Rows(bndIds));
         return G::ConstructNativeMesh(std::move(input));
     }
-    void CheckExtracted(const G::NativeMeshState &state, const std::string &sourceNamespace, int dimension, bool faces)
+    void CheckExtracted(const G::NativeMeshState &state, const std::string &sourceNamespace, int dimension, bool faces,
+                        const DNDS::MPIInfo &mpi = MPI())
     {
         CHECK(state.BorrowHostView().Dimension() == dimension - 1);
         CHECK(state.MeshNamespace() != sourceNamespace);
@@ -93,7 +94,6 @@ namespace
         const auto &view = state.BorrowHostView();
         // Small test-only owner exchange makes the oracle independent of
         // current numbering after redistribution. Production never gathers it.
-        auto mpi = MPI();
         std::vector<I> local(size_t(state.NumGlobal(G::EntityKind::Node)), -1), parents(local.size());
         for (I row = 0; row < state.NumOwned(G::EntityKind::Node); ++row)
         {
@@ -183,6 +183,67 @@ TEST_CASE("Native boundary extraction compacts owner nodes and preserves ordered
     CHECK(current->MeshNamespace() == name);
     CheckExtracted(*current, sourceNamespace, dimension, faces);
     std::filesystem::remove(file);
+}
+
+TEST_CASE("Native boundary batch preserves high-order face slots, ghost recipes and control-only participation")
+{
+    using Extraction = G::NativeMeshExtraction;
+    const auto control = MPI();
+    const auto context = R::CommunicationContext::Duplicate(control.comm);
+    MPI_Comm subset = MPI_COMM_NULL;
+    const bool member = control.size == 1 || control.rank != 0;
+    MPI_Comm_split(control.comm, member ? 0 : MPI_UNDEFINED, -control.rank, &subset);
+    {
+        std::vector<std::optional<Extraction::Input>> requests(3);
+        std::shared_ptr<const G::NativeMeshState> tet, tri;
+        if (member)
+        {
+            const DNDS::MPIInfo mpi(subset);
+            tet = G::PrepareNativeMeshTopology(*Fixture(mpi, 3), mpi);
+            tri = Fixture(mpi, 2);
+            requests[0].emplace(Extraction::Input{*tet, mpi, {2, true}});
+            requests[2].emplace(Extraction::Input{*tri, mpi});
+            requests[2]->options.communication = R::CommunicationContext::Duplicate(mpi.comm, false);
+            requests[2]->options.audit = G::MeshAuditOptions{false, false};
+            if (mpi.rank == 0)
+                requests[0]->options.cellLayers = 0;
+        }
+        CHECK_THROWS(Extraction::ExtractBoundaryBatch(control, context, requests));
+        if (member)
+            requests[0]->options.cellLayers = 2;
+        const auto results = Extraction::ExtractBoundaryBatch(control, context, requests);
+        REQUIRE(results.size() == requests.size());
+        CHECK_FALSE(results[1]);
+        CHECK(bool(results[0]) == member);
+        CHECK(bool(results[2]) == member);
+        if (member)
+        {
+            const DNDS::MPIInfo mpi(subset);
+            const auto &surface = results[0].value(), &curve = results[2].value();
+            CheckExtracted(*surface.state, tet->MeshNamespace(), 3, true, mpi);
+            CheckExtracted(*curve.state, tri->MeshNamespace(), 2, false, mpi);
+            CHECK(surface.provenance.sourceNamespace == tet->MeshNamespace());
+            CHECK(curve.provenance.sourceNamespace == tri->MeshNamespace());
+            CHECK(surface.state->MeshNamespace() != curve.state->MeshNamespace());
+            CHECK(curve.state->PreparationCommunication() == requests[2]->options.communication);
+            CHECK_FALSE(curve.state->AuditOptions().persistentIdentity);
+            CHECK_FALSE(curve.state->AuditOptions().closure);
+            const auto standalone = Extraction::ExtractBoundary(*tet, mpi, requests[0]->options);
+            for (auto kind : {G::EntityKind::Cell, G::EntityKind::Node, G::EntityKind::Bnd})
+            {
+                const auto a = surface.state->Entities(kind), b = standalone.state->Entities(kind);
+                CHECK(a.NumOwned() == b.NumOwned());
+                REQUIRE(a.NumLocal() == b.NumLocal());
+                for (I row = 0; row < a.NumLocal(); ++row)
+                {
+                    CHECK(a.LocalToGlobal(row) == b.LocalToGlobal(row));
+                    CHECK(surface.state->OriginalEntityId(kind, row) == standalone.state->OriginalEntityId(kind, row));
+                }
+            }
+        }
+    }
+    if (member)
+        MPI_Comm_free(&subset);
 }
 
 TEST_CASE("Native boundary extraction handles an empty selection without retaining unused nodes")

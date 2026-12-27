@@ -1,4 +1,6 @@
 #include "CFV/Detail/CartesianGradient.hpp"
+#include "CFV/Detail/CartesianOperatorPreparation.hpp"
+#include "CFV/Detail/PrepareImmersedRows.hpp"
 #include "CFV/Detail/ReconstructionData.hpp"
 #include "CFV/Math/CartesianTaylorBasis.hpp"
 #include "DNDS/Math/HardEigen.hpp"
@@ -54,7 +56,7 @@ namespace DNDS::CFV::Detail
         View descriptor;
         descriptor.mesh = mesh;
         descriptor.activeFaces = topology.activeFaces;
-        descriptor.boundaryPolicies = policyRead.View();
+        descriptor.boundaryPolicies = Geom::ReadGeometryRows<2>(policyRead);
         descriptor.axisymmetric = radial;
         descriptor.method = method;
         descriptor.leastSquares = weighting;
@@ -66,11 +68,11 @@ namespace DNDS::CFV::Detail
                 continue;
             const real h = mesh.CellSide(cell);
             DNDS_check_throw_info(h > 0 && std::isfinite(1 / h), "Cartesian gradient scale is not representable");
-            const auto faces = topology.Faces(cell);
+            const auto faces = topology.ActiveIncidences(cell);
             for (rowsize slot = 0; slot < rowsize(faces.size()); ++slot)
             {
-                const auto other = topology.RawOther(cell, faces[slot], slot);
-                DNDS_check_throw_info(other == UnInitIndex || (other >= 0 && other < mesh.localCells &&
+                const auto other = mesh.FaceCells(faces[slot].face)[faces[slot].back ? 1 : 0];
+                DNDS_check_throw_info(other == UnInitIndex || (other >= 0 && other < mesh.cellKeys.RowCount() &&
                                                                std::abs(int(mesh.CellKey(other).level) - int(mesh.CellKey(cell).level)) <= 1),
                                       "Cartesian gradient requires complete 2:1 face closure");
             }
@@ -97,11 +99,12 @@ namespace DNDS::CFV::Detail
                 Eigen::MatrixXd design(count, dim), initial(dim, count);
                 Eigen::VectorXd scales(count);
                 Eigen::MatrixXd correction = Eigen::MatrixXd::Identity(dim, dim);
-                const auto faces = topology.Faces(cell);
+                const auto faces = topology.ActiveIncidences(cell);
                 for (rowsize slot = 0; slot < rowsize(faces.size()); ++slot)
                 {
-                    const auto face = faces[slot];
-                    const auto token = descriptor.Token(cell, face, slot);
+                    const auto &link = faces[slot];
+                    const auto face = link.face;
+                    const auto token = descriptor.Token(cell, link);
                     index ordinal = 0;
                     while (key[1 + ordinal] != token)
                         ++ordinal;
@@ -112,7 +115,7 @@ namespace DNDS::CFV::Detail
                     const real ratio = relation == 2 ? .5 : relation == 0 ? 2
                                                                           : 1;
                     Geom::tPoint point = Geom::tPoint::Zero(), delta = Geom::tPoint::Zero(), normal = Geom::tPoint::Zero();
-                    const auto reference = mesh.FaceReferenceInParent(face, topology.Back(cell, face, slot) ? 0 : 1, {});
+                    const auto reference = mesh.FaceReferenceInParent(face, link.back ? 0 : 1, {});
                     int tangent = 0;
                     for (int j = 0; j < dim; ++j)
                     {
@@ -179,8 +182,8 @@ namespace DNDS::CFV::Detail
         {
             const auto keyRead = data.signatures.Read();
             const auto weightRead = data.weights.Read();
-            descriptor.signatures = keyRead.View();
-            descriptor.weights = weightRead.View();
+            descriptor.signatures = Geom::ReadGeometryRows<View::KeyWidth>(keyRead);
+            descriptor.weights = Geom::ReadGeometryRows<3 * View::Capacity>(weightRead);
             for (index cell = 0; cell < mesh.ownedCells; ++cell)
             {
                 if (!topology.IsActive(cell))
@@ -192,20 +195,20 @@ namespace DNDS::CFV::Detail
                     continue;
                 }
                 const auto selected = descriptor.Select(cell);
-                const auto faces = topology.Faces(cell);
+                const auto faces = topology.ActiveIncidences(cell);
                 for (rowsize slot = 0; slot < rowsize(faces.size()); ++slot)
                     for (int d = 0; d < dim; ++d)
-                        DNDS_check_throw_info(std::isfinite(descriptor.Weight(selected, cell, faces[slot], slot, d)),
+                        DNDS_check_throw_info(std::isfinite(descriptor.Weight(selected, cell, faces[slot].face, slot, d)),
                                               "physical Cartesian gradient weight is not representable");
             }
         }
         std::vector<std::array<LocalIndex, 3>> boundaries;
         for (index cell = 0; cell < mesh.ownedCells; ++cell)
         {
-            const auto faces = topology.Faces(cell);
+            const auto faces = topology.ActiveIncidences(cell);
             for (rowsize slot = 0; slot < rowsize(faces.size()); ++slot)
-                if (topology.Other(cell, faces[slot], slot) == UnInitIndex)
-                    boundaries.push_back({IndexBounds::Cast<LocalIndex>(faces[slot], "Cartesian gradient boundary face"),
+                if (faces[slot].neighbor == UnInitIndex)
+                    boundaries.push_back({IndexBounds::Cast<LocalIndex>(faces[slot].face, "Cartesian gradient boundary face"),
                                           IndexBounds::Cast<LocalIndex>(cell, "Cartesian gradient boundary cell"),
                                           IndexBounds::Cast<LocalIndex>(slot, "Cartesian gradient boundary slot")});
         }
@@ -219,6 +222,8 @@ namespace DNDS::CFV::Detail
                 for (int column = 0; column < 3; ++column)
                     write.View()(row, column) = boundaries[size_t(row)][column];
         }
+        data.signatures.SetName("CFV/gradient/Cartesian/templateSignatures", DNDS_ALLOCATION_SITE());
+        data.weights.SetName("CFV/gradient/Cartesian/templateWeights", DNDS_ALLOCATION_SITE());
         data.boundaryFaces.SetName("CFV/gradient/Cartesian/boundaryFaces", DNDS_ALLOCATION_SITE());
         return data;
     }
@@ -231,6 +236,8 @@ namespace DNDS::CFV::Detail
         result.signatures = signatures.To(device, context);
         result.weights = weights.To(device, context);
         result.boundaryFaces = boundaryFaces.To(device, context);
+        if (immersed)
+            result.immersed = immersed->Placed(device, context);
         result.boundaryPolicies = boundaryPolicies.To(device, context);
         return result;
     }
@@ -271,35 +278,64 @@ namespace DNDS::CFV
                 else { DNDS_check_throw_info(false, "gradient backend mismatch"); return GradientPlan(nullptr); } });
         auto stage = progress.Stage("FV/CartesianGradientTemplates");
         auto communication = metrics.Communication();
+        using Preparation = Detail::CartesianOperatorPreparation;
+        Preparation::Input request{metrics, method, cutoff, weighting, {}, progress};
+        std::string controls;
         communication->LocalStage([&]
                                   {
-            metrics.Validate();
-            DNDS_check_throw_info(metrics.Device() == Runtime::Device::Host(), "Cartesian gradients require host preparation");
-            DNDS_check_throw_info(method == GradientMethod::GreenGauss || method == GradientMethod::LeastSquares || method == GradientMethod::GGMP, "unknown gradient method");
-            DNDS_check_throw_info(std::isfinite(cutoff) && cutoff >= 0 && std::isfinite(weighting.areaPower) && std::isfinite(weighting.distancePower), "invalid Cartesian gradient controls"); });
-        std::vector<int> zones;
+            request.extrapolatedZones = extrapolatedZones;
+            controls = Preparation::DescribeGradient(request); });
+        Geom::Setup::AgreeControl(communication, controls);
+        std::optional<GradientPlan> result;
         communication->LocalStage([&]
-                                  {
-            zones = extrapolatedZones;
-            std::sort(zones.begin(), zones.end());
-            zones.erase(std::unique(zones.begin(), zones.end()), zones.end()); });
-        Geom::Setup::AgreeControl(communication, nlohmann::ordered_json({int(method), cutoff, weighting.areaPower, weighting.distancePower, zones}).dump());
-        std::shared_ptr<Data> data;
-        communication->LocalStage([&]
-                                  {
-            data = std::make_shared<Data>(metrics);
-            const auto read = metrics.AcquireRead();
-            read.VisitTyped([&](const auto &geometry)
+                                  { result.emplace(Preparation::AssembleGradient(request)); });
+        return std::move(*result);
+    }
+
+    std::string Detail::CartesianOperatorPreparation::DescribeGradient(Input &input)
+    {
+        const auto &metrics = input.metrics;
+        metrics.Validate();
+        DNDS_check_throw_info(metrics.IsCartesian() && metrics.Device() == Runtime::Device::Host(),
+                              "Cartesian gradients require host preparation");
+        const auto method = input.method;
+        DNDS_check_throw_info(method == GradientMethod::GreenGauss || method == GradientMethod::LeastSquares || method == GradientMethod::GGMP,
+                              "unknown gradient method");
+        const auto weighting = input.weighting;
+        DNDS_check_throw_info(std::isfinite(input.cutoff) && input.cutoff >= 0 && std::isfinite(weighting.areaPower) &&
+                                  std::isfinite(weighting.distancePower),
+                              "invalid Cartesian gradient controls");
+        auto &zones = input.extrapolatedZones;
+        std::sort(zones.begin(), zones.end());
+        zones.erase(std::unique(zones.begin(), zones.end()), zones.end());
+        return nlohmann::ordered_json({int(method), input.cutoff, weighting.areaPower, weighting.distancePower, zones}).dump();
+    }
+
+    GradientPlan Detail::CartesianOperatorPreparation::AssembleGradient(const Input &input)
+    {
+        const auto &metrics = input.metrics;
+        const auto method = input.method;
+        const auto cutoff = input.cutoff;
+        const auto weighting = input.weighting;
+        const auto &zones = input.extrapolatedZones;
+        auto data = std::make_shared<GradientPlan::Data>(metrics);
+        const auto read = metrics.AcquireRead();
+        read.VisitTyped([&](const auto &geometry)
+                        {
+            using Geometry = std::decay_t<decltype(geometry)>;
+            if constexpr (!std::is_same_v<Geometry, FiniteVolumeHostView>)
             {
-                using Geometry = std::decay_t<decltype(geometry)>;
-                if constexpr (!std::is_same_v<Geometry, FiniteVolumeHostView>)
+                auto payload = std::make_shared<Detail::CartesianGradientData>(Detail::BuildCartesianGradient(
+                    geometry.NumericalTopology(), method, cutoff, weighting, zones, metrics._data->options.wbapMirrorZones, metrics.Axisymmetric()));
+                if (const auto &wall = metrics._data->options.immersed)
                 {
-                    auto payload = std::make_shared<Detail::CartesianGradientData>(Detail::BuildCartesianGradient(
-                        geometry.NumericalTopology(), method, cutoff, weighting, zones, metrics._data->options.wbapMirrorZones, metrics.Axisymmetric()));
-                    data->boundaryCount = payload->boundaryFaces.RowCount();
-                    data->backend = std::move(payload);
+                    DNDS_check_throw_info(!metrics.Axisymmetric(),"immersed reconstruction requires Cartesian coordinates");
+                    payload->immersed.emplace(Detail::PrepareImmersedGradient(geometry.NumericalTopology(),*wall,
+                        cutoff,weighting.areaPower,weighting.distancePower,zones));
                 }
-            }); });
+                data->boundaryCount = payload->boundaryFaces.RowCount();
+                data->backend = std::move(payload);
+            } });
         return GradientPlan(std::move(data));
     }
     ReconstructionStorageReport GradientPlan::StorageReport() const

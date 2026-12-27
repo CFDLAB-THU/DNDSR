@@ -1,15 +1,18 @@
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     set_source_files_properties(Motion/RigidExpression.cpp Geometry/OversetSizing.cpp Core/Simulation_Immersed.cpp Discretization/ImmersedWall.cpp Discretization/ImmersedStages.cpp Geometry/PreparedDomainGeometry.cpp
-        Geometry/PrepareCartesianDomainGeometry.cpp Geometry/StaticTreeOverset.cpp Geometry/OversetResume.cpp
+        Geometry/PrepareCartesianDomainGeometry.cpp Geometry/BackgroundConstruction.cpp Geometry/StaticTreeOverset.cpp Geometry/OversetResume.cpp
         Geometry/DomainGeometryAdmission.cpp Geometry/GeometryRedistribution.cpp
         Core/ConnectedPressureGauge.cpp Core/Simulation_InitialRate.cpp IO/Domain_CheckpointRead.cpp
         IO/DomainGeometryArchive.cpp IO/RestartGeometry.cpp Implicit/CartesianPseudoTimeScale.cpp PROPERTIES
         COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
 endif()
 
+if(DNDS_COMMUNICATION_AUDIT)
+    set_property(SOURCE Core/StageCoordinator.cpp Core/Domain_ExplicitStage.cpp APPEND PROPERTY COMPILE_DEFINITIONS DNDS_COMMUNICATION_AUDIT=1)
+endif()
 set(CPPS
     Geometry/PreparedDomainGeometry.cpp
-    Geometry/PrepareCartesianDomainGeometry.cpp Geometry/StaticTreeOverset.cpp Geometry/OversetResume.cpp
+    Geometry/PrepareCartesianDomainGeometry.cpp Geometry/BackgroundConstruction.cpp Geometry/StaticTreeOverset.cpp Geometry/OversetResume.cpp
     Geometry/DomainGeometryAdmission.cpp
     Geometry/GeometryRedistribution.cpp
     Core/DomainMesh.cpp
@@ -17,6 +20,9 @@ set(CPPS
     Core/DomainRankGroup.cpp
     Core/DomainExecutionContext.cpp
     Core/NumericalReductions.cpp
+    Core/NumericalParticipants.cpp
+    Core/PackedSums.cpp
+    Discretization/SpatialBatch.cpp
     Core/DomainComponents.cpp
     Core/Domain_Migration.cpp
     Core/Simulation_Immersed.cpp
@@ -25,6 +31,8 @@ set(CPPS
     Core/Domain_Operations.cpp
     Core/DomainStateSnapshot.cpp
     Core/Domain.cpp
+    Core/DomainInitialization.cpp
+    Core/HistoryBatch.cpp
     Core/Domain_ExplicitStage.cpp
     Core/CPU/TimeStageKernels.cpp
     Core/TimeStageOperators.cpp
@@ -34,6 +42,7 @@ set(CPPS
     Core/PressureComponents.cpp
     Core/Simulation.cpp
     Core/Simulation_Advance.cpp
+    Core/StageCoordinator.cpp
     Core/Simulation_Migration.cpp
 
     Config/SimulationConfig.cpp
@@ -108,7 +117,9 @@ set(CPPS
     Discretization/FiniteVolume_AuxiliaryQueued.cpp
     Discretization/FiniteVolume_Workspace.cpp
     Discretization/FiniteVolume_WorkspaceFactory.cpp
-    Discretization/ImmersedWall.cpp Discretization/ImmersedStages.cpp
+    Discretization/ImmersedWall.cpp Discretization/ImmersedStages.cpp Discretization/ImmersedReconstruction.cpp
+    Discretization/ImmersedObservations.cpp Discretization/ImmersedReceivers.cpp
+    Discretization/ImmersedColumns.cpp Discretization/ImmersedColumnSearch.cpp Discretization/ImmersedFluxProjection.cpp
     Discretization/FiniteVolume_Evaluation.cpp
     Discretization/FiniteVolume_Profiling.cpp
     Discretization/FiniteVolume_ReconstructionState.cpp
@@ -160,6 +171,8 @@ set(CPPS
     Implicit/LinearProblem_ILU.cpp
     Implicit/LinearSolver.cpp
     Implicit/RankLinearSystem.cpp
+    Implicit/CorrectionBatch.cpp
+    Implicit/RankLinearGeometry.cpp
     Implicit/InterfaceLinearization.cpp
     Implicit/LocalAMGPreconditioner.cpp
     Implicit/NonlinearSolve.cpp
@@ -169,6 +182,7 @@ set(CPPS
     Implicit/NonlinearSolver_State.cpp
     Implicit/ACMPressureGauge.cpp
     Implicit/NonlinearOperators.cpp
+    Implicit/ScalarPressureControl.cpp
     Implicit/NonlinearOperators_Positivity.cpp
     Implicit/CPU/NonlinearKernels.cpp
     Implicit/UpdatePolicy.cpp
@@ -202,6 +216,7 @@ set(CPPS
     IO/OutputMeasurementPlatform.cpp
     IO/BoundaryOutputPlan.cpp
     IO/PreparedVisualization.cpp
+    IO/PreparedImmersedWall.cpp
     IO/OutputQueue.cpp
     IO/HistorySelection.cpp
     IO/AsyncOutput.cpp
@@ -213,6 +228,7 @@ set(CPPS
     IO/RunControl.cpp
     IO/SteeringRules.cpp
     IO/ControlServer.cpp
+    IO/RunSimulation.cpp
     IO/OutputPlan.cpp
     IO/OutputCoordinator.cpp
 
@@ -226,13 +242,17 @@ if(DNDS_USE_CUDA)
     set_property(SOURCE Implicit/CUDA/CartesianPseudoTimeScale.cu APPEND PROPERTY
         COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:--ftz=false;--fmad=false>")
     list(APPEND CPPS Interface/CUDA/InterfacePacketKernels.cu)
+    list(APPEND CPPS Discretization/CUDA/ImmersedColumns.cu)
     list(APPEND CPPS Implicit/IterationChecks_CUDA.cu Implicit/CUDA/FrozenJacobianKernels.cu)
+    list(APPEND CPPS Implicit/ResidentRankAssembly.cpp Implicit/CUDA/RankAssembly.cu)
+    list(APPEND CPPS Discretization/CUDA/ImmersedLoads.cu)
     list(APPEND CPPS Implicit/CUDA/FiniteVolumeJacobianKernels.cu)
     list(APPEND CPPS Implicit/CUDA/FiniteVolumeJacobianKernels_Faces.cu)
     list(APPEND CPPS Implicit/CUDA/ACMJacobianKernels.cu)
     list(APPEND CPPS Implicit/CUDA/LinearBlockKernels.cu)
     list(APPEND CPPS Implicit/CUDA/AMGGeometry.cu)
     list(APPEND CPPS Core/CUDA/TimeStageKernels.cu)
+    list(APPEND CPPS Core/CUDA/PressureProjection.cu Core/ResidentPressureProjection.cpp)
     list(APPEND CPPS State/CUDA/FieldKernels.cu)
     list(APPEND CPPS State/CUDA/StateDiagnosticsKernels.cu)
     list(APPEND CPPS Discretization/CUDA/BoundaryForceKernels.cu Discretization/CUDA/BoundaryFluxKernels.cu)
@@ -266,6 +286,13 @@ if(DNDS_USE_CUDA)
         endif()
     endif()
     if(DNDS_CAUCHY_ENABLE_COMPRESSIBLE)
+        if(DNDS_CAUCHY_ENABLE_3D)
+            # P2/P3 gas fluxes on small CTAs can spend registers to avoid
+            # spilling. Retain the portable 512-thread catalog below.
+            list(APPEND CPPS Discretization/CUDA/FiniteVolumeRHSKernels_ModalCTA.cu)
+            set_property(SOURCE Discretization/CUDA/FiniteVolumeRHSKernels_ModalCTA.cu
+                APPEND PROPERTY COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:--maxrregcount=255>")
+        endif()
         # Keep reduced-precision face kernels in bounded instantiation groups.
         # Their host dispatcher does not include the numerical kernel definitions.
         list(APPEND CPPS Discretization/CUDA/FiniteVolumeRHSKernels_Compute.cpp)

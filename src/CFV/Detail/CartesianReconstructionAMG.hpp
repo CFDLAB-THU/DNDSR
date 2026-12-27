@@ -12,10 +12,10 @@ namespace DNDS::CFV::Detail
     {
         CartesianNumericalTopologyView<dim> topology;
         CartesianReconstructionBankView<dim> bank;
-        Runtime::ArrayView<const LocalIndex> boundaryFaces;
+        Geom::GeometryRows<LocalIndex, 1> boundaryFaces;
         CartesianFiniteVolumeView<dim> metric;
-        Runtime::ArrayView<const CartesianRadialReconstructionParameters> radialParameters;
-        Runtime::ArrayView<const real> radialBoundaryWeights;
+        Geom::GeometryRows<CartesianRadialReconstructionParameters, 1> radialParameters;
+        Geom::GeometryRows<real, 4> radialBoundaryWeights;
 
         void ValidateDevice(Runtime::Device device) const
         {
@@ -65,16 +65,15 @@ namespace DNDS::CFV::Detail
                     continue;
                 if (metric.axisymmetric)
                 {
-                    auto recipe = radialParameters(0, 0);
-                    recipe.raw = false;
+                    const auto &recipe = radialParameters(0, 0);
                     CartesianRadialReconstructionRow<dim> row;
-                    DNDS_check_throw_info(row.PrepareCell(metric, bank, recipe, radialBoundaryWeights, cell, true),
+                    DNDS_check_throw_info(row.PrepareCell(metric, bank, recipe, radialBoundaryWeights, cell, true, CartesianRadialStorage::PhysicalFP64),
                                           "radial Cartesian AMG row is invalid or its local inverse did not converge");
                 }
-                const auto faces = topology.Faces(cell);
+                const auto faces = topology.ActiveIncidences(cell);
                 for (index slot = 0; slot < faces.size(); ++slot)
                 {
-                    const index face = faces[slot], other = topology.Other(cell, face, slot);
+                    const index face = faces[slot].face, other = faces[slot].neighbor;
                     if (other == UnInitIndex)
                         DNDS_check_throw_info(BoundaryOrdinal(face) != UnInitIndex, "Cartesian AMG physical boundary packet is missing");
                     else
@@ -88,8 +87,8 @@ namespace DNDS::CFV::Detail
         /// assembling the local raw right-hand side preserves the established
         /// filtered-inverse fixed point, including null modes. Self images
         /// have already entered the bank's effective diagonal before its SVD.
-        template <class Read, class Write>
-        DNDS_DEVICE_CALLABLE void Defect(index cell, index component, Read mean, Read input, Read boundary, Write output) const
+        template <bool AllowRadial = true, class Read, class Write>
+        DNDS_DEVICE_CALLABLE void Defect(index cell, index component, const Read &mean, const Read &input, const Read &boundary, const Write &output) const
         {
             const int modes = bank.modes;
             if (!topology.IsActive(cell))
@@ -98,23 +97,22 @@ namespace DNDS::CFV::Detail
                     output(cell, component * modes + mode) = 0;
                 return;
             }
-            if (metric.axisymmetric)
+            if (AllowRadial && metric.axisymmetric)
             {
-                auto recipe = radialParameters(0, 0);
-                recipe.raw = false;
+                const auto &recipe = radialParameters(0, 0);
                 CartesianRadialReconstructionRow<dim> row;
-                bool valid = row.PrepareCell(metric, bank, recipe, radialBoundaryWeights, cell, true);
+                bool valid = row.template PrepareCell<true>(metric, bank, recipe, radialBoundaryWeights, cell, true, CartesianRadialStorage::PhysicalFP64);
                 DNDS_HD_assert(valid);
                 if (!valid)
                     return;
                 real rhs[CartesianRadialReconstructionRow<dim>::MaxModes]{};
-                const auto faces = topology.Faces(cell);
+                const auto faces = topology.ActiveIncidences(cell);
                 for (rowsize slot = 0; slot < faces.size(); ++slot)
                 {
-                    const index face = faces[slot], other = topology.Other(cell, face, slot);
+                    const index face = faces[slot].face, other = faces[slot].neighbor;
                     if (other == cell)
                         continue;
-                    valid = row.PrepareFace(slot) && row.ProjectFace(false);
+                    valid = row.PrepareFace(faces[slot]) && row.ProjectFace(false);
                     DNDS_HD_assert(valid);
                     if (!valid)
                         return;
@@ -141,13 +139,13 @@ namespace DNDS::CFV::Detail
             }
             const auto selected = bank.Select(topology, cell);
             real rhs[19]{};
-            const auto faces = topology.Faces(cell);
+            const auto faces = topology.ActiveIncidences(cell);
             for (index slot = 0; slot < faces.size(); ++slot)
             {
-                const index face = faces[slot], other = topology.Other(cell, face, slot);
+                const index face = faces[slot].face, other = faces[slot].neighbor;
                 if (other == cell)
                     continue;
-                const index ordinal = bank.RawFaceOrdinal(selected, topology, cell, face, rowsize(slot));
+                const index ordinal = bank.RawFaceOrdinal(selected, topology.mesh, cell, faces[slot]);
                 const real measure = bank.FaceMeasure(selected, ordinal);
                 if (other != UnInitIndex)
                 {

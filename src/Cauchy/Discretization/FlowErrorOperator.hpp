@@ -21,6 +21,14 @@ namespace DNDS::Cauchy
 
     public:
         FlowErrorOperator(FiniteVolume, Runtime::ExecutionContext);
+        struct Partial
+        {
+            std::array<FlowState, 3> errors{};
+            real volume = 0;
+        };
+        /// Raw L1, squared L2, Linf and active volume before any reduction.
+        Partial Local(Runtime::EagerEngine &, const Runtime::ExecutionStream &,
+                      const EquationDofs &, const FlowProfileSettings &, const FlowState &, real time);
         std::array<FlowState, 3> Evaluate(Runtime::EagerEngine &, const Runtime::ExecutionStream &,
                                           const EquationDofs &, const FlowProfileSettings &, const FlowState &primitive, real time);
     };

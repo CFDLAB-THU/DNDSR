@@ -38,20 +38,22 @@ namespace DNDS::CFV
         template <int dim>
         struct CartesianMetricRead
         {
-            typename Geom::Cartesian::CartesianTreeMesh<dim>::Read mesh;
-            typename Geom::Cartesian::CartesianSolidMask<dim>::Read solid;
+            typename Geom::Cartesian::CartesianActiveSpace<dim>::Read mesh;
+            Geom::TreeOverset::ActiveCellFaces::Read active;
+            R::Array<Geom::Cartesian::SolidCellRecord>::ReadLease records;
             R::Array<real>::ReadLease faceRule, cellRule;
             explicit CartesianMetricRead(const CartesianFiniteVolumeData<dim> &data, R::ExecutionContext context)
-                : mesh(data.space.Mesh().AcquireRead(context)), solid(data.solid.AcquireRead(context)),
+                : mesh(data.projected.AcquireRead(context)), active(data.numericalFaces.AcquireRead(context)), records(data.records.Read(context)),
                   faceRule(data.faceRule.Read(context)), cellRule(data.cellRule.Read(context)) {}
             CartesianFiniteVolumeView<dim> View(const CartesianFiniteVolumeData<dim> &data) const
             {
-                return {mesh.View(), faceRule.View<R::FixedRows<4>>(), cellRule.View<R::FixedRows<4>>(), data.facePoints, data.cellPoints, solid.View().faces, data.hasFacePenaltyDistances, data.axisymmetric};
+                return {mesh.View(), Geom::ReadGeometryRows<4, false>(faceRule), Geom::ReadGeometryRows<4, false>(cellRule), data.facePoints, data.cellPoints, active.View(), data.hasFacePenaltyDistances, data.axisymmetric};
             }
             void Complete(const R::Completion &completion)
             {
                 mesh.Complete(completion);
-                solid.Complete(completion);
+                active.Complete(completion);
+                records.Complete(completion);
                 faceRule.Complete(completion);
                 cellRule.Complete(completion);
             }
@@ -79,8 +81,8 @@ namespace DNDS::CFV
                     else
                         leases = std::make_shared<CartesianMetricRead<3>>(payload, context); }, data->payload);
                 data->Validate();
-                if (data->options.activity)
-                    activity.emplace(data->options.activity->AcquireRead(context));
+                if (data->options.activity && data->IsUnstructured())
+                    activity.emplace((data->placedActivity ? data->placedActivity : data->options.activity)->AcquireRead(context));
             }
             void Complete(R::Completion ready)
             {
@@ -112,8 +114,8 @@ namespace DNDS::CFV
         };
         struct FiniteVolumeTopologyReadData
         {
-            using Cartesian2 = Geom::Cartesian::CartesianTreeMesh<2>::Read;
-            using Cartesian3 = Geom::Cartesian::CartesianTreeMesh<3>::Read;
+            using Cartesian2 = Geom::Cartesian::CartesianActiveSpace<2>::Read;
+            using Cartesian3 = Geom::Cartesian::CartesianActiveSpace<3>::Read;
             std::variant<std::shared_ptr<Geom::CellFaceIncidenceRead>, std::shared_ptr<Cartesian2>, std::shared_ptr<Cartesian3>> lease;
             explicit FiniteVolumeTopologyReadData(const FiniteVolumeData &data)
             {
@@ -123,9 +125,9 @@ namespace DNDS::CFV
                     if constexpr (std::is_same_v<Payload, UnstructuredFiniteVolumeData>)
                         lease = std::make_shared<Geom::CellFaceIncidenceRead>(payload.topology->AcquireRead());
                     else if constexpr (std::is_same_v<Payload, CartesianFiniteVolumeData<2>>)
-                        lease = std::make_shared<Cartesian2>(payload.space.Mesh().AcquireRead({data.Device(), nullptr}));
+                        lease = std::make_shared<Cartesian2>(payload.projected.AcquireRead({data.Device(), nullptr}));
                     else
-                        lease = std::make_shared<Cartesian3>(payload.space.Mesh().AcquireRead({data.Device(), nullptr})); }, data.payload);
+                        lease = std::make_shared<Cartesian3>(payload.projected.AcquireRead({data.Device(), nullptr})); }, data.payload);
             }
             Geom::CellFaceIncidenceView View() const
             {
@@ -154,7 +156,7 @@ namespace DNDS::CFV
                 _view = std::get<std::shared_ptr<Detail::CartesianMetricRead<3>>>(_source->leases)->View(payload); }, _source->data->payload);
         if (_source->activity)
         {
-            const auto active = _source->activity->HostView();
+            const auto active = _source->activity->View();
             std::visit([&](auto &view)
                        {
                 if constexpr (std::is_same_v<std::decay_t<decltype(view)>, FiniteVolumeHostView>)
@@ -179,16 +181,16 @@ namespace DNDS::CFV
         DNDS_check_throw_info(_source->context.device == R::Device::Host(), "HostView requested from device FV metrics");
         return View();
     }
-    Runtime::ArrayView<const Geom::Cartesian::SolidCellRecord> FiniteVolumeRead::SolidRecords() const DNDS_LIFETIME_BOUND
+    Geom::GeometryRows<Geom::Cartesian::SolidCellRecord, 1> FiniteVolumeRead::SolidRecords() const DNDS_LIFETIME_BOUND
     {
         CheckReadable();
-        return std::visit([](const auto &read) -> Runtime::ArrayView<const Geom::Cartesian::SolidCellRecord>
+        return std::visit([](const auto &read) -> Geom::GeometryRows<Geom::Cartesian::SolidCellRecord, 1>
                           {
             using Read = typename std::decay_t<decltype(read)>::element_type;
             if constexpr (std::is_same_v<Read, Detail::UnstructuredMetricRead>)
                 return {};
             else
-                return read->solid.View().records; }, _source->leases);
+                return Geom::ReadGeometryRows<1>(read->records); }, _source->leases);
     }
     void FiniteVolumeRead::Complete(R::Completion completion)
     {

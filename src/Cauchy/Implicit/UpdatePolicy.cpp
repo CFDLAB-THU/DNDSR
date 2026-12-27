@@ -118,7 +118,7 @@ namespace DNDS::Cauchy
         const UpdatePolicyDescriptor &descriptor) const
     {
         DNDS_check_throw_info(
-            evaluate && measure && reconstruction && advanceStage &&
+            (evaluate || produceNorms) && measure && reconstruction && advanceStage &&
                 descriptor.coupledStages > 0 &&
                 std::isfinite(reconstructionTolerance) &&
                 reconstructionTolerance >= 0,

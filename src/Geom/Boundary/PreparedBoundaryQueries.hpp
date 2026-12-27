@@ -29,6 +29,8 @@ namespace DNDS::Geom
         index body;
         ElementsGeometry::GeometryPoint point;
         unsigned axis = 0;
+        /// Direction along axis; -1 is needed for a half shell open at an upper root side.
+        int direction = 1;
     };
     enum class BoundaryPointRelation : uint8_t
     {
@@ -61,11 +63,26 @@ namespace DNDS::Geom
     /// surface replica, tree mask, adaptation or solver controller is built.
     class PreparedBoundaryQueries
     {
+        friend class BoundaryQueryBatch;
         struct Data;
         std::shared_ptr<const Data> _data;
         explicit PreparedBoundaryQueries(std::shared_ptr<const Data> data) : _data(std::move(data)) {}
 
     public:
+        struct Input
+        {
+            BoundaryGeometry source;
+            std::shared_ptr<Runtime::CommunicationContext> context;
+            BoundaryQuerySettings settings{};
+        };
+
+        /// Agree the source inventory across control before preparing one
+        /// private protocol per member. Directory posts cover every present
+        /// slot before a shared wait. Absent slots stay empty on return.
+        static std::vector<std::optional<PreparedBoundaryQueries>> PrepareBatch(
+            const std::shared_ptr<Runtime::CommunicationContext> &control,
+            const std::vector<std::optional<Input>> &inputs);
+
         /// Explicit common context permits collective rejection of serial
         /// input before creating the service's isolated protocol namespace.
         /// All ranks select the same distributed source publication, as with
@@ -79,6 +96,8 @@ namespace DNDS::Geom
         /// Exact even-odd membership within each selected body, independent of
         /// component winding. Boundary contact takes precedence over parity.
         /// Valid closed, non-self-intersecting represented bodies are assumed.
+        /// For an admitted open half wall the caller must use a ray directed
+        /// inward from its logical symmetry plane.
         std::vector<BoundaryPointRelation> ClassifyPoints(const std::vector<BoundaryPointQuery> &queries,
                                                           BoundaryQueryCounters *counters = nullptr) const;
         /// Global nearest represented point of the selected body within the
@@ -88,5 +107,27 @@ namespace DNDS::Geom
         /// union of overlapping bodies. Representation errors remain separate.
         std::vector<std::optional<BoundaryNearestWitness>> NearestWithin(const std::vector<BoundaryNearestQuery> &queries,
                                                                          BoundaryQueryCounters *counters = nullptr) const;
+    };
+
+    /// Collective on the supplied control context. Each slot names one
+    /// prepared source in its own rank order. Borrow all inputs and distinct
+    /// output buffers through completion. Empty owners may still serve peers.
+    class BoundaryQueryBatch
+    {
+        struct Lane;
+
+    public:
+        struct Input
+        {
+            const PreparedBoundaryQueries &boundary;
+            const std::vector<BoundaryPointQuery> &points;
+            const std::vector<BoundaryNearestQuery> &nearest;
+            std::vector<BoundaryPointRelation> &relations;
+            std::vector<std::optional<BoundaryNearestWitness>> &winners;
+            BoundaryQueryCounters &parityCounters;
+            BoundaryQueryCounters &nearestCounters;
+        };
+        using Slot = std::optional<Input>;
+        static void Run(const std::shared_ptr<Runtime::CommunicationContext> &control, const std::vector<Slot> &slots);
     };
 }

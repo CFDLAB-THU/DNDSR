@@ -132,6 +132,23 @@ P2 geometry is refused.
 
 ## Material input and native fields
 
+At setup, Cauchy submits the ordered foreground list to
+`MaterialWallDistance::PrepareBatch`. Nonmembers and wall-free bodies
+leave their slots empty. Each fitted body supplies its competition set
+and, when needed, a separate numerical wall set. Identical zone lists
+share a search. The default point provider builds one distributed patch
+index on the coupling communicator. The query slot restricts eligible
+patches even when another mesh has the same source IDs or lies closer.
+Every search round includes all ready sets. Only unanswered points expand
+their radius. A rank with no points can still serve remote queries.
+
+One node exchange checks the selected wall distances and supplies ghost
+vectors for numerical wall models. RANS attaches the owned and ghost vectors
+to a detached foreground in the original numbering. The input mesh stays
+unchanged. Explicit HDF5 sidecars and the optional distributed BVH still
+use their original mesh groups. They run before the joint validation,
+with archive writes deferred until all results have passed.
+
 `ForegroundSnapshot::Capture` copies owned cells from an `UnstructuredMesh`,
 retaining their native entity order and source publication. It consumes
 an `EntityField<real>` with nodal value/error columns and another with one cell
@@ -140,9 +157,9 @@ route. Padded field storage is accepted. A descriptor from another entity kind
 or order is rejected even if its row counts match. The detached material copy
 does not hold a mutable facade read across later stationary mesh updates.
 
-Capture is collective on the FG domain communicator. Nonmembers omit that
-capture and submit no records for the domain. Assembly is collective on the
-BG/coupling communicator: a submitted record's owner is its **coupling rank**
+Standalone capture is collective on the FG communicator. The manager
+uses `ForegroundSnapshot::CaptureBatch` on the coupling communicator.
+Nonmembers submit empty slots. A submitted record's owner is its **coupling rank**
 and submitted local row. No domain-rank number is reused on another communicator.
 Ranks with no FG, no BG or no queries enter every matching assembly phase.
 

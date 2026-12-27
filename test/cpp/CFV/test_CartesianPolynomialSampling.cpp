@@ -295,13 +295,13 @@ namespace
         {
             std::array<R::Array<double>, 3> gradients;
             F::PolynomialSampleOutputs outputs;
-            outputs.values = &output;
+            outputs.values.Emplace(output);
             FillOutput(output, context);
             for (int axis = 0; axis < dim; ++axis)
             {
                 gradients[axis] = R::Array<double>(R::RowLayout::ColMajorWithPitch(outputRows, P::Components, outputRows + 5), device);
                 FillOutput(gradients[axis], context);
-                outputs.gradients[axis] = &gradients[axis];
+                outputs.gradients[axis].Emplace(gradients[axis]);
             }
             sampling->EvaluateValueGradient(placedMean, placedCoefficients, outputs);
             CheckSamples(output, points, polynomial, 0, context);

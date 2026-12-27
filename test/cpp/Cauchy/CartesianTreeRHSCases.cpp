@@ -28,8 +28,9 @@ namespace
                                                     [&](const auto &center)
                                                     { return (center - centers[size_t(row)]).norm() < 2e-12; });
                     REQUIRE(found != g.centers.begin() + g.owned);
-                    treeRows.push_back(T::I(found - g.centers.begin()));
-                    REQUIRE(fixture.geometry.active[size_t(treeRows.back())]);
+                    const auto leaf = T::I(found - g.centers.begin());
+                    REQUIRE(fixture.geometry.active[size_t(leaf)]);
+                    treeRows.push_back(std::count(fixture.geometry.active.begin(), fixture.geometry.active.begin() + leaf, uint8_t(1)));
                 }
                 const std::vector<uint8_t> storedActive(centers.size(), 1);
                 const bool capture = variant != 2, auxiliary = variant != 0;
@@ -108,7 +109,7 @@ TEST_CASE("Cartesian P0 CUDA mappings share the existing numerical kernel and fi
     }
     const T::C::FiniteVolume host(T::C::PreparedDomainGeometry(fixture.space, fixture.mask), good, equation);
     const auto plan = host.Placed(T::TestDevice(), context);
-    for (const auto layout : {T::R::RowLayout::ColMajor(0, 5, {8, 1}), T::R::RowLayout::TiledColMajor(0, 5, 32)})
+    for (const auto &layout : {T::R::RowLayout::ColMajor(0, 5, {8, 1}), T::R::RowLayout::TiledColMajor(0, 5, 32)})
     {
         auto unsupported = T::C::EquationDofs::Coupled(equation.Schema(), plan.Metrics().BuildField(layout));
         CHECK_THROWS(plan.BuildWorkspace(unsupported));

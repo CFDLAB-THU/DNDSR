@@ -10,6 +10,14 @@ namespace DNDS::CFV::Detail
     /// of the reconstruction's numeric storage or partition-dependent indices.
     struct ReconstructionMigration
     {
+        /// Keep the expected keys and received frame through the common
+        /// exchange. Finish validates and retires both before assembly.
+        struct Frames;
+        std::unique_ptr<Frames> frames;
+        std::string signature;
+        ReconstructionMigration();
+        ~ReconstructionMigration();
+        void Finish(DerivedDataTransfer &);
         std::map<std::string, Runtime::Array<real>> values;
         std::map<std::string, Runtime::Array<float>> floats;
         std::optional<ReconstructionInverseDiagnostics> aggregateDiagnostics;

@@ -41,19 +41,14 @@ namespace DNDS::Runtime
 
         using DeviceScope = DNDS::Device::CUDADeviceScope;
 
-        void ValidateStream(ExecutionContext context)
+        void ValidateStream(const ExecutionContext &context)
         {
+            // A default stream belongs to the selected ordinal. All other
+            // streams enter through CUDAStreamResource factories which check
+            // native ownership once. Retain validation of the ordinal, the
+            // resource type, retirement and context/stream agreement here.
             DeviceScope scope(context.device.ordinal);
-#    if CUDART_VERSION >= 13000
-            int ordinal = -1;
-            CheckCUDA(cudaStreamGetDevice(CUDAStream(context), &ordinal));
-            DNDS_check_throw_info(ordinal == context.device.ordinal, "runtime: stream belongs to another CUDA device");
-#    else
-            // Older CUDA runtimes lack this query. The caller must supply a
-            // stream from the declared device; event recording validates usage.
-            unsigned flags = 0;
-            CheckCUDA(cudaStreamGetFlags(CUDAStream(context), &flags));
-#    endif
+            (void)CUDAStream(context);
         }
 #endif
 
@@ -598,6 +593,13 @@ namespace DNDS::Runtime
             return 0;
         std::lock_guard<std::mutex> lock(_state->mutex);
         return _state->mutationEpoch;
+    }
+    bool Buffer::IsReadyForRead() const
+    {
+        if (!_state)
+            return false;
+        std::lock_guard<std::mutex> lock(_state->mutex);
+        return !_state->failed && !_state->writer && !_state->pendingWriters;
     }
     bool Buffer::IsIdle() const
     {

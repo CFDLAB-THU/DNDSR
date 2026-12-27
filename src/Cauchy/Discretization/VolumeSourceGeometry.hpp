@@ -4,6 +4,7 @@
 #include "CFV/Plans/CellPolynomialSampling.hpp"
 #include "CFV/Plans/FiniteVolumeCellView.hpp"
 #include "Geom/Cartesian/CartesianSolidTypes.hpp"
+#include <type_traits>
 
 namespace DNDS::Cauchy
 {
@@ -14,7 +15,7 @@ namespace DNDS::Cauchy
     {
         Cells cells;
         Sampling sampling;
-        Runtime::ArrayView<const Geom::Cartesian::SolidCellRecord> solid;
+        Geom::GeometryRows<Geom::Cartesian::SolidCellRecord, 1> solid;
         bool quadrature = false, reconstructed = false;
         DNDS_DEVICE_CALLABLE bool IsActive(index cell) const { return cells.IsActive(cell); }
         DNDS_DEVICE_CALLABLE real CellVolume(index cell) const { return cells.GetCellVol(cell); }
@@ -54,12 +55,17 @@ namespace DNDS::Cauchy
     using CartesianVolumeSourceGeometry = VolumeSourceGeometryT<CFV::CartesianFiniteVolumeCellView<dim>, CFV::CartesianCellPolynomialSamplingView<dim>>;
 
     /// Compatibility for existing stored source leaf fixtures and sampled rows.
-    struct LegacyVolumeSourceGeometry
+    /// A reduced kernel request already contains these fields. Bind them
+    /// where they live instead of copying the basis and array descriptors.
+    template <bool Borrowed>
+    struct LegacyVolumeSourceGeometryT
     {
-        Runtime::ArrayView<const real, false, Runtime::FixedRows<1>> cells;
-        Runtime::ArrayView<const CFV::LocalIndex, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> offsets;
-        Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> weights;
-        VolumeSourceBasis basis;
+        template <class T>
+        using Field = std::conditional_t<Borrowed, const T &, T>;
+        Field<Runtime::ArrayView<const real, false, Runtime::FixedRows<1>>> cells;
+        Field<Runtime::ArrayView<const CFV::LocalIndex, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>> offsets;
+        Field<Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>> weights;
+        Field<VolumeSourceBasis> basis;
         DNDS_DEVICE_CALLABLE bool IsActive(index) const { return true; }
         DNDS_DEVICE_CALLABLE real CellVolume(index cell) const { return cells(cell, 0); }
         DNDS_DEVICE_CALLABLE real BodyForcingWeight(index) const { return 0; }
@@ -73,12 +79,15 @@ namespace DNDS::Cauchy
         }
     };
 
+    using LegacyVolumeSourceGeometry = LegacyVolumeSourceGeometryT<false>;
+    using LegacyVolumeSourceGeometryRef = LegacyVolumeSourceGeometryT<true>;
+
     /// RANS length is a physics input, computed from the existing tree key on
     /// Cartesian meshes. Stored plans retain the baseline max-extent field.
     template <class Geometry, class StoredLengths>
-    DNDS_DEVICE_CALLABLE real VolumeSourceCellLength(const Geometry &geometry, StoredLengths stored, index cell)
+    DNDS_DEVICE_CALLABLE real VolumeSourceCellLength(const Geometry &geometry, const StoredLengths &stored, index cell)
     {
-        if constexpr (std::is_same_v<Geometry, LegacyVolumeSourceGeometry> || std::is_same_v<Geometry, StoredVolumeSourceGeometry>)
+        if constexpr (std::is_same_v<Geometry, LegacyVolumeSourceGeometry> || std::is_same_v<Geometry, LegacyVolumeSourceGeometryRef> || std::is_same_v<Geometry, StoredVolumeSourceGeometry>)
             return stored(cell, 0);
         else
         {

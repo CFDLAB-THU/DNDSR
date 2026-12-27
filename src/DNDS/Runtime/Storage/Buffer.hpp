@@ -312,6 +312,10 @@ namespace DNDS::Runtime
         /// a readiness/completion test or permission to read a pointer. Canceled
         /// writes conservatively invalidate old epochs, preventing ABA reuse.
         uint64_t MutationEpoch() const;
+        /// Snapshot of validity and producer retirement. Existing and queued
+        /// readers do not prevent publication of the same immutable values.
+        /// This neither acquires a lease nor orders future submissions.
+        bool IsReadyForRead() const;
         bool IsIdle() const;
         bool IsUnique() const;
         bool IsValid() const;

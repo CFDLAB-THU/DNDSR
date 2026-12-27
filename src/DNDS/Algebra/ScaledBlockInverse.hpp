@@ -26,12 +26,35 @@ namespace DNDS::Direct::ScaledBlock
         MaximumMagnitude
     };
 
-    template <int N, RowNormalization Normalization = RowNormalization::SignedDiagonal>
+    /// The dense 19-mode replay owns a disjoint output block. Scale each
+    /// solved LU column on publication, retaining any nonfinite status until
+    /// all columns have passed the unscaled LU checks.
+    template <int N>
+    struct ReplayOutput
+    {
+        double *output;
+        const double *divisor;
+        bool bad = false;
+        DNDS_DEVICE_CALLABLE double &operator()(int i, int j) { return output[i * N + j]; }
+        DNDS_DEVICE_CALLABLE void StoreLU(int i, int j, double value)
+        {
+            const double scaled = value / divisor[j];
+            bad |= !std::isfinite(scaled);
+            (*this)(i, j) = scaled;
+        }
+    };
+
+    /// ReuseOutput allows intermediate writes while block is still needed.
+    /// It requires disjoint input and output as in the AmgX callback.
+    template <int N, RowNormalization Normalization = RowNormalization::SignedDiagonal, bool ReuseOutput = false>
     DNDS_DEVICE_CALLABLE InverseStatus InvertBlock(const double *block, double *output, InverseDetails *details = nullptr)
     {
         if (details)
             *details = {};
-        Direct::SmallDenseMatrix<N> matrix, inverse;
+        constexpr bool replay = ReuseOutput && N == 19 && Normalization == RowNormalization::MaximumMagnitude;
+        Direct::SmallPartialPivLU<N> lu;
+        Direct::SmallDenseMatrix<N> normalized;
+        auto &matrix = replay ? lu.factors : normalized;
         double divisor[N];
         bool any = false;
         for (int i = 0; i < N; ++i)
@@ -64,19 +87,35 @@ namespace DNDS::Direct::ScaledBlock
             return Success;
         }
         int truncated = 0;
-        if (!Direct::TrySmallLUInverse<N, false>(matrix, inverse))
+        Direct::SmallDenseMatrix<N> separate;
+        ReplayOutput<N> result{output, divisor};
+        if constexpr (replay)
+        {
+            if (Direct::TrySmallLUInverse<N, false>(matrix, result, lu))
+                return result.bad ? NonfiniteOutput : Success;
+            // LU consumes the single normalized workspace. Only the SVD
+            // fallback reloads it. Its right vectors may reuse the output.
+            if (details)
+                details->svd = true;
+            for (int i = 0; i < N; ++i)
+                for (int j = 0; j < N; ++j)
+                    matrix(i, j) = block[i * N + j] / divisor[i];
+            if (!Direct::SmallSVDInverse<N, false, true>(matrix, result, truncated, matrix, result))
+                return SVDNoConvergence;
+        }
+        else if (!Direct::TrySmallLUInverse<N, false>(matrix, separate))
         {
             if (details)
                 details->svd = true;
-            if (!Direct::SmallSVDInverse<N, false>(matrix, inverse, truncated))
+            if (!Direct::SmallSVDInverse<N, false>(matrix, separate, truncated))
                 return SVDNoConvergence;
-            if (details)
-                details->truncatedModes = truncated;
         }
+        if (details)
+            details->truncatedModes = truncated;
         for (int i = 0; i < N; ++i)
             for (int j = 0; j < N; ++j)
             {
-                const double x = inverse(i, j) / divisor[j];
+                const double x = (replay ? result(i, j) : separate(i, j)) / divisor[j];
                 if (!std::isfinite(x))
                     return NonfiniteOutput;
                 output[i * N + j] = x;

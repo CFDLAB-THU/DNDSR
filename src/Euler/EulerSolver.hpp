@@ -168,7 +168,7 @@ namespace DNDS::Euler
         [[nodiscard]] CFV::ReconstructionMaskView GetReconstructionMaskView() const
         {
             return reconstructionMask_.father
-                       ? CFV::ReconstructionMaskView{&reconstructionMask_, &reconstructionMaskedCells_}
+                       ? CFV::ReconstructionMaskView{std::cref(reconstructionMask_), std::cref(reconstructionMaskedCells_)}
                        : CFV::ReconstructionMaskView{};
         }
 

@@ -248,6 +248,12 @@ namespace DNDS::Cauchy
                                  "mesh_owned", "mesh_active", "mesh_fresh", "mesh_retired_pieces", "mesh_prolonged",
                                  "mesh_restricted", "initial_repair_iterations"})
             result.push_back({name, T::Integer});
+        for (const auto *name : OversetSizingProgress::totals)
+            result.push_back({name, T::Integer});
+        for (const auto *name : OversetSizingProgress::maxima)
+            result.push_back({name, T::Integer});
+        for (const auto *name : OversetSizingProgress::measures)
+            result.push_back({name, T::Real});
         for (const auto &name : EquationComponentNames(schema))
             result.push_back({"res_" + name, T::Real});
         if (stateBounds)
@@ -558,7 +564,10 @@ namespace DNDS::Cauchy
             row.Set("force_y", v[6]);
             row.Set("force_z", v[7]);
             row.Set("vr_sweeps", index(v[8]));
-            row.Set("vr_relative_update", v[9]);
+            // Fixed-count VR leaves the update norm unmeasured. Represent
+            // that case the same way as stage and nonlinear iteration rows.
+            if (v[9] != std::numeric_limits<real>::infinity())
+                row.Set("vr_relative_update", v[9]);
             if (_schema.family == "incompressibleACM")
             {
                 row.Set("continuity_rms", v[10]);
@@ -596,6 +605,12 @@ namespace DNDS::Cauchy
                     row.Set("overset_epoch", *m.oversetEpoch);
                     row.Set("overset_repartitioned", index(m.repartitioned));
                     row.Set("overset_migrated_fg_cells", m.migratedForegroundCells);
+                    for (size_t i = 0; i < m.sizing.sum.size(); ++i)
+                        row.Set(m.sizing.totals[i], m.sizing.sum[i]);
+                    for (size_t i = 0; i < m.sizing.peak.size(); ++i)
+                        row.Set(m.sizing.maxima[i], m.sizing.peak[i]);
+                    for (size_t i = 0; i < m.sizing.high.size(); ++i)
+                        row.Set(m.sizing.measures[i], m.sizing.high[i]);
                     if (_schema.family == "incompressibleACM")
                     {
                         row.Set("mapped_continuity_rms", m.initialRMS);

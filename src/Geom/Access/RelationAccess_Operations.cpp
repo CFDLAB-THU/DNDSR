@@ -99,7 +99,7 @@ namespace DNDS::Geom
     std::vector<MeshAdjacencyRead> MeshAdjacencyRead::AcquireAliases(const std::vector<AdjacencyDescriptor> &kinds,
                                                                      EntitySpace source, EntitySpace target, MeshAdjState state,
                                                                      const Runtime::Array<index> &owned,
-                                                                     const Runtime::Array<index> *ghost)
+                                                                     OptionalRef<const Runtime::Array<index>> ghost)
     {
         std::vector<MeshAdjacencyRead> result;
         if (kinds.empty())

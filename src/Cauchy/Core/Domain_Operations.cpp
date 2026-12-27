@@ -1,4 +1,6 @@
+#include "Cauchy/Discretization/SpatialBatch.hpp"
 #include "Cauchy/Core/Domain.hpp"
+#include "Cauchy/IO/CheckpointBatch.hpp"
 
 namespace DNDS::Cauchy
 {
@@ -21,7 +23,6 @@ namespace DNDS::Cauchy
     {
         std::reference_wrapper<Domain> domain;
         std::unique_ptr<IO::DomainCheckpointRead> candidate;
-        std::shared_ptr<FiniteVolume::ReconstructionState> traces;
         Data(Domain &owner, std::unique_ptr<IO::DomainCheckpointRead> value)
             : domain(owner), candidate(std::move(value)) {}
     };
@@ -79,6 +80,12 @@ namespace DNDS::Cauchy
                               "empty internal checkpoint candidate");
         return _data->candidate->trialEpoch;
     }
+    real Domain::InternalCheckpointCandidate::TrialDt() const
+    {
+        DNDS_check_throw_info(_data && _data->candidate,
+                              "empty internal checkpoint candidate");
+        return _data->candidate->trialDt;
+    }
 
     MPI_Comm Domain::Communicator() const
     {
@@ -98,17 +105,21 @@ namespace DNDS::Cauchy
     {
         return _state.trialEpoch.trial;
     }
-    void Domain::PrepareInterface(int coupledStage, bool reconstructed, real time)
+    SpatialInput Domain::InterfaceInput(int coupledStage, bool reconstructed, real time)
     {
         if (_state.stageGroup && _state.stageGroup->coupledStages == 2)
         {
-            PrepareCoupledInterface(coupledStage, reconstructed);
-            return;
+            DNDS_check_throw_info((coupledStage == 0 || coupledStage == 1) && _coupledMiddle,
+                                  "invalid coupled interface preparation");
+            if (reconstructed)
+                ActivateCoupledInterface(coupledStage);
+            auto &state = _state.timeStepper->GroupState(*_state.stageGroup, _state.trial, coupledStage);
+            auto &reconstruction = coupledStage == 0 ? *_coupledMiddle->state : *_state.reconstruction;
+            return {_problem.finiteVolume, state, reconstruction, *_execution.workspace,
+                    _state.stageGroup->times[size_t(coupledStage)]};
         }
         DNDS_check_throw_info(coupledStage == 0, "ordinary interface has only one stage slot");
-        _problem.finiteVolume.Execute(
-            _state.trial, *_state.reconstruction, *_execution.workspace,
-            _execution.Context(), reconstructed ? FiniteVolumeEvaluation::Reconstruction(time) : FiniteVolumeEvaluation::Sampling());
+        return {_problem.finiteVolume, _state.trial, *_state.reconstruction, *_execution.workspace, time};
     }
     InterfaceDonorPublication
     Domain::PublishInterfaceDonor(int coupledStage, bool prepared) const
@@ -144,8 +155,7 @@ namespace DNDS::Cauchy
                 mean = _execution.timePPWorkspace, coarse = std::move(coarse),
                 middle = std::move(middle), coupled, coupledStage](const BoundaryInputs &input)
         {
-            const auto published = coupled ? discrete.FreezeBoundaryInputs(input)
-                                           : discrete.AliasBoundaryInputs(input);
+            const auto published = discrete.AliasBoundaryInputs(input);
             if (coupled)
                 packets->coupled[size_t(coupledStage)] = published;
             discrete.SetBoundaryInputs(*work, published);
@@ -169,7 +179,9 @@ namespace DNDS::Cauchy
                 (!_state.timeStepper || _state.timeStepper->HasPendingTrial()),
             "domain has no complete candidate");
         auto data = std::make_unique<CandidateReservation::Data>(*this);
-        _execution.Synchronize();
+        // The stage controller retired the transfers. Only outstanding
+        // compute leases can still prevent candidate reservation.
+        _execution.ComputeStream().Record().WaitHost();
         try
         {
             data->destination =
@@ -205,8 +217,13 @@ namespace DNDS::Cauchy
     Domain::CheckpointCandidate Domain::PrepareCheckpoint(
         const std::string &path, const Json &resolved, CheckpointLoadMode mode)
     {
-        return CheckpointCandidate(std::make_unique<CheckpointCandidate::Data>(
-            *this, PrepareCheckpointRead(path, resolved, mode)));
+        return CheckpointBatch::Wrap(*this, PrepareCheckpointRead(path, resolved, mode));
+    }
+    Domain::CheckpointCandidate CheckpointBatch::Wrap(
+        Domain &domain, std::unique_ptr<IO::DomainCheckpointRead> input)
+    {
+        return Domain::CheckpointCandidate(std::make_unique<Domain::CheckpointCandidate::Data>(
+            domain, std::move(input)));
     }
     Domain::InternalCheckpointCandidate
     Domain::PrepareInternalCheckpoint(const std::string &path,
@@ -217,9 +234,7 @@ namespace DNDS::Cauchy
                 *this,
                 PrepareInternalCheckpointRead(path, resolved)));
     }
-    InterfaceDonorPublication
-    Domain::PrepareCheckpointInterfaceDonor(
-        CheckpointCandidate &candidate, bool reconstructed)
+    IO::DomainCheckpointRead &Domain::CheckpointInput(CheckpointCandidate &candidate)
     {
         DNDS_check_throw_info(
             candidate._data &&
@@ -227,51 +242,7 @@ namespace DNDS::Cauchy
                 candidate._data->candidate && candidate._data->candidate->trialClaim &&
                 !candidate._data->candidate->source,
             "interface donor requires this domain's unreserved checkpoint candidate");
-        auto &guess = candidate._data->candidate->equationGuess;
-        if (reconstructed)
-        {
-            // DITR consumes accepted traces before the first implicit group.
-            // Work on a separate candidate so a failed restore cannot warm
-            // the live reconstruction or replace the archived guess.
-            auto &traces = candidate._data->traces;
-            const auto &fv = _problem.finiteVolume;
-            if (!traces)
-            {
-                traces = fv.BuildReconstructionState(_state.trial);
-                if (guess)
-                {
-                    const auto &history = candidate._data->candidate->limitedVRHistory;
-                    fv.RestoreReconstructionGuess(*traces, *guess,
-                                                  history ? OptionalRef<const Runtime::Array<real>>(*history) : OptionalRef<const Runtime::Array<real>>{});
-                }
-            }
-            fv.Execute(_state.trial, *traces, *_execution.workspace, _execution.Context(),
-                       FiniteVolumeEvaluation::Reconstruction(candidate.Time()));
-            _execution.Synchronize();
-            return fv.PublishInterfaceDonor(_state.trial, *traces, *_execution.workspace, true);
-        }
-        const auto restored = _execution.ComputeStream().Record();
-        const auto exchange = [&](CFV::FVField &field)
-        {
-            _problem.finiteVolume.BindHalo(field)
-                .SubmitAfter(_execution.Engine(), _execution.CommunicationStream(), restored)
-                .Wait();
-        };
-        for (index iField = 0; iField < _state.trial.PhysicalFieldNumber(); ++iField)
-        {
-            exchange(_state.trial.PhysicalField(iField));
-            if (guess)
-                exchange(guess->PhysicalField(iField));
-        }
-        // Match the accepted-time predictor in Simulation::Advance. Direct P1
-        // publishes means here. It rebuilds gradients with stage-time packets
-        // when the next step prepares its first reconstruction.
-        if (guess)
-            return _problem.finiteVolume.PublishVariationalInterfaceDonor(_state.trial, *guess);
-        DNDS_check_throw_info(!_problem.finiteVolume.PolynomialReconstruction(),
-                              "missing variational checkpoint donor coefficients");
-        return _problem.finiteVolume.PublishInterfaceDonor(
-            _state.trial, *_state.reconstruction, *_execution.workspace, false);
+        return *candidate._data->candidate;
     }
     void Domain::ReserveCheckpoint(CheckpointCandidate &candidate,
                                    bool collectiveChecks)

@@ -23,6 +23,8 @@ The [stream resource ownership contract](architecture/StreamResourceOwnership.md
 describes shared CPU/CUDA contexts and safe lease retirement after engine close.
 
 The [profiling guide](guides/cuda_profiling.md) describes CPU and CUDA timeline ranges and how to interpret host and device timings.
+The [optional diagnostics](../scripts/diagnostics/README.md) cover Clang source checks,
+weak PTX data conflicts, Compute Sanitizer and allocation inspection.
 
 The [automatic A100 kernel defaults](dev/cauchy_a100_kernel_defaults.md) describe
 setup-time device/shape selection and explicit reproducibility overrides.
@@ -78,6 +80,7 @@ snapping and nonlinear checkpoints.
 | Mesh ownership, relation semantics, construction closure and ghost assembly | [Mesh connectivity and construction](architecture/MeshConnectivity.md) |
 | Single-root integer topology and Morton/Hilbert codes | [Dyadic tree geometry](architecture/DyadicTree.md) |
 | Adaptive Cartesian leaf mesh, split faces and CPU FV views | [Cartesian tree mesh](architecture/CartesianTreeMesh.md) |
+| Distributed wall archives, passive sources, construction cuts and material wall search | [Cartesian construction](guides/cartesian_construction.md) |
 | Independent analytic size fields and conservative region queries | [Analytic sizing](architecture/AnalyticSizing.md) |
 | Bare-BC CGNS selection and distributed surface ownership | [Boundary geometry](architecture/BoundaryGeometry.md) |
 | Root-frame polynomial moments and derivative transforms | [Cartesian polynomial arithmetic](architecture/CartesianPolynomial.md) |

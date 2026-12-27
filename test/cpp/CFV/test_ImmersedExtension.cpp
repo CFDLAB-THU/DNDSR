@@ -1,6 +1,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT
 #include "doctest.h"
 #include "CFV/Prepare/ImmersedExtension.hpp"
+#include "Geom/Cartesian/ImmersedGeometry.hpp"
 #include "DNDS/Runtime/Array/RowBuilder.hpp"
 #include "../Geom/BoundaryWallFixture.hpp"
 
@@ -12,6 +13,19 @@ namespace F = DNDS::CFV;
 using G::tPoint;
 using I = DNDS::index;
 static DNDS::MPIInfo mpi;
+
+namespace
+{
+    thread_local bool measureCenterQueries = false;
+    thread_local int centerReductions = 0;
+}
+
+extern "C" int MPI_Allreduce(const void *in, void *out, int count, MPI_Datatype type, MPI_Op op, MPI_Comm comm)
+{
+    if (measureCenterQueries)
+        ++centerReductions;
+    return PMPI_Allreduce(in, out, count, type, op, comm);
+}
 
 template <int dim>
 static void CheckFits()
@@ -61,6 +75,30 @@ static void CheckFits()
     if (mpi.rank == 0)
         sites = {site, point, intercept};
     const auto plan = F::ImmersedExtension::Prepare(space, mask, sites);
+    // A single payload route may serve several load slots. Repeated sites
+    // share donors on the wire but count those donors once in each slot.
+    F::ImmersedFitGroups groups;
+    groups.ends = {0, sites.size(), sites.size(), 2 * sites.size()};
+    auto twice = sites;
+    twice.insert(twice.end(), sites.begin(), sites.end());
+    const auto merged = F::ImmersedExtension::Prepare(space, mask, twice, nullptr, &groups);
+    REQUIRE(groups.counters.size() == 4);
+    CHECK(merged.Counters().uniqueDonors == plan.Counters().uniqueDonors);
+    CHECK(merged.Counters().remoteDonors == plan.Counters().remoteDonors);
+    for (int empty : {0, 2})
+    {
+        CHECK(groups.counters[empty].sites == 0);
+        CHECK(groups.counters[empty].uniqueDonors == 0);
+    }
+    for (int slot : {1, 3})
+    {
+        const auto &c = groups.counters[slot];
+        CHECK(c.sites == plan.Counters().sites);
+        CHECK(c.uniqueDonors == plan.Counters().uniqueDonors);
+        CHECK(c.remoteDonors == plan.Counters().remoteDonors);
+        CHECK(c.worstCondition == plan.Counters().worstCondition);
+        CHECK(c.maximumAmplification == plan.Counters().maximumAmplification);
+    }
     // Independent Cartesian derivative of the manufactured velocity at b.
     // The rate matches no-slip along the moving trajectory, not at fixed x.
     const auto derivative = [&](tPoint x, double side) -> tPoint
@@ -90,9 +128,26 @@ static void CheckFits()
         CHECK(result.size() == sites.size());
         const auto momentum = plan.ApplyMomentumRate(rate, result);
         CHECK(momentum.size() == sites.size());
+        if (!call)
+        {
+            // A pending producer on just the second input must reject the
+            // whole group. The first table remains available for retry.
+            auto alias = rate;
+            std::optional<R::Array<double>::WriteLease> busy;
+            if (!mpi.rank)
+                busy.emplace(alias.Write());
+            CHECK_THROWS(plan.ApplyWithMomentumRate(values, rate, nu));
+        }
+        const auto both = plan.ApplyWithMomentumRate(values, rate, nu);
+        REQUIRE(both.first.size() == sites.size());
+        REQUIRE(both.second.size() == sites.size());
         for (size_t i = 0; i < sites.size(); ++i)
         {
             const auto &v = result[i];
+            CHECK((both.first[i].velocity - v.velocity).squaredNorm() == 0);
+            CHECK((both.first[i].wallGradient - v.wallGradient).squaredNorm() == 0);
+            CHECK(both.first[i].pressure == v.pressure);
+            CHECK((both.second[i] - momentum[i]).squaredNorm() == 0);
             CHECK((momentum[i] - derivative(sites[i].target, sites[i].targetSide)).norm() < 1e-11);
             CHECK((v.velocity - velocity(sites[i].target, sites[i].targetSide)).norm() < 5e-13);
             CHECK((v.laplacian - lap).norm() < 1e-10);
@@ -238,6 +293,69 @@ TEST_CASE("a partially submerged face between independent centers keeps its two 
             ++count;
         }
     CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(count, mpi.comm) == 2);
+}
+
+TEST_CASE("immersed centers share classification rounds across imported bodies and poses")
+{
+    const auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    const auto tree = D::DistributedDyadicTree<2>::Uniform(context, 12, 4, D::SfcOrdering::Morton);
+    const auto space = C::CartesianCellSpace<2>::Build(C::CartesianTreeMesh<2>::Build(tree, {}));
+    BoundaryWallTest::Fixture fixture(mpi, 2, {{{.15625, .40625, 0}, {.28125, .53125, 0}, 23, false}});
+    G::CartesianInput::CartesianMeshSettings settings;
+    settings.wall.file = fixture.path;
+    settings.wall.bodies.push_back({23, 7, "body", {{-1, "Box0"}}});
+    const auto box = C::ImmersedSurface::Prepare(2, context, settings);
+    G::CartesianInput::CartesianMeshSettings analytic;
+    analytic.solids.push_back({31, 8, {}});
+    analytic.solids.front().region.center = {.5, .75, 0};
+    analytic.solids.front().region.radius = .09375;
+    const auto disk = C::ImmersedSurface::Prepare(2, context, analytic);
+    G::RigidPose right, up;
+    right.translation.x() = .5;
+    up.translation.y() = .0625;
+    using Sample = std::vector<C::ImmersedGeometryBody>;
+    const Sample initial{{std::cref(box), {}}};
+    const Sample mixed{{std::cref(box), up}, {std::cref(disk), {}}, {std::cref(box), right}};
+    // All point sets fit in one credit round. A separate classifier per
+    // sample or per imported surface would repeat the control reductions.
+    centerReductions = 0;
+    measureCenterQueries = true;
+    const auto single = C::ClassifyImmersedGeometry(space, initial, 0, 0);
+    measureCenterQueries = false;
+    const auto one = centerReductions;
+    CHECK(one > 0);
+    centerReductions = 0;
+    measureCenterQueries = true;
+    const C::ImmersedGeometry<2> interval(space, {initial, mixed}, {0, 0}, 0);
+    measureCenterQueries = false;
+    CHECK(centerReductions == one);
+    CHECK(interval.Phase(0).owner == single.owner);
+    const auto first = box.Classify(space, {});
+    const auto second = box.Classify(space, up);
+    const auto third = box.Classify(space, right);
+    const auto circle = disk.Classify(space, {});
+    for (size_t i = 0; i < first.size(); ++i)
+    {
+        CHECK(interval.Activity(0)[i] == first[i]);
+        const int owner = !second[i] ? 0 : !circle[i] ? 1
+                                       : !third[i]    ? 2
+                                                      : -1;
+        CHECK(interval.Phase(1).owner[i] == owner);
+        CHECK(interval.Activity(1)[i] == (owner == -1));
+        CHECK(interval.Support()[i] == bool(first[i] || owner == -1));
+    }
+    if (mpi.size > 1)
+    {
+        auto other = mixed;
+        if (mpi.rank == 0)
+            other.pop_back();
+        CHECK_THROWS(C::ClassifyImmersedGeometry(space, other, 0, 0));
+    }
+    settings.requiredFluidProbes.push_back({.25, .5, 0});
+    const auto guarded = C::ImmersedSurface::Prepare(2, context, settings);
+    const Sample guardedSample{{std::cref(guarded), {}}};
+    CHECK_THROWS(C::ClassifyImmersedGeometry(space, guardedSample, 0, 0));
+    CHECK(C::ClassifyImmersedGeometry(space, mixed, 0, 0).owner == interval.Phase(1).owner);
 }
 
 TEST_CASE("P1 wall projection, orientation and closure, including empty ranks")

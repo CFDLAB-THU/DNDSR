@@ -30,7 +30,7 @@ namespace DNDS::Cauchy
         point.molecularViscosity = molecularViscosity;
         point.cp = cp;
         point.gamma = gamma;
-        point.wallDistance = wallDistance;
+        point.wallDistance = DNDS::Physics::RANS::NumericalWallDistance(wallDistance);
         point.cellLength = cellLength;
         return point;
     }

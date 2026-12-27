@@ -53,31 +53,31 @@ namespace DNDS::Cauchy
         DNDS_check_throw_info(metrics.Device() == context.device, "mean-state metric placement differs");
         _data->metrics.emplace(std::move(metrics));
     }
-    NumericalStatus MeanStateCheck::Evaluate(R::EagerEngine &engine, const R::ExecutionStream &stream, const EquationDofs &state) const
+    NumericalStatus MeanStateCheck::Evaluate(R::LocalCompute compute, const EquationDofs &state) const
     {
-        return EvaluateImpl(engine, stream, state, {});
+        return EvaluateImpl(compute, state, {});
     }
-    void MeanStateCheck::Submit(R::EagerEngine &engine, const R::ExecutionStream &stream, const EquationDofs &state, IterationChecks &checks) const
+    void MeanStateCheck::Submit(R::LocalCompute compute, const EquationDofs &state, IterationChecks &checks) const
     {
-        (void)EvaluateImpl(engine, stream, state, std::ref(checks));
+        (void)EvaluateImpl(compute, state, std::ref(checks));
     }
-    NumericalStatus MeanStateCheck::EvaluateImpl(R::EagerEngine &engine, const R::ExecutionStream &stream, const EquationDofs &state, OptionalRef<IterationChecks> checks) const
+    NumericalStatus MeanStateCheck::EvaluateImpl(R::LocalCompute compute, const EquationDofs &state, OptionalRef<IterationChecks> checks) const
     {
         state.Validate();
         const auto retained = _data;
         const auto policy = retained->policy.View();
-        DNDS_check_throw_info(engine.Owns(stream) && stream.Context().device == retained->context.device &&
+        DNDS_check_throw_info(compute.Context().device == retained->context.device &&
                                   state.Device() == retained->context.device &&
                                   state.Space().Same(retained->space) && state.ComponentNumber() == policy.thermal.components,
                               "mean-state check stream, placement, space or width differs");
         Inputs inputs;
         const auto binding = AddInput(state, inputs);
-        const auto geometry = retained->metrics ? std::make_shared<CFV::FiniteVolumeRead>(retained->metrics->AcquireRead(stream.Context())) : nullptr;
+        const auto geometry = retained->metrics ? std::make_shared<CFV::FiniteVolumeRead>(retained->metrics->AcquireRead(compute.Context())) : nullptr;
         if (retained->context.device == R::Device::Host())
         {
             const auto status = std::make_shared<NumericalStatus>();
-            R::SubmitArrayBatch(engine, stream, [retained, geometry, binding, status](auto, auto input, auto, auto active)
-                                {
+            compute.SubmitArrayBatch([retained, geometry, binding, status](auto, auto input, auto, auto active)
+                                     {
                 const auto layout = binding.Layout(input);
                 if (geometry)
                     *status = geometry->VisitCells([&](auto cells) { return CPU::ValidateMeanState(layout.Descriptor(), retained->policy.View(), cells); });
@@ -89,14 +89,14 @@ namespace DNDS::Cauchy
                                     { return *status; });
                 return {};
             }
-            engine.Synchronize();
+            compute.Record().WaitHost();
             return *status;
         }
 #ifdef DNDS_USE_CUDA
         DNDS_check_throw_info(state.CoupledField().Owned().Layout().Kind() == R::RowLayoutKind::Table,
                               "CUDA mean-state check requires combined AoS");
-        R::SubmitArrayBatch(engine, stream, [retained, geometry, binding](auto context, auto input, auto, auto summary, auto active)
-                            {
+        compute.SubmitArrayBatch([retained, geometry, binding](auto context, auto input, auto, auto summary, auto active)
+                                 {
             if (geometry)
                 geometry->VisitCells([&](auto cells) { CUDA::AdmissibleMeans(context, Table(input[binding.firstSlot]), retained->policy.View(), summary, cells); });
             else
@@ -107,8 +107,8 @@ namespace DNDS::Cauchy
             checks->CaptureInvalidRow(IterationPhase::Candidate, row);
             return {};
         }
-        engine.Synchronize();
-        const auto host = retained->summary.To(R::Device::Host(), stream.Context());
+        compute.Record().WaitHost();
+        const auto host = retained->summary.To(R::Device::Host(), compute.Context());
         const auto read = host.Read();
         const auto result = read.View<R::FixedRows<1>>()(0, 0);
         return result.value == 1 ? NumericalStatus{} : NumericalStatus{NumericalError::InvalidState, 1, result.firstInvalid};

@@ -7,7 +7,9 @@ namespace DNDS::CFV::Detail
     {
         const auto geometry = metrics.AcquireRead(context);
         const auto boundaries = payload.boundaryFaces.Read(context);
-        const auto basis = payload.basis.Read(context);
+        std::optional<ImmersedRows::Read> immersed;
+        if (payload.immersed)
+            immersed.emplace(*payload.immersed, context);
         const auto radial = payload.radialParameters.Read(context);
         const auto weights = payload.radialBoundaryWeights.Read(context);
         const auto workers = payload.sorWorkers.Read(context);
@@ -26,17 +28,17 @@ namespace DNDS::CFV::Detail
                 view.geometry = metric;
                 view.bank = bank.View();
                 if (sweep) view.sweep = sweep->View();
-                view.boundaryFaces = boundaries.View();
-                view.basis = basis.View();
-                view.radialParameters = radial.View();
-                view.radialBoundaryWeights = weights.View();
-                const auto ranges = workers.template View<Runtime::FixedRows<1>>();
-                const auto order = positions.template View<Runtime::FixedRows<1>>();
+                view.boundaryFaces = Geom::ReadGeometryRows<1>(boundaries);
+                view.radialParameters = Geom::ReadGeometryRows<1>(radial);
+                view.radialBoundaryWeights = Geom::ReadGeometryRows<4>(weights);
+                if (immersed) view.immersed = immersed->View();
+                const auto ranges = Geom::ReadGeometryRows<1>(workers);
+                const auto order = Geom::ReadGeometryRows<1>(positions);
                 view.workers = {ranges.data, ranges.RowCount()};
                 view.coreFirstPosition = {order.data, order.RowCount()};
                 view.coreCount = payload.sorCoreCount;
                 Runtime::Array<CartesianReconstructionLaunchView<dim>> host(Runtime::RowLayout::Dense(1, 1));
-                { auto write = host.Write(); write.View()(0, 0) = view; }
+                { auto write = host.Write(); write.template View<Runtime::FixedRows<1, 1>>()(0, 0) = view; }
                 payload.launchDescriptor = context.device == Runtime::Device::Host() ? host : host.To(context.device, context);
             } });
     }

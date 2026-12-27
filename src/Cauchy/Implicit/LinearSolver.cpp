@@ -1,5 +1,15 @@
 #include "Cauchy/Config/LinearProvider.hpp"
 #include "Cauchy/Implicit/LinearSolver.hpp"
+#include "Cauchy/Implicit/LinearPreparation.hpp"
+#include "Cauchy/Discretization/SpatialPreparation.hpp"
+#include "DNDS/MPI/ControlRanks.hpp"
+#include "DNDS/MPI/GroupDescriptions.hpp"
+#include "Geom/Setup/PreparationBatch.hpp"
+#include "Cauchy/Implicit/NonlinearIteration.hpp"
+#include "Cauchy/Implicit/LinearBatch.hpp"
+#include "Cauchy/Implicit/CorrectionBatch.hpp"
+#include "Cauchy/Multigrid/PolynomialMultigrid.hpp"
+#include "Cauchy/Implicit/NonlinearNormSum.hpp"
 #include "Cauchy/Implicit/IterationChecks.hpp"
 #include "Cauchy/Config/CUDAKernelDefaults.hpp"
 #include "DNDS/Diagnostics/Timeline.hpp"
@@ -28,6 +38,8 @@ namespace DNDS::Cauchy
 {
     namespace R = Runtime;
     namespace A = Algebra;
+    using Detail::LinearBatch;
+    using Detail::LinearRounds;
     namespace
     {
         /// Opt-in controller diagnosis. Local clocks only, no extra MPI or
@@ -213,6 +225,7 @@ namespace DNDS::Cauchy
             using AlgebraAdapter = Detail::LinearSolverAlgebra<Operations>;
             using GMRES = Linear::StateGMRES<Field, AlgebraAdapter>;
             using Ops = Operations;
+            using Profile = LinearProfile;
             std::shared_ptr<LinearProblemContext> problem;
             MPIInfo mpi;
             LinearSolveSettings settings;
@@ -232,73 +245,16 @@ namespace DNDS::Cauchy
             struct Input
             {
                 Field field; // Retained allocation/shape handles, not a facade address.
-                MPI_Comm comm = MPI_COMM_NULL;
-                struct Slot
-                {
-                    R::TransferBinding binding;
-                    std::optional<R::TransferOperation> operation;
-                };
-                std::vector<Slot> slots;
-                bool active = false;
+                std::vector<R::TransferBinding> slots;
             };
             std::vector<Input> inputs;
-            /// Slots are retained at binding time. Await imports each managed
-            /// completion into the compute lane; dropping the public handles
-            /// does not block or release active payload owners. The enclosing
-            /// operator schedule drains before returning. A partially posted
-            /// launch failure aborts, never attempts distributed recovery.
-            class Exchange
-            {
-                OptionalRef<Input> _input;
-                void Retire() noexcept
-                {
-                    if (!_input)
-                        return;
-                    for (auto &slot : _input->slots)
-                        slot.operation.reset();
-                    _input->active = false;
-                    _input.Reset();
-                }
-
-            public:
-                Exchange(Input &input, const OperatorSchedule &schedule) : _input(input)
-                {
-                    DNDS_check_throw_info(!input.active, "linear halo is already active");
-                    input.active = true;
-                    try
-                    {
-                        for (auto &slot : input.slots)
-                            slot.operation.emplace(schedule.BeginAfterCompute(slot.binding));
-                    }
-                    catch (...)
-                    {
-                        MPI::AbortIfSolverFailure("Cauchy linear operation failed");
-                        // A first binding's coordinated admission rejection has
-                        // no active payload. Never wait on earlier fields when
-                        // another binding fails after this exchange has posted.
-                        for (const auto &slot : input.slots)
-                            if (slot.operation)
-                                MPI::Abort(input.comm, "linear halo launch failed after an earlier field posted");
-                        input.active = false;
-                        throw;
-                    }
-                }
-                Exchange(const Exchange &) = delete;
-                Exchange &operator=(const Exchange &) = delete;
-                Exchange(Exchange &&other) noexcept : _input(std::exchange(other._input, OptionalRef<Input>{})) {}
-                ~Exchange() { Retire(); }
-                void Await(const OperatorSchedule &schedule)
-                {
-                    if (!_input)
-                        return;
-                    for (auto &slot : _input->slots)
-                        schedule.Await(*slot.operation);
-                    Retire();
-                }
-            };
             bool failed = false;
             std::vector<real> inverseComponentScales;
             mutable LinearProfile profile;
+            static int ProductPrefixes(const LinearSolveSettings &settings)
+            {
+                return settings.method == "gmres" ? settings.subspace + 1 : int(settings.stopping != "fixedCount");
+            }
             StateLinearSolverData(std::shared_ptr<LinearProblemContext> matrix, const Field &prototype, LinearSolveSettings controls, LinearExecution policy)
                 : problem(std::move(matrix)), mpi(problem->Space().Communicator()), settings(std::move(controls)), execution(policy),
                   old(Ops::NewVector(prototype)), next(Ops::NewVector(prototype)), forward(Ops::NewVector(prototype)), action(Ops::NewVector(prototype)), residual(Ops::NewVector(prototype))
@@ -340,15 +296,6 @@ namespace DNDS::Cauchy
                 if (prototype.Device() != R::Device::Host())
                     reductions = std::make_unique<A::LocalProductWorkspace>(index(prototype.Space().OwnedRows()), Ops::Width(prototype),
                                                                             settings.subspace + 1, prototype.Device());
-                if (reductions)
-                {
-                    auto values = reductions->Results();
-                    const int prefixes = settings.method == "gmres" ? settings.subspace + 1 : int(settings.stopping != "fixedCount");
-                    for (int count = 1; count <= prefixes; ++count)
-                        productSums.push_back(collectives.BindInPlace<real>(values.Storage(), 0, count, R::Reduction::Sum));
-                    if (execution.collectiveChecks)
-                        finiteMinimum = collectives.BindInPlace<real>(values.Storage(), 0, 1, R::Reduction::Min);
-                }
                 if (settings.method == "gmres")
                     gmres = std::make_unique<GMRES>(prototype, settings.subspace, algebra);
                 else
@@ -371,6 +318,18 @@ namespace DNDS::Cauchy
                     problem->PrepareDiagonalInverse(compute.Context(), settings.cudaDiagonalInverse == "guardedLU"
                                                                            ? CUDADiagonalInverse::GuardedLU
                                                                            : CUDADiagonalInverse::BatchedSVD);
+            }
+            // Resident route binding includes collective setup. All ranks
+            // must first finish local matrix and workspace allocation.
+            void BindProducts()
+            {
+                if (!reductions)
+                    return;
+                auto values = reductions->Results();
+                for (size_t i = 0; i < productSums.size(); ++i)
+                    productSums[i] = collectives.BindInPlace<real>(values.Storage(), 0, index(i + 1), R::Reduction::Sum);
+                if (execution.collectiveChecks)
+                    finiteMinimum = collectives.BindInPlace<real>(values.Storage(), 0, 1, R::Reduction::Min);
             }
             template <class F>
             void Stage(F &&run) const
@@ -398,74 +357,20 @@ namespace DNDS::Cauchy
                 work.incrementBytes += problem->Space().GhostRows() * problem->Components() * sizeof(real);
                 return *found;
             }
-            void Apply(Field &input, Field &output)
-            {
-                const LinearProfile::Scope timing(profile, LinearProfile::Action);
-                auto engine = compute.LockEngine();
-                OperatorSchedule schedule(engine, compute, communication, execution.overlap);
-                auto exchange = Exchange(Halo(input), schedule);
-                if (execution.overlap)
-                    problem->SubmitApply(engine, compute, input, output, LinearRegion::Core);
-                exchange.Await(schedule);
-                problem->SubmitApply(engine, compute, input, output, execution.overlap ? LinearRegion::HaloDependent : LinearRegion::All);
-                Stage([&]
-                      { schedule.Join(); });
-            }
-            void Sweep(const Field &rhs, Field &input, Field &output, bool knownZero)
-            {
-                const LinearProfile::Scope timing(profile, LinearProfile::SGS);
-                // Iteration scopes outlive the schedule, including exceptional
-                // draining of accepted work. No worker enters MPI.
-                std::optional<Iteration> iteration;
-                auto engine = compute.LockEngine();
-                OperatorSchedule schedule(engine, compute, communication, execution.overlap);
-                std::optional<Exchange> exchange;
-                if (!knownZero)
-                    exchange.emplace(Halo(input), schedule);
-                schedule.Submit([&]
-                                {
-                if (knownZero)
-                    iteration.emplace(problem->BeginSGSZero(rhs, forward, output, settings.exchangeBetweenSweeps));
-                else
-                    iteration.emplace(problem->BeginSGS(rhs, input, forward, output, settings.exchangeBetweenSweeps));
-                if (knownZero) iteration->Lower();
-                else if (execution.overlap) iteration->Lower(LinearRegion::Core); });
-                if (!knownZero)
-                {
-                    exchange->Await(schedule);
-                    schedule.Submit([&]
-                                    { iteration->Lower(execution.overlap ? LinearRegion::HaloDependent : LinearRegion::All); });
-                }
-                if (settings.exchangeBetweenSweeps)
-                {
-                    // Deliberately exposed middle exchange. Portable MPI must
-                    // observe the completed forward producer before posting.
-                    Stage([&]
-                          { schedule.Join(); });
-                    Exchange(Halo(forward), schedule).Await(schedule);
-                }
-                schedule.Submit([&]
-                                { iteration->Upper(); iteration->Finish(); });
-                Stage([&]
-                      { schedule.Join(); });
-            }
-            void JacobiSweep(const Field &rhs, Field &input, Field &output, bool knownZero, bool pendingInverse = false)
+            /// These matrix kernels only consume already ordered local fields.
+            /// The caller separates core work from halo-dependent work.
+            void Jacobi(const Field &rhs, Field &input, Field &output, bool knownZero, bool pendingInverse, LinearRegion region)
             {
                 const TimelineScope timeline("Cauchy/Linear/JacobiSweep");
                 const LinearKernelOptions options{settings.cudaJacobiMapping == "componentGroup", pendingInverse};
                 auto &first = settings.jacobiLocalSweeps == 2 ? forward : output;
                 auto engine = compute.LockEngine();
-                OperatorSchedule schedule(engine, compute, communication, execution.overlap);
                 if (knownZero)
-                    problem->SubmitJacobiZero(engine, compute, rhs, first, LinearRegion::All, options);
+                    problem->SubmitJacobiZero(engine, compute, rhs, first, region, options);
                 else
-                {
-                    auto exchange = Exchange(Halo(input), schedule);
-                    if (execution.overlap)
-                        problem->SubmitJacobi(engine, compute, rhs, input, first, LinearRegion::Core, options);
-                    exchange.Await(schedule);
-                    problem->SubmitJacobi(engine, compute, rhs, input, first, execution.overlap ? LinearRegion::HaloDependent : LinearRegion::All, options);
-                }
+                    problem->SubmitJacobi(engine, compute, rhs, input, first, region, options);
+                if (region == LinearRegion::Core)
+                    return;
                 if (settings.jacobiLocalSweeps == 2)
                 {
                     // Stream ordering completes the first sweep. The second reads
@@ -488,9 +393,6 @@ namespace DNDS::Cauchy
                             ++iField; });
                     problem->SubmitJacobi(engine, compute, rhs, forward, output, LinearRegion::All, options);
                 }
-                // Submission retains all operands. The caller observes numerical
-                // status at its solve/norm boundary, not after each local sweep.
-                // Real MPI routes still establish their controller-ready edge.
             }
             void ApplyILU(const Field &rhs, Field &output)
             {
@@ -503,71 +405,14 @@ namespace DNDS::Cauchy
                                 { matrix->ApplyILU(source, scratch, target); });
                 schedule.Join(); // Synchronous preconditioner return boundary.
             }
-            void Precondition(const Field &rhs, Field &output)
-            {
-                if (localAMG)
-                {
-                    auto engine = compute.LockEngine();
-                    localAMG->Apply(engine, compute, Ops::Owned(rhs), Ops::Owned(output));
-                }
-                else if (cpuAMG)
-                {
-                    auto engine = compute.LockEngine();
-                    cpuAMG->Apply(engine, rhs, output);
-                }
-                else if (settings.preconditioner == "jacobi")
-                {
-                    // Fixed one/two local sweeps from zero. No remote values
-                    // or changing tolerance enter this linear preconditioner.
-                    JacobiSweep(rhs, old, output, true);
-                }
-                else if (settings.preconditioner == "ilu")
-                {
-                    if (settings.iluPreconditionerCorrections == 1)
-                    {
-                        Stage([&]
-                              { ApplyILU(rhs, output); });
-                        return;
-                    }
-                    // Every application begins at zero, preserving a fixed
-                    // linear preconditioner for ordinary left GMRES. No outer
-                    // nonlinear RHS or changing stopping policy lives here.
-                    Stage([&]
-                          { ApplyILU(rhs, old); });
-                    for (int correction = 1; correction < settings.iluPreconditionerCorrections; ++correction)
-                    {
-                        Apply(old, action);
-                        Stage([&]
-                              {
-                            algebra.LinearCombination(residual, real(1), rhs, real(-1), action);
-                            ApplyILU(residual, action);
-                            algebra.LinearCombination(next, real(1), old, real(1), action);
-                            algebra.Copy(old, next); });
-                    }
-                    Stage([&]
-                          { algebra.Copy(output, old); });
-                }
-                else
-                {
-                    // First sweep consumes no old array. Only later sweeps
-                    // populate old from the preceding complete result.
-                    for (int sweep = 0; sweep < settings.sgsSweeps; ++sweep)
-                    {
-                        Sweep(rhs, old, next, sweep == 0);
-                        if (sweep + 1 < settings.sgsSweeps)
-                            Stage([&]
-                                  { algebra.Copy(old, next); });
-                    }
-                    Stage([&]
-                          { algebra.Copy(output, next); });
-                }
-            }
             void ApplyLocalPreconditioner(const Field &rhs, Field &output)
             {
                 if (localAMG)
                 {
                     auto engine = compute.LockEngine();
                     localAMG->Apply(engine, compute, Ops::Owned(rhs), Ops::Owned(output));
+                    if (execution.projectCycle)
+                        execution.projectCycle(engine, compute, Ops::Owned(output));
                 }
                 else if (cpuAMG)
                 {
@@ -606,15 +451,20 @@ namespace DNDS::Cauchy
                             reductions->SubmitProduct(engine, compute, Ops::Owned(x), Ops::Owned(*probes[i]), i);
                         }
                         engine.Synchronize();
-                        productSums.at(probes.size() - 1)->Submit(engine, compute).WaitHost();
-                        local = reductions->ReadResults(index(probes.size()), compute.Context());
                     }
                     else
                     {
                         engine.Synchronize();
                         local = Ops::LocalProducts(x, probes, inverseComponentScales);
                     } });
-                if (!reductions)
+                if (reductions)
+                {
+                    auto engine = compute.LockEngine();
+                    productSums.at(probes.size() - 1)->Submit(engine, compute).WaitHost();
+                    Stage([&]
+                          { local = reductions->ReadResults(index(probes.size()), compute.Context()); });
+                }
+                else
                     collectives.template Reduce<R::Reduction::Sum>(SpanView<real>{local.data(), index(local.size())});
                 return local;
             }
@@ -629,9 +479,8 @@ namespace DNDS::Cauchy
                     {
                         reductions->SubmitFinite(engine, compute, Ops::Owned(x));
                         engine.Synchronize();
-                        if (finiteMinimum)
-                            finiteMinimum->Submit(engine, compute).WaitHost();
-                        valid = reductions->ReadResults(1, compute.Context())[0] == 1;
+                        if (!finiteMinimum)
+                            valid = reductions->ReadResults(1, compute.Context())[0] == 1;
                     }
                     else
                     {
@@ -639,7 +488,13 @@ namespace DNDS::Cauchy
                         valid = Ops::LocalFinite(x);
                     } });
                 if (finiteMinimum)
+                {
+                    auto engine = compute.LockEngine();
+                    finiteMinimum->Submit(engine, compute).WaitHost();
+                    Stage([&]
+                          { valid = reductions->ReadResults(1, compute.Context())[0] == 1; });
                     return valid;
+                }
                 if (execution.collectiveChecks)
                     valid = collectives.template Value<R::Reduction::Min>(valid);
                 else if (!valid)
@@ -657,312 +512,168 @@ namespace DNDS::Cauchy
                                                          "linear input has an active access or pending completion"); });
             }
             const Field &Solution() const { return gmres ? gmres->Solution() : *solution; }
-            Linear::LinearIterationReport Solve(
-                const Field &rhs, OptionalRef<const Field> initialGuess,
-                const std::vector<real> &componentScales, OptionalRef<IterationChecks> checks = {})
+            struct MatrixAccess
             {
-                const TimelineScope timeline("Cauchy/Linear/Solve");
-                struct FinishProfile
-                {
-                    LinearProfile &profile;
-                    int rank;
-                    ~FinishProfile() { profile.Record(rank); }
-                } finish{profile, mpi.rank};
-                const LinearProfile::Scope totalTiming(profile, LinearProfile::Total);
-                auto &data = *this;
                 std::optional<R::Array<real>::ReadLease> diagonal;
                 std::optional<LinearProblemContext::OffDiagonalReadAccess> offDiagonal;
-                data.Stage([&]
-                           {
-            DNDS_check_throw_info(!data.failed, "linear workspace failed; rebuild it before reuse");
-            DNDS_check_throw_info(componentScales.empty() || index(componentScales.size()) == problem->Components(),
-                                  "linear component scale width differs");
-            std::vector<real> inverse;
-            inverse.reserve(componentScales.size());
-            for (const auto scale : componentScales)
+            };
+            void Prepare(const Field &rhs, OptionalRef<const Field> initialGuess, const std::vector<real> &componentScales,
+                         OptionalRef<IterationChecks> checks, MatrixAccess &access)
             {
-                DNDS_check_throw_info(std::isfinite(scale) && scale > 0 && std::isfinite(1 / scale), "invalid linear component scale");
-                inverse.push_back(1 / scale);
-            }
-            inverseComponentScales = std::move(inverse);
-            if (reductions) reductions->SetInverseScales(inverseComponentScales, compute.Context());
-            data.problem->Validate(); rhs.Validate();
-            Ops::CheckCompatible(data.old, rhs);
-            DNDS_check_throw_info(!checks || (data.settings.method == "jacobi" && data.settings.stopping == "fixedCount" && !initialGuess),
-                                  "queued linear checks require a fixed zero-start Jacobi solve");
-            if (!checks) CheckIdle(rhs, false);
-            Ops::VisitFields(rhs, [&](const auto &field)
-            {
-                DNDS_check_throw_info(!A::Detail::Overlaps(field.Owned().Storage(), data.problem->Diagonal().Storage()) &&
-                    (!data.problem->HasAssembledOffDiagonal() || !A::Detail::Overlaps(field.Owned().Storage(), data.problem->OffDiagonal().Values().Storage())),
-                    "linear RHS aliases matrix storage");
-            });
-            if (initialGuess)
-            {
-                Ops::CheckCompatible(rhs, *initialGuess);
-                CheckIdle(*initialGuess, false);
-            }
-            for (const auto &input : data.inputs)
-            {
-                input.field.Validate();
-                if (!checks) CheckIdle(input.field, true);
-                Ops::RequireDistinct(rhs, input.field);
-            }
-            if (!checks)
-            {
-                diagonal.emplace(data.problem->Diagonal().Read(data.compute.Context()));
-                offDiagonal.emplace(data.problem->ReadOffDiagonal(data.compute.Context()));
-            }
-            if (data.localAMG)
-            {
-                auto engine = data.compute.LockEngine();
-                data.localAMG->Update(engine, data.compute, *data.problem);
-            }
-            else if (data.cpuAMG)
-            {
-                auto engine = data.compute.LockEngine();
-                data.cpuAMG->Update(engine, *data.problem);
-            }
-            else if (UsesILU(data.settings))
-            {
-                const LinearProfile::Scope timing(data.profile, LinearProfile::Factor);
-                if (!data.problem->ILUFactorsCurrent()) data.problem->FactorizeILU();
-            }
-            else
-            {
-                const TimelineScope preparationTimeline("Cauchy/Linear/InvertDiagonal");
-                auto engine = data.compute.LockEngine();
-                // A second solver can prepare this shared problem on another
-                // stream between solves. Restore this solver's binding before
-                // submission. The common same-stream path reuses its workspace.
-                data.problem->PrepareDiagonalInverse(data.compute.Context(),
-                                                     data.settings.cudaDiagonalInverse == "guardedLU"
-                                                         ? CUDADiagonalInverse::GuardedLU
-                                                         : CUDADiagonalInverse::BatchedSVD);
-                data.problem->SubmitInvertDiagonal(engine, data.compute, data.settings.diagonalInverseRefinement);
-                // Numerical preparation observation, shared by inline/worker
-                // and device execution. The Krylov loop never consumes an
-                // unobserved inverse; only compact status crosses from CUDA.
-                if (checks)
+                auto &data = *this;
+                auto &[diagonal, offDiagonal] = access;
+                DNDS_check_throw_info(!data.failed, "linear workspace failed; rebuild it before reuse");
+                DNDS_check_throw_info(componentScales.empty() || index(componentScales.size()) == problem->Components(),
+                                      "linear component scale width differs");
+                std::vector<real> inverse;
+                inverse.reserve(componentScales.size());
+                for (const auto scale : componentScales)
                 {
-                    data.problem->QueueInverseCheck(data.compute, *checks);
-                    checks->PublishAfterObservation([matrix = data.problem] { matrix->ObserveDiagonalInverse(); });
+                    DNDS_check_throw_info(std::isfinite(scale) && scale > 0 && std::isfinite(1 / scale), "invalid linear component scale");
+                    inverse.push_back(1 / scale);
+                }
+                inverseComponentScales = std::move(inverse);
+                if (reductions)
+                    reductions->SetInverseScales(inverseComponentScales, compute.Context());
+                data.problem->Validate();
+                rhs.Validate();
+                Ops::CheckCompatible(data.old, rhs);
+                DNDS_check_throw_info(!checks || (data.settings.method == "jacobi" && data.settings.stopping == "fixedCount" && !initialGuess),
+                                      "queued linear checks require a fixed zero-start Jacobi solve");
+                if (!checks)
+                    CheckIdle(rhs, false);
+                Ops::VisitFields(rhs, [&](const auto &field)
+                                 { DNDS_check_throw_info(!A::Detail::Overlaps(field.Owned().Storage(), data.problem->Diagonal().Storage()) &&
+                                                             (!data.problem->HasAssembledOffDiagonal() || !A::Detail::Overlaps(field.Owned().Storage(), data.problem->OffDiagonal().Values().Storage())),
+                                                         "linear RHS aliases matrix storage"); });
+                if (initialGuess)
+                {
+                    Ops::CheckCompatible(rhs, *initialGuess);
+                    CheckIdle(*initialGuess, false);
+                }
+                for (const auto &input : data.inputs)
+                {
+                    input.field.Validate();
+                    if (!checks)
+                        CheckIdle(input.field, true);
+                    Ops::RequireDistinct(rhs, input.field);
+                }
+                if (!checks)
+                {
+                    diagonal.emplace(data.problem->Diagonal().Read(data.compute.Context()));
+                    offDiagonal.emplace(data.problem->ReadOffDiagonal(data.compute.Context()));
+                }
+                if (data.localAMG)
+                {
+                    auto engine = data.compute.LockEngine();
+                    data.localAMG->Update(engine, data.compute, *data.problem);
+                }
+                else if (data.cpuAMG)
+                {
+                    auto engine = data.compute.LockEngine();
+                    data.cpuAMG->Update(engine, *data.problem);
+                }
+                else if (UsesILU(data.settings))
+                {
+                    const LinearProfile::Scope timing(data.profile, LinearProfile::Factor);
+                    if (!data.problem->ILUFactorsCurrent())
+                        data.problem->FactorizeILU();
                 }
                 else
                 {
-                    engine.Synchronize();
-                    data.problem->ObserveDiagonalInverse();
+                    const TimelineScope preparationTimeline("Cauchy/Linear/InvertDiagonal");
+                    auto engine = data.compute.LockEngine();
+                    // A second solver can prepare this shared problem on another
+                    // stream between solves. Restore this solver's binding before
+                    // submission. The common same-stream path reuses its workspace.
+                    data.problem->PrepareDiagonalInverse(data.compute.Context(),
+                                                         data.settings.cudaDiagonalInverse == "guardedLU"
+                                                             ? CUDADiagonalInverse::GuardedLU
+                                                             : CUDADiagonalInverse::BatchedSVD);
+                    data.problem->SubmitInvertDiagonal(engine, data.compute, data.settings.diagonalInverseRefinement);
+                    // Numerical preparation observation, shared by inline/worker
+                    // and device execution. The Krylov loop never consumes an
+                    // unobserved inverse; only compact status crosses from CUDA.
+                    if (checks)
+                    {
+                        data.problem->QueueInverseCheck(data.compute, *checks);
+                        checks->PublishAfterObservation([matrix = data.problem]
+                                                        { matrix->ObserveDiagonalInverse(); });
+                    }
+                    else
+                    {
+                        engine.Synchronize();
+                        data.problem->ObserveDiagonalInverse();
+                    }
+                }
+                {
+                    auto engine = data.compute.LockEngine();
+                    data.problem->ResetQueuedActionStatus(engine, data.compute);
                 }
             }
+            void Finish(const Linear::LinearIterationReport &report, OptionalRef<IterationChecks> checks)
             {
+                auto &data = *this;
+                // One explicit host decision boundary, not a drain in
+                // each evaluated action. Failed device rows cannot be
+                // hidden by a later successful kernel or finite scratch.
                 auto engine = data.compute.LockEngine();
-                data.problem->ResetQueuedActionStatus(engine, data.compute);
-            } });
-                try
+                data.problem->CheckQueuedActions(engine, data.compute, checks);
+                if (!checks)
+                    engine.Synchronize();
+                ++data.work.solves;
+                data.work.iterations += report.iterations;
+                data.profile.RecordSolve(data.mpi.rank, data.settings, report);
+            }
+            void QueueFinite(const Field &x, OptionalRef<IterationChecks> checks)
+            {
+                auto &data = *this;
+                auto engine = data.compute.LockEngine();
+                if (data.reductions)
                 {
-                    const auto finish = [&](auto report)
-                    {
-                        // One explicit host decision boundary, not a drain in
-                        // each evaluated action. Failed device rows cannot be
-                        // hidden by a later successful kernel or finite scratch.
-                        auto engine = data.compute.LockEngine();
-                        data.problem->CheckQueuedActions(engine, data.compute, checks);
-                        if (!checks)
-                            engine.Synchronize();
-                        ++data.work.solves;
-                        data.work.iterations += report.iterations;
-                        data.profile.RecordSolve(data.mpi.rank, data.settings, report);
-                        return report;
-                    };
-                    if (data.gmres)
-                        return finish(data.gmres->Solve(rhs, [&](Field &x, Field &y)
-                                                        { data.Apply(x, y); }, [&](const Field &x, Field &y)
-                                                        { data.Precondition(x, y); }, [&](const Field &x, const auto &probes)
-                                                        { return data.Products(x, probes); }, {data.settings.maxIterations, data.settings.relativeTolerance, data.settings.absoluteTolerance, data.settings.residualCheckInterval}, initialGuess.Get()));
-                    auto &x = *data.solution;
-                    const bool localCorrection = data.settings.method == "ilu" || data.settings.method == "amgx" || data.settings.method == "amg";
-                    const bool directFirstCorrection = !initialGuess && localCorrection && data.settings.stopping == "fixedCount";
-                    data.Stage([&]
-                               {
-                const LinearProfile::Scope timing(data.profile, LinearProfile::Algebra);
-                if (initialGuess) algebra.CopyGuess(x, *initialGuess);
-                else if (data.settings.method != "sgs" && data.settings.method != "jacobi" && !directFirstCorrection) Clear(x); });
-                    Linear::LinearIterationReport report;
-                    // Defect formation is independent of stopping/reporting:
-                    // fixed-count ILU/AmgX need it only before later corrections.
-                    const auto formDefect = [&]
-                    {
-                        data.Apply(x, data.action);
-                        ++report.operatorApplications;
-                        data.Stage([&]
-                                   { const LinearProfile::Scope timing(data.profile, LinearProfile::Algebra);
-                                     algebra.LinearCombination(data.residual, real(1), rhs, real(-1), data.action); });
-                    };
-                    const auto correct = [&]
-                    {
-                        if (directFirstCorrection && report.iterations == 0)
-                        {
-                            // x0 is analytic zero: neither owned nor ghost
-                            // storage is read. Publish P_local(b) directly,
-                            // avoiding clear, zero+correction and next->x copy.
-                            data.Stage([&]
-                                       { const LinearProfile::Scope timing(data.profile, (data.localAMG || data.cpuAMG) ? LinearProfile::AMG : LinearProfile::Triangular);
-                                         data.ApplyLocalPreconditioner(rhs, x); });
-                            ++report.preconditionerApplications;
-                            ++report.iterations;
-                            return;
-                        }
-                        if (localCorrection)
-                        {
-                            // Stationary defect correction, with frozen local
-                            // factors/cycles: x_next = x + P_local (b - A*x).
-                            // A*x establishes its halo; the local factor/cycle
-                            // application has no communication or Krylov history.
-                            const auto &defect = !initialGuess && report.iterations == 0 ? rhs : data.residual;
-                            data.Stage([&]
-                                       {
-                                {
-                                    const LinearProfile::Scope timing(data.profile, (data.localAMG || data.cpuAMG) ? LinearProfile::AMG : LinearProfile::Triangular);
-                                    data.ApplyLocalPreconditioner(defect, data.action);
-                                }
-                                const LinearProfile::Scope timing(data.profile, LinearProfile::Algebra);
-                                algebra.LinearCombination(data.next, real(1), x, real(1), data.action); });
-                            ++report.preconditionerApplications;
-                        }
-                        else if (data.settings.method == "jacobi")
-                        {
-                            data.JacobiSweep(rhs, x, data.next, !initialGuess && report.iterations == 0);
-                            report.jacobiSweeps += data.settings.jacobiLocalSweeps;
-                            report.jacobiInputExchanges += bool(initialGuess) || report.iterations != 0;
-                        }
-                        else
-                            data.Sweep(rhs, x, data.next, !initialGuess && report.iterations == 0);
-                        data.Stage([&]
-                                   { const LinearProfile::Scope timing(data.profile, LinearProfile::Algebra); algebra.Copy(x, data.next); });
-                        ++report.iterations;
-                    };
-                    if (data.settings.stopping == "fixedCount")
-                    {
-                        if (data.settings.method == "jacobi")
-                        {
-                            // Keep public solution storage and persistent halo
-                            // bindings stable. Alternate prebound slots instead
-                            // of copying a full field after every correction.
-                            auto current = std::ref(x), destination = std::ref(data.next);
-                            while (report.iterations < data.settings.maxIterations)
-                            {
-                                data.JacobiSweep(rhs, current.get(), destination.get(),
-                                                 !initialGuess && report.iterations == 0, bool(checks));
-                                std::swap(current, destination);
-                                report.jacobiSweeps += data.settings.jacobiLocalSweeps;
-                                report.jacobiInputExchanges += bool(initialGuess) || report.iterations != 0;
-                                ++report.iterations;
-                            }
-                            if (report.iterations % 2)
-                                data.Stage([&]
-                                           { algebra.Copy(x, current.get()); });
-                        }
-                        else
-                        {
-                            while (report.iterations < data.settings.maxIterations)
-                            {
-                                if (localCorrection && (initialGuess || report.iterations != 0))
-                                    formDefect();
-                                correct();
-                            }
-                        }
-                        if (!initialGuess && report.iterations == 0)
-                            data.Stage([&]
-                                       { algebra.Fill(x, 0); }); // Return a real zero answer if no sweep ran.
-                        if (checks)
-                        {
-                            auto engine = data.compute.LockEngine();
-                            if (data.reductions)
-                            {
-                                data.reductions->SubmitFinite(engine, data.compute, Ops::Owned(x));
-                                checks->CaptureFinite(IterationPhase::Linear, data.reductions->Results());
-                            }
-                            else
-                                Ops::VisitFields(x, [&](const auto &field)
-                                                 {
+                    data.reductions->SubmitFinite(engine, data.compute, Ops::Owned(x));
+                    checks->CaptureFinite(IterationPhase::Linear, data.reductions->Results());
+                }
+                else
+                    Ops::VisitFields(x, [&](const auto &field)
+                                     {
                                     auto status = std::make_shared<NumericalStatus>();
                                     R::SubmitArrays(engine, data.compute, [status](auto, auto rows)
                                         { *status = CPU::RequireFiniteRows(rows, rows.Width()); }, R::Read(field.Owned()));
                                     checks->CaptureHost(IterationPhase::Linear, [status] { return *status; }); });
-                            report.usable = true; // Provisional until IterationChecks::Observe.
-                        }
-                        else
-                            report.usable = data.Finite(x);
-                        report.stop = report.usable ? Linear::LinearStop::FixedCount : Linear::LinearStop::NonFinite;
-                        return finish(report); // Residual diagnostics stay unevaluated (NaN).
-                    }
-                    const auto norm = [&](const Field &field)
-                    { ++report.innerProductBatches; return std::sqrt(data.Products(field, {&field})[0]); };
-                    const real normB = norm(rhs), target = std::max(data.settings.absoluteTolerance, data.settings.relativeTolerance * normB);
-                    const auto residual = [&]
-                    { formDefect(); return norm(data.residual); };
-                    report.initialTrueResidual = report.trueResidual = initialGuess ? residual() : normB;
-                    while (std::isfinite(report.trueResidual) && report.trueResidual > target && report.iterations < data.settings.maxIterations)
-                    {
-                        correct();
-                        // Dynamic stopping is an explicit host observation
-                        // boundary. Between checks the correction sequence is
-                        // fixed. ILU/AmgX still need b-A*x to compute the next
-                        // correction, but need not reduce/observe that norm.
-                        if (report.iterations % data.settings.residualCheckInterval == 0 ||
-                            report.iterations == data.settings.maxIterations)
-                            report.trueResidual = residual();
-                        else if (localCorrection)
-                            formDefect();
-                    }
-                    report.converged = std::isfinite(report.trueResidual) && report.trueResidual <= target;
-                    if (!initialGuess && report.iterations == 0 && (data.settings.method == "sgs" || data.settings.method == "jacobi"))
-                        data.Stage([&]
-                                   { algebra.Fill(x, 0); });
-                    report.stop = !std::isfinite(report.trueResidual) ? Linear::LinearStop::NonFinite : report.converged ? Linear::LinearStop::Converged
-                                                                                                                         : Linear::LinearStop::IterationLimit;
-                    report.usable = report.stop != Linear::LinearStop::NonFinite && std::isfinite(norm(x));
-                    if (!report.usable)
-                    {
-                        report.converged = false;
-                        report.stop = Linear::LinearStop::NonFinite;
-                    }
-                    return finish(report);
-                }
-                catch (...)
-                {
-                    MPI::AbortIfSolverFailure("Cauchy linear operation failed");
-                    data.failed = true;
-                    throw;
-                }
             }
         };
-        template <class Data>
-        std::shared_ptr<Data> PrepareSolver(std::shared_ptr<LinearProblemContext> problem, const typename Data::Field &prototype,
-                                            const LinearSolver::HaloBinder &bindHalo, LinearSolveSettings settings, LinearExecution execution)
+
+        struct SolverControls
         {
-            using Field = typename Data::Field;
+            std::array<int64_t, 23> integers;
+            std::array<real, 2> tolerances;
+        };
+
+        /// Local resolution shared by standalone and controller-owned setup.
+        template <class Data>
+        SolverControls ValidateSolver(const std::shared_ptr<LinearProblemContext> &problem, const typename Data::Field &prototype,
+                                      bool hasBinder, LinearSolveSettings &settings, const LinearExecution &execution)
+        {
             using Ops = typename Data::Ops;
-            DNDS_check_throw_info(problem && problem->Space().Distributed(), "linear solver needs a distributed problem context");
-            const MPIInfo mpi(problem->Space().Communicator());
-            MPI::LocalStage(mpi, [&]
-                            {
             settings.cudaDiagonalInverse = ResolveAutomaticCUDAInverse(settings.cudaDiagonalInverse, prototype.Device());
-            problem->Validate(); prototype.Validate();
+            problem->Validate();
+            prototype.Validate();
             DNDS_check_throw_info(prototype.Space().Same(problem->Space()) && Ops::Width(prototype) == problem->Components() && prototype.Device() == problem->Device(),
                                   "linear solver prototype differs from its problem");
             if (prototype.Device() != R::Device::Host())
             {
                 DNDS_check_throw_info(prototype.Device().space == R::MemorySpace::CUDA &&
-                    DeviceLinearProvider(EffectiveLinearProvider(settings)),
-                    "CUDA linear profile requires Jacobi, AmgX defect correction or GMRES with Jacobi/AmgX; SGS/ILU have no device fallback");
+                                          DeviceLinearProvider(EffectiveLinearProvider(settings)),
+                                      "CUDA linear profile requires Jacobi, AmgX defect correction or GMRES with Jacobi/AmgX; SGS/ILU have no device fallback");
                 DNDS_check_throw_info(Ops::Width(prototype) >= 4 && Ops::Width(prototype) <= 7 &&
-                    Ops::Owned(prototype).Layout().Kind() == R::RowLayoutKind::Table, "CUDA linear profile requires combined AoS with 4 to 7 components");
+                                          Ops::Owned(prototype).Layout().Kind() == R::RowLayoutKind::Table,
+                                      "CUDA linear profile requires combined AoS with 4 to 7 components");
             }
             DNDS_check_throw_info(!UsesAMG(settings) || (problem->Device().space == R::MemorySpace::CUDA &&
-                problem->HasAssembledOffDiagonal() && Algebra::AmgXPreconditioner::Available()),
-                "AmgX requires the compiled single-device provider and an assembled CUDA matrix");
-            DNDS_check_throw_info(bindHalo && (KnownLinearProvider(settings.method) || settings.method == "gmres") &&
+                                                         problem->HasAssembledOffDiagonal() && Algebra::AmgXPreconditioner::Available()),
+                                  "AmgX requires the compiled single-device provider and an assembled CUDA matrix");
+            DNDS_check_throw_info(hasBinder && (KnownLinearProvider(settings.method) || settings.method == "gmres") &&
                                       (settings.stopping == "residual" || (settings.stopping == "fixedCount" && settings.method != "gmres")) &&
                                       KnownLinearProvider(settings.preconditioner) && settings.maxIterations >= 0 && settings.residualCheckInterval > 0 &&
                                       settings.subspace > 0 && settings.subspace < INT_MAX && settings.sgsSweeps > 0 && settings.iluFill >= -1 && settings.iluFill <= 5 &&
@@ -980,7 +691,7 @@ namespace DNDS::Cauchy
                                       std::isfinite(settings.absoluteTolerance) && settings.absoluteTolerance >= 0,
                                   "invalid linear solver controls");
             DNDS_check_throw_info((!settings.exchangeBetweenSweeps || EffectiveLinearProvider(settings) == "sgs"),
-                                  "inter-scan exchange requires SGS"); });
+                                  "inter-scan exchange requires SGS");
             const std::array<int64_t, 23> integers{settings.method == "gmres" ? 1 : settings.method == "ilu"  ? 2
                                                                                 : settings.method == "jacobi" ? 3
                                                                                 : settings.method == "amgx"   ? 4
@@ -998,9 +709,57 @@ namespace DNDS::Cauchy
                                                                                    : settings.iluOrdering == "metis"      ? 4
                                                                                                                           : 0,
                                                    settings.iluPreconditionerCorrections, settings.jacobiLocalSweeps, settings.residualCheckInterval, int(prototype.Device().space), settings.diagonalInverseRefinement, settings.cudaDiagonalInverse == "guardedLU", settings.cudaJacobiMapping == "componentGroup", settings.amgxAggregateSize, settings.amgMaxLevels};
-            auto lowest = integers, highest = integers;
-            const std::array<real, 2> tolerances{settings.relativeTolerance, settings.absoluteTolerance};
-            auto lowTolerance = tolerances, highTolerance = tolerances;
+            return {integers, {settings.relativeTolerance, settings.absoluteTolerance}};
+        }
+
+        template <class Data>
+        std::shared_ptr<Data> AllocateSolver(const std::shared_ptr<LinearProblemContext> &problem, const typename Data::Field &prototype,
+                                             const LinearSolveSettings &settings, const LinearExecution &execution,
+                                             bool coordinated = false)
+        {
+            auto data = std::make_shared<Data>(problem, prototype, settings, execution);
+            if (data->reductions && !coordinated)
+                data->productSums.resize(Data::ProductPrefixes(settings));
+            data->inputs.reserve(size_t(settings.subspace) + 4);
+            if (UsesILU(settings))
+                problem->PrepareILUStructure(settings.iluFill, settings.iluCoreFirst, {}, settings.iluOrdering);
+            return data;
+        }
+
+        /// Both binders follow this order, including the mutable Krylov basis
+        /// and the distinct scratch vectors used for a second local sweep.
+        template <class Data, class Visit>
+        void VisitSolverInputs(Data &data, Visit &&visit)
+        {
+            const auto &settings = data.settings;
+            if (data.gmres)
+                data.gmres->VisitOperatorInputs([&](auto &field)
+                                                { visit(field, "cauchy-linear-gmres"); });
+            else
+                visit(*data.solution, "cauchy-linear-solution");
+            if (settings.method == "jacobi")
+                visit(data.next, "cauchy-linear-next");
+            if (EffectiveLinearProvider(settings) == "sgs")
+            {
+                visit(data.old, "cauchy-linear-old");
+                visit(data.forward, "cauchy-linear-forward");
+            }
+            else if (settings.method == "gmres" && settings.preconditioner == "ilu" && settings.iluPreconditionerCorrections > 1)
+                visit(data.old, "cauchy-linear-old");
+        }
+
+        template <class Data>
+        std::shared_ptr<Data> PrepareSolver(std::shared_ptr<LinearProblemContext> problem, const typename Data::Field &prototype,
+                                            const LinearSolver::HaloBinder &bindHalo, LinearSolveSettings settings, LinearExecution execution)
+        {
+            using Ops = typename Data::Ops;
+            DNDS_check_throw_info(problem && problem->Space().Distributed(), "linear solver needs a distributed problem context");
+            const MPIInfo mpi(problem->Space().Communicator());
+            SolverControls controls;
+            MPI::LocalStage(mpi, [&]
+                            { controls = ValidateSolver<Data>(problem, prototype, bool(bindHalo), settings, execution); });
+            auto lowest = controls.integers, highest = controls.integers;
+            auto lowTolerance = controls.tolerances, highTolerance = controls.tolerances;
             MPI::AllreduceInPlace<MPI::Reduction::Min>(lowest, mpi.comm);
             MPI::AllreduceInPlace<MPI::Reduction::Max>(highest, mpi.comm);
             MPI::AllreduceInPlace<MPI::Reduction::Min>(lowTolerance, mpi.comm);
@@ -1009,35 +768,18 @@ namespace DNDS::Cauchy
             Ops::Agree(prototype, mpi.comm);
             std::shared_ptr<Data> data;
             MPI::LocalStage(mpi, [&]
-                            {
-            data = std::make_shared<Data>(problem, prototype, settings, execution);
-            data->inputs.reserve(size_t(settings.subspace) + 4);
-            if (UsesILU(settings)) problem->PrepareILUStructure(settings.iluFill, settings.iluCoreFirst, {}, settings.iluOrdering); });
-            const auto bind = [&](Field &field)
-            {
-                typename Data::Input input{Ops::Alias(field), mpi.comm, {}};
+                            { data = AllocateSolver<Data>(problem, prototype, settings, execution); });
+            data->BindProducts();
+            VisitSolverInputs(*data, [&](auto &field, const char *)
+                              {
                 MPI::LocalStage(mpi, [&]
                                 {
-                index count = 0;
-                Ops::VisitFields(field, [&](auto &) { ++count; });
-                input.slots.reserve(size_t(count)); });
+                    index count = 0;
+                    Ops::VisitFields(field, [&](auto &) { ++count; });
+                    data->inputs.push_back({Ops::Alias(field), {}});
+                    data->inputs.back().slots.reserve(size_t(count)); });
                 Ops::VisitFields(field, [&](auto &part)
-                                 { input.slots.push_back({bindHalo(part), {}}); });
-                data->inputs.push_back(std::move(input));
-            };
-            if (data->gmres)
-                data->gmres->VisitOperatorInputs(bind);
-            else
-                bind(*data->solution);
-            if (settings.method == "jacobi")
-                bind(data->next);
-            if (EffectiveLinearProvider(settings) == "sgs")
-            {
-                bind(data->old);
-                bind(data->forward);
-            }
-            else if (settings.method == "gmres" && settings.preconditioner == "ilu" && settings.iluPreconditionerCorrections > 1)
-                bind(data->old);
+                                 { data->inputs.back().slots.push_back(bindHalo(part)); }); });
             return data;
         }
     }
@@ -1049,8 +791,237 @@ namespace DNDS::Cauchy
     struct DofLinearSolver::Data : StateLinearSolverData<DofLinearOperations>
     {
         Runtime::SessionAccess session;
+        bool coordinated = false;
         using StateLinearSolverData::StateLinearSolverData;
     };
+
+    std::vector<std::unique_ptr<DofLinearSolver>> LinearPreparation::Build(
+        const MPIInfo &control, std::vector<std::optional<Input>> inputs)
+    {
+        using Data = DofLinearSolver::Data;
+        std::vector<std::unique_ptr<DofLinearSolver>> result;
+        std::vector<MPI::GroupDescription> descriptions;
+        std::vector<size_t> members, products;
+        MPI::LocalStage(control, [&]
+                        {
+            DNDS_check_throw_info(inputs.size() <= size_t(INT_MAX/4), "too many independent linear slots");
+            result.resize(inputs.size());
+            descriptions.resize(inputs.size());
+            for(size_t k=0;k<inputs.size();++k)
+                if(auto &request=inputs[k])
+                {
+                    auto &in=*request;
+                    DNDS_check_throw_info(in.problem && in.problem->Space().Distributed() &&
+                        in.plan.Metrics().Space().Same(in.problem->Space()), "linear solver needs the domain row space");
+                    const MPIInfo group(in.problem->Space().Communicator());
+                    const auto flags=ValidateSolver<Data>(in.problem,in.prototype,true,in.settings,in.execution);
+                    const bool nccl=in.execution.reductions && in.execution.reductions->UsesNCCL();
+                    const auto policy=nlohmann::ordered_json{
+                        MPI::ControlRanks(group.comm,group.size,control.comm), flags.integers,flags.tolerances,
+                        int(in.problem->DiagonalMode()),nccl,in.coordinated}.dump();
+                    descriptions[k]={group.size,group.rank==0,EquationBindingDescriptor(in.prototype,policy)};
+                    members.push_back(k);
+                    if(!in.coordinated && in.prototype.Device()!=R::Device::Host() &&
+                        (Data::ProductPrefixes(in.settings) || in.execution.collectiveChecks))
+                        products.push_back(k);
+                } }, "another rank rejected independent linear controls");
+
+        // Even ranks with no local domain participate. The extent is agreed
+        // before the first variable-size collective and gates empty protocols.
+        const int count = int(inputs.size());
+        std::array<int, 4> schedule{count, -count, int(!members.empty()), int(!products.empty())};
+        MPI::AllreduceInPlace<MPI::Reduction::Max>(schedule, control.comm);
+        DNDS_check_throw_info(schedule[0] == -schedule[1], "independent linear slot counts differ");
+        if (!schedule[2])
+            return result;
+        MPI::AgreeGroupDescriptions(control, descriptions);
+
+        std::vector<std::vector<SpatialPreparation::Halo>> halos;
+        MPI::LocalStage(control, [&]
+                        {
+            halos.resize(inputs.size());
+            for(auto k:members)
+            {
+                const auto &in=*inputs[k];
+                auto data=AllocateSolver<Data>(in.problem,in.prototype,in.settings,in.execution,in.coordinated);
+                data->coordinated=in.coordinated;
+                VisitSolverInputs(*data,[&](EquationDofs &field,const char *role)
+                                  {
+                    auto &operand=data->inputs.emplace_back(Data::Input{field.NumericAlias(),{}});
+                    operand.slots.reserve(size_t(field.PhysicalFieldNumber()));
+                    DofLinearOperations::VisitFields(field,[&](auto &part)
+                                                     { halos[k].push_back({in.plan,part,role}); });
+                });
+                // References point into the heap-owned solver and Krylov
+                // vectors. Keep each owner fixed until all bindings retire.
+                result[k].reset(new DofLinearSolver(std::move(data)));
+            } }, "independent linear allocation failed on another rank");
+
+        // Standalone domains use resident product bindings. Coordinated
+        // solves retain local scratch but combine all ready prefixes through
+        // LinearRounds::products. Their finite checks join controller admission.
+        if (schedule[3])
+            Geom::Setup::PrepareGroups(control, products, [&](size_t k)
+                                       { result[k]->_data->BindProducts(); }, "linear product binding failed on another group");
+        auto bindings = SpatialPreparation::BindHalos(control, halos);
+        MPI::LocalStage(control, [&]
+                        {
+            for(auto k:members)
+            {
+                size_t position=0;
+                for(auto &operand:result[k]->_data->inputs)
+                    for(index part=0;part<operand.field.PhysicalFieldNumber();++part)
+                        operand.slots.push_back(std::move(bindings[k].at(position++)));
+                DNDS_check_throw_info(position==bindings[k].size(),"unclaimed independent linear halo");
+            } }, "independent linear halo installation failed on another rank");
+        return result;
+    }
+
+    struct IndependentLinearSystems::Data
+    {
+        CorrectionBatch corrections;
+        std::vector<index> local;
+        std::shared_ptr<R::CommunicationContext> control;
+        PolynomialBatch cycles;
+        std::vector<LinearRounds> levels;
+        std::vector<bool> scaleLevel;
+        std::unique_ptr<PackedSums> scales;
+        Data(const SimulationConfig &config, const DomainPlacement &placement, std::shared_ptr<RankExecution> rank, std::vector<index> components)
+            : corrections(config, placement, rank), local(placement.LocalDomains()),
+              control(placement.ControlContext()->WithPreflight(config.CheckLocalBatches())), cycles(config), levels(cycles.Depth() + 1),
+              scaleLevel(levels.size())
+        {
+            NumericalParticipants participants(placement.ControlContext()->WithPreflight(config.CheckTransferBatches()),
+                                               local.empty() ? std::nullopt : std::optional(rank->Device()),
+                                               config.Domains().front().settings.execution.nonlinearReduction == "nccl");
+            corrections.Bind(participants);
+            // Admission already compared every resolved level. Even a rank
+            // outside domain zero can use this global schedule. Only fields,
+            // convergence and membership remain per slot.
+            const auto &fine = config.Domains().front().settings.implicit;
+            for (index l = 0; l <= cycles.Depth(); ++l)
+            {
+                auto &plan = levels[l];
+                plan.rank = rank;
+                plan.slots = config.Domains().size();
+                const auto &resolved = l ? fine.ResolveCoarseLevel(l) : fine;
+                plan.settings = NonlinearDetail::ResolveLinear(resolved);
+                scaleLevel[l] = plan.settings.method == "gmres" && resolved.linear.componentScaling == "meanState";
+            }
+            // All levels have the same equation layout. Agree the widths
+            // once, including on control-only ranks. The table can be reused
+            // because each smoother consumes its own scales before returning.
+            const bool scaled = std::find(scaleLevel.begin(), scaleLevel.end(), true) != scaleLevel.end();
+            if (scaled)
+                MPI::AllreduceInPlace<MPI::Reduction::Max>(MPI::ContiguousView<index>{components.data(), components.size()}, control->Communicator());
+            if (!participants.Participates())
+                return;
+            if (scaled)
+            {
+                std::vector<PackedSums::Slot> shape;
+                for (index i = 0; i < placement.DomainNumber(); ++i)
+                    shape.push_back({components.at(i) + 1, index(placement.Group(i).ranks.size())});
+                scales = std::make_unique<PackedSums>(participants, rank->Device(), std::move(shape));
+            }
+            for (auto &plan : levels)
+            {
+                plan.control = participants.Context()->WithPreflight(config.CheckLocalBatches());
+                plan.transfers = participants.Context();
+                const auto &q = plan.settings;
+                if (q.method != "gmres" && q.stopping == "fixedCount")
+                    continue;
+                std::vector<PackedSums::Slot> slots;
+                for (index i = 0; i < placement.DomainNumber(); ++i)
+                    slots.push_back({q.method == "gmres" ? q.subspace + 1 : 1, index(placement.Group(i).ranks.size())});
+                plan.products = std::make_unique<PackedSums>(participants, rank->Device(), std::move(slots));
+            }
+        }
+    };
+    IndependentLinearSystems::IndependentLinearSystems(const SimulationConfig &config, const DomainPlacement &placement, std::shared_ptr<RankExecution> rank, std::vector<index> components)
+        : _data(std::make_unique<Data>(config, placement, std::move(rank), std::move(components))) {}
+    IndependentLinearSystems::~IndependentLinearSystems() = default;
+    void IndependentLinearSystems::SetLimits(const ImplicitSettings &settings)
+    {
+        for (size_t l = 0; l < _data->levels.size(); ++l)
+        {
+            const auto &limits = l ? settings.ResolveCoarseLevel(index(l)).linear : settings.linear;
+            auto &q = _data->levels[l].settings;
+            q.maxIterations = limits.iterations;
+            q.relativeTolerance = limits.relativeTolerance;
+            q.absoluteTolerance = limits.absoluteTolerance;
+        }
+    }
+    void IndependentLinearSystems::Correct(const std::vector<DomainLinearRows> &rows, SpatialBatch &spatial)
+    {
+        auto &d = *_data;
+        if (!d.cycles.Depth())
+            return CorrectLevel(rows, 0);
+        d.cycles.Execute(rows, d.local, spatial, d.corrections,
+                         [this](const auto &ready, index level)
+                         { CorrectLevel(ready, level); });
+    }
+    void IndependentLinearSystems::CorrectLevel(const std::vector<DomainLinearRows> &rows, index level)
+    {
+        auto &d = *_data;
+        auto &plan = d.levels.at(level);
+        std::vector<std::vector<real>> scales(rows.size());
+        if (d.scaleLevel.at(level))
+        {
+            std::vector<PackedSums::Contribution> parts;
+            for (size_t k = 0; k < rows.size(); ++k)
+                if (const auto &lane = rows[k].independent; lane && lane->scaling)
+                    parts.push_back({size_t(d.local[k]), lane->scaling->Local()});
+            PackedSums::CombineBatch(*d.control, d.scales.get(), *plan.rank, parts);
+        }
+        d.corrections.Forecast(rows, level);
+        LinearBatch<DofLinearSolver::Data> batch(plan);
+        std::vector<const EquationDofs *> increments(rows.size());
+        d.control->LocalStage([&]
+                              {
+            DNDS_check_throw_info(d.local.size()==rows.size(),"independent correction membership changed");
+            for(size_t k=0;k<rows.size();++k)
+            {
+                const auto &r=rows[k];
+                if(!r.correction) continue;
+                const auto &system=r.independent.value();
+                auto &solver=*system.solver._data;
+                DNDS_check_throw_info(&system.matrix==solver.problem.get() && solver.settings.maxIterations==plan.settings.maxIterations &&
+                                      solver.settings.relativeTolerance==plan.settings.relativeTolerance &&
+                                      solver.settings.absoluteTolerance==plan.settings.absoluteTolerance,
+                                      "stale independent linear controls or matrix");
+                if(system.scaling)
+                {
+                    DNDS_check_throw_info(d.scaleLevel.at(level) && d.scales,"missing mean-state scale reduction for this level");
+                    system.scaling->Publish(d.scales->Read(d.local[k]));
+                    scales[k]=system.observe();
+                }
+                r.assemble(system.matrix,{});
+                batch.Add(d.local[k],solver,r.defect,{},scales[k],system.checks);
+                increments[k]=&solver.Solution();
+            } }, "independent Jacobian preparation failed");
+        std::exception_ptr error;
+        if (plan.control)
+        {
+            try
+            {
+                batch.Run();
+            }
+            catch (...)
+            {
+                MPI::AbortIfSolverFailure("independent linear solve failed");
+                error = std::current_exception();
+            }
+        }
+        // Rejoin CUDA control-only ranks before any correction is published.
+        d.control->LocalStage([&]
+                              {if(error) std::rethrow_exception(error); }, "independent linear solve rejected");
+        d.corrections.Apply(rows, increments);
+        size_t active = 0;
+        for (size_t k = 0; k < rows.size(); ++k)
+            if (increments[k])
+                rows[k].apply(*increments[k], batch.Report(active++));
+    }
+
     LinearSolver::LinearSolver(std::shared_ptr<LinearProblemContext> problem, const Field &prototype, const HaloBinder &bindHalo,
                                LinearSolveSettings settings, LinearExecution execution)
         : _data(PrepareSolver<Data>(std::move(problem), prototype, bindHalo, std::move(settings), execution)) {}
@@ -1074,16 +1045,27 @@ namespace DNDS::Cauchy
         const std::vector<real> &componentScales)
     {
         DNDS_check_throw_info(_data, "linear solver was moved");
-        auto session = _data->session.Acquire();
-        return _data->Solve(rhs, initialGuess, componentScales);
+        return LinearBatch<Data>::Single(*_data, rhs, initialGuess, componentScales);
+    }
+    Linear::LinearIterationReport LinearSolver::SolveCombined(
+        const Field &rhs, const std::shared_ptr<RankExecution> &rank, const std::shared_ptr<R::CommunicationContext> &transfers)
+    {
+        DNDS_check_throw_info(_data && rank && transfers, "missing combined linear execution resources");
+        // A graph has one stopping decision and one set of scalar products.
+        // Its halo admission belongs to the numerical participants, including
+        // those with zero graph rows. CUDA control-only ranks rejoin later.
+        LinearRounds rounds;
+        rounds.rank = rank;
+        rounds.transfers = transfers;
+        return LinearBatch<Data>::Single(*_data, rhs, {}, {}, {}, std::move(rounds));
     }
     Linear::LinearIterationReport DofLinearSolver::Solve(
         const EquationDofs &rhs, OptionalRef<const EquationDofs> initialGuess,
         const std::vector<real> &componentScales, OptionalRef<IterationChecks> checks)
     {
         DNDS_check_throw_info(_data, "linear solver was moved");
-        auto session = _data->session.Acquire();
-        return _data->Solve(rhs, initialGuess, componentScales, checks);
+        DNDS_check_throw_info(!_data->coordinated, "independent matrix requires its linear batch");
+        return LinearBatch<Data>::Single(*_data, rhs, initialGuess, componentScales, checks);
     }
     static void UpdateSolveLimits(LinearSolveSettings &settings, index maxIterations, real relativeTolerance, real absoluteTolerance)
     {

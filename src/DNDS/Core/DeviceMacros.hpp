@@ -55,3 +55,12 @@
 #    define DNDS_RESTRICT
 #    define DNDS_FORCEINLINE
 #endif
+
+/// Inline a host/device definition in headers and require inlining in CUDA
+/// translation units. Reserve this for small accessors and measured call
+/// boundaries. Large numerical routines can incur register and code-size costs.
+#if defined(__CUDACC__)
+#    define DNDS_HD_INLINE DNDS_DEVICE_CALLABLE __forceinline__
+#else
+#    define DNDS_HD_INLINE DNDS_DEVICE_CALLABLE inline
+#endif

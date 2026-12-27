@@ -7,6 +7,11 @@
 
 namespace DNDS::Geom
 {
+    namespace Cartesian
+    {
+        class CartesianCellNumbering;
+        class CartesianSpaceBatch;
+    }
     struct UnstructuredMesh;
     class LegacyFieldBridge;
     class MeshAdjacencyRead;
@@ -24,6 +29,8 @@ namespace DNDS::Geom
     class EntitySpace
     {
         friend struct UnstructuredMesh;
+        friend struct BoundaryExtractionBatch;
+        friend class NativeMeshExtraction;
         friend class LegacyFieldBridge;
         friend class MeshAdjacencyRead;
         template <class T>
@@ -31,9 +38,13 @@ namespace DNDS::Geom
         friend class UnstructuredMeshState;
         friend class NativeMeshTransition;
         friend class NativeMeshAssembler;
+        friend struct SerialMeshIngress;
+        friend struct OwnedSpaces;
         friend struct NativeMeshOutput;
         friend struct NativeMeshSerialOutput;
         friend class AdjacencyRegistry;
+        friend class Cartesian::CartesianCellNumbering;
+        friend class Cartesian::CartesianSpaceBatch;
         friend class RelationPeriodicBits;
 
         EntityKind _kind{};
@@ -56,6 +67,9 @@ namespace DNDS::Geom
         // Construct maps only after the public entry has collectively validated
         // kind/count/source. Sibling creation must not agree the inputs twice.
         static EntitySpace CreateOwnedMaps(EntityKind kind, MPIInfo mpi, index owned);
+        /// Used when every group member detaches its ghost rows.
+        EntitySpace WithoutGhosts() const;
+        EntitySpace WithGhostMap(std::shared_ptr<OffsetAscendIndexMapping> ghost) const;
         // MeshAdjacencyRead owns read leases for both numbering epochs, so
         // these private map operations need no generation mutex per incidence.
         // Public descriptor queries still validate on every call.
@@ -150,6 +164,10 @@ namespace DNDS::Geom
         /// Use an explicit congruent context and its immutable safety policy.
         /// Mapping/epoch and peer order are retained, not rediscovered.
         Runtime::RowTransferPlan BuildRowTransferPlan(std::shared_ptr<Runtime::CommunicationContext> context) const;
+        /// Local description for grouped setup. The caller must enforce one
+        /// entity kind per slot and admit the result through KnownGroups.
+        /// Peer IDs are ranks in the congruent entity-space communicator.
+        Runtime::RowTransferPlan::KnownRows DescribeRowTransfer(const Runtime::CommunicationContext &context) const;
     };
 
     class EntitySpace::NumberingRead

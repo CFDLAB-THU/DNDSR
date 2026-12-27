@@ -13,8 +13,10 @@ namespace DNDS::Algebra::CUDA
      * this leaf allocates nothing and performs no host observation or atomics.
      * Numerical floating-point sums have their own reduction/order contract.
      */
+    // Characteristic and limiter diagnostics both instantiate the same
+    // final reduction. Keep each CUDA entry local to its launch unit.
     template <int Threads, bool CountNonzero, class Input, class Output>
-    __global__ void CountRows(Input input, Output output)
+    static __global__ void CountRows(Input input, Output output)
     {
         static_assert(Threads > 0 && (Threads & (Threads - 1)) == 0);
         __shared__ index counts[Threads];

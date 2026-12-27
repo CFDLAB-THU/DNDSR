@@ -118,17 +118,10 @@ namespace DNDS::Cauchy
         }
         for (index iField = 0; iField < state.PhysicalFieldNumber(); ++iField)
         {
-            meanHalo.push_back(owner->BindTrackedHalo(state.PhysicalField(iField)));
             if (owner->reconstruction)
-            {
                 Algebra::Fill(coefficients->PhysicalField(iField), 0.);
-                coefficientHalo.push_back(owner->BindHalo(coefficients->PhysicalField(iField)));
-            }
             if (distinctFinalized)
-            {
                 Algebra::Fill(fluxCoefficients->PhysicalField(iField), 0.);
-                fluxHalo.push_back(owner->BindHalo(fluxCoefficients->PhysicalField(iField)));
-            }
         }
         if (owner->limitedVRGeometry)
         {
@@ -508,6 +501,14 @@ namespace DNDS::Cauchy
             work.positivity->Apply(state, reconstruction.WarmValues(), reconstruction.MutableFinalized(), true);
             reconstruction.PublishFinalized(); });
     }
+    std::pair<index, real> FiniteVolume::LocalPositivityStats(const Workspace &work) const
+    {
+        DNDS_check_throw_info(work.owner == _data, "foreign equation workspace");
+        if (work.positivity)
+            return work.positivity->LocalStatistics();
+        return {work.directPPLimited, work.directPPMinimum};
+    }
+
     std::pair<index, real> FiniteVolume::PositivityReconstructionStats(const Workspace &work) const
     {
         DNDS_check_throw_info(work.owner == _data, "foreign equation workspace");

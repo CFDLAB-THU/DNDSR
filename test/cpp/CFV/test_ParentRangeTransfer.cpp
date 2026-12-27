@@ -1,8 +1,10 @@
 #define DOCTEST_CONFIG_IMPLEMENT
 #include "doctest.h"
 #include "CFV/Transition/ParentRangeTransfer.hpp"
+#include "CFV/Detail/ParentColumns.hpp"
 #include "CFV/Transition/DerivedDataTransfer.hpp"
 #include "CFV/Plans/CellPolynomialSampling.hpp"
+#include "CFV/Detail/CellSmoothScale.hpp"
 #include "DNDS/Runtime/Storage/AllocationDiagnostics.hpp"
 #include "ReconstructionFixture.hpp"
 #include <set>
@@ -66,6 +68,125 @@ TEST_CASE("Parent range migration preserves empty children and independent physi
     CheckPayload<double>(route, R::RowLayout::Padded(std::vector<size_t>(prefix.back(), 2), 4), 2);
 }
 
+TEST_CASE("Grouped parent columns retain ghost suffixes and reject an incorrect child count collectively")
+{
+    const int next = (mpi.rank + 1) % mpi.size, previous = (mpi.rank + mpi.size - 1) % mpi.size;
+    auto context = std::make_shared<R::CommunicationContext>(mpi.comm, true);
+    std::vector<std::vector<I>> send(mpi.size), receive(mpi.size);
+    send[next] = {1, 0};
+    receive[previous] = {0, 1};
+    auto route = R::RowTransferPlan::Known(context, 2, 2, send, receive);
+    R::Array<I> owners(R::RowLayout::Dense(2, 1)), ids(R::RowLayout::Dense(2, 1));
+    R::Array<float> input(R::RowLayout::TiledColMajor(3, 2, 4)), output(R::RowLayout::Dense(4, 2, 3));
+    {
+        auto write = input.Write();
+        auto origin = owners.Write();
+        auto initial = output.Write();
+        for (I i = 0; i < 2; ++i)
+            origin.View()(i, 0) = mpi.rank * 2 + i;
+        for (I i = 0; i < 3; ++i)
+            for (I j = 0; j < 2; ++j)
+                write.View()(i, j) = float(10 * mpi.rank + 2 * i + j);
+        initial.View()(3, 0) = -1;
+    }
+    const auto attempt = [&](bool corrupt)
+    {
+        std::vector<DNDS::CFV::Detail::ParentColumns> pending(3);
+        pending[0].Assign(route);
+        pending[0].Add(owners, ids, 1);
+        pending[2].Assign(route);
+        const std::vector<I> from{0, 0, 3}, to{0, corrupt && !mpi.rank ? 2 : 3, 3};
+        pending[2].Add(input, output, 2, std::cref(from), std::cref(to));
+        DNDS::CFV::Detail::ParentColumns::Exchange(mpi, pending);
+    };
+    CHECK_THROWS(attempt(true));
+    attempt(false);
+    const auto read = output.Read();
+    const auto parent = ids.Read();
+    for (I i = 0; i < 2; ++i)
+        CHECK(parent.View()(i, 0) == previous * 2 + 1 - i);
+    for (I i = 0; i < 3; ++i)
+        for (I j = 0; j < 2; ++j)
+            CHECK(read.View()(i, j) == float(10 * previous + 2 * i + j));
+    CHECK(read.View()(3, 0) == -1);
+}
+
+TEST_CASE("Parent range migration permits rank-local destination strides with collective checks")
+{
+    const int next = (mpi.rank + 1) % mpi.size, previous = (mpi.rank + mpi.size - 1) % mpi.size;
+    auto context = std::make_shared<R::CommunicationContext>(mpi.comm, true);
+    std::vector<std::vector<I>> send(mpi.size), receive(mpi.size);
+    send[next] = {0};
+    receive[previous] = {0};
+    DNDS::CFV::ParentRangeTransfer route(R::RowTransferPlan::Known(context, 1, 1, send, receive), {0, 1});
+    R::Array<I> source(R::RowLayout::Dense(1, 2));
+    {
+        auto write = source.Write();
+        write.View()(0, 0) = mpi.rank;
+        write.View()(0, 1) = mpi.rank + 1;
+    }
+    const I stride = mpi.rank % 2 ? 3 : 2;
+    auto moved = route.Move(source, 2, R::TransferLayout::Table(2, stride));
+    CHECK(moved.Layout().Stride() == stride);
+    const auto read = moved.Read();
+    CHECK(read.View()(0, 0) == previous);
+    CHECK(read.View()(0, 1) == previous + 1);
+}
+
+TEST_CASE("Fixed cell migration adopts admitted parents and preserves padding and ghost suffixes")
+{
+    namespace G = DNDS::Geom;
+    using Transition = G::PreparedMeshTransition;
+    auto source = CFVTest::CartesianHexes(mpi, 2);
+    G::MeshTransitionHandle handle(source);
+    G::ReorderInput input;
+    input.explicitMaps.push_back({G::EntityKind::Cell, std::vector<DNDS::MPI_int>(size_t(source->NumCell()), mpi.size - 1)});
+    const std::vector<G::CompanionEntry> fields;
+    auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    auto batch = Transition::PrepareBatch(context, {Transition::Request{handle, input, fields, 1}});
+    batch.PrepareParentRows(mpi, {context});
+    DNDS::CFV::DerivedDataTransfer transfer(batch, 0);
+    CHECK(&transfer.Cells().SendRows() == &batch.CellRows(0).SendRows());
+    const auto next = transfer.Mesh().DestinationMesh();
+    const I stride = mpi.rank % 2 ? 2 : 4;
+    R::Array<I> target(R::RowLayout::Dense(next->NumCell() + 1, 2, stride));
+    R::Array<I> malformed(R::RowLayout::Dense(source->NumCell() + 1, mpi.rank == 0 ? 3 : 2));
+    CHECK_THROWS(transfer.CopyCells(malformed, target, 2, "rejected"));
+    CHECK(transfer.Records().empty());
+    for (bool columns : {false, true})
+    {
+        R::Array<I> values(columns ? R::RowLayout::ColMajor(source->NumCell() + 1, 2)
+                                   : R::RowLayout::Dense(source->NumCell() + 1, 2, 5));
+        {
+            auto write = values.Write();
+            for (I i = 0; i < source->NumCell(); ++i)
+                for (I j = 0; j < 2; ++j)
+                    write.View()(i, j) = 10 * source->OriginalEntityId(G::EntityKind::Cell, i) + j + 100 * columns;
+            auto raw = target.Storage().Write();
+            auto flat = raw.View<I>();
+            for (size_t i = 0; i < flat.size; ++i)
+                flat[i] = -91;
+        }
+        transfer.CopyCells(values, target, 2, "test/cells");
+        const auto raw = target.Storage().Read();
+        const auto flat = raw.View<I>();
+        for (I i = 0; i < target.RowCount(); ++i)
+            for (I j = 0; j < stride; ++j)
+            {
+                const I expected = i < next->NumCell() && j < 2
+                                       ? 10 * next->OriginalEntityId(G::EntityKind::Cell, i) + j + 100 * columns
+                                       : -91;
+                CHECK(flat[i * stride + j] == expected);
+            }
+    }
+    REQUIRE(transfer.Records().size() == 2);
+    for (const auto &record : transfer.Records())
+    {
+        CHECK(record.migrated);
+        CHECK(record.ownedBytes == uint64_t(next->NumCell()) * 2 * sizeof(I));
+    }
+}
+
 TEST_CASE("Parent range migration rejects a malformed prefix collectively")
 {
     auto context = std::make_shared<R::CommunicationContext>(mpi.comm);
@@ -74,6 +195,29 @@ TEST_CASE("Parent range migration rejects a malformed prefix collectively")
     auto route = R::RowTransferPlan::Known(context, 2, 2, rows, rows);
     CHECK_THROWS(DNDS::CFV::ParentRangeTransfer(route, mpi.rank == 0 ? std::vector<I>{0, 3, 2} : std::vector<I>{0, 1, 2}));
     CHECK_NOTHROW(DNDS::CFV::ParentRangeTransfer(route, {0, 0, 2}));
+}
+
+// The batched route uses nonblocking counts. A second single-mesh
+// BuildRowTransferPlan for wall flags would issue a blocking Alltoall.
+static MPI_Comm wallControl = MPI_COMM_NULL;
+static int wallRounds = 0, blockingRoutes = 0, metricGroupVotes = 0;
+extern "C" int MPI_Allreduce(const void *in, void *out, int count, MPI_Datatype type, MPI_Op op, MPI_Comm comm)
+{
+    if (wallControl != MPI_COMM_NULL && comm != wallControl)
+        ++metricGroupVotes;
+    return PMPI_Allreduce(in, out, count, type, op, comm);
+}
+extern "C" int MPI_Alltoall(const void *in, int n, MPI_Datatype type, void *out, int m, MPI_Datatype result, MPI_Comm comm)
+{
+    if (wallControl != MPI_COMM_NULL && n == 1 && m == 1 && type == MPI_INT && result == MPI_INT)
+        ++blockingRoutes;
+    return PMPI_Alltoall(in, n, type, out, m, result, comm);
+}
+extern "C" int MPI_Iallreduce(const void *in, void *out, int count, MPI_Datatype type, MPI_Op op, MPI_Comm comm, MPI_Request *request)
+{
+    if (comm == wallControl && count == 1 && type == MPI_INT && op == MPI_MIN && in == MPI_IN_PLACE)
+        ++wallRounds;
+    return PMPI_Iallreduce(in, out, count, type, op, comm, request);
 }
 
 TEST_CASE("FV migration matches cold full-local wall geometry and shares sampling prefixes")
@@ -127,6 +271,69 @@ TEST_CASE("FV migration matches cold full-local wall geometry and shares samplin
             compare(moved.WallDistance()->CellMeans(), cold.WallDistance()->CellMeans());
             CHECK(moved.WallDistance()->CellOffsets().Identity() == moved.VolumeQuadrature(3).Offsets().Identity());
             CHECK(moved.WallDistance()->FaceOffsets().Identity() == moved.FaceOffsets().Identity());
+            if (policy == F::DerivedDataPolicy::Rebuild)
+            {
+                using Preparation = F::Detail::CellSmoothScalePreparation;
+                R::CommunicationContext control(mpi.comm);
+                R::EagerEngine engine;
+                const auto communication = engine.CreateCPUStream();
+                const auto check = [&](const F::FiniteVolumePlan &actual, const F::FiniteVolumePlan &expected)
+                {
+                    REQUIRE(actual.WallDistance());
+                    const auto &a = *actual.WallDistance(), &b = *expected.WallDistance();
+                    compare(a.CellValues(), b.CellValues());
+                    compare(a.FaceValues(), b.FaceValues());
+                    compare(a.CellMeans(), b.CellMeans());
+                    CHECK(a.CellOffsets().Identity() == actual.VolumeQuadrature(3).Offsets().Identity());
+                    CHECK(a.FaceOffsets().Identity() == actual.FaceOffsets().Identity());
+                    const auto x = a.FirstLayerCells().Read(), y = b.FirstLayerCells().Read();
+                    REQUIRE(x.View().RowCount() == y.View().RowCount());
+                    for (I i = 0; i < x.View().RowCount(); ++i)
+                    {
+                        CHECK(x.View()(i, 0).cell == y.View()(i, 0).cell);
+                        CHECK(x.View()(i, 0).distance == y.View()(i, 0).distance);
+                    }
+                };
+                auto flagsOnly = options;
+                flagsOnly.nIterCellSmoothScale = 0;
+                flagsOnly.collectivePreflight = false;
+                if (mpi.size > 1 && !center)
+                {
+                    // The binding protocol still checks flags if mesh
+                    // preflight is disabled. Failed candidates stay private.
+                    auto invalid = flagsOnly;
+                    invalid.wallDistance->replaceFirstLayerSamples = mpi.rank != 0;
+                    std::vector<std::optional<Preparation>> bad(1);
+                    bad[0].emplace(mesh, invalid);
+                    CHECK_THROWS(Preparation::Finalize(control, engine, communication, bad));
+                    CHECK_THROWS(std::move(*bad[0]).Release());
+                }
+                blockingRoutes = wallRounds = metricGroupVotes = 0;
+                wallControl = control.Communicator();
+                std::vector<std::optional<Preparation>> slots(4);
+                slots[0].emplace(mesh, flagsOnly);
+                if (center)
+                {
+                    slots[2].emplace(source, transfer);
+                    slots[3].emplace(mesh, options);
+                }
+                const bool prepared = Preparation::Finalize(control, engine, communication, slots);
+                wallControl = MPI_COMM_NULL;
+                REQUIRE(prepared);
+                CHECK(blockingRoutes == 0);
+                CHECK(metricGroupVotes == 0);
+                CHECK(wallRounds == (center ? 2 : 1));
+                check(std::move(*slots[0]).Release(), source);
+                CHECK_THROWS(Preparation::Finalize(control, engine, communication, slots));
+                if (center)
+                    for (int slot : {2, 3})
+                    {
+                        const auto actual = std::move(*slots[slot]).Release();
+                        const auto &expected = slot == 2 ? cold : source;
+                        check(actual, expected);
+                        compare(actual.CellSmoothScaleFactors(), expected.CellSmoothScaleFactors());
+                    }
+            }
             uint64_t bytes = 0;
             for (const auto &record : transfer.Records())
                 if (record.migrated)

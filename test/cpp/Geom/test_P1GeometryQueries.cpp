@@ -21,6 +21,56 @@ static G::tSmallCoords Coordinates(std::initializer_list<G::tPoint> points)
     return result;
 }
 
+TEST_CASE("Filtered simplex contact agrees with volume clipping on closed spatial boxes")
+{
+    const auto nodes = Coordinates({{0, 0, 1}, {1, 0, 0}, {0, 1, 0}, {1, 1, 1}});
+    for (const auto type : {E::Tri3, E::Tet4})
+    {
+        const auto simplex = Q::PreparedSimplex::Prepare(Q::P1GeometryView(type, nodes.data(), type == E::Tri3 ? 3 : 4));
+        REQUIRE(simplex.ValidateGeometry() == Q::QueryStatus::Inside);
+        for (double x : {-.5, -.25, 0., .25, .5, .75, 1.})
+            for (double y : {-.25, 0., .25, .75})
+                for (double z : {-.25, 0., .25, .5, .75, std::nextafter(.75, 1.), 1.})
+                    for (double side : {0., .25})
+                    {
+                        const Q::QueryBox box{{x, y, z}, {x + side, y + side, z + side}};
+                        CHECK(simplex.HasBoxContact(box) == simplex.ClipCellBox(box).HasContact());
+                    }
+    }
+}
+
+TEST_CASE("Scaled translated prism caps have an exact inverse and unchanged regularity budget")
+{
+    for (double scale : {.75, 1., 1.25})
+    {
+        auto nodes = E::GetStandardCoord(E::Prism6);
+        for (int i = 3; i < 6; ++i)
+        {
+            nodes(0, i) = scale * nodes(0, i) + .25;
+            nodes(1, i) = scale * nodes(1, i) - .125;
+        }
+        const Q::P1GeometryView cell(E::Prism6, nodes.data(), 6);
+        const auto prism = Q::MappedP1Geometry::Prepare(cell);
+        const double k = 5 * std::abs(scale - 1) / (3 * (scale + 1));
+        CHECK(prism.Certificate().relativeJacobianDeviation.Contains(k));
+        if (scale != 1)
+            CHECK(Q::MappedP1Geometry::Prepare(cell, k * .99).Certificate().status == Q::QueryStatus::Uncertain);
+        for (double u : {0., .125, .75})
+            for (double z : {-1., -.5, 0., .5, 1.})
+            {
+                const G::tPoint site{u, .25, z};
+                const auto point = prism.ReferencePoint(site);
+                const auto found = prism.PointCell(point, 0, 0);
+                CHECK(found.status == ((u == 0 || u == .75 || std::abs(z) == 1) ? Q::QueryStatus::Boundary : Q::QueryStatus::Inside));
+                CHECK(found.inverseIterations == 0);
+                for (int d = 0; d < 3; ++d)
+                    CHECK(found.referenceBounds[d].Contains(site[d]));
+            }
+        const auto outside = Q::GeometryPoint::FromCoordinates({.9, .8, .125});
+        CHECK(prism.PointCell(outside, 0, 0).status == Q::QueryStatus::Outside);
+    }
+}
+
 TEST_CASE("Exact boundary measures preserve translated and tiny represented geometry")
 {
     auto edge = Coordinates({{0, 0, 3}, {0, 0, 5}});
@@ -805,6 +855,9 @@ TEST_CASE("Affine enclosures use the actual inverse and outward rounding")
     CHECK(mapped.lower == G::tPoint(.25, -.75, 2));
     CHECK(mapped.upper == G::tPoint(3.25, 1.5, 5));
     const auto inverse = Q::AffinePreimageBounds(mapped, matrix, offset);
+    const auto cached = Q::AffinePreimageMap(matrix, offset).Bounds(mapped);
+    CHECK(cached.lower == inverse.lower);
+    CHECK(cached.upper == inverse.upper);
     for (int axis = 0; axis < 3; ++axis)
     {
         CHECK(inverse.lower[axis] <= box.lower[axis]);
@@ -905,6 +958,9 @@ TEST_CASE("Facial points retain exact geometry through poses, affine routing and
     matrix(1, 2) = .375;
     const G::tPoint offset{.375, .5, .625};
     CHECK(moved.AffineImage(matrix, offset).AffinePreimage(matrix, offset).CanonicalEncoding() == moved.CanonicalEncoding());
+    CHECK(Q::AffinePreimageMap(matrix, offset).Point(moved.AffineImage(matrix, offset)).CanonicalEncoding() == moved.CanonicalEncoding());
+    matrix = 64 * G::tGPoint::Identity();
+    CHECK(Q::AffinePreimageMap(matrix, offset).Point(moved.AffineImage(matrix, offset)).CanonicalEncoding() == moved.CanonicalEncoding());
     CHECK_THROWS(moved.AffinePreimage(G::tGPoint::Zero(), offset));
     CHECK_THROWS(triangle.FacePoint({.75, .75, 0}));
     const auto quad = Coordinates({{-1, -1, 0}, {1, -1, .25}, {1, 1, .5}, {-1, 1, -.25}});
@@ -1298,7 +1354,20 @@ TEST_CASE("Exact union coverage refuses overlap-plus-gap and capped subtraction"
     CHECK(separateCover.status == Q::QueryStatus::Covered);
     CHECK(separateCover.materialFramePairs == 0);
     CHECK(Q::CertifySimplexUnionBox(views, {{.25, .25, .25}, {.75, .75, .75}}, 3).status == Q::QueryStatus::Covered);
+    // The lower corner is on an internal diagonal. The closed exterior
+    // misses this query and opposite incidences cancel on the diagonal.
+    const auto interior = Q::CertifySimplexUnionBox(views, inner, 3);
+    CHECK(interior.status == Q::QueryStatus::Covered);
+    CHECK(interior.boxPlaneClips == 0);
+    CHECK_FALSE(interior.partitionCertificate);
+    for (const auto &view : views)
+    {
+        const auto cell = Q::PreparedSimplex::Prepare(view);
+        for (const auto &point : {inner.lower, inner.upper, cube.lower, cube.upper, G::tPoint{-.5, 0, 0}})
+            CHECK(cell.ClassifyPoint(Q::GeometryPoint::FromCoordinates(point)) == cell.PointCell(point).status);
+    }
     views.pop_back();
+    CHECK(Q::CertifySimplexUnionBox(views, inner, 3).status == Q::QueryStatus::Outside);
     CHECK(Q::CertifySimplexUnionBox(views, cube, 3).status == Q::QueryStatus::Outside);
     CHECK(Q::CertifySimplexUnionBox({first}, cube, 3).status == Q::QueryStatus::Unsupported);
 }

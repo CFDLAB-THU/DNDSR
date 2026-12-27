@@ -3,6 +3,7 @@
 #include "CFV/Plans/ReconstructionSweepLaunch.hpp"
 #include "CFV/Math/BoundaryFaceFlags.hpp"
 #include "CFV/Plans/WallDistanceSamples.hpp"
+#include "CFV/Plans/ImmersedConstraints.hpp"
 #include "CFV/Plans/CellQuadrature.hpp"
 #include "CFV/Plans/CellQuadratureRead.hpp"
 #include "CFV/Plans/CartesianFiniteVolumeView.hpp"
@@ -11,6 +12,7 @@
 
 #include "DNDS/Algebra/DofField.hpp"
 #include "DNDS/Config/ConfigParam.hpp"
+#include "DNDS/Core/OptionalRef.hpp"
 #include "DNDS/Runtime/Communication/RowTransfer.hpp"
 #include "DNDS/Runtime/Execution/EagerEngine.hpp"
 #include "Geom/Access/EntitySpace.hpp"
@@ -42,6 +44,7 @@ namespace DNDS::Geom
     class MeshFacade;
     namespace Cartesian
     {
+        class CartesianCellNumbering;
         template <int dim>
         class CartesianCellSpace;
         template <int dim>
@@ -121,6 +124,11 @@ namespace DNDS::CFV
 
     namespace Detail
     {
+        class ParentColumns;
+        class CellSmoothScalePreparation;
+        class ReconstructionPreparation;
+        class CartesianMetricPreparation;
+        class CartesianOperatorPreparation;
         struct FiniteVolumeData;
         struct FiniteVolumeReadData;
         struct FiniteVolumeTopologyReadData;
@@ -174,41 +182,46 @@ namespace DNDS::CFV
             if (periodic.parameters.RowCount())
                 Runtime::ValidateViewDevices(device, periodic);
         }
-        DNDS_DEVICE_CALLABLE index NumCellProc() const { return cellVolume.RowCount(); }
-        DNDS_DEVICE_CALLABLE bool IsActive(index cell) const
+        DNDS_HD_INLINE index NumCellProc() const { return cellVolume.RowCount(); }
+        DNDS_HD_INLINE bool IsActive(index cell) const
         {
             DNDS_HD_assert(cell >= 0 && cell < NumCellProc());
             return !active || active[cell] != 0;
         }
-        DNDS_DEVICE_CALLABLE real GetCellVol(index iCell) const { return cellVolume(iCell, 0); }
-        DNDS_DEVICE_CALLABLE Geom::tPoint GetCellCent(index iCell) const
+        DNDS_HD_INLINE real GetCellVol(index iCell) const { return cellVolume(iCell, 0); }
+        DNDS_HD_INLINE Geom::tPoint GetCellCent(index iCell) const
         {
             return {cellCent(iCell, 0), cellCent(iCell, 1), cellCent(iCell, 2)};
         }
-        DNDS_DEVICE_CALLABLE Geom::tPoint GetCellBary(index iCell) const
+        DNDS_HD_INLINE Geom::tPoint GetCellBary(index iCell) const
         {
             return {cellBary(iCell, 0), cellBary(iCell, 1), cellBary(iCell, 2)};
         }
-        DNDS_DEVICE_CALLABLE real GetCellScale(index iCell) const { return cellScale(iCell, 0); }
-        DNDS_DEVICE_CALLABLE real GetCellMaxLenScale(index iCell) const { return cellMaxLenScale(iCell, 0); }
-        DNDS_DEVICE_CALLABLE index FaceQuadratureBegin(index iFace) const { return faceOffsets(iFace, 0); }
-        DNDS_DEVICE_CALLABLE index FaceQuadratureEnd(index iFace) const { return faceOffsets(iFace + 1, 0); }
-        DNDS_DEVICE_CALLABLE Geom::tPoint GetFacePoint(index iPoint) const
+        DNDS_HD_INLINE real GetCellScale(index iCell) const { return cellScale(iCell, 0); }
+        DNDS_HD_INLINE real GetCellMaxLenScale(index iCell) const { return cellMaxLenScale(iCell, 0); }
+        DNDS_HD_INLINE index FaceQuadratureBegin(index iFace) const { return faceOffsets(iFace, 0); }
+        DNDS_HD_INLINE index FaceQuadratureEnd(index iFace) const { return faceOffsets(iFace + 1, 0); }
+        /// In a face-rooted loop the point is still the global quadrature
+        /// row. Only procedural metrics need the parent to locate the rule.
+        DNDS_HD_INLINE Geom::tPoint GetFacePoint(index, index point) const { return GetFacePoint(point); }
+        DNDS_HD_INLINE Geom::tPoint GetFaceNorm(index, index point) const { return GetFaceNorm(point); }
+        DNDS_HD_INLINE real GetFaceWeight(index, index point) const { return GetFaceWeight(point); }
+        DNDS_HD_INLINE Geom::tPoint GetFacePoint(index iPoint) const
         {
             return {quadrature(iPoint, 0), quadrature(iPoint, 1), quadrature(iPoint, 2)};
         }
-        DNDS_DEVICE_CALLABLE Geom::tPoint GetFaceNorm(index iPoint) const
+        DNDS_HD_INLINE Geom::tPoint GetFaceNorm(index iPoint) const
         {
             return {quadrature(iPoint, 3), quadrature(iPoint, 4), quadrature(iPoint, 5)};
         }
-        DNDS_DEVICE_CALLABLE real GetFaceWeight(index iPoint) const { return quadrature(iPoint, 6); }
+        DNDS_HD_INLINE real GetFaceWeight(index iPoint) const { return quadrature(iPoint, 6); }
         /// Reference-center position, normalized integral(n dS), scalar area.
         /// Geometry is integrated at setup; approximate face operators use one
         /// record regardless of reconstruction/RHS integration degree.
-        DNDS_DEVICE_CALLABLE Geom::tPoint GetFaceCent(index iFace) const { return {faceCent(iFace, 0), faceCent(iFace, 1), faceCent(iFace, 2)}; }
-        DNDS_DEVICE_CALLABLE Geom::tPoint GetFaceMeanNorm(index iFace) const { return {faceMeanNorm(iFace, 0), faceMeanNorm(iFace, 1), faceMeanNorm(iFace, 2)}; }
-        DNDS_DEVICE_CALLABLE real GetFaceArea(index iFace) const { return faceArea(iFace, 0); }
-        DNDS_DEVICE_CALLABLE real GetFacePenaltyDistance(index face, index point) const
+        DNDS_HD_INLINE Geom::tPoint GetFaceCent(index iFace) const { return {faceCent(iFace, 0), faceCent(iFace, 1), faceCent(iFace, 2)}; }
+        DNDS_HD_INLINE Geom::tPoint GetFaceMeanNorm(index iFace) const { return {faceMeanNorm(iFace, 0), faceMeanNorm(iFace, 1), faceMeanNorm(iFace, 2)}; }
+        DNDS_HD_INLINE real GetFaceArea(index iFace) const { return faceArea(iFace, 0); }
+        DNDS_HD_INLINE real GetFacePenaltyDistance(index face, index point) const
         {
             DNDS_HD_assert(hasFacePenaltyDistances && face >= 0 && face + 1 < faceOffsets.RowCount() &&
                            point >= FaceQuadratureBegin(face) && point < FaceQuadratureEnd(face));
@@ -254,7 +267,7 @@ namespace DNDS::CFV
         /// Borrow the existing Cartesian solid classification in this read's
         /// address space. Empty for unstructured geometry. These records are
         /// separate from numerical metric descriptors and owned by Geom.
-        Runtime::ArrayView<const Geom::Cartesian::SolidCellRecord> SolidRecords() const DNDS_LIFETIME_BOUND;
+        Geom::GeometryRows<Geom::Cartesian::SolidCellRecord, 1> SolidRecords() const DNDS_LIFETIME_BOUND;
         /// Select a concrete CPU/CUDA metric provider once before submitting
         /// the operator. The borrowed view and retained scope have one lifetime.
         template <class F>
@@ -306,6 +319,7 @@ namespace DNDS::CFV
         /// Physical zone IDs whose tangent-plane images participate in WBAP.
         std::vector<int> wbapMirrorZones;
         std::optional<WallDistanceOptions> wallDistance;
+        std::shared_ptr<const ImmersedConstraints> immersed;
         /// Quadrature-normal separation with the boundary half-length convention.
         bool facePenaltyDistances = false;
         /// Requests of the same order are merged, retaining only requested
@@ -313,6 +327,8 @@ namespace DNDS::CFV
         std::vector<CellQuadratureRequest> cellQuadratures;
         /// Settled CPU activity preserves all material rows and original face slots.
         std::shared_ptr<const Geom::TreeOverset::ActiveCellFaces> activity;
+        /// Optional prebuilt support shared by all operators of a moving step.
+        std::shared_ptr<const Geom::Cartesian::CartesianCellNumbering> cartesianNumbering;
         int interfaceZone = 0;
     };
 
@@ -335,10 +351,16 @@ namespace DNDS::CFV
         friend class GradientPlan;
         friend class ReconstructionBasisRead;
         friend class PolynomialSamplingPlan;
+        friend class Detail::CellSmoothScalePreparation;
+        friend class Detail::ReconstructionPreparation;
+        friend class Detail::CartesianOperatorPreparation;
+        friend class Detail::CartesianMetricPreparation;
         static void PrepareCellQuadratures(Detail::FiniteVolumeData &, const std::vector<CellQuadratureRequest> &, index firstCell = 0);
-        static FiniteVolumePlan CartesianPlan(std::shared_ptr<Detail::FiniteVolumeData>);
         static FiniteVolumePlan ConstructMetricsImpl(ssp<Geom::UnstructuredMesh>, FiniteVolumeMetricOptions,
-                                                     const FiniteVolumePlan *, DerivedDataTransfer *);
+                                                     OptionalRef<const FiniteVolumePlan>, OptionalRef<DerivedDataTransfer>);
+        static std::shared_ptr<Detail::FiniteVolumeData> ConstructMetricsData(
+            ssp<Geom::UnstructuredMesh>, FiniteVolumeMetricOptions, OptionalRef<const FiniteVolumePlan>, OptionalRef<DerivedDataTransfer>,
+            std::shared_ptr<Runtime::CommunicationContext> admitted, OptionalRef<Detail::ParentColumns> columns = {});
         FiniteVolumePlan PlacedReconstructionGeometry(Runtime::Device, Runtime::ExecutionContext,
                                                       bool full, bool centers, bool facePrefix, bool mirror) const;
 
@@ -349,7 +371,7 @@ namespace DNDS::CFV
         /// Named options avoid confusing face quadrature with validation policy.
         static FiniteVolumePlan ConstructMetrics(ssp<Geom::UnstructuredMesh> mesh, FiniteVolumeMetricOptions options);
         static FiniteVolumePlan ConstructMetrics(const Geom::MeshFacade &mesh, FiniteVolumeMetricOptions options = {});
-        /// Retain physical-solid activity over unchanged Cartesian field rows.
+        /// Project solid activity onto compact cell rows or the supplied interval support.
         /// The MeshFacade overload prepares an explicit all-active tree mask.
         template <int dim>
         static FiniteVolumePlan ConstructMetrics(const Geom::Cartesian::CartesianCellSpace<dim> &space,
@@ -362,6 +384,8 @@ namespace DNDS::CFV
         FiniteVolumePlan WithCartesianSolid(const Geom::Cartesian::CartesianSolidMask<dim> &solid) const;
         FiniteVolumePlan Redistribute(DerivedDataTransfer &, DerivedDataPolicy) const;
         const ssp<Geom::UnstructuredMesh> &MeshOwner() const;
+        /// Cartesian material geometry remains on the host. Use the FV
+        /// read for the numerical topology on the execution device.
         Geom::MeshFacade MeshOwnerFacade() const;
         bool IsCartesian() const;
         /// Same field order and numerical activity publication. Placement does
@@ -438,6 +462,7 @@ namespace DNDS::CFV
         int FaceIntegrationOrder() const;
         bool Axisymmetric() const;
         const Geom::EntitySpace &Cells() const;
+        const Geom::Cartesian::CartesianCellNumbering &CartesianNumbering() const;
         const Algebra::DofSpace &Space() const;
         /// Preparation/transfer policy shared by this immutable plan's halos.
         /// Does not change mesh numbering, numerical collectives or access checks.
@@ -456,6 +481,9 @@ namespace DNDS::CFV
         FVField BuildField(Runtime::RowLayout prototype) const;
         /// Explicit placement override for setup/migration staging only.
         FVField BuildField(Runtime::RowLayout prototype, Runtime::Device device) const;
+        /// Borrow the immutable owned-to-ghost route for coordinated field
+        /// preparation. This accessor neither reserves a channel nor starts MPI.
+        const Runtime::RowTransferPlan &HaloRoute() const;
         /// Collective binding, retained by caller for persistent repeated pulls.
         Runtime::TransferBinding BindHalo(FVField &field, Runtime::TransferOptions options = {}) const;
         /// CPU direct transfer with completed-publication provenance. Callers
@@ -637,13 +665,13 @@ namespace DNDS::CFV
         /// Column-major derivatives-by-modes view, borrowing this scope's cache.
         /// Rows retain their component stride; no Eigen or host-only owner is
         /// carried into a kernel. The parent stencil validates iPoint and side.
-        DNDS_DEVICE_CALLABLE auto FaceMatrix(index iPoint, int side) const
+        DNDS_HD_INLINE auto FaceMatrix(index iPoint, int side) const
         {
             return Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::ColMajorTable>{
                 face[2 * iPoint + side].data(), nullptr, derivatives, modes, derivatives, nullptr, Runtime::RowLayoutKind::ColMajorTable, face.device};
         }
         /// Column-major derivatives-by-modes matrix; derivative includes order0.
-        DNDS_DEVICE_CALLABLE real FaceDerivative(index iPoint, int side, int derivative, int mode) const
+        DNDS_HD_INLINE real FaceDerivative(index iPoint, int side, int derivative, int mode) const
         {
             return FaceMatrix(iPoint, side)(derivative, mode);
         }
@@ -678,7 +706,7 @@ namespace DNDS::CFV
         /// Prepare only when requested derivatives exceed cachedDerivatives.
         /// Fully cached placements need no cell-geometry allocation at all.
         template <class Scalar = real>
-        DNDS_DEVICE_CALLABLE Math::TaylorPointEvaluationT<Scalar> PreparePoint(
+        DNDS_HD_INLINE Math::TaylorPointEvaluationT<Scalar> PreparePoint(
             index iCell, const std::array<real, 3> &point) const noexcept
         {
             return Math::TaylorPointEvaluationT<Scalar>::FromPoint(
@@ -687,16 +715,16 @@ namespace DNDS::CFV
         /// Reuse this point context across all modes and field components;
         /// cached derivative rows still take precedence over direct evaluation.
         template <class Scalar>
-        DNDS_DEVICE_CALLABLE Scalar Evaluate(index iCell, index iPoint, int side, const Math::TaylorPointEvaluationT<Scalar> &point,
-                                             int derivative, int mode) const noexcept
+        DNDS_HD_INLINE Scalar Evaluate(index iCell, index iPoint, int side, const Math::TaylorPointEvaluationT<Scalar> &point,
+                                       int derivative, int mode) const noexcept
         {
             DNDS_HD_assert(derivative >= 0 && derivative < availableDerivatives && mode >= 0 && mode < polynomial.size - 1);
             if (derivative < cachedDerivatives)
                 return DNDS::Math::ScalarCast<Scalar>(cached(2 * iPoint + side, mode * cachedDerivatives + derivative));
             return polynomial.ReconstructionDerivative(derivative, mode, point, moments, iCell);
         }
-        DNDS_DEVICE_CALLABLE real Evaluate(index iCell, index iPoint, int side, const std::array<real, 3> &point,
-                                           int derivative, int mode) const noexcept
+        DNDS_HD_INLINE real Evaluate(index iCell, index iPoint, int side, const std::array<real, 3> &point,
+                                     int derivative, int mode) const noexcept
         {
             DNDS_HD_assert(derivative >= 0 && derivative < availableDerivatives && mode >= 0 && mode < polynomial.size - 1);
             if (derivative < cachedDerivatives)
@@ -707,8 +735,8 @@ namespace DNDS::CFV
         /// cannot index a face-quadrature cache. Reuse one prepared Taylor
         /// context across all modes/components and retain its central moments.
         template <class Scalar>
-        DNDS_DEVICE_CALLABLE Scalar EvaluateAtPoint(index iCell, const Math::TaylorPointEvaluationT<Scalar> &point,
-                                                    int derivative, int mode) const noexcept
+        DNDS_HD_INLINE Scalar EvaluateAtPoint(index iCell, const Math::TaylorPointEvaluationT<Scalar> &point,
+                                              int derivative, int mode) const noexcept
         {
             return polynomial.ReconstructionDerivative(derivative, mode, point, moments, iCell);
         }
@@ -772,6 +800,8 @@ namespace DNDS::CFV
     /// storage. CPU kernels consume explicit arrays; no legacy VR owner exists.
     class VariationalReconstructionPlan
     {
+        friend class Detail::ReconstructionPreparation;
+        friend class Detail::CartesianOperatorPreparation;
         friend class PolynomialSamplingPlan;
         friend class CellPolynomialSampling;
         friend class ReconstructionAMGPlan;
@@ -784,7 +814,7 @@ namespace DNDS::CFV
                                                std::shared_ptr<const Detail::ReconstructionPlacementData> device = {});
         void DoReconstructionIterImpl(const FVField &mean, const FVField &input, ReconstructionWorkspace &work,
                                       const ReconstructionBoundaryValues &boundary, ReconstructionRegion region,
-                                      const FVField *target, const Runtime::Array<real> *alpha) const;
+                                      OptionalRef<const FVField> target, OptionalRef<const Runtime::Array<real>> alpha) const;
         ReconstructionWorkspace BuildDeviceWorkspace(index components, Runtime::RowLayout coefficientPrototype,
                                                      std::vector<index> periodicVectorStarts) const;
         void SubmitDeviceReconstructionIterTo(Runtime::EagerEngine &, const Runtime::ExecutionStream &,
@@ -799,7 +829,7 @@ namespace DNDS::CFV
                                               FVField &, ReconstructionWorkspace &) const;
         void SubmitDeviceLimiterWBAP_3OrderTo(Runtime::EagerEngine &, const Runtime::ExecutionStream &,
                                               const FVField &, ReconstructionWorkspace &, int, FaceCharacteristicTransformRef,
-                                              ReconstructionRegion, const Runtime::Array<real> *, real) const;
+                                              ReconstructionRegion, OptionalRef<const Runtime::Array<real>>, real) const;
         const ReconstructionSettings &PlacementSettings() const;
         ReconstructionCapabilities PlacementCapabilities() const;
         ReconstructionStorageReport PlacementStorageReport() const;

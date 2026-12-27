@@ -100,7 +100,8 @@ to produce a jump sensor; this check precedes means or gradients, including
 walls whose active cell is parent one. Scalar preparation uses the owned/ghost
 offset when querying activity.
 
-Inactive current scalars, branch/base rows and alpha are neutral. Private
+Inactive here refers to rows present in the field space. Stationary Cartesian
+holes do not allocate rows. Inactive current scalars, branch/base rows and alpha are neutral. Private
 target and layer scratch holes are initialized once per immutable workspace,
 and the subsequent CFV operations preserve them. All-active plans skip that
 initialization using existing metadata. Temporal history preserves its held

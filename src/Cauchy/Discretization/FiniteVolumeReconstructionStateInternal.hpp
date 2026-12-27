@@ -31,6 +31,20 @@ namespace DNDS::Cauchy
         std::optional<EquationDofOperations::Binding> finalizedFrom;
         std::optional<EquationDofOperations::Binding> finalizedPublication;
         std::vector<Algebra::DofHalo<>> meanHalo;
+        /// The station route reads this stage's bound means. Only compact
+        /// receive rows are stage-private. DITR reuses all gradient, matching
+        /// and projection scratch on its shared workspace.
+        struct StationMeans
+        {
+            R::Array<real> samples;
+            std::optional<R::TransferBinding> pull;
+        };
+        std::optional<StationMeans> stationMeans;
+        /// Each stage owns its pinned mean allocation, donor rows and
+        /// transfer. DITR stages can alternate on the same FV workspace.
+        struct ImmersedSampling;
+        std::shared_ptr<const ImmersedSampling> immersedSampling;
+        std::shared_ptr<const ImmersedSampling> PrepareImmersed(const FiniteVolume &, real time) const;
         uint64_t meanEpoch = 0;
         std::vector<R::TransferBinding> coefficientHalo, fluxHalo;
         std::optional<R::Array<real>> limitedVRHistory;

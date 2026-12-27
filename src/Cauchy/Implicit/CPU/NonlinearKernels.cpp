@@ -257,6 +257,15 @@ namespace DNDS::Cauchy::CPU
         const auto means = request.means;
         const auto defect = request.defect;
         const auto bounds = request.bounds;
+        // Declare the row view outside the OpenMP region so Clang and GCC
+        // agree on the type of the captured defect component view.
+        struct TrialIncrement
+        {
+            decltype(defect) values;
+            index row;
+            real factor;
+            real operator[](index j) const { return values(row, j) * factor; }
+        };
         const index nv = defect.ComponentNumber();
         index firstBadTime = inverse.RowCount(), firstBadAlpha = inverse.RowCount();
         const int threads = OMP::DistributedThreads();
@@ -295,13 +304,7 @@ namespace DNDS::Cauchy::CPU
                 // or common dTau; ApplyCorrectionImpl owns the
                 // exact repaired-mean guarantee.
                 const ThermalAdmissibilityDetail::PointRow<decltype(means)> mean{means, iCell};
-                struct TrialIncrement
-                {
-                    decltype(defect) values;
-                    index row;
-                    real factor;
-                    real operator[](index j) const { return values(row, j) * factor; }
-                } delta{defect, iCell, request.forecastScale / (value * volume)};
+                const TrialIncrement delta{defect, iCell, request.forecastScale / (value * volume)};
                 const real alpha = bounds.IncrementFraction(mean, delta, request.relax, 2, request.compressionPower);
                 if (!(std::isfinite(alpha) && alpha >= 0 && alpha <= 1))
                 {

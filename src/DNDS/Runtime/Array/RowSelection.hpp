@@ -89,7 +89,7 @@ namespace DNDS::Runtime
                    shape.second.begin == other.shape.second.begin && shape.second.end == other.shape.second.end;
         }
 
-        DNDS_DEVICE_CALLABLE index RowCount() const
+        DNDS_HD_INLINE index RowCount() const
         {
             return shape.form == RowSelectionForm::IndexList ? indices.RowCount() : (shape.first.end - shape.first.begin) + (shape.second.end - shape.second.begin);
         }
@@ -97,12 +97,12 @@ namespace DNDS::Runtime
         struct IntervalRows
         {
             index begin;
-            DNDS_DEVICE_CALLABLE index operator()(index i) const { return begin + i; }
+            DNDS_HD_INLINE index operator()(index i) const { return begin + i; }
         };
         struct IntervalPairRows
         {
             RowInterval first, second;
-            DNDS_DEVICE_CALLABLE index operator()(index i) const
+            DNDS_HD_INLINE index operator()(index i) const
             {
                 const index size = first.end - first.begin;
                 return i < size ? first.begin + i : second.begin + (i - size);
@@ -111,10 +111,10 @@ namespace DNDS::Runtime
         struct IndexedRows
         {
             Indices ids;
-            DNDS_DEVICE_CALLABLE index operator()(index i) const { return ids(i, 0); }
+            DNDS_HD_INLINE index operator()(index i) const { return ids(i, 0); }
         };
         template <class F>
-        DNDS_DEVICE_CALLABLE decltype(auto) Visit(F &&f) const
+        DNDS_HD_INLINE decltype(auto) Visit(F &&f) const
         {
             if (shape.form == RowSelectionForm::IndexList)
                 return f(IndexedRows{indices});
@@ -123,7 +123,7 @@ namespace DNDS::Runtime
             return f(IntervalRows{shape.first.begin});
         }
         /// Resolve once per numerical row. Heavy point and matrix loops reuse this ID.
-        DNDS_DEVICE_CALLABLE index RowAt(index position) const
+        DNDS_HD_INLINE index RowAt(index position) const
         {
             return Visit([&](auto rows)
                          { return rows(position); });

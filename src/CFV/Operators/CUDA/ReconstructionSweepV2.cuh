@@ -88,7 +88,7 @@ namespace DNDS::CFV::Detail::V2
     /// Eight lanes cover one small cell, with four independently progressing
     /// cells per warp. Write all modes/components before applying the inverse.
     template <int M, int C, bool Raw, class Storage>
-    __global__ void SmallJacobi(Sweep<M, C, Storage> a)
+    __global__ void SmallJacobi(const __grid_constant__ Sweep<M, C, Storage> a)
     {
         static_assert(M == 2 || M == 3);
         constexpr int team = 8, width = M * C, pieces = (width + team - 1) / team;
@@ -180,7 +180,7 @@ namespace DNDS::CFV::Detail::V2
     /// One warp per cell. FP64 MMA uses m8n8k4 fragments; missing rows and
     /// components of the last fragment contribute zero.
     template <int M, int C, bool Raw, class Storage, bool Limited, bool MMA>
-    __global__ void WarpJacobi(Sweep<M, C, Storage> a)
+    __global__ void WarpJacobi(const __grid_constant__ Sweep<M, C, Storage> a)
     {
         static_assert(M == 5 || M == 9 || M == 19);
         constexpr int Team = 32;

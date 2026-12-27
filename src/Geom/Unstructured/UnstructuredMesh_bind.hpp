@@ -226,9 +226,18 @@ namespace DNDS::Geom
                 py::arg("iCell"), py::arg("iFace"), py::arg("ic2f") = rowsize(-1),
                 "Return whether iCell is face2cell(iFace,0). ic2f is only required for self-periodic faces.");
 
+        py_class_ssp<WallSearchOptions>(UnstructuredMesh_, "WallSearchOptions")
+            .def(py::init<>())
+            .def_readwrite("backend", &WallSearchOptions::backend)
+            .def_readwrite("prefixDepth", &WallSearchOptions::prefixDepth)
+            .def_readwrite("replyDepth", &WallSearchOptions::replyDepth)
+            .def_readwrite("prefixBytes", &WallSearchOptions::prefixBytes)
+            .def_readwrite("requestBytes", &WallSearchOptions::requestBytes)
+            .def_readwrite("replyBytes", &WallSearchOptions::replyBytes);
         auto WallDistOptions_ = py_class_ssp<UnstructuredMesh::WallDistOptions>(UnstructuredMesh_, "WallDistOptions");
         WallDistOptions_.def(py::init());
         WallDistOptions_
+            .def_readwrite("search", &UnstructuredMesh::WallDistOptions::search)
             .def_readwrite("method", &UnstructuredMesh::WallDistOptions::method)
             .def_readwrite("verbose", &UnstructuredMesh::WallDistOptions::verbose)
             .def_readwrite("wallDistExecution", &UnstructuredMesh::WallDistOptions::wallDistExecution)

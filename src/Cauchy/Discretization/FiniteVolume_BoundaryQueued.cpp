@@ -100,7 +100,10 @@ namespace DNDS::Cauchy
         const auto frame = _data->motion.At(options.time).KernelParameters();
         const int components = int(state.ComponentNumber());
         const bool hasIncoming = bool(incoming);
-        R::SubmitArrays(engine, stream, [pin, options, frame, components, mapped, primitive, hasIncoming](R::ExecutionContext context, auto mean, auto rec, auto incoming, auto target, auto status, auto faces, auto wall)
+        const bool hasShifted = !primitive && options.target == BoundaryTarget::Quadrature && _data->equation.HasRANS() &&
+                                _data->shiftedWallSites && _data->shiftedWallSites->RowCount() == rows;
+        const auto &shifted = hasShifted ? *_data->shiftedWallSites : _data->deviceEmpty;
+        R::SubmitArrays(engine, stream, [pin, options, frame, components, mapped, primitive, hasIncoming, hasShifted](R::ExecutionContext context, auto mean, auto rec, auto incoming, auto target, auto status, auto faces, auto wall, auto shifted)
                         { pin->stencil.VisitKernelDescriptor([&](const auto &descriptor)
                                                              {
                 using Stencil = std::remove_cv_t<std::remove_reference_t<decltype(descriptor(0, 0))>>;
@@ -118,6 +121,7 @@ namespace DNDS::Cauchy
                 request.stencil = descriptor;
                 request.faces = faces;
                 request.means = mean; request.coefficients = rec; request.incoming = incoming;
+                request.shifted = shifted; request.hasShifted = hasShifted;
                 request.output = target; request.status = status;
                 request.time = options.time; request.frame = frame;
                 request.components = components; request.centers = mapped;
@@ -134,7 +138,7 @@ namespace DNDS::Cauchy
                     request.wallMean = {wall.data, wall.offsets, wall.rows, wall.width, wall.stride, wall.sizes, wall.kind, wall.device};
                 }
                 if (primitive) CUDA::FillPrimitiveBoundary(context, request);
-                else CUDA::FillBoundaryTraces(context, request); }); }, R::ReadAs<R::TableRows>(mean), R::ReadAs<R::TableRows>(rec), R::ReadAs<R::TableRows>(packet), R::WriteAs<R::TableRows>(output), R::WriteAs<R::FixedRows<1>>(status), R::ReadAs<R::FixedRows<1>>(_data->BoundaryFaces()), R::ReadAs<R::TableRows>(pin->hasWall ? _data->metrics.WallDistance()->CellMeans() : _data->deviceEmpty));
+                else CUDA::FillBoundaryTraces(context, request); }); }, R::ReadAs<R::TableRows>(mean), R::ReadAs<R::TableRows>(rec), R::ReadAs<R::TableRows>(packet), R::WriteAs<R::TableRows>(output), R::WriteAs<R::FixedRows<1>>(status), R::ReadAs<R::FixedRows<1, 1>>(_data->BoundaryFaces()), R::ReadAs<R::TableRows>(pin->hasWall ? _data->metrics.WallDistance()->CellMeans() : _data->deviceEmpty), R::ReadAs<R::TableRows>(shifted));
 #else
         DNDS_check_throw_info(false, "CUDA boundary execution is not built");
 #endif

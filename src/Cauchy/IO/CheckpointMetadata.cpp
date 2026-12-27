@@ -3,12 +3,31 @@
 #include "Cauchy/Discretization/ImmersedWall.hpp"
 #include "Cauchy/Geometry/PreparedDomainGeometry.hpp"
 #include "Geom/DyadicTree/Sfc.hpp"
+#include "Geom/Cartesian/MaterialSizing.hpp"
 #include "Geom/Unstructured/UnstructuredMesh.hpp"
-#include "DNDS/MPI/Failure.hpp"
+#include "DNDS/MPI/CollectiveStage.hpp"
+#include <climits>
 #include "DNDS/IO/ContentHash.hpp"
 
 namespace DNDS::Cauchy::CheckpointMetadata
 {
+    static void NormalizeCartesianInput(Json &cart)
+    {
+        if (!cart.is_object())
+            return;
+        // These setup choices do not change a restored physical tree.
+        for (const auto *key : {"partitionTarget", "sizingRoute", "construction", "archive", "wallRefinement"})
+            cart.erase(key);
+        if (cart.contains("meshSizeSources") && cart["meshSizeSources"].empty())
+            cart.erase("meshSizeSources");
+        if (cart.contains("wall"))
+        {
+            cart["wall"].erase("distribution");
+            cart["wall"].erase("repartition");
+            cart["wall"].erase("requireInteriorFaceVisibility");
+        }
+    }
+
     static void NormalizeRANS(Json &model)
     {
         // This optional switch did not exist in early RANS checkpoints.
@@ -105,6 +124,21 @@ namespace DNDS::Cauchy::CheckpointMetadata
             result["rans"] = equation.RANS().Settings();
         return result;
     }
+    void AgreePath(const MPIInfo &mpi, const std::string &path)
+    {
+        std::string reference;
+        int length = 0;
+        MPI::LocalStage(mpi, [&]
+                        {
+            DNDS_check_throw_info(!path.empty() && path.find('\0') == std::string::npos && path.size() <= size_t(INT_MAX), "invalid Cauchy archive path");
+            if (mpi.rank == 0) length = int(path.size()); });
+        MPI_Bcast(&length, 1, MPI_INT, 0, mpi.comm);
+        MPI::LocalStage(mpi, [&]
+                        { reference = mpi.rank == 0 ? path : std::string(size_t(length), '\0'); });
+        MPI_Bcast(reference.data(), length, MPI_CHAR, 0, mpi.comm);
+        MPI::LocalStage(mpi, [&]
+                        { DNDS_check_throw_info(path == reference, "Cauchy archive paths differ between control ranks"); });
+    }
     void AgreeLoadMode(const MPIInfo &mpi, CheckpointLoadMode mode)
     {
         std::optional<int> candidate;
@@ -178,6 +212,13 @@ namespace DNDS::Cauchy::CheckpointMetadata
                 }
             if (settings.contains("mesh") && settings["mesh"].is_object())
             {
+                auto &mesh = settings["mesh"];
+                mesh.erase("wallSearch");
+                mesh.erase("wallDistExecution");
+                if (!mesh.value("includeSlipWallDistance", false))
+                    mesh.erase("includeSlipWallDistance");
+                if (mesh.contains("cartesian"))
+                    NormalizeCartesianInput(mesh["cartesian"]);
                 // Archive paths, ownership and optional persisted wall vectors
                 // describe mesh I/O. The mesh envelope checks physical identity.
                 for (const char *key : {"file", "partition", "partitionOutput", "partitionWallDistance", "repartition",
@@ -334,20 +375,41 @@ namespace DNDS::Cauchy::CheckpointMetadata
                 result["immersed"] = catalog.front();
             else
                 result["immersed"] = std::move(catalog);
+            const auto &settings = fv.Settings().immersedWall;
+            result["immersedMethod"] = settings.Reconstructed() ? "reconstruction" : "projected";
+            if (settings.Reconstructed())
+                result["immersedConstraints"] = {{"wallPenalty", settings.wallPenalty}, {"absoluteCutoff", settings.absoluteCutoff}, {"reconstruction", fv.Settings().numerics.reconstruction}, {"degree", fv.Settings().numerics.reconstruction == "variational" ? fv.Settings().numerics.cfv.maxOrder : 1}};
+            if (const auto &passive = fv.PreparedGeometry().PassiveSizing())
+                result["passiveMaterial"] = passive->Revision();
             if (fv.Settings().immersedWall.followBand > 0)
                 result["immersedSizing"] = {{"followBand", fv.Settings().immersedWall.followBand},
                                             {"cartesian", fv.Settings().mesh.cartesian}};
         }
         return result;
     }
-    bool CompatibleFrame(const Json &metadata, const FiniteVolume &fv, real time)
+    bool CompatibleFrame(const Json &metadata, const FiniteVolume &fv, real time, bool meansOnly)
     {
         if (!metadata.is_object() || !metadata.contains("frame"))
             return !fv.Motion().At(0).moving && !fv.PreparedGeometry().Immersed();
         try
         {
-            const auto expected = FrameMetadata(fv, time);
-            const auto &stored = metadata["frame"];
+            auto expected = FrameMetadata(fv, time);
+            auto stored = metadata["frame"];
+            if (stored.value("passiveMaterial", std::string{}) != expected.value("passiveMaterial", std::string{}))
+                return false;
+            for (auto *frame : {&expected, &stored})
+                if (frame->contains("immersedSizing"))
+                    NormalizeCartesianInput(frame->at("immersedSizing").at("cartesian"));
+            // Stationary means-only loads build new reconstruction operators.
+            // The wall geometry, kinematics and immersed method still match.
+            const bool rebuildConstraints = meansOnly && fv.Settings().immersedWall.Stationary();
+            // Legacy immersed checkpoints always used the projected fit.
+            if (expected.contains("immersed") &&
+                (stored.value("immersedMethod", std::string("projected")) != expected["immersedMethod"] ||
+                 stored.contains("immersedConstraints") != expected.contains("immersedConstraints") ||
+                 (!rebuildConstraints && stored.contains("immersedConstraints") &&
+                  nlohmann::json(stored.at("immersedConstraints")) != nlohmann::json(expected.at("immersedConstraints")))))
+                return false;
             if (stored.contains("immersedSizing") != expected.contains("immersedSizing") ||
                 (stored.contains("immersedSizing") && nlohmann::json(stored.at("immersedSizing")) != nlohmann::json(expected.at("immersedSizing"))) ||
                 stored.contains("immersed") != expected.contains("immersed") ||
@@ -371,7 +433,7 @@ namespace DNDS::Cauchy::CheckpointMetadata
         }
         catch (const Json::exception &)
         {
-            MPI::AbortIfSolverFailure("Cauchy checkpoint validation failed");
+            // The enclosing checkpoint validation rejects an invalid frame.
             return false;
         }
     }
@@ -401,7 +463,7 @@ namespace DNDS::Cauchy::CheckpointMetadata
         DNDS_check_throw_info(rows >= 0, "negative restart row count");
         return rows;
     }
-    std::optional<Runtime::Array<index>> OversetActivity(const FiniteVolume &fv)
+    std::optional<Runtime::Array<index>> OversetActivity(const FiniteVolume &fv, bool fullLeaves)
     {
         const auto &active = fv.PreparedGeometry().Activity();
         if (!active)
@@ -413,37 +475,47 @@ namespace DNDS::Cauchy::CheckpointMetadata
             ages.emplace(age->Read());
         // Encode effective face roles and zones in material slot order. The
         // numerical rank and local offsets are deliberately absent.
-        return Runtime::BuildArrayRows<index>(view.ownedCells, [&](size_t i)
-                                              { return size_t(1 + 2 * view.CellFaces(i).size() + bool(ages)); }, [&](size_t i, auto row)
+        const bool compact = !fullLeaves && fv.PreparedGeometry().IsCartesian();
+        const index rows = compact ? fv.PreparedGeometry().CartesianNumbering().Cells().NumOwned() : view.ownedCells;
+        const auto leaf = [&](size_t i)
+        { return compact ? fv.PreparedGeometry().CartesianNumbering().CellToLeaf(index(i)) : index(i); };
+        return Runtime::BuildArrayRows<index>(rows, [&](size_t i)
+                                              { return size_t(1 + 2 * view.CellFaces(leaf(i)).size() + bool(ages)); }, [&](size_t i, auto row)
                                               {
-                row[0]=view.IsActive(i);
+                const auto cell = leaf(i);
+                row[0]=view.IsActive(cell);
                 size_t column=1;
-                for (const auto &face:view.CellFaces(i))
+                for (const auto &face:view.CellFaces(cell))
                 {
                     row[column++]=index(face.kind);
                     row[column++]=face.zone;
                 }
-                if (ages) row[column]=ages->View()(i,0); });
+                if (ages) row[column]=ages->View()(cell,0); });
     }
-    Runtime::Array<index> CellIds(const Domain &domain)
+    Runtime::Array<index> CellIds(const Domain &domain, bool fullLeaves)
     {
         const auto &cells = domain.Discretization().Metrics().Cells();
-        Runtime::Array<index> ids(Runtime::RowLayout::Dense(cells.NumOwned(), 1));
+        const auto &geometry = domain.Discretization().PreparedGeometry();
+        const index rows = fullLeaves && geometry.IsCartesian() ? geometry.CartesianNumbering().Leaves().NumOwned() : cells.NumOwned();
+        Runtime::Array<index> ids(Runtime::RowLayout::Dense(rows, 1));
         auto write = ids.Write();
         domain.Discretization().PreparedGeometry().VisitSource([&](const auto &source)
                                                                {
             using Source = std::decay_t<decltype(source)>;
             if constexpr (std::is_same_v<Source, ssp<Geom::UnstructuredMesh>>)
-                for (index cell = 0; cell < cells.NumOwned(); ++cell)
+                for (index cell = 0; cell < rows; ++cell)
                     write.View()(cell, 0) = source->OriginalEntityId(Geom::EntityKind::Cell, cell);
             else
             {
                 constexpr int dim = std::is_same_v<Source, CartesianDomainSource<2>> ? 2 : 3;
                 const auto &tree = source.space.Mesh().Topology();
                 const Geom::DyadicTree::SfcCodec<dim> identity(tree.Topology().Height(), Geom::DyadicTree::SfcOrdering::Morton);
-                for (index cell = 0; cell < cells.NumOwned(); ++cell)
+                for (index cell = 0; cell < rows; ++cell)
                 {
-                    const auto code = identity.Interval(tree.OwnedNode(cell)).begin;
+                    DNDS_check_throw_info(source.numbering, "Cartesian checkpoint requires numerical numbering");
+                    const auto leaf = fullLeaves ? cell : source.numbering->CellToLeaf(cell);
+                    DNDS_check_throw_info(leaf >= 0 && leaf < tree.OwnedCount(), "Cartesian checkpoint cell has no owned leaf");
+                    const auto code = identity.Interval(tree.OwnedNode(leaf)).begin;
                     DNDS_check_throw_info(code <= uint64_t(INT64_MAX), "Cartesian checkpoint cell identity overflow");
                     write.View()(cell, 0) = index(code);
                 }
@@ -634,6 +706,11 @@ namespace DNDS::Cauchy::CheckpointMetadata
     {
         auto hashes = envelope.localHashes;
         MPI::AllreduceInPlace<MPI::Reduction::BitXor>(MPI::ContiguousView<uint64_t>{hashes.data(), hashes.size()}, mpi.comm);
+        return MeshHashes(envelope, hashes);
+    }
+
+    Json MeshHashes(const MeshEnvelope &envelope, const std::array<uint64_t, 2> &hashes)
+    {
         return {{"algorithm", envelope.algorithm}, {"nodes", envelope.globalCounts[0]}, {"cells", envelope.globalCounts[1]}, {"boundaries", envelope.globalCounts[2]}, {"topology", hashes[0]}, {"coordinates", hashes[1]}};
     }
     bool SameRows(const Runtime::Array<real> &left, const Runtime::Array<real> &right)

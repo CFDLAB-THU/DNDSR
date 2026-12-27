@@ -14,6 +14,35 @@ namespace DNDS::Cauchy
         else
             return dimension == 2 || dimension == 3;
     }
+    /// The Cartesian CSR holds a complete incidence in each slot. The
+    /// unstructured mesh retains its index row and periodic slot lookup.
+    template <class Stencil>
+    DNDS_HD_INLINE auto GradientFaces(const Stencil &stencil, index cell)
+    {
+        if constexpr (std::is_same_v<Stencil, FiniteVolumeStencilView>)
+            return stencil.topology.CellFaces(cell);
+        else
+            return stencil.topology.numerical.ActiveIncidences(cell);
+    }
+
+    template <class Stencil, class Faces, class Record>
+    DNDS_HD_INLINE void LoadGradientIncidence(const Stencil &stencil, index cell, const Faces &faces, rowsize slot, Record &data)
+    {
+        if constexpr (std::is_same_v<Stencil, FiniteVolumeStencilView>)
+        {
+            data.face = faces[slot];
+            data.neighbor = stencil.topology.CellFaceOther(cell, data.face, slot);
+            data.side = stencil.topology.CellIsFaceBack(cell, data.face, slot) ? 0 : 1;
+        }
+        else
+        {
+            const auto &link = faces[slot];
+            data.face = link.face;
+            data.neighbor = link.neighbor;
+            data.side = link.back ? 0 : 1;
+        }
+    }
+
     /// Borrowed adaptation of the numerical stencil to CFV's common WBAP row
     /// algebra. No topology, reflection matrix or metric is stored per cell.
     template <class Stencil>

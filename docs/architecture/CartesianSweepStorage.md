@@ -1,9 +1,9 @@
 # Cartesian reconstruction storage and execution
 
 Cartesian reconstruction keeps its cell-center, half-side-scaled Taylor basis
-and shared geometric template bank. A cell derives its stencil signature from
-the retained topology at use time. No persistent per-cell metric, basis,
-inverse or template-ID array is added.
+and shared geometric template bank. The retained topology determines each
+stencil signature. Metrics, basis values, inverses and face matrices remain
+shared. The 3D sweep can retain compact integer addresses into the bank.
 
 ## Shared sweep tables
 
@@ -32,6 +32,38 @@ Replacing shared metrics rebuilds the descriptor even when numerical identity
 is unchanged, because allocation addresses may differ. Each execution retains
 the owning plan and read leases through completion. There is no per-sweep
 descriptor upload or allocation.
+
+## 3D sweep addressing
+
+For P2 and P3 with explicit CSR activity, the discovery pass also resolves
+one 32-bit code per owned numerical row and one byte per oriented incidence.
+Nonnegative codes select a shared signature and level, which provide the
+first face-map row and the original bank entry. The byte selects the face
+within that group in material slot order. Code −1 marks an inactive stage
+slot and −2−k selects immersed row k. The existing active-incidence offsets
+address the byte array. A uniform rank with identical face order uses one
+six-slot permutation and omits both per-row and incidence storage. Plans
+outside the compact index range retain on-demand selection.
+
+The storage report includes `Cartesian/sweepRoute`, `Cartesian/sweepOrdinals`
+and `Cartesian/sweepDirectory` for mixed plans. These addresses belong to
+one immutable activity, mesh and coefficient publication. Rebuilding a stage
+with different connectivity also rebuilds its addresses. Current mean and
+modal fields, wall data and limiter weights remain execution operands.
+
+On CUDA, the five-component FP64 Jacobi worker assigns a warp to an
+eligible interior row with nine or nineteen modes. A neighbor can be on a
+different level. A separate warp handles each immersed row, sharing its
+raw right-hand side across modes before applying the constrained inverse.
+The full-region launch traverses the sparse immersed table. Core and halo
+launches filter their own selection. Physical and interface boundaries,
+self images and target-only wall copies use the generic worker. All read
+the same input iterate and use one failure status before commit.
+The zero-weight penalty bypass precedes every neighbor and matrix read.
+Ordered sweeps, noncompact fields and raw or quantized operators keep their
+existing arithmetic and dispatch. Ordinary host rows use geometric
+selection. An immersed row uses its raw stencil and can reuse cached
+face ordinals on either backend.
 
 ## Arithmetic profiles
 

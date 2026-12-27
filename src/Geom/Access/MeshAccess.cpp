@@ -13,7 +13,7 @@ namespace DNDS::Geom
     {
         other._active = false;
     }
-    void MeshReadAccess::Validate(const MeshReadRequirements &requirements, MeshAuditOptions audit) const
+    void MeshReadAccess::Validate(const MeshReadRequirements &requirements, MeshAuditOptions audit, bool partialCellStar) const
     {
         auto total = [](const auto &pair)
         { return pair.owned.RowCount() + pair.ghost.RowCount(); };
@@ -159,7 +159,8 @@ namespace DNDS::Geom
                     // for owned nodes unless a wider cell closure was requested.
                     bool unavailableAllowed = !requireLocal &&
                                               (i >= relation.owned.RowCount() || kind == MeshRelation::NodeCells ||
-                                               kind == MeshRelation::NodeBoundaries);
+                                               kind == MeshRelation::NodeBoundaries ||
+                                               (kind == MeshRelation::CellCells && partialCellStar && target != UnInitIndex));
                     bool absentAllowed = kind == MeshRelation::FaceBoundaries ||
                                          kind == MeshRelation::BoundaryFaces ||
                                          kind == MeshRelation::CellFaceCells ||

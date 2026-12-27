@@ -42,8 +42,8 @@ namespace DNDS::CFV::Detail
         }
         void Disjoint(const R::Array<real> &input, const ReconstructionWorkspace &work)
         {
-            for (const auto *output : {&work.temporary.Owned(), &work.scratch})
-                DNDS_check_throw_info(!Algebra::Detail::Overlaps(input.Storage(), output->Storage()),
+            for (const R::Array<real> &output : {std::cref(work.temporary.Owned()), std::cref(work.scratch)})
+                DNDS_check_throw_info(!Algebra::Detail::Overlaps(input.Storage(), output.Storage()),
                                       "Cartesian WBAP output or scratch aliases an input");
             DNDS_check_throw_info(!Algebra::Detail::Overlaps(input.Storage(), work.deviceStatus.Storage()),
                                   "Cartesian WBAP status aliases an input");
@@ -103,7 +103,7 @@ namespace DNDS::CFV::Detail
         template <int dim>
         void Submit(const std::shared_ptr<const ReconstructionData> &data, R::EagerEngine &engine, const R::ExecutionStream &stream,
                     const FVField &input, ReconstructionWorkspace &work, int order, FaceCharacteristicTransformRef transform,
-                    ReconstructionRegion region, const R::Array<real> *indicator, real threshold)
+                    ReconstructionRegion region, OptionalRef<const R::Array<real>> indicator, real threshold)
         {
             auto retained = std::make_shared<Read<dim>>(data, stream.Context(), region, order);
             auto view = retained->view;
@@ -156,7 +156,7 @@ namespace DNDS::CFV::Detail
     void CartesianSubmitLimiter(const std::shared_ptr<const ReconstructionData> &data, R::EagerEngine &engine,
                                 const R::ExecutionStream &stream, const FVField &input, ReconstructionWorkspace &work,
                                 int order, FaceCharacteristicTransformRef transform, ReconstructionRegion region,
-                                const R::Array<real> *indicator, real threshold)
+                                OptionalRef<const R::Array<real>> indicator, real threshold)
     {
         Workspace(data, engine, stream, work);
         DNDS_check_throw_info(order >= 1 && order <= data->settings.maxOrder && std::isfinite(threshold), "invalid Cartesian limiter order or threshold");
@@ -194,7 +194,7 @@ namespace DNDS::CFV::Detail
         {
             constexpr int dim = decltype(dimension)::value;
             auto retained = std::make_shared<Read<dim>>(data, stream.Context(), ReconstructionRegion::All, 1);
-            const CartesianCharacteristicFacesView selection{retained->view.activeFaces.faces, retained->view.bank.boundaryZones, 2, 1};
+            const CartesianCharacteristicFacesView<3> selection{retained->view.activeFaces.faces, retained->view.bank.boundaryZones};
             selection.ValidateDevice(stream.Context().device);
             R::SubmitArrays(engine, stream, [retained, selection, first = transform.first, count = transform.count](R::ExecutionContext context, auto left, auto right, auto status)
                             {
@@ -234,7 +234,7 @@ namespace DNDS::CFV::Detail
             {
                 constexpr int dim = std::is_same_v<View, CartesianFiniteVolumeView<2>> ? 2 : 3;
                 const auto bank = std::get<CartesianReconstructionBank<dim>>(data->Cartesian()->bank).AcquireRead();
-                const CartesianCharacteristicFacesView selection{metric.activeFaces.faces, bank.View().boundaryZones, 2, 1};
+                const CartesianCharacteristicFacesView<3> selection{metric.activeFaces.faces, bank.View().boundaryZones};
                 selection.ValidateDevice(R::Device::Host());
                 OMP::ForSetupRows(0, metric.mesh.ownedCells, [&](index cell)
                     {

@@ -4,6 +4,20 @@
 
 namespace DNDS::Geom
 {
+    /// Neighboring lines share an endpoint vertex. Cell2Cell retains all-node
+    /// incidence, including the midpoint of a quadratic line.
+    inline AdjacencyDescriptor LineEndpointNeighbors()
+    {
+        auto key = Adj::Cell2Cell;
+        key.path = {EntityKind::Cell, EntityKind::Cell};
+        key.selection = RelationSelection::Exact;
+        key.order = RelationOrder::SortedUnique;
+        key.periodic = RelationPeriodicPolicy::EntityIdentity;
+        key.semanticName = "geom.line.endpoint-neighbors";
+        key.semanticVersion = 1;
+        return key;
+    }
+
     /// Owned host input in explicit rank-offset global numbering. The three
     /// spaces must be sibling families without ghosts. Cone slots follow the
     /// element topology; optional IDs are owned, one-column persistent values.

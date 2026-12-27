@@ -1,4 +1,6 @@
 #pragma once
+
+#include "DNDS/Core/OptionalRef.hpp"
 #include "Cauchy/Core/Domain.hpp"
 #include "Cauchy/Interface/InterfaceDiagnostics.hpp"
 
@@ -20,13 +22,13 @@ namespace DNDS::Cauchy
             Resume
         };
         using Candidates = std::vector<std::optional<Domain::CheckpointCandidate>>;
-        void Project(Phase phase, int stage, Candidates *candidates = nullptr);
+        void Project(Phase phase, int stage, OptionalRef<Candidates> candidates = {});
         ConnectedPressureGauge() = default;
 
     public:
         ConnectedPressureGauge(const SimulationConfig &, const DomainPlacement &,
                                const std::vector<std::unique_ptr<Domain>> &, const std::vector<InterfaceDonorRow> &,
-                               const ConnectedPressureGauge *previous = nullptr);
+                               OptionalRef<const ConnectedPressureGauge> previous = {});
         void ProjectStage(int stage) { Project(Phase::Stage, stage); }
         /// Project unpublished trial means before rebuilding their traces.
         void ProjectProbe() { Project(Phase::Probe, 0); }

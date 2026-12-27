@@ -1,4 +1,5 @@
 #pragma once
+#include "Geom/Access/GeometryRows.hpp"
 #include "DNDS/Core/NumericalStatus.hpp"
 #include "Cauchy/Operators/Source/ChemicalSource.hpp"
 #include "Cauchy/Physics/PointProperties.hpp"
@@ -10,14 +11,14 @@ namespace DNDS::Cauchy::CPU
                                         EquationBlockArrayView<const real> species, EquationBlockArrayView<real> target,
                                         Physics::Thermodynamics::IdealGasMixture::PointEvaluator &evaluator, int independent,
                                         real dt, const Physics::Chemistry::ReactorStepSettings &controls, real sourceScale,
-                                        Runtime::ArrayView<const uint8_t> activity = {}) noexcept;
+                                        Geom::GeometryRows<uint8_t, 1> activity = {}) noexcept;
     /// Exclusive pre-reserved reactor contexts; rows partition contiguously.
     NumericalStatus AdvanceChemicalRows(SpanView<const EquationBlockArrayView<const real>>,
                                         SpanView<const EquationBlockArrayView<real>>, EquationBlockArrayView<const real>,
                                         EquationBlockArrayView<const real>, EquationBlockArrayView<real>,
                                         SpanView<Physics::Thermodynamics::IdealGasMixture::PointEvaluator>, int,
                                         real, const Physics::Chemistry::ReactorStepSettings &, real,
-                                        Runtime::ArrayView<const uint8_t> activity = {}) noexcept;
+                                        Geom::GeometryRows<uint8_t, 1> activity = {}) noexcept;
     NumericalStatus EvaluateChemicalRows(EquationBlockArrayView<const real> flow, EquationBlockArrayView<const real> rhoY,
                                          EquationBlockArrayView<real> sourceSpecies, SpanView<const EquationBlockArrayView<real>> nonchemical,
                                          SpanView<const index> columns, index components, index speciesFirst, int species, real sourceScale,

@@ -603,9 +603,9 @@ TEST_CASE("Bundled polynomial values and gradients preserve the independent samp
         std::array<R::Array<double>, 3> results{
             R::Array<double>(layout(metrics.NumCell(), 6)), R::Array<double>(layout(metrics.NumCell(), 6)), R::Array<double>(layout(metrics.NumCell(), 6))};
         C::PolynomialSampleOutputs outputs;
-        outputs.values = &results[0];
-        outputs.gradients[0] = &results[1];
-        outputs.gradients[1] = &results[2];
+        outputs.values.Emplace(results[0]);
+        outputs.gradients[0].Emplace(results[1]);
+        outputs.gradients[1].Emplace(results[2]);
         sampler.EvaluateValueGradient(mean, coefficients, outputs);
         R::Array<double> reference(R::RowLayout::Dense(metrics.NumCell(), 6));
         for (int derivative = 0; derivative < 3; ++derivative)
@@ -627,16 +627,16 @@ TEST_CASE("Bundled polynomial values and gradients preserve the independent samp
         // including the zero-byte array on an empty-owner rank.
         auto alias = R::Array<double>::FromStorage(results[0].Layout(), results[0].Storage());
         auto overlapping = outputs;
-        overlapping.gradients[0] = &alias;
+        overlapping.gradients[0].Emplace(alias);
         CHECK_THROWS(sampler.EvaluateValueGradient(mean, coefficients, overlapping));
         CHECK(results[0].Version() == version);
         overlapping = outputs;
-        overlapping.values = &mean.Owned();
+        overlapping.values.Emplace(mean.Owned());
         CHECK_THROWS(sampler.EvaluateValueGradient(mean, coefficients, overlapping));
         // Source-center matrix preparation requests both derivatives without
         // a value buffer. Compare exactly with each independent derivative;
         // include the generic column-major/cache fallback above as well.
-        outputs.values = nullptr;
+        outputs.values.Reset();
         sampler.EvaluateValueGradient(mean, coefficients, outputs);
         for (int derivative = 1; derivative < 3; ++derivative)
         {
@@ -648,7 +648,7 @@ TEST_CASE("Bundled polynomial values and gradients preserve the independent samp
         }
         CHECK(results[0].Version() == version);
         // Partial requests remain supported through the reference path.
-        outputs.gradients[1] = nullptr;
+        outputs.gradients[1].Reset();
         sampler.EvaluateValueGradient(mean, coefficients, outputs);
     }
 }

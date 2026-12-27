@@ -41,6 +41,9 @@ namespace DNDS::Cauchy
         /// Host only. Intercept-constrained ghost trace supplied by the
         /// immersed operator on this physical no-slip zone.
         bool immersed = false;
+        /// A stationary immersed zone uses the final owner polynomial at
+        /// the wall and at the Cartesian face for its numerical flux.
+        bool shifted = false;
         /// Setup-only projection for a perfect-gas CPU/CUDA kernel registry.
         /// Rejects mixture metadata and unresolved analytic profiles; the result
         /// owns only plain values and needs no host condition lifetime.

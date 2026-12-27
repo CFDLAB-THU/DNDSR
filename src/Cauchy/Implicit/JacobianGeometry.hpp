@@ -5,6 +5,8 @@
 
 namespace DNDS::Cauchy
 {
+    class LinearPatternStorage;
+
     /// Transient centered incidence arithmetic. Never stored as an Array:
     /// topology, center metrics and periodic maps remain shared publications.
     struct JacobianPointRecord
@@ -43,9 +45,9 @@ namespace DNDS::Cauchy
     {
         using StencilType = Stencil;
         Runtime::ArrayView<const LocalIndex, Runtime::AccessBoundsChecks, Runtime::CSRRows> columns;
-        Runtime::ArrayView<const LocalIndex, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> blockOffsets;
+        Geom::GeometryRows<LocalIndex, 1> blockOffsets;
         Runtime::ArrayView<const LocalIndex, Runtime::AccessBoundsChecks, Runtime::CSRRows> incidences;
-        Runtime::ArrayView<const Stencil, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> stencil;
+        Geom::GeometryRows<Stencil, 1> stencil;
         DNDS_DEVICE_CALLABLE bool IsActive(index cell) const { return stencil(0, 0).IsActive(cell); }
         DNDS_DEVICE_CALLABLE auto Points(index iCell, index iBlock) const
         {
@@ -77,9 +79,10 @@ namespace DNDS::Cauchy
     {
         Runtime::Array<LocalIndex> _columns, _blockOffsets, _incidences;
         FiniteVolumeStencilStorage::ReadAccess _stencil;
+        std::shared_ptr<const LinearPatternStorage> _symbolic;
         template <class Topology>
         void Build(const std::vector<std::vector<index>> &, const Topology &,
-                   Runtime::ArrayView<const CFV::LocalIndex, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>,
+                   Geom::GeometryRows<CFV::LocalIndex, 1>,
                    Runtime::ExecutionContext);
 
     public:
@@ -96,8 +99,8 @@ namespace DNDS::Cauchy
         /// CFV prefix and Cauchy sparse routes retain their independent widths.
         template <class Topology>
         JacobianGeometryStorage(FiniteVolumeStencilStorage::ReadAccess stencil,
-                                const std::vector<std::vector<index>> &columns, const Topology &topology,
-                                Runtime::ArrayView<const CFV::LocalIndex, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> offsets,
+                                std::shared_ptr<const LinearPatternStorage> columns, const Topology &topology,
+                                Geom::GeometryRows<CFV::LocalIndex, 1> offsets,
                                 bool sameFrames, Runtime::ExecutionContext context);
         class ReadAccess
         {
@@ -110,7 +113,7 @@ namespace DNDS::Cauchy
                   _incidences(storage._incidences.Read(context)), _stencil(storage._stencil) {}
             JacobianGeometryView View() const
             {
-                return {_columns.View<Runtime::CSRRows>(), _blockOffsets.View<Runtime::FixedRows<1>>(),
+                return {_columns.View<Runtime::CSRRows>(), Geom::ReadGeometryRows<1>(_blockOffsets),
                         _incidences.View<Runtime::CSRRows>(), _stencil.KernelDescriptor()};
             }
             template <class F>
@@ -120,12 +123,15 @@ namespace DNDS::Cauchy
                                                       {
                     using Stencil = std::remove_const_t<typename decltype(descriptor)::value_type>;
                     return std::forward<F>(fn)(JacobianGeometryViewT<Stencil>{
-                        _columns.View<Runtime::CSRRows>(), _blockOffsets.View<Runtime::FixedRows<1>>(),
+                        _columns.View<Runtime::CSRRows>(), Geom::ReadGeometryRows<1>(_blockOffsets),
                         _incidences.View<Runtime::CSRRows>(), descriptor}); });
             }
         };
         /// Retain through asynchronous use of the borrowed geometry views.
         ReadAccess Read(Runtime::ExecutionContext context = Runtime::ExecutionContext::Host()) const { return ReadAccess(*this, context); }
         std::vector<std::vector<index>> CopyColumns() const;
+        /// Use the original immutable host owner for a placed graph. Only
+        /// legacy constructors without an owner need a resident comparison.
+        bool MatchesColumns(const LinearPatternStorage &pattern) const;
     };
 }

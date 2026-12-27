@@ -45,7 +45,7 @@ namespace DNDS::CFV
         }
         void CheckSweep(const Detail::ReconstructionData &data, const FVField &mean, const FVField &input,
                         const ReconstructionWorkspace &work, const ReconstructionBoundaryValues &boundary,
-                        ReconstructionRegion region, const FVField *target, const R::Array<real> *alpha)
+                        ReconstructionRegion region, OptionalRef<const FVField> target, OptionalRef<const R::Array<real>> alpha)
         {
             CheckWorkspace(&data, work, input);
             DNDS_check_throw_info(!data.settings.storage.Raw() || work.components <= 20,
@@ -56,22 +56,22 @@ namespace DNDS::CFV
             CheckArray(boundary.values, data.Unstructured().boundaryPoints.RowCount(), work.components);
             R::TableRows::Validate(boundary.values.Layout());
             CheckRegion(data, region);
-            for (const auto *source : {&input.Owned(), &input.Ghost(), &mean.Owned(), &mean.Ghost(), &boundary.values})
-                DNDS_check_throw_info(!Algebra::Detail::Overlaps(source->Storage(), work.temporary.Owned().Storage()),
+            for (const R::Array<real> &source : {std::cref(input.Owned()), std::cref(input.Ghost()), std::cref(mean.Owned()), std::cref(mean.Ghost()), std::cref(boundary.values)})
+                DNDS_check_throw_info(!Algebra::Detail::Overlaps(source.Storage(), work.temporary.Owned().Storage()),
                                       "reconstruction output aliases input");
             DNDS_check_throw_info(bool(target) == bool(alpha), "limited reconstruction requires both target and alpha");
             if (target)
             {
                 data.metrics.ValidateField(*target, data.n * work.components);
                 CheckArray(*alpha, data.metrics.NumCell(), 1);
-                for (const auto *source : {&target->Owned(), &target->Ghost(), alpha})
-                    DNDS_check_throw_info(!Algebra::Detail::Overlaps(source->Storage(), work.temporary.Owned().Storage()),
+                for (const R::Array<real> &source : {std::cref(target->Owned()), std::cref(target->Ghost()), std::cref(*alpha)})
+                    DNDS_check_throw_info(!Algebra::Detail::Overlaps(source.Storage(), work.temporary.Owned().Storage()),
                                           "reconstruction output aliases penalty input");
             }
         }
         void CheckLimiter(const Detail::ReconstructionData &data, const FVField &coefficients,
                           const ReconstructionWorkspace &work, int order, FaceCharacteristicTransformRef transform,
-                          ReconstructionRegion region, const R::Array<real> *indicator, real threshold)
+                          ReconstructionRegion region, OptionalRef<const R::Array<real>> indicator, real threshold)
         {
             CheckWorkspace(&data, work, coefficients);
             R::TableRows::Validate(work.scratch.Layout());
@@ -260,7 +260,7 @@ namespace DNDS::CFV
                              std::shared_ptr<const Detail::ReconstructionData> data, Geom::MeshReadAccess mesh,
                              const FVField &mean, const FVField &input, ReconstructionWorkspace &work,
                              const ReconstructionBoundaryValues &boundary, ReconstructionRegion region,
-                             const FVField *target, const R::Array<real> *alpha)
+                             OptionalRef<const FVField> target, OptionalRef<const R::Array<real>> alpha)
         {
             CheckSweep(*data, mean, input, work, boundary, region, target, alpha);
             auto retained = std::make_shared<HostReconstructionContext>(data, std::move(mesh), work, region);
@@ -583,9 +583,9 @@ namespace DNDS::CFV
                                            R::Array<real>(R::RowLayout::Dense(Metrics().NumFaceProc(), count * count)), _identity};
         result.forward.SetName("CFV/reconstruction/characteristics/forward", DNDS_ALLOCATION_SITE());
         result.inverse.SetName("CFV/reconstruction/characteristics/inverse", DNDS_ALLOCATION_SITE());
-        for (auto *array : {&result.forward, &result.inverse})
+        for (R::Array<real> &array : {std::ref(result.forward), std::ref(result.inverse)})
         {
-            auto write = array->Write();
+            auto write = array.Write();
             auto view = write.View<R::TableRows>();
             OMP::ForRows(0, view.RowCount(), [&](index iFace)
                          { Map(view[iFace].data(), count, count).setIdentity(); });
@@ -656,7 +656,7 @@ namespace DNDS::CFV
             CheckStatus(work);
             return;
         }
-        DoReconstructionIterImpl(mean, input, work, boundary, region, nullptr, nullptr);
+        DoReconstructionIterImpl(mean, input, work, boundary, region, {}, {});
     }
     void VariationalReconstructionPlan::DoReconstructionIterLimitedTo(const FVField &mean, const FVField &input, ReconstructionWorkspace &work,
                                                                       const ReconstructionBoundaryValues &boundary, const FVField &target,
@@ -681,7 +681,7 @@ namespace DNDS::CFV
             CheckStatus(work);
             return;
         }
-        DoReconstructionIterImpl(mean, input, work, boundary, region, &target, &alpha);
+        DoReconstructionIterImpl(mean, input, work, boundary, region, std::cref(target), std::cref(alpha));
     }
     void VariationalReconstructionPlan::SubmitReconstructionIterTo(
         R::EagerEngine &engine, const R::ExecutionStream &stream, const FVField &mean, const FVField &input,
@@ -706,7 +706,7 @@ namespace DNDS::CFV
                               "CPU reconstruction submission needs a matching host stream");
         SubmitHostSweep(engine, stream, _data,
                         Metrics()._data->Unstructured().mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux()),
-                        mean, input, work, boundary, region, nullptr, nullptr);
+                        mean, input, work, boundary, region, {}, {});
     }
     void VariationalReconstructionPlan::SubmitReconstructionIterLimitedTo(
         R::EagerEngine &engine, const R::ExecutionStream &stream, const FVField &mean, const FVField &input,
@@ -716,7 +716,7 @@ namespace DNDS::CFV
         if (_data && _data->IsCartesian())
         {
             Validate();
-            Detail::CartesianSubmitSweep(_data, engine, stream, mean, input, work, boundary, region, kernel, &target, &alpha);
+            Detail::CartesianSubmitSweep(_data, engine, stream, mean, input, work, boundary, region, kernel, std::cref(target), std::cref(alpha));
             return;
         }
         if (_device)
@@ -731,11 +731,11 @@ namespace DNDS::CFV
                               "CPU limited reconstruction submission needs a matching host stream");
         SubmitHostSweep(engine, stream, _data,
                         Metrics()._data->Unstructured().mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux()),
-                        mean, input, work, boundary, region, &target, &alpha);
+                        mean, input, work, boundary, region, std::cref(target), std::cref(alpha));
     }
     void VariationalReconstructionPlan::DoReconstructionIterImpl(const FVField &mean, const FVField &input, ReconstructionWorkspace &work,
                                                                  const ReconstructionBoundaryValues &boundary, ReconstructionRegion region,
-                                                                 const FVField *target, const R::Array<real> *alpha) const
+                                                                 OptionalRef<const FVField> target, OptionalRef<const R::Array<real>> alpha) const
     {
         Require(ReconstructionOperation::Sweep);
         Validate();
@@ -859,7 +859,7 @@ namespace DNDS::CFV
                                                                FaceCharacteristicTransformRef transform, ReconstructionRegion region,
                                                                LimiterIndicatorRef indicator, real threshold) const
     {
-        const auto *indicatorArray = indicator ? &indicator->get() : nullptr;
+        const auto indicatorArray = indicator ? *indicator : OptionalRef<const R::Array<real>>{};
         if (_data && _data->IsCartesian())
         {
             R::EagerEngine engine;
@@ -920,7 +920,7 @@ namespace DNDS::CFV
         FaceCharacteristicTransformRef transform, ReconstructionRegion region,
         LimiterIndicatorRef indicator, real threshold) const
     {
-        const auto *indicatorArray = indicator ? &indicator->get() : nullptr;
+        const auto indicatorArray = indicator ? *indicator : OptionalRef<const R::Array<real>>{};
         if (_data && _data->IsCartesian())
         {
             Require(ReconstructionOperation::WBAP);

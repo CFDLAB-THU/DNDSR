@@ -1,4 +1,10 @@
-#include "Geom/IO/NativeMeshCGNS.hpp"
+#include "Geom/IO/SerialMeshBatch.hpp"
+#include "DNDS/Core/CommunicationAnnotations.hpp"
+#include "Geom/Setup/GhostRows.hpp"
+#include "Geom/Setup/MeshGroup.hpp"
+#include "Geom/Unstructured/PrimaryMeshes.hpp"
+#include <sstream>
+#include "Geom/IO/CGNSCoordinates.hpp"
 #include "Geom/IO/NativeMeshPeriodicImport.hpp"
 #include "Geom/Transition/NativeMeshTransition.hpp"
 #include "Geom/Transition/NativeMeshAssembler.hpp"
@@ -546,8 +552,11 @@ namespace DNDS::Geom
         nativeCopyRowRows.store(0, std::memory_order_relaxed);
     }
 
-    NativeSerialMeshData ReadNativeCGNSSerial(const std::string &fName, int dimension, const t_FBCName_2_ID &FBCName_2_ID)
+    NativeSerialMeshData ReadNativeCGNSSerial(const std::string &fName, int dimension, const t_FBCName_2_ID &FBCName_2_ID, CGNSZPolicy zPolicy)
     {
+        DNDS_check_throw_info(zPolicy == CGNSZPolicy::Automatic || zPolicy == CGNSZPolicy::PreserveZ ||
+                                  (zPolicy == CGNSZPolicy::ZeroZ && dimension == 2),
+                              "invalid CGNS Z policy for mesh dimension");
         DNDS_check_throw_info(dimension == 2 || dimension == 3, "native CGNS dimension must be 2 or 3");
 
         // CGNS retains its parallel communicator after cgp_close; even a
@@ -642,33 +651,11 @@ namespace DNDS::Geom
 
                 //*** read coords
                 {
-                    int ncoords;
-                    NATIVE_CGNS_CHECK(cg_ncoords(cgns_file, iBase, iZone, &ncoords));
-                    // NativeRequire(ncoords == dimension); //!Even if has Z coord, we only use X,Y in 2d
-
+                    auto points = ReadCGNSCartesianCoordinates(cgns_file, iBase, iZone, nNodes, dimension, zPolicy, false);
                     ZoneCoords.emplace_back(std::make_shared<decltype(ZoneCoords)::value_type::element_type>());
                     ZoneCoords.back()->Resize(nNodes);
-                    std::vector<double> coordsRead(nNodes);
-                    std::array<cgsize_t, 3> RMin{1, 0, 0};
-                    std::array<cgsize_t, 3> RMax{nNodes, 0, 0};
-                    //* READ X
-                    NATIVE_CGNS_CHECK(cg_coord_read(cgns_file, iBase, iZone, "CoordinateX", RealDouble, RMin.data(), RMax.data(), coordsRead.data()));
                     OMP::ForIngressRows(0, nNodes, [&](index iNode)
-                                        { ZoneCoords.back()->operator[](iNode)[0] = coordsRead.at(iNode); });
-                    //* READ Y
-                    NATIVE_CGNS_CHECK(cg_coord_read(cgns_file, iBase, iZone, "CoordinateY", RealDouble, RMin.data(), RMax.data(), coordsRead.data()));
-                    OMP::ForIngressRows(0, nNodes, [&](index iNode)
-                                        { ZoneCoords.back()->operator[](iNode)[1] = coordsRead.at(iNode); });
-                    //* READ Z
-                    if (dimension == 3)
-                    {
-                        NATIVE_CGNS_CHECK(cg_coord_read(cgns_file, iBase, iZone, "CoordinateZ", RealDouble, RMin.data(), RMax.data(), coordsRead.data()));
-                    }
-                    else
-                        for (auto &i : coordsRead)
-                            i = 0;
-                    OMP::ForIngressRows(0, nNodes, [&](index iNode)
-                                        { ZoneCoords.back()->operator[](iNode)[2] = coordsRead.at(iNode); });
+                                        { for (int axis = 0; axis < 3; ++axis) ZoneCoords.back()->operator[](iNode)[axis] = points[size_t(iNode)][axis]; });
 
                     DNDS::log() << "CGNS === Zone " << iZone << " Coords Reading Done" << std::endl;
                 }
@@ -990,288 +977,321 @@ namespace DNDS::Geom
     }
 
 #undef NATIVE_CGNS_CHECK
+
+    /// Input validation and file access are local. A single metadata round
+    /// supplies the lengths and empty layout prototypes to every member.
+    /// No rank outside the reader owns serial arrays for another mesh.
+    struct SerialMeshIngress : Setup::MeshMember
+    {
+        SerialMeshInput &request;
+        int readerRank;
+        NativeSerialMeshData serial;
+        std::optional<PrimaryMeshInput> primary;
+        std::array<Setup::GhostRows, 3> routes;
+        template <class T>
+        using Columns = std::vector<Setup::PartitionColumn<T>>;
+        std::tuple<Columns<index>, Columns<real>, Columns<ElemInfo>, Columns<NodePeriodicBits>> payloads;
+        std::string metadata;
+
+        explicit SerialMeshIngress(SerialMeshInput &input)
+            : MeshMember(input.mpi), request(input), readerRank(input.readerRank) {}
+
+        DNDS_LOCAL_OPERATOR std::string Describe() const
+        {
+            const auto &options = request.options;
+            const auto &periodic = request.periodic;
+            auto dimension = request.dimension;
+            DNDS_check_throw_info(readerRank >= 0 && readerRank < mpi.size && dimension >= 1 && dimension <= 3 && options.cellLayers >= 1 &&
+                                      (request.distribution == NativeSerialDistribution::Even || request.distribution == NativeSerialDistribution::ReaderOwned),
+                                  "invalid native serial import options");
+            std::ostringstream text;
+            text << readerRank << '/' << dimension << '/' << int(request.distribution) << '/' << options.cellLayers
+                 << '/' << options.completeNodeStar << '/' << (!options.communication || options.communication->ChecksCollectivePreflight())
+                 << '/' << periodic.has_value();
+            if (periodic)
+            {
+                std::array<real, 61> frame{};
+                frame[0] = periodic->tolerance;
+                size_t offset = 1;
+                for (size_t f = 0; f < 4; ++f)
+                {
+                    for (int i = 0; i < 9; ++i)
+                        frame[offset++] = periodic->frames.rotation[f].map().data()[i];
+                    for (int i = 0; i < 3; ++i)
+                        frame[offset++] = periodic->frames.translation[f].map()[i];
+                    for (int i = 0; i < 3; ++i)
+                        frame[offset++] = periodic->frames.rotationCenter[f].map()[i];
+                }
+
+                DNDS_check_throw_info(frame[0] > 0, "invalid native periodic import tolerance");
+                text << std::hexfloat;
+                for (auto value : frame)
+                {
+                    DNDS_check_throw_info(std::isfinite(value), "nonfinite native periodic import option");
+                    text << '/' << (value == 0 ? real(0) : value);
+                }
+            }
+            if (const auto *file = std::get_if<CGNSFileInput>(&request.source))
+            {
+                DNDS_check_throw_info(dimension >= 2 && !file->path.empty(), "invalid native CGNS import options");
+                text << "/file/" << int(file->zPolicy) << '/' << file->path;
+            }
+            else
+                text << "/serial";
+            return text.str();
+        }
+
+        DNDS_LOCAL_OPERATOR void Read()
+        {
+            const auto &periodic = request.periodic;
+            if (auto *file = std::get_if<CGNSFileInput>(&request.source))
+            {
+                if (mpi.rank != readerRank)
+                    return;
+                serial = ReadNativeCGNSSerial(file->path, request.dimension, file->boundaryId, file->zPolicy);
+            }
+            else
+                serial = std::move(std::get<NativeSerialMeshData>(request.source));
+            DNDS_check_throw_info(!serial.periodic, "native serial ingress requires raw records before periodic canonicalization");
+            const auto nc = serial.cellNodes.RowCount(), nn = serial.coordinates.RowCount(), nb = serial.boundaryNodes.RowCount();
+            DNDS_check_throw_info(mpi.rank == readerRank || (nc == 0 && nn == 0 && nb == 0), "nonreader supplied native serial payload");
+            if (mpi.rank != readerRank)
+                return;
+            DNDS_check_throw_info(nc <= size_t(INT64_MAX) && nn <= size_t(INT64_MAX) && nb <= size_t(INT64_MAX) &&
+                                      serial.cellInfo.RowCount() == nc && serial.boundaryInfo.RowCount() == nb && serial.cellIds.RowCount() == nc &&
+                                      serial.nodeIds.RowCount() == nn && serial.boundaryIds.RowCount() == nb,
+                                  "native serial row counts differ");
+            auto check = [&](const auto &array, size_t width)
+            {
+                auto read = array.Read();
+                OMP::ForIngressRows(0, array.RowCount(), [&](index iRow)
+                                    { DNDS_check_throw_info(read.View().RowSize(iRow) == width, "native serial companion width invalid"); });
+            };
+            check(serial.coordinates, 3);
+            check(serial.cellInfo, 1);
+            check(serial.boundaryInfo, 1);
+            check(serial.cellIds, 1);
+            check(serial.nodeIds, 1);
+            check(serial.boundaryIds, 1);
+            for (const auto cone : {std::cref(serial.cellNodes), std::cref(serial.boundaryNodes)})
+            {
+                auto read = cone.get().Read();
+                OMP::ForIngressRows(0, cone.get().RowCount(), [&](index iRow)
+                                    {
+                    for (auto node : read.BorrowRow(iRow))
+                        DNDS_check_throw_info(node >= 0 && uint64_t(node) < nn, "native serial cone node outside global range"); });
+            }
+            auto points = serial.coordinates.Read();
+            OMP::ForIngressRows(0, index(nn), [&](index row)
+                                {
+                for (size_t component = 0; component < 3; ++component)
+                    DNDS_check_throw_info(std::isfinite(points.View()(row, component)), "native serial coordinate nonfinite"); });
+            if (periodic)
+                serial = CanonicalizeNativePeriodic(std::move(serial), *periodic);
+        }
+
+        DNDS_LOCAL_OPERATOR MPI::GroupDescription DescribeRows() const
+        {
+            if (mpi.rank != readerRank)
+                return {mpi.size, false, {}};
+            nlohmann::json shapes = nlohmann::json::array();
+            auto append = [&](const auto &field)
+            {
+                const auto &layout = field.Layout();
+                shapes.push_back({layout.IsRagged() ? 2 : layout.IsPadded() ? 1
+                                                                            : 0,
+                                  layout.Width(), layout.Stride()});
+            };
+            append(serial.cellNodes);
+            append(serial.boundaryNodes);
+            append(serial.coordinates);
+            append(serial.cellInfo);
+            append(serial.boundaryInfo);
+            append(serial.cellIds);
+            append(serial.nodeIds);
+            append(serial.boundaryIds);
+            if (serial.periodic)
+            {
+                append(serial.cellNodesPbi.value());
+                append(serial.boundaryNodesPbi.value());
+            }
+            nlohmann::json next = nlohmann::json::array();
+            for (const auto &[kind, value] : serial.identity.nextIds)
+                next.push_back({int(kind), value});
+            return {mpi.size, true, nlohmann::json{{"namespace", serial.identity.meshNamespace}, {"next", next}, {"layouts", shapes}, {"periodic", serial.periodic}, {"counts", {serial.cellNodes.RowCount(), serial.coordinates.RowCount(), serial.boundaryNodes.RowCount()}}}.dump()};
+        }
+
+        /// The partition is a pure function of agreed counts and reader.
+        /// The same offsets determine source rows and sibling numbering.
+        EntitySpace Space(EntityKind kind, index total, Setup::GhostRows &route,
+                          const std::shared_ptr<const uint8_t> &identity, Runtime::VersionTracker &versions) const
+        {
+            const bool even = request.distribution == NativeSerialDistribution::Even;
+            auto global = std::make_shared<GlobalOffsetsMapping>();
+            auto &lengths = global->RLengths();
+            auto &offsets = global->ROffsets();
+            lengths.resize(size_t(mpi.size));
+            offsets.resize(size_t(mpi.size) + 1);
+            offsets[0] = 0;
+            for (int r = 0; r < mpi.size; ++r)
+            {
+                lengths[r] = even ? total / mpi.size + (r < total % mpi.size) : (r == readerRank ? total : 0);
+                offsets[r + 1] = offsets[r] + lengths[r];
+            }
+            const auto owned = lengths[mpi.rank];
+            if (even)
+            {
+                route.sendOffsets.assign(offsets.size(), 0);
+                if (mpi.rank == readerRank)
+                {
+                    std::copy(offsets.begin(), offsets.end(), route.sendOffsets.begin());
+                    route.sendRows.resize(size_t(total));
+                    std::iota(route.sendRows.begin(), route.sendRows.end(), index(0));
+                }
+                route.incoming.assign(offsets.size(), 0);
+                std::fill(route.incoming.begin() + readerRank + 1, route.incoming.end(), owned);
+            }
+            auto ghost = std::make_shared<OffsetAscendIndexMapping>(offsets[mpi.rank], owned, OffsetAscendIndexMapping::OwnedOnly{mpi.size});
+            EntitySpace result(kind, mpi, owned, 0, identity, versions.Stamp(), std::move(global), std::move(ghost), versions);
+            result._publishedMaps = true;
+            return result;
+        }
+
+        template <class T>
+        Runtime::Array<T> LocalCopy(Runtime::Array<T> source) const
+        {
+            using Array = Runtime::Array<T>;
+            if (mpi.rank == readerRank && source.Layout().IsRagged())
+                return source;
+            Array output(source.Layout());
+            if (mpi.rank == readerRank)
+            {
+                auto input = source.Read();
+                auto destination = output.Write();
+                const auto &layout = input.Layout();
+                if (!layout.IsVariable() && layout.Width() == layout.Stride())
+                {
+                    const auto elements = layout.Elements();
+                    DNDS_check_throw_info(destination.Layout().Elements() == elements,
+                                          "native serial copy extent mismatch");
+                    nativeCopyBulkCalls.fetch_add(1, std::memory_order_relaxed);
+                    nativeCopyBulkRows.fetch_add(uint64_t(layout.RowCount()), std::memory_order_relaxed);
+                    std::copy_n(input.View().data, elements, destination.View().data);
+                }
+                else
+                {
+                    nativeCopyRowCalls.fetch_add(1, std::memory_order_relaxed);
+                    nativeCopyRowRows.fetch_add(uint64_t(layout.RowCount()), std::memory_order_relaxed);
+                    const auto sourceView = input.View();
+                    const auto targetView = destination.View();
+                    OMP::ForIngressRows(0, sourceView.RowCount(), [&](index iRow)
+                                        { std::copy_n(sourceView.Row(iRow), sourceView.RowSize(iRow), targetView.Row(iRow)); });
+                }
+            }
+            return output;
+        }
+
+        DNDS_LOCAL_OPERATOR void Distribute()
+        {
+            const auto wire = nlohmann::json::parse(metadata);
+            const auto counts = wire.at("counts").get<std::array<index, 3>>();
+            Runtime::VersionTracker versions;
+            const auto identity = std::make_shared<const uint8_t>(0);
+            primary.emplace(PrimaryMeshInput{NativeMeshInput{mpi, request.dimension, Space(EntityKind::Cell, counts[0], routes[0], identity, versions), Space(EntityKind::Node, counts[1], routes[1], identity, versions), Space(EntityKind::Bnd, counts[2], routes[2], identity, versions), {}, {}, {}, {}, {}}, request.options});
+            auto &input = primary->mesh;
+            input.identity.meshNamespace = wire.at("namespace").get<std::string>();
+            for (const auto &entry : wire.at("next"))
+                input.identity.nextIds.emplace(EntityKind(entry.at(0).get<int>()), entry.at(1).get<index>());
+            size_t column = 0;
+            auto place = [&](size_t family, auto source, auto &target)
+            {
+                using Array = std::decay_t<decltype(source)>;
+                const auto &shape = wire.at("layouts").at(column++);
+                if (mpi.rank != readerRank)
+                    source = Array(shape.at(0) == 2 ? Runtime::RowLayout::Ragged({}) : shape.at(0) == 1 ? Runtime::RowLayout::Padded({}, shape.at(2).get<size_t>())
+                                                                                                        : Runtime::RowLayout::Dense(0, shape.at(1).get<size_t>(), shape.at(2).get<size_t>()));
+                if (request.distribution == NativeSerialDistribution::ReaderOwned)
+                    target = LocalCopy(std::move(source));
+                else
+                {
+                    auto transfer = routes[family].Column(source, target);
+                    std::get<std::vector<decltype(transfer)>>(payloads).push_back(std::move(transfer));
+                }
+            };
+            place(0, serial.cellNodes, input.cellNodes);
+            place(2, serial.boundaryNodes, input.boundaryNodes);
+            place(1, serial.coordinates, input.coordinates);
+            place(0, serial.cellInfo, input.cellInfo);
+            place(2, serial.boundaryInfo, input.boundaryInfo);
+            place(0, serial.cellIds, input.ids[EntityKind::Cell]);
+            place(1, serial.nodeIds, input.ids[EntityKind::Node]);
+            place(2, serial.boundaryIds, input.ids[EntityKind::Bnd]);
+            if (wire.at("periodic").get<bool>())
+            {
+                DNDS_check_throw_info(request.periodic, "native serial periodic frames missing");
+                input.periodic = true;
+                input.periodicInfo = request.periodic->frames;
+                place(0, serial.cellNodesPbi.value_or(Runtime::Array<NodePeriodicBits>{}), input.cellNodesPbi.emplace());
+                place(2, serial.boundaryNodesPbi.value_or(Runtime::Array<NodePeriodicBits>{}), input.boundaryNodesPbi.emplace());
+            }
+        }
+    };
+
+    std::vector<std::optional<NativeOwnedMeshData>> ReadSerialMeshesOwned(
+        const MPIInfo &control, const std::shared_ptr<Runtime::CommunicationContext> &context,
+        std::vector<std::optional<SerialMeshInput>> inputs)
+    {
+        std::vector<std::optional<PrimaryMeshInput>> primary;
+        {
+            Setup::MeshGroup<SerialMeshIngress> batch(control, context, inputs);
+            std::vector<MPI::GroupDescription> descriptions;
+            MPI::LocalStage(control, [&]
+                            {
+                descriptions.resize(inputs.size());
+                for(SerialMeshIngress &mesh : batch.members)
+                {
+                    mesh.Read();
+                    descriptions[mesh.slot]=mesh.DescribeRows();
+                } });
+            auto metadata = MPI::PublishGroupDescriptions(control, descriptions);
+            for (SerialMeshIngress &mesh : batch.members)
+                mesh.metadata = std::move(metadata[mesh.slot]);
+            using Placement = Setup::MeshPhase<&SerialMeshIngress::Distribute, Setup::PayloadRound<index, real, ElemInfo, NodePeriodicBits>>;
+            Setup::RunMeshPhases<Placement>(batch);
+            MPI::LocalStage(control, [&]
+                            {
+                primary.resize(inputs.size());
+                for(SerialMeshIngress &mesh : batch.members)
+                    primary[mesh.slot]=std::move(mesh.primary); });
+        }
+        return BuildPrimaryMeshes(control, context, std::move(primary));
+    }
+
     NativeOwnedMeshData ReadNativeCGNSOwned(
         const MPIInfo &mpi, const std::string &path, int dimension,
         const t_FBCName_2_ID &boundaryId, int readerRank, NativeMeshBuildOptions options,
-        std::optional<NativePeriodicImportOptions> periodic, NativeSerialDistribution distribution)
+        std::optional<NativePeriodicImportOptions> periodic, NativeSerialDistribution distribution, CGNSZPolicy zPolicy)
     {
-        DNDS_check_throw_info(mpi.comm != MPI_COMM_NULL, "native CGNS import requires a communicator");
-        Runtime::CommunicationDetail::AgreePolicy(mpi.comm, !options.communication || options.communication->ChecksCollectivePreflight());
-        FieldTransferDetail::LocalStage(mpi, options.communication, [&]
-                                        {
-            int rank, count;
-            MPI_Comm_rank(mpi.comm, &rank);
-            MPI_Comm_size(mpi.comm, &count);
-            DNDS_check_throw_info(mpi.rank == rank && mpi.size == count && readerRank >= 0 && readerRank < count &&
-                                      (dimension == 2 || dimension == 3) && options.cellLayers >= 1 &&
-                                      (distribution == NativeSerialDistribution::Even || distribution == NativeSerialDistribution::ReaderOwned) &&
-                                      path.size() <= size_t(INT_MAX), "invalid native CGNS import options"); });
-        int settings[]{readerRank, dimension, options.cellLayers, int(options.completeNodeStar), int(bool(periodic)), int(distribution)};
-        int minimum[6], maximum[6];
-        MPI_Allreduce(settings, minimum, 6, MPI_INT, MPI_MIN, mpi.comm);
-        MPI_Allreduce(settings, maximum, 6, MPI_INT, MPI_MAX, mpi.comm);
-        DNDS_check_throw_info(std::equal(minimum, minimum + 6, maximum), "native CGNS import options differ across ranks");
-        if (periodic)
-        {
-            std::array<real, 61> values{}, canonical{};
-            FieldTransferDetail::LocalStage(mpi, options.communication, [&]
-                                            {
-                values[0] = periodic->tolerance;
-                size_t offset = 1;
-                for (size_t frame = 0; frame < 4; ++frame)
-                {
-                    for (int i = 0; i < 9; ++i) values[offset++] = periodic->frames.rotation[frame].map().data()[i];
-                    for (int i = 0; i < 3; ++i) values[offset++] = periodic->frames.translation[frame].map()[i];
-                    for (int i = 0; i < 3; ++i) values[offset++] = periodic->frames.rotationCenter[frame].map()[i];
-                }
-                for (auto value : values) DNDS_check_throw_info(std::isfinite(value), "nonfinite native periodic import option");
-                DNDS_check_throw_info(periodic->tolerance > 0, "invalid native periodic import tolerance"); });
-            canonical = values;
-            MPI_Bcast(canonical.data(), int(canonical.size()), DNDS_MPI_REAL, readerRank, mpi.comm);
-            FieldTransferDetail::LocalStage(mpi, options.communication, [&]
-                                            { DNDS_check_throw_info(values == canonical, "native periodic import options differ across ranks"); });
-        }
-        int pathSize = int(path.size());
-        MPI_Bcast(&pathSize, 1, MPI_INT, readerRank, mpi.comm);
-        std::string expectedPath;
-        FieldTransferDetail::LocalStage(mpi, options.communication, [&]
-                                        { expectedPath = mpi.rank == readerRank ? path : std::string(size_t(pathSize), '\0'); });
-        MPI_Bcast(expectedPath.data(), pathSize, MPI_CHAR, readerRank, mpi.comm);
-        FieldTransferDetail::LocalStage(mpi, options.communication, [&]
-                                        { DNDS_check_throw_info(path == expectedPath, "native CGNS import paths differ across ranks"); });
-
-        NativeSerialMeshData serial;
-        FieldTransferDetail::LocalStage(mpi, options.communication, [&]
-                                        { if (mpi.rank == readerRank) serial = ReadNativeCGNSSerial(path, dimension, boundaryId); });
-        return DistributeNativeSerialMeshOwned(mpi, std::move(serial), dimension, readerRank, options, std::move(periodic), distribution);
+        DNDS_check_throw_info(mpi.comm != MPI_COMM_NULL, "native serial ingress requires a communicator");
+        std::vector<std::optional<SerialMeshInput>> inputs;
+        MPI::LocalStage(mpi, [&]
+                        { inputs.emplace_back(SerialMeshInput{mpi, dimension, readerRank, options, std::move(periodic), distribution,
+                                                              CGNSFileInput{path, boundaryId, zPolicy}}); });
+        auto result = ReadSerialMeshesOwned(mpi, options.communication, std::move(inputs));
+        return std::move(result.front().value());
     }
 
     NativeOwnedMeshData DistributeNativeSerialMeshOwned(
         const MPIInfo &mpi, NativeSerialMeshData serial, int dimension, int readerRank,
         NativeMeshBuildOptions options, std::optional<NativePeriodicImportOptions> periodic, NativeSerialDistribution distribution)
     {
-        DNDS_check_throw_info(mpi.comm != MPI_COMM_NULL, "native serial distribution requires communicator");
-        Runtime::CommunicationDetail::AgreePolicy(mpi.comm, !options.communication || options.communication->ChecksCollectivePreflight());
-        FieldTransferDetail::LocalStage(mpi, options.communication, [&]
-                                        {
-            int rank = -1, size = 0;
-            MPI_Comm_rank(mpi.comm, &rank); MPI_Comm_size(mpi.comm, &size);
-            DNDS_check_throw_info(rank == mpi.rank && size == mpi.size && readerRank >= 0 && readerRank < size &&
-                                  dimension >= 1 && dimension <= 3 && options.cellLayers >= 1 &&
-                                  (distribution == NativeSerialDistribution::Even || distribution == NativeSerialDistribution::ReaderOwned),
-                                  "native serial distribution options invalid"); });
-        std::array<int, 6> parameters{dimension, readerRank, options.cellLayers, int(options.completeNodeStar), int(bool(periodic)), int(distribution)};
-        auto expected = parameters;
-        MPI_Bcast(expected.data(), int(expected.size()), MPI_INT, 0, mpi.comm);
-        FieldTransferDetail::LocalStage(mpi, options.communication, [&]
-                                        { DNDS_check_throw_info(parameters == expected, "native serial distribution options differ across ranks"); });
-        if (periodic)
-        {
-            std::array<real, 61> frame{}, canonical{};
-            frame[0] = periodic->tolerance;
-            size_t offset = 1;
-            for (size_t f = 0; f < 4; ++f)
-            {
-                for (int i = 0; i < 9; ++i)
-                    frame[offset++] = periodic->frames.rotation[f].map().data()[i];
-                for (int i = 0; i < 3; ++i)
-                    frame[offset++] = periodic->frames.translation[f].map()[i];
-                for (int i = 0; i < 3; ++i)
-                    frame[offset++] = periodic->frames.rotationCenter[f].map()[i];
-            }
-            canonical = frame;
-            MPI_Bcast(canonical.data(), int(canonical.size()), DNDS_MPI_REAL, readerRank, mpi.comm);
-            FieldTransferDetail::LocalStage(mpi, options.communication, [&]
-                                            { DNDS_check_throw_info(frame == canonical && std::isfinite(frame[0]) && frame[0] > 0, "native serial periodic frames differ or invalid tolerance"); });
-        }
-        FieldTransferDetail::LocalStage(mpi, options.communication, [&]
-                                        {
-            DNDS_check_throw_info(!serial.periodic, "native serial ingress requires raw records before periodic canonicalization");
-            const auto nc = serial.cellNodes.RowCount(), nn = serial.coordinates.RowCount(), nb = serial.boundaryNodes.RowCount();
-            DNDS_check_throw_info(mpi.rank == readerRank || (nc == 0 && nn == 0 && nb == 0), "nonreader supplied native serial payload");
-            if (mpi.rank != readerRank) return;
-            DNDS_check_throw_info(nc <= size_t(INT64_MAX) && nn <= size_t(INT64_MAX) && nb <= size_t(INT64_MAX) &&
-                serial.cellInfo.RowCount() == nc && serial.boundaryInfo.RowCount() == nb && serial.cellIds.RowCount() == nc &&
-                serial.nodeIds.RowCount() == nn && serial.boundaryIds.RowCount() == nb, "native serial row counts differ");
-            auto check = [&](const auto &array, size_t width)
-            {
-                auto read = array.Read();
-                OMP::ForIngressRows(0, array.RowCount(), [&](index iRow)
-                                  { DNDS_check_throw_info(read.View().RowSize(iRow) == width, "native serial companion width invalid"); });
-            };
-            check(serial.coordinates, 3); check(serial.cellInfo, 1); check(serial.boundaryInfo, 1);
-            check(serial.cellIds, 1); check(serial.nodeIds, 1); check(serial.boundaryIds, 1);
-            for (const auto *cone : {&serial.cellNodes, &serial.boundaryNodes})
-            {
-                auto read = cone->Read();
-                OMP::ForIngressRows(0, cone->RowCount(), [&](index iRow)
-                                  {
-                    for (auto node : read.BorrowRow(iRow))
-                        DNDS_check_throw_info(node >= 0 && uint64_t(node) < nn, "native serial cone node outside global range"); });
-            }
-            auto points = serial.coordinates.Read();
-            OMP::ForIngressRows(0, index(nn), [&](index row)
-            {
-                for (size_t component = 0; component < 3; ++component)
-                    DNDS_check_throw_info(std::isfinite(points.View()(row, component)), "native serial coordinate nonfinite");
-            });
-            if (periodic) serial = CanonicalizeNativePeriodic(std::move(serial), *periodic); });
-        std::string identityWire;
-        FieldTransferDetail::LocalStage(mpi, options.communication, [&]
-                                        {
-            if (mpi.rank == readerRank)
-            {
-                nlohmann::json next = nlohmann::json::array();
-                for (const auto &[kind, value] : serial.identity.nextIds) next.push_back({int(kind), value});
-                identityWire = nlohmann::json{{"namespace", serial.identity.meshNamespace}, {"next", next}}.dump();
-            }
-            DNDS_check_throw_info(identityWire.size() <= size_t(INT_MAX), "native serial identity metadata too large"); });
-        int identitySize = int(identityWire.size());
-        MPI_Bcast(&identitySize, 1, MPI_INT, readerRank, mpi.comm);
-        FieldTransferDetail::LocalStage(mpi, options.communication, [&]
-                                        { identityWire.resize(size_t(identitySize)); });
-        MPI_Bcast(identityWire.data(), identitySize, MPI_CHAR, readerRank, mpi.comm);
-        MeshIdentity identity;
-        FieldTransferDetail::LocalStage(mpi, options.communication, [&]
-                                        {
-            const auto json = nlohmann::json::parse(identityWire);
-            identity.meshNamespace = json.at("namespace").get<std::string>();
-            for (const auto &entry : json.at("next")) identity.nextIds.emplace(EntityKind(entry.at(0).get<int>()), entry.at(1).get<index>()); });
-        int isPeriodic = serial.periodic;
-        MPI_Bcast(&isPeriodic, 1, MPI_INT, readerRank, mpi.comm);
-        index counts[]{index(serial.cellNodes.RowCount()), index(serial.coordinates.RowCount()), index(serial.boundaryNodes.RowCount())};
-        MPI_Bcast(counts, 3, MPI_INT64_T, readerRank, mpi.comm);
-        auto context = options.communication ? options.communication : std::make_shared<Runtime::CommunicationContext>(mpi.comm);
-        // Empty ranks must carry the reader's physical layout too. A default
-        // empty Array has no table width; it is not a valid receiver prototype
-        // for a fixed-width source (nor a declaration of compact CSR storage).
-        auto storagePrototype = [&](auto source)
-        {
-            using Array = std::decay_t<decltype(source)>;
-            const auto &shape = source.Layout();
-            index storage[]{shape.IsRagged() ? 2 : shape.IsPadded() ? 1
-                                                                    : 0,
-                            shape.Width(), shape.Stride()};
-            MPI_Bcast(storage, 3, DNDS_MPI_INDEX, readerRank, mpi.comm);
-            FieldTransferDetail::LocalStage(mpi, options.communication, [&]
-                                            {
-                if (mpi.rank != readerRank)
-                    source = Array(storage[0] == 2 ? Runtime::RowLayout::Ragged({}) :
-                                   storage[0] == 1 ? Runtime::RowLayout::Padded({}, size_t(storage[2])) :
-                                                    Runtime::RowLayout::Dense(0, size_t(storage[1]), size_t(storage[2]))); });
-            return source;
-        };
-        if (distribution == NativeSerialDistribution::ReaderOwned)
-        {
-            auto localCopy = [&](auto source)
-            {
-                using Array = std::decay_t<decltype(source)>;
-                source = storagePrototype(std::move(source));
-                if (mpi.rank == readerRank && source.Layout().IsRagged())
-                    return std::move(source);
-                Array output(source.Layout());
-                if (mpi.rank == readerRank)
-                {
-                    auto input = source.Read();
-                    auto destination = output.Write();
-                    const auto &layout = input.Layout();
-                    if (!layout.IsVariable() && layout.Width() == layout.Stride())
-                    {
-                        const auto elements = layout.Elements();
-                        DNDS_check_throw_info(destination.Layout().Elements() == elements,
-                                              "native serial copy extent mismatch");
-                        nativeCopyBulkCalls.fetch_add(1, std::memory_order_relaxed);
-                        nativeCopyBulkRows.fetch_add(uint64_t(layout.RowCount()), std::memory_order_relaxed);
-                        std::copy_n(input.View().data, elements, destination.View().data);
-                    }
-                    else
-                    {
-                        nativeCopyRowCalls.fetch_add(1, std::memory_order_relaxed);
-                        nativeCopyRowRows.fetch_add(uint64_t(layout.RowCount()), std::memory_order_relaxed);
-                        const auto sourceView = input.View();
-                        const auto targetView = destination.View();
-                        OMP::ForIngressRows(0, sourceView.RowCount(), [&](index iRow)
-                                            { std::copy_n(sourceView.Row(iRow), sourceView.RowSize(iRow), targetView.Row(iRow)); });
-                    }
-                }
-                return output;
-            };
-            const auto nodeSpace = EntitySpace::CreateOwned(EntityKind::Node, mpi,
-                                                            mpi.rank == readerRank ? counts[1] : 0);
-            NativeMeshInput input{mpi, dimension,
-                                  nodeSpace.CreateSibling(EntityKind::Cell, mpi.rank == readerRank ? counts[0] : 0),
-                                  nodeSpace,
-                                  nodeSpace.CreateSibling(EntityKind::Bnd, mpi.rank == readerRank ? counts[2] : 0),
-                                  localCopy(serial.cellNodes), localCopy(serial.boundaryNodes),
-                                  localCopy(serial.coordinates), localCopy(serial.cellInfo),
-                                  localCopy(serial.boundaryInfo)};
-            input.identity = std::move(identity);
-            input.ids.emplace(EntityKind::Cell, localCopy(serial.cellIds));
-            input.ids.emplace(EntityKind::Node, localCopy(serial.nodeIds));
-            input.ids.emplace(EntityKind::Bnd, localCopy(serial.boundaryIds));
-            if (isPeriodic)
-            {
-                DNDS_check_throw_info(periodic, "native serial periodic frames missing");
-                Runtime::Array<NodePeriodicBits> empty(Runtime::RowLayout::Ragged({}));
-                input.periodic = true;
-                input.periodicInfo = periodic->frames;
-                input.cellNodesPbi = localCopy(serial.cellNodesPbi ? *serial.cellNodesPbi : empty);
-                input.boundaryNodesPbi = localCopy(serial.boundaryNodesPbi ? *serial.boundaryNodesPbi : empty);
-            }
-            return NativeMeshBuilder::Build(std::move(input), options);
-        }
-        auto route = [&](index total)
-        {
-            const index length = total / mpi.size + (mpi.rank < total % mpi.size);
-            const index first = (total / mpi.size) * mpi.rank + std::min<index>(mpi.rank, total % mpi.size);
-            std::vector<Runtime::RowRequest> requests;
-            FieldTransferDetail::LocalStage(mpi, options.communication, [&]
-                                            {
-                requests.reserve(size_t(length));
-                for (index row = 0; row < length; ++row)
-                    requests.push_back({readerRank, first + row, row}); });
-            return Runtime::RowTransferPlan(context, mpi.rank == readerRank ? size_t(total) : 0, size_t(length), requests);
-        };
-        auto cells = route(counts[0]), nodes = route(counts[1]), boundaries = route(counts[2]);
-        auto transfer = [&](auto source, const Runtime::RowTransferPlan &plan, const Runtime::ElementSchema &schema)
-        {
-            using Array = std::decay_t<decltype(source)>;
-            source = storagePrototype(std::move(source));
-            Runtime::PayloadPlan payload(plan, source.Layout(), schema);
-            std::optional<Array> output;
-            FieldTransferDetail::LocalStage(mpi, options.communication, [&]
-                                            { output.emplace(payload.DestinationLayout()); });
-            Runtime::TransferOptions transferOptions;
-            transferOptions.context = context;
-            transferOptions.mode = Runtime::TransferMode::Transient;
-            payload.Bind(source, *output, Runtime::TransferTransport::Direct, transferOptions)
-                .Begin()
-                .Wait();
-            return std::move(*output);
-        };
-        const auto indices = Runtime::ElementSchema::Arithmetic<index>();
-        const auto elements = Runtime::ElementSchema::For<ElemInfo>();
-        const auto nodeSpace = EntitySpace::CreateOwned(EntityKind::Node, mpi, index(nodes.DestinationRows()));
-        NativeMeshInput input{mpi, dimension,
-                              nodeSpace.CreateSibling(EntityKind::Cell, index(cells.DestinationRows())),
-                              nodeSpace, nodeSpace.CreateSibling(EntityKind::Bnd, index(boundaries.DestinationRows())),
-                              transfer(serial.cellNodes, cells, indices), transfer(serial.boundaryNodes, boundaries, indices),
-                              transfer(serial.coordinates, nodes, Runtime::ElementSchema::Arithmetic<real>()),
-                              transfer(serial.cellInfo, cells, elements), transfer(serial.boundaryInfo, boundaries, elements)};
-        input.identity = std::move(identity);
-        input.ids.emplace(EntityKind::Cell, transfer(serial.cellIds, cells, indices));
-        input.ids.emplace(EntityKind::Node, transfer(serial.nodeIds, nodes, indices));
-        input.ids.emplace(EntityKind::Bnd, transfer(serial.boundaryIds, boundaries, indices));
-        if (isPeriodic)
-        {
-            Runtime::Array<NodePeriodicBits> empty(Runtime::RowLayout::Ragged({}));
-            const auto bits = Runtime::ElementSchema::For<NodePeriodicBits>();
-            input.periodic = true;
-            input.periodicInfo = periodic->frames;
-            input.cellNodesPbi = transfer(serial.cellNodesPbi ? *serial.cellNodesPbi : empty, cells, bits);
-            input.boundaryNodesPbi = transfer(serial.boundaryNodesPbi ? *serial.boundaryNodesPbi : empty, boundaries, bits);
-        }
-        return NativeMeshBuilder::Build(std::move(input), options);
+        DNDS_check_throw_info(mpi.comm != MPI_COMM_NULL, "native serial ingress requires a communicator");
+        std::vector<std::optional<SerialMeshInput>> inputs;
+        MPI::LocalStage(mpi, [&]
+                        { inputs.emplace_back(SerialMeshInput{mpi, dimension, readerRank, options, std::move(periodic), distribution,
+                                                              std::move(serial)}); });
+        auto result = ReadSerialMeshesOwned(mpi, options.communication, std::move(inputs));
+        return std::move(result.front().value());
     }
 
     std::shared_ptr<const UnstructuredMeshState> DistributeNativeSerialMesh(
@@ -1288,9 +1308,9 @@ namespace DNDS::Geom
     std::shared_ptr<const UnstructuredMeshState> ReadNativeCGNS(
         const MPIInfo &mpi, const std::string &path, int dimension,
         const t_FBCName_2_ID &boundaryId, int readerRank, NativeMeshBuildOptions options,
-        std::optional<NativePeriodicImportOptions> periodic, NativeSerialDistribution distribution)
+        std::optional<NativePeriodicImportOptions> periodic, NativeSerialDistribution distribution, CGNSZPolicy zPolicy)
     {
-        auto owned = ReadNativeCGNSOwned(mpi, path, dimension, boundaryId, readerRank, options, std::move(periodic), distribution);
+        auto owned = ReadNativeCGNSOwned(mpi, path, dimension, boundaryId, readerRank, options, std::move(periodic), distribution, zPolicy);
         GhostSpec recipe;
         FieldTransferDetail::LocalStage(mpi, options.communication, [&]
                                         { recipe = DefaultNativeMeshGhostSpec(owned, options.cellLayers, options.completeNodeStar); });

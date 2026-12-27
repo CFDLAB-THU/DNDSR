@@ -315,17 +315,37 @@
     };
   }
 
+  const byName = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
   function renderRunList() {
     const list = $("run-list");
-    $("run-count").textContent = String(state.runs.length);
+    const query = $("run-search").value.trim().toLowerCase();
+    const runs = state.runs.filter(run => !query ||
+      [run.label, run.runId, run.prefix, run.state].some(value => value?.toLowerCase().includes(query)));
+    const sort = $("run-sort").value;
+    if (sort === "name") runs.sort((a, b) => byName.compare(a.label, b.label));
+    if (sort === "step") runs.sort((a, b) => b.step - a.step);
+    if (sort === "wall") runs.sort((a, b) => b.wallSeconds - a.wallSeconds);
+    if (sort === "newest" || sort === "oldest") {
+      runs.sort((a, b) => {
+        const x = Date.parse(a.startedAt), y = Date.parse(b.startedAt);
+        if (isNaN(x) || isNaN(y)) return Number(isNaN(x)) - Number(isNaN(y));
+        return sort === "newest" ? y - x : x - y;
+      });
+    }
+    $("run-count").textContent = query ? `${runs.length} / ${state.runs.length}` : String(runs.length);
     if (!state.runs.length) {
       list.innerHTML = `<div class="empty-hint">No runs discovered yet.<br>Start <code>cauchy.exe</code> or click <strong>+ Attach</strong>.</div>`;
       return;
     }
-    list.innerHTML = "";
-    for (const run of state.runs) {
+    if (!runs.length) {
+      list.innerHTML = '<div class="empty-hint">No matching runs.</div>';
+      return;
+    }
+    const items = document.createDocumentFragment();
+    for (const run of runs) {
       const btn = document.createElement("button");
       btn.className = "run-item" + (run.runId === state.selectedRunId ? " active" : "");
+      btn.title = [run.label, run.runId, run.prefix].filter(Boolean).join("\n");
       btn.innerHTML = `
         <div class="run-item-top">
           <span class="run-item-name"></span>
@@ -342,8 +362,21 @@
         selectRun(run.runId);
         closeDrawer();
       });
-      list.appendChild(btn);
+      items.appendChild(btn);
     }
+    list.replaceChildren(items);
+  }
+
+  function launchStep() {
+    const summary = state.detail.summary;
+    const start = summary.launchStep ?? state.history?.launchStep;
+    return Number.isSafeInteger(start) && start >= 0 && start <= summary.step ? start : null;
+  }
+
+  function stepLimit(steps, tEnd) {
+    const start = launchStep();
+    if (tEnd > 0 || start === null || !Number.isSafeInteger(steps) || steps < 0) return null;
+    return Number.isSafeInteger(start + steps) ? start + steps : null;
   }
 
   function renderHeader() {
@@ -357,9 +390,12 @@
     badge.textContent = s.state;
     badge.className = "status-badge " + statusClass(s.state);
 
-    const stepStr = s.iteration >= 0 ? `${s.step} / it ${s.iteration}` : String(s.step ?? 0);
-    $("kpi-step").textContent = s.targetSteps && !s.steady ? `${stepStr} (/${s.targetSteps})` : stepStr;
-    $("kpi-time").textContent = fmtNum(s.time);
+    const end = s.steady ? null : stepLimit(s.targetSteps, s.physicalTimeTarget);
+    $("kpi-step").textContent = end === null ? String(s.step ?? 0) : `${s.step} / ${end}`;
+    $("kpi-step").title = end === null ? "" : `Start ${launchStep()} + ${s.targetSteps} steps this launch`;
+    $("kpi-iteration").hidden = !(s.iteration >= 0);
+    $("kpi-iteration").textContent = s.iteration >= 0 ? `Iteration ${s.iteration}` : "";
+    $("kpi-time").textContent = fmtNum(s.time) + (s.physicalTimeTarget > 0 ? ` / ${fmtNum(s.physicalTimeTarget)}` : "");
     $("kpi-wall").textContent = fmtWall(s.wallSeconds);
 
     const cols = state.history?.columns || {};
@@ -533,6 +569,17 @@
     return Promise.all(updates);
   }
 
+  function updateStepPreview() {
+    const hint = $("step-preview");
+    if (!hint) return;
+    const steps = $("steering-steps").valueAsNumber;
+    const tEnd = $("steering-tEnd")?.valueAsNumber ?? state.detail.summary.physicalTimeTarget;
+    const end = stepLimit(steps, tEnd);
+    if (tEnd > 0) hint.textContent = "tEnd takes precedence.";
+    else if (end !== null) hint.textContent = `Start ${launchStep()} + ${steps} → step ${end}`;
+    else hint.textContent = "Includes steps already taken this launch.";
+  }
+
   function renderSteering() {
     const d = state.detail;
     if (!d) return;
@@ -565,6 +612,11 @@
           label.textContent = f.pointer.replace(/^\/(output|time)\//, "").replace(/^\/domains\/(\d+)\/settings\/implicit\//, "D$1 implicit.");
           label.title = `${f.pointer}\n${f.description || ""}`;
           const input = document.createElement("input");
+          if (f.pointer === "/time/steps" || f.pointer === "/time/tEnd") {
+            input.id = "steering-" + f.pointer.slice(6);
+            label.htmlFor = input.id;
+            input.addEventListener("input", updateStepPreview);
+          }
           input.type = "number";
           input.step = f.type === "integer" ? "1" : "any";
           if (f.minimum !== undefined) input.min = String(f.minimum);
@@ -583,6 +635,14 @@
           });
           wrap.appendChild(label);
           wrap.appendChild(input);
+          if (f.pointer === "/time/steps") {
+            label.textContent = "Steps this launch";
+            label.title = "/time/steps includes all accepted steps since this launch began";
+            const hint = document.createElement("span");
+            hint.id = "step-preview";
+            input.setAttribute("aria-describedby", hint.id);
+            wrap.appendChild(hint);
+          }
           box.appendChild(wrap);
         }
       };
@@ -590,6 +650,7 @@
       buildForm("form-output-fields", schema.categories?.output || [], state.dirtyOutput);
       buildForm("form-steering-fields", schema.categories?.steering || [], state.dirtySteering);
     }
+    updateStepPreview();
 
     // Updates table
     const updates = d.updates || [];
@@ -694,7 +755,7 @@
     try {
       const [detail, history, boundaries] = await Promise.all([
         details || state.detail?.summary?.runId !== rid ? api(`${root}/detail`, options) : null,
-        tab === "charts" || tab === "details" ? api(`${root}/history?${historyQuery}`, options) : null,
+        tab === "charts" || tab === "details" || !state.history ? api(`${root}/history?${historyQuery}`, options) : null,
         tab === "boundaries" ? api(`${root}/boundaries?${query}`, options) : null,
       ]);
       if (rid !== state.selectedRunId || version !== state.refreshVersion) return;
@@ -757,6 +818,8 @@
       "pre-config", "run-path-line", "res-series-hint"]) $(id).replaceChildren();
     for (const id of ["kpi-step", "kpi-time", "kpi-wall", "kpi-res", "kpi-ratio",
       "kpi-cfl", "history-meta", "bc-meta"]) $(id).textContent = "—";
+    $("kpi-step").title = "";
+    $("kpi-iteration").hidden = true;
     for (const id of ["sel-domain", "btn-rename", "btn-copy-config", "btn-apply-output",
       "btn-trigger-snapshot", "btn-apply-steering", "btn-stop-run"]) $(id).disabled = true;
     $("tab-bc-count").textContent = "0";
@@ -813,10 +876,20 @@
   }
 
   function initEvents() {
+    const topbar = document.querySelector(".topbar");
+    new ResizeObserver(() => {
+      document.documentElement.style.setProperty("--topbar-height", `${topbar.offsetHeight}px`);
+    }).observe(topbar);
     $("btn-menu").addEventListener("click", () => {
       if ($("sidebar").classList.contains("open")) closeDrawer(); else openDrawer();
     });
     $("drawer-backdrop").addEventListener("click", closeDrawer);
+    const filterRuns = () => {
+      renderRunList();
+      $("run-list").scrollTop = 0;
+    };
+    $("run-search").addEventListener("input", filterRuns);
+    $("run-sort").addEventListener("change", filterRuns);
 
     $("btn-theme").addEventListener("click", () => {
       const next = document.documentElement.getAttribute("data-theme") === "light" ? "dark" : "light";

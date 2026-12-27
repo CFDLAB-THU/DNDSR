@@ -54,7 +54,7 @@ TEST_CASE("Native conversion preserves owned and ghost shape slots and unavailab
     const I last = nodes.NumGlobal() - 1;
     const auto owned = NativePeriodicFixtures::Rows<I>({{last, DNDS::UnInitIndex, 0, last}, {1}});
     const auto ghost = NativePeriodicFixtures::Rows<I>(mpi.size > 1 ? std::vector<std::vector<I>>{{0, last, DNDS::UnInitIndex}} : std::vector<std::vector<I>>{});
-    G::MeshAdjacencyRead input(G::Adj::Cell2Node, cells, nodes, G::Adj_PointToGlobal, owned, &ghost);
+    G::MeshAdjacencyRead input(G::Adj::Cell2Node, cells, nodes, G::Adj_PointToGlobal, owned, std::cref(ghost));
     CheckRoundTrip(input);
     auto local = G::MeshAdjacency::Convert(input, G::Adj_PointToLocal);
     auto localRead = local.Read();
@@ -69,7 +69,7 @@ TEST_CASE("Native conversion preserves owned and ghost shape slots and unavailab
         CHECK(localRead.ReadEntry(0, mpi.rank == 0 ? 0 : 2).unavailable);
         CHECK_THROWS(localRead.ConvertedIndex(0, mpi.rank == 0 ? 0 : 2, G::Adj_PointToLocal, false));
     }
-    CHECK_THROWS(G::MeshAdjacencyRead(G::Adj::Cell2Node, cells, nodes, G::Adj_Unknown, owned, &ghost));
+    CHECK_THROWS(G::MeshAdjacencyRead(G::Adj::Cell2Node, cells, nodes, G::Adj_Unknown, owned, std::cref(ghost)));
     const auto wrongGlobal = NativePeriodicFixtures::Rows<I>({{-1}, {0}});
     CHECK_THROWS(G::MeshAdjacencyRead(G::Adj::Cell2Node, ownedCells, nodes, G::Adj_PointToGlobal, wrongGlobal));
     const I present = nodes.LocalToGlobal(0);
@@ -100,50 +100,50 @@ TEST_CASE("Local relation validation checks ghost bounds global ordering and gho
     sorted.selection = G::RelationSelection::Incidence;
     sorted.order = G::RelationOrder::SortedUnique;
     sorted.periodic = G::RelationPeriodicPolicy::EntityIdentity;
-    G::MeshAdjacencyRead ordered(sorted, cells, nodes, G::Adj_PointToLocal, sortedOwned, &sortedGhost);
+    G::MeshAdjacencyRead ordered(sorted, cells, nodes, G::Adj_PointToLocal, sortedOwned, std::cref(sortedGhost));
     CHECK(ordered.GlobalRow(0) == std::vector<I>{lower, upper});
     const auto reversed = NativePeriodicFixtures::Rows<I>({{upperLocal, lowerLocal}, {}});
-    CHECK_THROWS(G::MeshAdjacencyRead(sorted, cells, nodes, G::Adj_PointToLocal, reversed, &sortedGhost));
+    CHECK_THROWS(G::MeshAdjacencyRead(sorted, cells, nodes, G::Adj_PointToLocal, reversed, std::cref(sortedGhost)));
     const auto duplicate = NativePeriodicFixtures::Rows<I>({{lowerLocal, lowerLocal}, {}});
-    CHECK_THROWS(G::MeshAdjacencyRead(sorted, cells, nodes, G::Adj_PointToLocal, duplicate, &sortedGhost));
+    CHECK_THROWS(G::MeshAdjacencyRead(sorted, cells, nodes, G::Adj_PointToLocal, duplicate, std::cref(sortedGhost)));
     const auto absent = NativePeriodicFixtures::Rows<I>({{DNDS::UnInitIndex}, {}});
-    CHECK_THROWS(G::MeshAdjacencyRead(sorted, cells, nodes, G::Adj_PointToLocal, absent, &sortedGhost));
+    CHECK_THROWS(G::MeshAdjacencyRead(sorted, cells, nodes, G::Adj_PointToLocal, absent, std::cref(sortedGhost)));
     const auto unordered = NativePeriodicFixtures::Rows<I>({{upperLocal, DNDS::UnInitIndex, lowerLocal, upperLocal}, {}});
-    G::MeshAdjacencyRead slots(G::Adj::Cell2Node, cells, nodes, G::Adj_PointToLocal, unordered, &sortedGhost);
+    G::MeshAdjacencyRead slots(G::Adj::Cell2Node, cells, nodes, G::Adj_PointToLocal, unordered, std::cref(sortedGhost));
     CHECK(slots.GlobalRow(0) == std::vector<I>{upper, DNDS::UnInitIndex, lower, upper});
     CHECK(slots.ReadEntry(0, 1).absent);
 
     const auto noSelf = G::AdjacencyDescriptor::Composition(G::Adj::Cell2Node, G::Adj::Cell2Node.Inverted(), G::RelationSelection::Any, true);
     const auto distinctOwned = NativePeriodicFixtures::Rows<I>({{1}, {0}});
     const auto distinctGhost = NativePeriodicFixtures::Rows<I>(mpi.size > 1 ? std::vector<std::vector<I>>{{0}} : std::vector<std::vector<I>>{});
-    G::MeshAdjacencyRead distinct(noSelf, cells, cells, G::Adj_PointToLocal, distinctOwned, &distinctGhost);
+    G::MeshAdjacencyRead distinct(noSelf, cells, cells, G::Adj_PointToLocal, distinctOwned, std::cref(distinctGhost));
     CHECK(distinct.GlobalRow(0) == std::vector<I>{cells.LocalToGlobal(1)});
     const auto selfOwned = NativePeriodicFixtures::Rows<I>({{0}, {}});
-    CHECK_THROWS(G::MeshAdjacencyRead(noSelf, cells, cells, G::Adj_PointToLocal, selfOwned, &distinctGhost));
+    CHECK_THROWS(G::MeshAdjacencyRead(noSelf, cells, cells, G::Adj_PointToLocal, selfOwned, std::cref(distinctGhost)));
     if (mpi.size > 1)
     {
         CHECK(ordered.GlobalRow(2) == std::vector<I>{lower, upper});
         if (mpi.rank > 0)
             CHECK(ordered.Raw(2, 0) > ordered.Raw(2, 1));
         const auto reversedGhost = NativePeriodicFixtures::Rows<I>({{upperLocal, lowerLocal}});
-        CHECK_THROWS(G::MeshAdjacencyRead(sorted, cells, nodes, G::Adj_PointToLocal, sortedOwned, &reversedGhost));
+        CHECK_THROWS(G::MeshAdjacencyRead(sorted, cells, nodes, G::Adj_PointToLocal, sortedOwned, std::cref(reversedGhost)));
         for (I invalid : {nodes.NumLocal(), -1 - remoteNode, -1 - nodes.NumGlobal()})
         {
             const auto invalidGhost = NativePeriodicFixtures::Rows<I>({{invalid}});
-            CHECK_THROWS(G::MeshAdjacencyRead(G::Adj::Cell2Node, cells, nodes, G::Adj_PointToLocal, unordered, &invalidGhost));
+            CHECK_THROWS(G::MeshAdjacencyRead(G::Adj::Cell2Node, cells, nodes, G::Adj_PointToLocal, unordered, std::cref(invalidGhost)));
         }
         // A different remote node remains genuinely unavailable; the ghost
         // mapping contains only remoteNode, and absence has its own sentinel.
         const I missing = remoteNode + 1;
         REQUIRE_FALSE(nodes.GlobalToLocal(missing).has_value());
         const auto unavailableGhost = NativePeriodicFixtures::Rows<I>({{-1 - missing, DNDS::UnInitIndex}});
-        G::MeshAdjacencyRead unavailable(G::Adj::Cell2Node, cells, nodes, G::Adj_PointToLocal, unordered, &unavailableGhost);
+        G::MeshAdjacencyRead unavailable(G::Adj::Cell2Node, cells, nodes, G::Adj_PointToLocal, unordered, std::cref(unavailableGhost));
         CHECK(unavailable.ReadEntry(2, 0).unavailable);
         CHECK(unavailable.ReadEntry(2, 0).global == missing);
         CHECK(unavailable.ReadEntry(2, 1).absent);
         CHECK(distinct.GlobalRow(2) == std::vector<I>{cells.LocalToGlobal(0)});
         const auto selfGhost = NativePeriodicFixtures::Rows<I>({{cells.NumOwned()}});
-        CHECK_THROWS(G::MeshAdjacencyRead(noSelf, cells, cells, G::Adj_PointToLocal, distinctOwned, &selfGhost));
+        CHECK_THROWS(G::MeshAdjacencyRead(noSelf, cells, cells, G::Adj_PointToLocal, distinctOwned, std::cref(selfGhost)));
     }
 }
 

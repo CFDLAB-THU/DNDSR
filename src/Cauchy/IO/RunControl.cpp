@@ -1,3 +1,4 @@
+#include "Cauchy/Config/ImplicitSchedule.hpp"
 #include "Cauchy/IO/RunControl.hpp"
 
 #include <algorithm>
@@ -104,7 +105,8 @@ namespace DNDS::Cauchy
     RunControl::RunControl(const SimulationConfig &configuration, int rank)
         : _configuration(configuration.Root()),
           _rank(rank),
-          _domainCount(index(configuration.Domains().size()))
+          _domainCount(index(configuration.Domains().size())),
+          _supportsIterationBoundary(configuration.Domains().front().settings.immersedWall.SupportsIterationBoundary(configuration.Time().steady))
     {
         _status = {
             {"state", "initializing"},
@@ -235,15 +237,9 @@ namespace DNDS::Cauchy
         for (index d = 0; d < domainCount; ++d)
         {
             const auto &settings = candidate["domains"][size_t(d)]["settings"];
-            if ((impCkpt > 0 || impVis > 0) && settings.at("immersedWall").at("enabled").get<bool>())
-                return {false, "immersed wall snapshots require an accepted step"};
+            if ((impCkpt > 0 || impVis > 0) && !settings.at("immersedWall").get<ImmersedWallSettings>().SupportsIterationBoundary(steady))
+                return {false, "immersed iteration output requires stationary walls in a steady solve"};
             const auto &imp = settings["implicit"];
-            if (candidate.value("linearCoupling", "perDomain") == "rankLocal")
-            {
-                const auto &first = candidate["domains"][0]["settings"]["implicit"];
-                if (imp["linear"] != first["linear"] || imp["iterations"] != first["iterations"])
-                    return {false, "rankLocal linear settings and iteration limits must change together on every domain"};
-            }
             const int64_t iters = imp.at("iterations").get<int64_t>();
             const int64_t minIters = imp.at("minIterations").get<int64_t>();
             if (minIters > iters)
@@ -267,6 +263,29 @@ namespace DNDS::Cauchy
                 return {false, "implicit.maxPseudoCFL cannot be smaller than implicit.pseudoCFL on domain " + std::to_string(d)};
         }
 
+        if (steady || method != "ssprk3")
+        {
+            try
+            {
+                const auto &entries = candidate.at("domains");
+                const auto first = entries.at(0).at("settings").at("implicit").get<ImplicitSettings>();
+                first.ValidateLiveControls();
+                for (index d = 1; d < domainCount; ++d)
+                {
+                    const auto other = entries.at(d).at("settings").at("implicit").get<ImplicitSettings>();
+                    other.ValidateLiveControls();
+                    const auto mismatch = ImplicitScheduleMismatch(first, other);
+                    if (!mismatch.empty())
+                        return {false, "live changes require a common implicit schedule on every domain at /implicit" + mismatch};
+                    if (candidate.value("linearCoupling", "perDomain") == "rankLocal" && other.iterations != first.iterations)
+                        return {false, "rankLocal nonlinear iteration limits must change together on every domain"};
+                }
+            }
+            catch (const std::exception &e)
+            {
+                return {false, e.what()};
+            }
+        }
         return {true, ""};
     }
 
@@ -313,6 +332,8 @@ namespace DNDS::Cauchy
 
     void RunControl::EnqueueStop(ControlBoundary boundary)
     {
+        if (!_supportsIterationBoundary)
+            boundary = ControlBoundary::Step;
         // Escalate boundary urgency if a stop is already queued:
         // Iteration > Auto > Step when a user asks for a faster stop.
         const int current = _stopBoundary.load(std::memory_order_relaxed);
@@ -352,7 +373,8 @@ namespace DNDS::Cauchy
     std::pair<bool, ControlUpdateRecord> RunControl::EnqueueConfigPatch(
         const Json &patch, ControlBoundary applyAt)
     {
-        if (applyAt == ControlBoundary::Auto)
+        const bool deferred = applyAt == ControlBoundary::Iteration && !_supportsIterationBoundary;
+        if (applyAt == ControlBoundary::Auto || deferred)
             applyAt = ControlBoundary::Step;
 
         std::lock_guard<std::mutex> lock(_mutex);
@@ -380,7 +402,8 @@ namespace DNDS::Cauchy
             return {false, record};
         }
         record.state = "pending";
-        record.message = "queued for collective application at next " + record.applyAt + " boundary";
+        record.message = deferred ? "this immersed solve applies live updates at accepted steps"
+                                  : "queued for collective application at next " + record.applyAt + " boundary";
         _pendingConfigs.push_back({record.revision, applyAt, category, normalized});
         RecordUpdateLocked(record);
         return {true, record};
@@ -389,7 +412,8 @@ namespace DNDS::Cauchy
     ControlUpdateRecord RunControl::EnqueueSnapshot(bool checkpoint, bool visualization,
                                                     ControlBoundary applyAt, bool memory)
     {
-        if (applyAt == ControlBoundary::Auto)
+        const bool deferred = applyAt == ControlBoundary::Iteration && !_supportsIterationBoundary;
+        if (applyAt == ControlBoundary::Auto || deferred)
             applyAt = ControlBoundary::Step;
         std::lock_guard<std::mutex> lock(_mutex);
         ControlUpdateRecord record;
@@ -408,7 +432,7 @@ namespace DNDS::Cauchy
             return record;
         }
         record.state = "pending";
-        record.message = "queued snapshot";
+        record.message = deferred ? "this immersed solve writes live snapshots at accepted steps" : "queued snapshot";
         _pendingSnapshots.push_back({record.revision, applyAt, checkpoint, visualization, memory});
         RecordUpdateLocked(record);
         return record;

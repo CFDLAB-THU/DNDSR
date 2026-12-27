@@ -70,6 +70,51 @@ namespace
         { return I(0); };
     }
 }
+TEST_CASE("FAS keeps both sides of a restriction alive until the controller supplies each result")
+{
+    using Request = M::FASCycle::Request;
+    const A::DofSpace fineSpace(4), coarseSpace(2);
+    Field fine(fineSpace, 1), rhs(fineSpace, 1), coarse(coarseSpace, 1);
+    Set(fine, {1, 3, 5, 7});
+    Set(rhs, {4, 8, 12, 16});
+    M::FASCycle cycle({{fine, Multiply(2), NoSmooth(), {}}, {coarse, Multiply(3), NoSmooth(), {}}}, {PairTransfer()}, {0, 0, 1});
+    auto visit = cycle.Begin(rhs);
+    CHECK_THROWS(cycle.Begin(rhs));
+    CHECK_THROWS(visit->Report());
+    REQUIRE(visit->Next() == Request::Smooth);
+    CHECK(visit->Count() == 0);
+    visit->Advance();
+    REQUIRE(visit->Next() == Request::FineValue);
+    CHECK_FALSE(visit->IdentityTau());
+    Multiply(2)(visit->State(), visit->Value());
+    visit->Advance();
+    REQUIRE(visit->Next() == Request::CoarseValue);
+    CHECK(visit->LevelIndex() == 1);
+    Multiply(3)(visit->State(), visit->Value());
+    visit->Advance();
+    REQUIRE(visit->Next() == Request::Smooth);
+    std::vector<double> source;
+    auto actual = ExactDiagonal(3, source)(visit->State(), visit->Source(), visit->Count());
+    CHECK(source == std::vector<double>{10, 22});
+    visit->Advance(actual);
+    REQUIRE(visit->Next() == Request::Update);
+    A::Axpy(visit->State(), 1., visit->Correction());
+    visit->Advance();
+    REQUIRE(visit->Next() == Request::Smooth);
+    visit->Advance();
+    CHECK(visit->Report().corrections == std::vector<I>{0, 1});
+    const auto expected = Get(fine);
+    visit.reset();
+    Set(fine, {1, 3, 5, 7});
+    M::FASCycle reference({{fine, Multiply(2), NoSmooth(), {}}, {coarse, Multiply(3), ExactDiagonal(3, source), {}}}, {PairTransfer()}, {0, 0, 1});
+    reference.Apply(rhs);
+    CHECK(Get(fine) == expected);
+    {
+        auto abandoned = cycle.Begin(rhs);
+        abandoned->Advance();
+    }
+    CHECK_THROWS(cycle.Begin(rhs));
+}
 TEST_CASE("FAS distinguishes state and residual restriction and preserves incoming references through three levels")
 {
     const A::DofSpace fineSpace(4), coarseSpace(2), bottomSpace(1);

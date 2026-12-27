@@ -53,6 +53,7 @@ namespace DNDS::Geom::ElementsGeometry
         friend class PreparedP1Volume;
         friend class PreparedBoundarySimplex;
         friend class BoundaryClosestWitness;
+        friend class AffinePreimageMap;
 
     public:
         static GeometryPoint FromCoordinates(const tPoint &point);
@@ -62,10 +63,24 @@ namespace DNDS::Geom::ElementsGeometry
         static GeometryPoint FromCanonicalEncoding(const std::string &encoded, size_t maximumBytes = 65536);
         std::string CanonicalEncoding() const;
         QueryBox Bounds() const;
+        /// Numerical coordinates for callers that do not use an error bound.
+        tPoint Rounded() const;
         PointApproximation Approximate() const;
         bool InBox(const QueryBox &box) const;
         GeometryPoint AffineImage(const tGPoint &matrix, const tPoint &offset) const;
         GeometryPoint AffinePreimage(const tGPoint &matrix, const tPoint &offset) const;
+    };
+
+    /// Immutable exact inverse for repeated point and conservative box queries.
+    class AffinePreimageMap
+    {
+        struct Data;
+        std::shared_ptr<const Data> _data;
+
+    public:
+        AffinePreimageMap(const tGPoint &matrix, const tPoint &offset);
+        GeometryPoint Point(const GeometryPoint &world) const;
+        QueryBox Bounds(const QueryBox &world) const;
     };
 
     /// Bounds for the exact affine map represented by these coefficients.

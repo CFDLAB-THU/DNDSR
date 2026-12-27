@@ -192,6 +192,13 @@ namespace DNDS::Geom
     /// UnstructuredMesh. It can apply to any ReorderRegistry.
     struct ReorderPlan
     {
+    private:
+        friend class PreparedMeshTransition;
+        /// Local schema, distribution and source-space validation. Publication
+        /// is gated by exact agreement on the returned ordered description.
+        std::string CompanionDescription(const std::vector<CompanionEntry> &, bool detached) const;
+
+    public:
         /// Per reordered entity kind: the computed transfer.
         std::unordered_map<EntityKind, PermutationTransfer> transfers;
 

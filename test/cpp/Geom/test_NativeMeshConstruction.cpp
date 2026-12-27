@@ -320,6 +320,37 @@ TEST_CASE("Native mesh namespaces and non-reuse high-water marks survive publica
     CHECK(retainedInput.spaces.at(EntityKind::Node).Valid());
 }
 
+TEST_CASE("Joint publication isolates mesh IDs and rejects an inconsistent audit before payload exchange")
+{
+    const auto world = NativeMPI();
+    MPI_Comm reversed = MPI_COMM_NULL;
+    MPI_Comm_split(world.comm, 0, world.size - world.rank, &reversed);
+    {
+        const MPIInfo other(reversed);
+        NativeTriangle first(world), second(other);
+        using Input = NativeMeshState::PublicationInput;
+        std::vector<std::optional<Input>> slots(3);
+        first.data.audit.globalOwnedIds = true;
+        second.data.audit.globalOwnedIds = true;
+        slots[0].emplace(Input{world, first.data, first.spaces, first.ids, MeshReadRequirements::Primary()});
+        slots[2].emplace(Input{other, second.data, second.spaces, second.ids, MeshReadRequirements::Primary()});
+        if (world.size > 1)
+        {
+            slots[2]->data.audit.globalOwnedIds = world.rank == 0;
+            CHECK_THROWS(NativeMeshState::FromNativeBatch(world, nullptr, slots));
+            slots[2]->data.audit.globalOwnedIds = true;
+        }
+        const auto states = NativeMeshState::FromNativeBatch(world, nullptr, slots);
+        REQUIRE(states.size() == 3);
+        CHECK_FALSE(states[1]);
+        CHECK(states[0]->MeshNamespace() != states[2]->MeshNamespace());
+        CHECK(states[0]->IdHighWater() == states[2]->IdHighWater());
+        CHECK_NOTHROW(states[0]->Audit());
+        CHECK_NOTHROW(states[2]->Audit());
+    }
+    MPI_Comm_free(&reversed);
+}
+
 TEST_CASE("Native publication rejects inconsistent identity and reused or exhausted IDs")
 {
     const auto mpi = NativeMPI();

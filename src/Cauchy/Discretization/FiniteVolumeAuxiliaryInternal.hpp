@@ -1,5 +1,7 @@
 #pragma once
 
+#include "DNDS/Core/OptionalRef.hpp"
+
 #include "Cauchy/Discretization/FiniteVolumeInternal.hpp"
 #include "Cauchy/State/EquationDofAlgebra.hpp"
 #include "DNDS/Core/NumericalStatus.hpp"
@@ -47,6 +49,40 @@ namespace DNDS::Cauchy
         std::vector<std::array<IssuedArray, 3>> queuedOwned;
         std::vector<IssuedArray> queuedGhost;
         real queuedTime = 0;
+        void DiscardQueued() noexcept
+        {
+            origin.reset();
+            ghostsReady = false;
+            queuedSource.reset();
+            queuedOwned.clear();
+            queuedGhost.clear();
+        }
+
+        /// Retain the provenance of a single gradient preparation until its
+        /// owner publishes or abandons it. A rejection on a different rank
+        /// can unwind this owner after the local producer has succeeded.
+        /// The enclosing schedule is responsible for retiring payloads first.
+        class Pending
+        {
+            std::shared_ptr<Data> _work;
+
+        public:
+            Pending() = default;
+            Pending(const Pending &) = delete;
+            Pending &operator=(const Pending &) = delete;
+            Pending(Pending &&) noexcept = default;
+            void Begin(const std::shared_ptr<Data> &work)
+            {
+                DNDS_check_throw_info(work && !_work && !work->queuedSource, "mean gradient segment already pending");
+                _work = work;
+            }
+            void Published() noexcept { _work.reset(); }
+            ~Pending()
+            {
+                if (_work && _work->queuedSource)
+                    _work->DiscardQueued();
+            }
+        };
         explicit Data(std::weak_ptr<const void> plan) : owner(std::move(plan)) {}
         void CheckQueued(const EquationDofs &state, const std::vector<CFV::FVField> &values,
                          const std::shared_ptr<const void> &plan, real atTime, bool ghosts) const
@@ -108,7 +144,9 @@ namespace DNDS::Cauchy
                 const auto &field = fields[iField];
                 for (const auto *array : {&state.PhysicalField(iField).Owned(), &state.PhysicalField(iField).Ghost(),
                                           &field.Owned(), &field.Ghost()})
-                    DNDS_check_throw_info(array->Storage().IsIdle(), "mean gradient publication requires a completed segment");
+                    // The spatial event retires all producers. A later
+                    // residual consumer can still hold a read reservation.
+                    DNDS_check_throw_info(array->Storage().IsReadyForRead(), "mean gradient publication requires completed producers");
             }
             origin.emplace(state.NumericAlias());
             time = queuedTime;
@@ -153,16 +191,18 @@ namespace DNDS::Cauchy
         template <class Values>
         auto EquationAuxiliaryArrays(Values &values)
         {
-            return std::array<const R::Array<real> *, 10>{values.meanThermodynamics ? &*values.meanThermodynamics : nullptr,
-                                                          values.faceSpectralRadius ? &*values.faceSpectralRadius : nullptr,
-                                                          values.faceWaveJump ? &*values.faceWaveJump : nullptr,
-                                                          values.facePressureMinimum ? &*values.facePressureMinimum : nullptr,
-                                                          values.cellSpectralSum ? &values.cellSpectralSum->Owned() : nullptr,
-                                                          values.cellWaveJump ? &values.cellWaveJump->Owned() : nullptr,
-                                                          values.cellPressureMinimum ? &values.cellPressureMinimum->Owned() : nullptr,
-                                                          values.cellTurbulentViscosity ? &*values.cellTurbulentViscosity : nullptr,
-                                                          values.derivedOwned ? &values.derivedOwned->Values() : nullptr,
-                                                          values.derivedGhost ? &values.derivedGhost->Values() : nullptr};
+            using Input = OptionalRef<const R::Array<real>>;
+            return std::array<Input, 10>{
+                values.meanThermodynamics ? Input(*values.meanThermodynamics) : nullptr,
+                values.faceSpectralRadius ? Input(*values.faceSpectralRadius) : nullptr,
+                values.faceWaveJump ? Input(*values.faceWaveJump) : nullptr,
+                values.facePressureMinimum ? Input(*values.facePressureMinimum) : nullptr,
+                values.cellSpectralSum ? Input(values.cellSpectralSum->Owned()) : nullptr,
+                values.cellWaveJump ? Input(values.cellWaveJump->Owned()) : nullptr,
+                values.cellPressureMinimum ? Input(values.cellPressureMinimum->Owned()) : nullptr,
+                values.cellTurbulentViscosity ? Input(*values.cellTurbulentViscosity) : nullptr,
+                values.derivedOwned ? Input(values.derivedOwned->Values()) : nullptr,
+                values.derivedGhost ? Input(values.derivedGhost->Values()) : nullptr};
         }
     }
     struct AuxiliaryValues::EquationOrigin

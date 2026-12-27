@@ -44,7 +44,7 @@ namespace DNDS::Cauchy
             R::SubmitArrays(engine, stream, [retained, publication](auto, auto ranges, auto values)
                             { publication->VisitTyped([&](const auto &stencil)
                                                       { retained->hostResult = CPU::AccumulateBoundaryForce(stencil, ranges, values, retained->zones.HostView(),
-                                                                                                            {retained->workerSums.data(), index(retained->workerSums.size())}); }); }, R::ReadAs<R::FixedRows<1>>(faces), R::ReadAs<R::FixedRows<3>>(momentum));
+                                                                                                            {retained->workerSums.data(), index(retained->workerSums.size())}); }); }, R::ReadAs<R::FixedRows<1, 1>>(faces), R::ReadAs<R::FixedRows<3>>(momentum));
             engine.Synchronize();
             return retained->hostResult;
         }
@@ -65,7 +65,7 @@ namespace DNDS::Cauchy
                         { publication->VisitKernelDescriptor([&](const auto &descriptor)
                                                              { using Stencil = std::remove_cv_t<std::remove_reference_t<decltype(descriptor(0, 0))>>;
                             CUDA::AccumulateBoundaryForce(context, CUDA::ForceGeometryT<Stencil>{descriptor, ranges}, values,
-                                retained->zones.View(context.device), partial, result, completed); }); }, R::ReadAs<R::FixedRows<1>>(faces), R::ReadAs<R::FixedRows<3>>(momentum), R::WriteAs<R::FixedRows<3>>(retained->partial), R::WriteAs<R::FixedRows<3>>(retained->result), R::WriteAs<R::FixedRows<1>>(retained->completed));
+                                retained->zones.View(context.device), partial, result, completed); }); }, R::ReadAs<R::FixedRows<1, 1>>(faces), R::ReadAs<R::FixedRows<3>>(momentum), R::WriteAs<R::FixedRows<3>>(retained->partial), R::WriteAs<R::FixedRows<3>>(retained->result), R::WriteAs<R::FixedRows<1>>(retained->completed));
         engine.Synchronize();
         const auto host = retained->result.To(R::Device::Host(), stream.Context());
         const auto read = host.Read();

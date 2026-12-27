@@ -94,7 +94,7 @@ namespace DNDS::CFV::Detail
                 constexpr int dim = std::is_same_v<Geometry, CartesianFiniteVolumeView<2>> ? 2 : 3;
                 CartesianPointBasisView<dim> view;
                 view.mesh = CartesianPointGeometryView<dim>::From(geometry.mesh);
-                view.parameters = _source->parameters.View();
+                view.parameters = Geom::ReadGeometryRows<1>(_source->parameters);
                 view.active = geometry.activeFaces.active;
                 view.modes = source.modes;
                 view.availableDerivatives = source.modes + 1;

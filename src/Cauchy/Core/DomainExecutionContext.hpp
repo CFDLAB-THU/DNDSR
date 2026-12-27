@@ -1,7 +1,7 @@
 #pragma once
 
+#include "Cauchy/Core/RankExecution.hpp"
 #include "Cauchy/Physics/PhysicsResources.hpp"
-#include "DNDS/Runtime/Execution/EagerEngine.hpp"
 
 #include <memory>
 #include <functional>
@@ -40,22 +40,10 @@ namespace DNDS::Cauchy
     struct ExecutionSettings;
     class IterationChecks;
 
-    /// @brief Shared owner of one domain's backend execution resources.
-    ///
-    /// Copies retain the engine runtime, named compute/communication streams and optional chemistry
-    /// worker capacity as one lifetime unit. The last owner destroys the stream
-    /// before the engine; engine shutdown drains registered CPU/CUDA/MPI/NCCL
-    /// completion records before worker resources are released. Numerical state
-    /// and operator workspaces are intentionally not owned here.
-    ///
-    /// Resolves inline/worker CPU or CUDA compute, communication and copy lanes.
-    /// Context creation alone does not establish solver kernel availability:
-    /// ResolvedExecutionPlan must validate the complete requested path first.
-    /// Orchestration must not branch on the native launcher details.
-    /// Release the last context on its creating controller thread. Teardown
-    /// drains the engine, then publishes an unconsumed interface dependency;
-    /// dependency callbacks must not retain this context (directly or through a
-    /// solver owner), which would create an ownership cycle.
+    /// Domain-specific publication, checks and chemistry capacity. Domains in
+    /// one simulation share the rank execution resources. Standalone callers
+    /// get an isolated owner. Release the last handle on the controller thread.
+    /// Dependency callbacks must not retain the context they are attached to.
     class DomainExecutionContext
     {
         struct Data;
@@ -64,7 +52,9 @@ namespace DNDS::Cauchy
     public:
         DomainExecutionContext() = default;
         DomainExecutionContext(const ExecutionSettings &settings,
-                               std::optional<Physics::Chemistry::ChemicalWorkerPool> workers = {});
+                               std::optional<Physics::Chemistry::ChemicalWorkerPool> workers = {},
+                               std::shared_ptr<RankExecution> rank = {});
+        const std::shared_ptr<RankExecution> &Rank() const;
 
         /// @brief Whether this handle retains a resolved execution context.
         [[nodiscard]] explicit operator bool() const { return bool(_data); }
@@ -83,8 +73,7 @@ namespace DNDS::Cauchy
         std::shared_ptr<Runtime::NCCLTransferProvider> ReductionProvider() const;
         /// @brief Optional shared chemistry worker capacity.
         const std::optional<Physics::Chemistry::ChemicalWorkerPool> &ChemicalWorkers() const;
-        /// @brief Explicit quiescent boundary for every retained lane and
-        /// registered external operation in this domain runtime.
+        /// Explicit controller boundary for all lanes on this simulation rank.
         void Synchronize() const;
         /// Install the latest interface publication for spatial evaluations.
         /// Reconstruction-only donor preparation deliberately does not consume

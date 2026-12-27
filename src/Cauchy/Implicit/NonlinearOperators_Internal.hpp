@@ -61,12 +61,7 @@ namespace DNDS::Cauchy
         Runtime::ExecutionContext context;
         CFV::FiniteVolumePlan geometry;
         AdmissibilityPolicy policy;
-        NumericalReductions reductions;
-        bool globalAlpha;
         Runtime::MetadataBuffer<uint8_t> wallConstraints;
-        std::shared_ptr<NonlinearNormSum> pressureSlot;
-        std::optional<index> globalActiveCells;
-        std::shared_ptr<const Runtime::GlobalReductionBinding> limitedSum, alphaMin;
         MeanStateCheck meanCheck;
         Runtime::Array<real> emptySmoothScale;
         std::optional<Runtime::Array<real>> cartesianSmoothScale;
@@ -75,15 +70,15 @@ namespace DNDS::Cauchy
         Runtime::Array<CUDA::NonlinearSummary> partial, summary;
         std::shared_ptr<Runtime::Array<CUDA::NonlinearSummary>> stagedSummary;
 #endif
-        Data(CFV::FiniteVolumePlan, AdmissibilityPolicy, Runtime::ExecutionContext, std::optional<NumericalReductions>, bool);
-        void Check(Runtime::EagerEngine &, const Runtime::ExecutionStream &, const EquationDofs &) const;
+        Data(CFV::FiniteVolumePlan, AdmissibilityPolicy, Runtime::ExecutionContext, std::optional<Runtime::Array<real>>,
+             Runtime::MetadataBuffer<uint8_t>);
+        void Check(Runtime::LocalCompute, const EquationDofs &) const;
         void CheckPair(const EquationDofs &, const EquationDofs &) const;
         void CheckScalar(const Runtime::Array<real> &) const;
-        void RequirePressureDomain(const Runtime::ExecutionStream &);
         template <class Host, class Device>
-        std::function<NonlinearOperatorDetail::Result()> SubmitReduction(Runtime::EagerEngine &engine, const Runtime::ExecutionStream &stream,
+        std::function<NonlinearOperatorDetail::Result()> SubmitReduction(Runtime::LocalCompute compute,
                                                                          index components, NonlinearOperatorDetail::Inputs inputs, NonlinearOperatorDetail::Outputs outputs,
-                                                                         Host host, Device device, std::shared_ptr<NonlinearNormSum> global = {}, OptionalRef<IterationChecks> checks = {}, IterationPhase phase = IterationPhase::Defect, bool reduceAlpha = false)
+                                                                         Host host, Device device, std::shared_ptr<LocalNorm> partialNorm = {}, OptionalRef<IterationChecks> checks = {}, IterationPhase phase = IterationPhase::Defect)
         {
             namespace R = Runtime;
             using namespace NonlinearOperatorDetail;
@@ -93,8 +88,8 @@ namespace DNDS::Cauchy
                 retained->norms.resize(components + 1);
                 if (OMP::DistributedThreads() > 1)
                     retained->workerSums.resize(index(OMP::DistributedThreads()) * (components + 1));
-                R::SubmitArrayBatch(engine, stream, [retained, host = std::move(host)](R::ExecutionContext, auto input, auto output)
-                                    { host(input, output, *retained); }, std::move(inputs), std::move(outputs));
+                compute.SubmitArrayBatch([retained, host = std::move(host)](R::ExecutionContext, auto input, auto output)
+                                         { host(input, output, *retained); }, std::move(inputs), std::move(outputs));
                 if (checks)
                 {
                     checks->CaptureHost(phase, [retained]
@@ -102,56 +97,51 @@ namespace DNDS::Cauchy
                     return []
                     { return Result{}; };
                 }
-                if (global)
+                if (partialNorm)
                 {
-                    R::SubmitArrays(engine, stream, [retained](auto, auto dst)
-                                    { std::copy(retained->norms.begin(), retained->norms.end(), dst.Row(0)); }, R::Write(global->Local()));
-                    global->Submit(engine, stream);
-                    return [retained, global]
+                    compute.SubmitArrays([retained](auto, auto dst)
+                                         { std::copy(retained->norms.begin(), retained->norms.end(), dst.Row(0)); }, R::Write(partialNorm->Local()));
+
+                    return [retained, partialNorm]
                     {
-                        retained->norms = global->Observe();
+                        retained->norms = partialNorm->Read();
                         RequireNumericalSuccess(retained->status, "nonlinear norm");
                         return std::move(*retained);
                     };
                 }
-                return [retained, reductions = reduceAlpha && globalAlpha ? std::optional<NumericalReductions>(reductions) : std::nullopt, done = stream.Record()]
+                return [retained, done = compute.Record()]
                 {
                     done.WaitHost();
                     RequireNumericalSuccess(retained->status, "nonlinear operator");
-                    if (reductions)
-                    {
-                        retained->alpha.limited = reductions->Value<R::Reduction::Sum>(retained->alpha.limited);
-                        retained->alpha.minimum = reductions->Value<R::Reduction::Min>(retained->alpha.minimum);
-                    }
                     return std::move(*retained);
                 };
             }
 #ifdef DNDS_USE_CUDA
             if (checks)
             {
-                R::SubmitArrayBatch(engine, stream, [device = std::move(device)](R::ExecutionContext where, auto input, auto output, auto scratch, auto value)
-                                    { device(where, input, output, scratch, value); }, std::move(inputs), std::move(outputs), std::make_tuple(R::WriteAs<R::FixedRows<1>>(partial), R::WriteAs<R::FixedRows<1>>(summary)));
+                compute.SubmitArrayBatch([device = std::move(device)](R::ExecutionContext where, auto input, auto output, auto scratch, auto value)
+                                         { device(where, input, output, scratch, value); }, std::move(inputs), std::move(outputs), std::make_tuple(R::WriteAs<R::FixedRows<1>>(partial), R::WriteAs<R::FixedRows<1>>(summary)));
                 auto status = R::Array<NumericalStatus>::FromStorage(R::RowLayout::Dense(1, 1),
                                                                      summary.Storage().Subspan(offsetof(CUDA::NonlinearSummary, status), sizeof(NumericalStatus)));
                 checks->Capture(phase, status);
                 return []
                 { return Result{}; };
             }
-            if (global)
+            if (partialNorm)
             {
-                R::SubmitArrayBatch(engine, stream, [device = std::move(device)](R::ExecutionContext where, auto input, auto output, auto scratch, auto value)
-                                    { device(where, input, output, scratch, value); }, std::move(inputs), std::move(outputs), std::make_tuple(R::WriteAs<R::FixedRows<1>>(partial), R::WriteAs<R::FixedRows<1>>(global->deviceSummary)));
+                compute.SubmitArrayBatch([device = std::move(device)](R::ExecutionContext where, auto input, auto output, auto scratch, auto value)
+                                         { device(where, input, output, scratch, value); }, std::move(inputs), std::move(outputs), std::make_tuple(R::WriteAs<R::FixedRows<1>>(partial), R::WriteAs<R::FixedRows<1>>(partialNorm->deviceSummary)));
                 static_assert(offsetof(CUDA::NonlinearSummary, norms) == 0);
-                auto destination = global->Local().Storage();
+                auto destination = partialNorm->Local().Storage();
                 DNDS_check_throw_info(destination.Bytes() <= sizeof(CUDA::NonlinearSummary::norms), "nonlinear norm exceeds summary capacity");
-                auto source = global->deviceSummary.Storage().Subspan(0, destination.Bytes());
-                R::CopyAsync(engine, stream, source, destination);
-                global->Submit(engine, stream);
-                return [global]
+                auto source = partialNorm->deviceSummary.Storage().Subspan(0, destination.Bytes());
+                compute.Copy(source, destination);
+
+                return [partialNorm]
                 {
                     Result result;
-                    result.norms = global->Observe();
-                    auto host = global->deviceSummary.To(R::Device::Host());
+                    result.norms = partialNorm->Read();
+                    auto host = partialNorm->deviceSummary.To(R::Device::Host());
                     RequireNumericalSuccess(host.Read().View()(0, 0).status, "nonlinear norm");
                     return result;
                 };
@@ -165,16 +155,11 @@ namespace DNDS::Cauchy
                 staging.SetName("nonlinear/reduction/hostSummary", DNDS_ALLOCATION_SITE());
                 stagedSummary = std::make_shared<R::Array<CUDA::NonlinearSummary>>(std::move(staging));
             }
-            R::SubmitArrayBatch(engine, stream, [device = std::move(device)](R::ExecutionContext where, auto input, auto output, auto scratch, auto value)
-                                { device(where, input, output, scratch, value); }, std::move(inputs), std::move(outputs), std::make_tuple(R::WriteAs<R::FixedRows<1>>(partial), R::WriteAs<R::FixedRows<1>>(summary)));
-            if (reduceAlpha && limitedSum)
-            {
-                limitedSum->Submit(engine, stream);
-                alphaMin->Submit(engine, stream);
-            }
+            compute.SubmitArrayBatch([device = std::move(device)](R::ExecutionContext where, auto input, auto output, auto scratch, auto value)
+                                     { device(where, input, output, scratch, value); }, std::move(inputs), std::move(outputs), std::make_tuple(R::WriteAs<R::FixedRows<1>>(partial), R::WriteAs<R::FixedRows<1>>(summary)));
             auto destination = stagedSummary->Storage();
-            R::CopyAsync(engine, stream, summary.Storage(), destination);
-            return [staging = stagedSummary, components, done = stream.Record()]
+            compute.Copy(summary.Storage(), destination);
+            return [staging = stagedSummary, components, done = compute.Record()]
             {
                 done.WaitHost();
                 const auto read = staging->Read();
@@ -194,11 +179,11 @@ namespace DNDS::Cauchy
         }
 
         template <class Host, class Device>
-        NonlinearOperatorDetail::Result Reduce(Runtime::EagerEngine &engine, const Runtime::ExecutionStream &stream,
+        NonlinearOperatorDetail::Result Reduce(Runtime::LocalCompute compute,
                                                index components, NonlinearOperatorDetail::Inputs inputs, NonlinearOperatorDetail::Outputs outputs,
                                                Host host, Device device)
         {
-            return SubmitReduction(engine, stream, components, std::move(inputs), std::move(outputs), std::move(host), std::move(device))();
+            return SubmitReduction(compute, components, std::move(inputs), std::move(outputs), std::move(host), std::move(device))();
         }
     };
 }

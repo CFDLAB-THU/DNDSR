@@ -3,10 +3,16 @@
 
 #include "Cauchy/IO/BoundaryOutputPlan.hpp"
 #include "Cauchy/IO/HDFOutputCompression.hpp"
+#include "Cauchy/Core/DomainPlacement.hpp"
+#include "DNDS/Core/CommunicationAnnotations.hpp"
 #include "DNDS/MPI/CollectiveStage.hpp"
+#include "Geom/Setup/MeshGroup.hpp"
+#include "Geom/Setup/PartitionOrder.hpp"
+#include "Geom/Setup/PreparationBatch.hpp"
 #include "Geom/Quadratures/Quadrature.hpp"
 #include "Geom/IO/VTKHDFOutput.hpp"
 #include "Cauchy/Geometry/PreparedDomainGeometry.hpp"
+#include <limits>
 
 namespace DNDS::Cauchy
 {
@@ -18,6 +24,8 @@ namespace DNDS::Cauchy
         std::optional<Geom::MeshReadAccess> read;
         std::variant<std::monostate, Geom::Cartesian::CartesianTreeMesh<2>, Geom::Cartesian::CartesianTreeMesh<3>> tree;
         R::Array<uint8_t> holes;
+        // Output snapshots retain this map independently of later geometry publications.
+        std::vector<index> leafToCell;
         Geom::VTKHDFArrayList cellArrays;
         MPI_Comm sourceCommunicator = MPI_COMM_NULL;
         bool includeHoles, hasForegroundMask = false;
@@ -69,12 +77,21 @@ namespace DNDS::Cauchy
                 {
                     tree = source.space.Mesh();
                     const index rows = source.space.Mesh().Topology().OwnedCount();
-                    DNDS_check_throw_info(fields.RowCount() == rows, "Cartesian visualization volume field shape differs");
+                    DNDS_check_throw_info(source.numbering && fields.RowCount() == source.numbering->Cells().NumOwned(),
+                                          "Cartesian visualization volume field shape differs");
+                    leafToCell.resize(size_t(rows));
                     holes = R::Array<uint8_t>(R::RowLayout::Dense(rows, 1));
                     const auto solidRead = (geometry.Activity() ? *geometry.Activity() : source.solid.Faces()).AcquireRead();
                     const auto solid = solidRead.HostView();
                     auto holeWrite = holes.Write();
-                    for (index row = 0; row < rows; ++row) holeWrite.View()(row, 0) = !solid.IsActive(row);
+                    for (index row = 0; row < rows; ++row)
+                    {
+                        const auto cell = source.numbering->LeafToCell(row);
+                        leafToCell[size_t(row)] = cell;
+                        holeWrite.View()(row, 0) = !solid.IsActive(row);
+                        DNDS_check_throw_info(!solid.IsActive(row) || (cell >= 0 && cell < fields.RowCount()),
+                                              "active output leaf has no owned numerical cell");
+                    }
                     // Output-only scalar arrays, detached on the controller.
                     // They never become numerical per-cell metric storage.
                     const auto valueRead = fields.Read();
@@ -82,7 +99,12 @@ namespace DNDS::Cauchy
                     {
                         R::Array<real> column(R::RowLayout::Dense(rows, 1));
                         auto write = column.Write();
-                        for (index row = 0; row < rows; ++row) write.View()(row, 0) = valueRead.View()(row, field);
+                        for (index row = 0; row < rows; ++row)
+                        {
+                            const auto cell = leafToCell[size_t(row)];
+                            write.View()(row, 0) = !holeWrite.View()(row, 0) && cell >= 0
+                                                       ? valueRead.View()(cell, field) : std::numeric_limits<real>::quiet_NaN();
+                        }
                         cellArrays.emplace_back(names[size_t(field)], std::move(column));
                     }
                 } });
@@ -125,46 +147,82 @@ namespace DNDS::Cauchy
             const auto rows = read.View<R::TableRows>();
             for (index j = 0; j < rows.Width(); ++j)
             {
-                R::Array<real> column(R::RowLayout::Dense(rows.RowCount(), 1));
+                R::Array<real> column(R::RowLayout::Dense(index(data.leafToCell.size()), 1));
                 auto write = column.Write();
                 const auto dest = write.View();
-                for (index i = 0; i < rows.RowCount(); ++i)
-                    dest(i, 0) = rows(i, j);
+                const auto holes = data.holes.Read();
+                for (index i = 0; i < index(data.leafToCell.size()); ++i)
+                {
+                    const auto cell = data.leafToCell[size_t(i)];
+                    dest(i, 0) = !holes.View()(i, 0) && cell >= 0
+                                     ? rows(cell, j)
+                                     : std::numeric_limits<real>::quiet_NaN();
+                }
                 data.cellArrays.emplace_back(frame.cellNames[j], std::move(column));
             }
         }
         data.statistics.emplace(std::move(frame));
     }
 
-    void PreparedVisualization::Write(const std::string &prefix, std::shared_ptr<R::CommunicationContext> communication) const
+    /// Only the host snapshot and prepared geometry are borrowed here.
+    /// All face columns for a domain travel together in one row. The shared
+    /// payload provider translates the file peer order to control ranks.
+    struct PreparedVisualization::Writer : Geom::Setup::MeshMember
     {
-        DNDS_check_throw_info(communication, "visualization writer needs a retained I/O communicator");
-        const auto &data = *_data;
-        const auto comm = communication->Communicator();
-        communication->LocalStage([&]
-                                  {
-            int relation = MPI_UNEQUAL;
-            DNDS_check_throw_info(MPI_Comm_compare(comm, data.sourceCommunicator, &relation) == MPI_SUCCESS &&
-                (relation == MPI_IDENT || relation == MPI_CONGRUENT), "visualization communicator must retain source rank order"); });
-        auto settings = data.settings;
-        const auto selection = SelectHDFOutput(comm, settings.chunkSize, settings.deflateLevel,
-                                               settings.bitshuffleLZ4, settings.compression);
-        settings.chunkSize = selection.chunkSize;
-        settings.compression = selection.filter;
-        const auto &volume = data.fields;
+        struct Input
+        {
+            const Data &data;
+            const std::string &prefix;
+            const std::shared_ptr<R::CommunicationContext> &communication;
+        };
+        const Data &data;
+        const std::string &prefix;
+        const std::shared_ptr<R::CommunicationContext> &communication;
+        const bool exportDistance;
+        const index nFields, nFlux, nMean, nFaceMean, nScalars;
         R::Array<real> surface;
-        const auto &boundary = *data.boundary;
-        std::optional<Geom::UnstructuredMeshView> meshView;
-        if (data.read)
-            meshView.emplace(data.read->HostView());
-        const bool exportDistance = meshView && meshView->HasNodeWallDist();
-        const index nFields = index(data.names.size()) + index(exportDistance);
-        const index nFlux = index(data.fluxNames.size());
-        const index nMean = data.statistics ? index(data.statistics->cellNames.size()) : 0;
-        const index nFaceMean = data.statistics ? index(data.statistics->faceNames.size()) : 0;
-        const index nScalars = nFields + nFlux + nFaceMean;
-        MPI::LocalStage(MPIInfo(comm), [&]
-                        {
+        Geom::Setup::PartitionOrder order;
+        std::tuple<std::vector<Geom::Setup::PartitionColumn<real>>> payloads;
+
+        explicit Writer(const Input &in)
+            : MeshMember(MPIInfo(in.communication->Communicator())), data(in.data), prefix(in.prefix), communication(in.communication),
+              exportDistance(data.read && data.read->HostView().HasNodeWallDist()),
+              nFields(index(data.names.size()) + index(exportDistance)), nFlux(index(data.fluxNames.size())),
+              nMean(data.statistics ? index(data.statistics->cellNames.size()) : 0),
+              nFaceMean(data.statistics ? index(data.statistics->faceNames.size()) : 0),
+              nScalars(nFields + nFlux + nFaceMean)
+        {
+            int relation = MPI_UNEQUAL;
+            DNDS_check_throw_info(MPI_Comm_compare(mpi.comm, data.sourceCommunicator, &relation) == MPI_SUCCESS &&
+                                      (relation == MPI_IDENT || relation == MPI_CONGRUENT),
+                                  "visualization communicator must retain source rank order");
+        }
+
+        DNDS_LOCAL_OPERATOR std::string Describe() const
+        {
+            // Include both schemas before entering collective file I/O.
+            auto fields = nlohmann::ordered_json::array({prefix, bool(data.mesh), bool(data.boundary->route), exportDistance,
+                                                         data.names, data.fluxNames, bool(data.flux), bool(data.origin)});
+            if (data.statistics)
+            {
+                fields.push_back(data.statistics->cellNames);
+                fields.push_back(data.statistics->faceNames);
+            }
+            return fields.dump();
+        }
+
+        DNDS_LOCAL_OPERATOR void Pack()
+        {
+            const auto &volume = data.fields;
+            const auto &boundary = *data.boundary;
+            const auto fileRows = boundary.route ? boundary.route->DestinationRows() : index(boundary.rows.RowCount());
+            DNDS_check_throw_info(boundary.patches && fileRows == index(boundary.patches->types.size()) &&
+                                      fileRows == index(boundary.normals.RowCount()) &&
+                                      (!data.mesh || (boundary.volume && boundary.volume->types.size() == volume.RowCount())),
+                                  "visualization fields differ from the prepared file geometry");
+            std::optional<Geom::UnstructuredMeshView> meshView;
+            if (data.read)
+                meshView.emplace(data.read->HostView());
             auto fieldsRead = volume.Read();
             const auto fields = fieldsRead.View<R::TableRows>();
             DNDS_check_throw_info(fields.Width() == index(data.names.size()), "visualization volume field shape differs");
@@ -177,15 +235,18 @@ namespace DNDS::Cauchy
             std::optional<R::Array<real>::ReadLease> stats;
             if (nFaceMean)
                 stats.emplace(data.statistics->faces.Read());
-            surface = R::Array<real>(R::RowLayout::Dense(boundary.rows.RowCount(), nScalars + (fluxRead ? 3 : 0)));
-            surface.SetName("Cauchy/output/boundaryParentRows", DNDS_ALLOCATION_SITE());
+            R::Array<real> packed(R::RowLayout::Dense(boundary.rows.RowCount(), nScalars + (fluxRead ? 3 : 0)));
+            packed.SetName("Cauchy/output/boundaryParentRows", DNDS_ALLOCATION_SITE());
             auto rowsRead = boundary.rows.Read();
             const auto rows = rowsRead.View<R::FixedRows<1>>();
-            auto write = surface.Write();
+            auto write = packed.Write();
             const auto output = write.View<R::TableRows>();
             for (index iRow = 0; iRow < output.RowCount(); ++iRow)
             {
-                const index cell = rows(iRow, 0).cell;
+                // Join instantaneous fields and statistics by the same FV row.
+                // A remote layout routes the combined row once after packing.
+                const index sample = boundary.fileToFV.empty() ? iRow : boundary.fileToFV[iRow];
+                const index cell = rows(sample, 0).cell;
                 for (index j = 0; j < fields.Width(); ++j)
                     output(iRow, j) = fields(cell, j);
                 if (exportDistance)
@@ -201,14 +262,81 @@ namespace DNDS::Cauchy
                 if (fluxRead)
                 {
                     for (index j = 0; j < nFlux; ++j)
-                        output(iRow, nFields + j) = flux(iRow, j);
+                        output(iRow, nFields + j) = flux(sample, j);
                     for (index j = 0; j < 3; ++j)
-                        output(iRow, nScalars + j) = flux(iRow, nFlux + j);
+                        output(iRow, nScalars + j) = flux(sample, nFlux + j);
                 }
                 for (index j = 0; j < nFaceMean; ++j)
-                    output(iRow, nFields + nFlux + j) = stats->View()(iRow, j);
+                    output(iRow, nFields + nFlux + j) = stats->View()(sample, j);
+            }
+            if (boundary.route)
+            {
+                order.Assign(*boundary.route, true);
+                std::get<0>(payloads).push_back(order.Column(packed, surface));
+            }
+            else
+                surface = std::move(packed);
+        }
+
+        void WriteFiles() const;
+    };
+
+    void PreparedVisualization::WriteBatch(const std::shared_ptr<R::CommunicationContext> &control, const Images &images,
+                                           const std::vector<std::string> &prefixes, const Contexts &writers)
+    {
+        DNDS_check_throw_info(control, "visualization needs a retained I/O control communicator");
+        const MPIInfo mpi(control->Communicator());
+        std::vector<std::optional<Writer::Input>> inputs;
+        MPI::LocalStage(mpi, [&]
+                        {
+            DNDS_check_throw_info(images.size() == writers.size() && images.size() == prefixes.size(),
+                                  "visualization slot counts differ");
+            inputs.resize(images.size());
+            for (size_t i = 0; i < images.size(); ++i)
+            {
+                DNDS_check_throw_info(bool(images[i]) == bool(writers[i]), "visualization membership differs");
+                if (images[i])
+                {
+                    DNDS_check_throw_info(images[i]->_data, "visualization snapshot has been moved");
+                    inputs[i].emplace(Writer::Input{*images[i]->_data, prefixes[i], writers[i]});
+                }
             } });
-        surface = boundary.InFileOrder(std::move(surface), communication);
+        Geom::Setup::MeshGroup<Writer> batch(mpi, control, inputs);
+        using Transfer = Geom::Setup::MeshPhase<&Writer::Pack, Geom::Setup::PayloadRound<real>>;
+        Geom::Setup::RunMeshPhases<Transfer>(batch);
+        // Only independent file providers remain. Finish later overlapping
+        // memberships even if an earlier file group rejects its output.
+        Geom::Setup::PrepareGroups(mpi, batch.members, [](const Writer &writer)
+                                   { writer.WriteFiles(); }, "another domain could not write its visualization");
+    }
+
+    void PreparedVisualization::WriteBatch(const DomainPlacement &placement, const Images &images,
+                                           const std::vector<std::string> &prefixes)
+    {
+        Contexts writers;
+        MPI::LocalStage(MPIInfo(placement.Control()), [&]
+                        {
+            writers.resize(size_t(placement.DomainNumber()));
+            for (auto id : placement.LocalDomains())
+                writers[id] = placement.Context(id); });
+        WriteBatch(placement.ControlContext(), images, prefixes, writers);
+    }
+
+    void PreparedVisualization::Write(const std::string &prefix, std::shared_ptr<R::CommunicationContext> communication) const
+    {
+        WriteBatch(communication, {*this}, {prefix}, {communication});
+    }
+
+    void PreparedVisualization::Writer::WriteFiles() const
+    {
+        const auto &volume = data.fields;
+        const auto &boundary = *data.boundary;
+        const auto comm = mpi.comm;
+        auto settings = data.settings;
+        const auto selection = SelectHDFOutput(comm, settings.chunkSize, settings.deflateLevel,
+                                               settings.bitshuffleLZ4, settings.compression);
+        settings.chunkSize = selection.chunkSize;
+        settings.compression = selection.filter;
         const auto read = volume.Read();
         const auto values = read.View<R::TableRows>();
         std::optional<R::Array<real>::ReadLease> means;
@@ -237,8 +365,8 @@ namespace DNDS::Cauchy
                     volumeExtra.cellBytes.emplace_back("vtkGhostType", SpanView<const uint8_t>(hidden.data(), index(hidden.size())));
                 }
             }
-            data.mesh->PrintParallelVTKHDFDataArray(prefix, "", int(data.names.size() + nMean), 0, 0, 0,
-                                                    name, value, {}, {}, {}, {}, {}, {}, data.time, comm, &settings, volumeExtra);
+            Geom::WriteVTKHDF(*boundary.volume, mpi, 0, prefix, "", data.time, settings, volumeExtra,
+                              int(data.names.size() + nMean), 0, 0, 0, name, value);
         }
         else
             std::visit([&](const auto &tree)
@@ -282,15 +410,7 @@ namespace DNDS::Cauchy
         { return i == 0 ? "norm" : "force_tangential"; };
         const auto vectorValue = [&](int i, index iFace, int d)
         { return i == 0 ? normals(iFace, d) : faces(iFace, nScalars + d); };
-        if (boundary.mesh)
-            boundary.mesh->PrintParallelVTKHDFDataArray(prefix + "_bnd", "", int(nScalars), data.flux ? 2 : 1, 0, 0,
-                                                        scalarName, scalarValue, vectorName, vectorValue,
-                                                        {}, {}, {}, {}, data.time, comm, &settings, extra);
-        else
-        {
-            DNDS_check_throw_info(boundary.patches, "visualization has no retained boundary geometry");
-            Geom::WriteVTKHDF(*boundary.patches, MPIInfo(comm), 0, prefix + "_bnd", "", data.time, settings, extra,
-                              int(nScalars), data.flux ? 2 : 1, 0, 0, scalarName, scalarValue, vectorName, vectorValue);
-        }
+        Geom::WriteVTKHDF(*boundary.patches, mpi, 0, prefix + "_bnd", "", data.time, settings, extra,
+                          int(nScalars), data.flux ? 2 : 1, 0, 0, scalarName, scalarValue, vectorName, vectorValue);
     }
 }

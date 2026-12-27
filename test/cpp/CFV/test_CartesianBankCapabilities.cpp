@@ -2,6 +2,9 @@
 #include "doctest.h"
 #include "CartesianPolynomialFixture.hpp"
 #include "CFV/Detail/CartesianReconstructionBank.hpp"
+#include "CFV/Detail/CartesianSweepStorage.hpp"
+#include "CFV/Detail/ImmersedRows.hpp"
+#include "CFV/Plans/CartesianFiniteVolumeView.hpp"
 #include "Geom/Quadratures/Quadrature.hpp"
 #include <Eigen/Eigenvalues>
 #include <limits>
@@ -288,6 +291,89 @@ namespace
             }
         }
     }
+}
+
+TEST_CASE("Prepared Cartesian sweep routes agree with geometric selection in numerical face order")
+{
+    for (const auto ordering : {T::D::SfcOrdering::Hilbert, T::D::SfcOrdering::Morton})
+        for (const int degree : {2, 3})
+        {
+            CAPTURE(degree);
+            const auto space = T::Space<3>(ordering, true, true, 2);
+            const auto settings = P::Settings(degree);
+            F::FiniteVolumeMetricOptions options;
+            options.integrationOrder = settings.intOrder;
+            const auto metrics = F::FiniteVolumePlan::ConstructMetrics(P::G::MeshFacade(space), options);
+            const auto read = metrics.AcquireRead();
+            read.VisitTyped([&](const auto &metric)
+                            {
+                if constexpr (std::is_same_v<std::decay_t<decltype(metric)>, F::CartesianFiniteVolumeView<3>>)
+                {
+                    const auto topology = metric.NumericalTopology();
+                    const auto bank = F::Detail::CartesianReconstructionBank<3>::Build(topology, settings, BankRule<3>(settings.intOrder), Capabilities(1));
+                    const auto bankRead = bank.AcquireRead();
+                    const auto &view = bankRead.View();
+                    const auto maps = F::Detail::CartesianSweepStorage::Build(view, topology, settings.storage, false);
+                    const auto access = maps.AcquireRead();
+                    const auto &routes = access.View().routes;
+                    I interior = 0;
+                    for (I cell = 0; cell < metrics.NumCell(); ++cell)
+                    {
+                        const auto selected = view.Select(topology, cell);
+                        const auto faces = topology.Faces(cell);
+                        if (!maps.Regular().enabled)
+                        {
+                            REQUIRE(routes.rows);
+                            REQUIRE(routes.rows[cell] >= 0);
+                            const auto &group = routes.groups[routes.rows[cell]];
+                            CHECK(group.entry.raw == selected.raw);
+                            CHECK(group.entry.level == selected.level);
+                            CHECK(group.entry.canonical == selected.canonical);
+                            CHECK(group.entry.inverse == selected.inverse);
+                            CHECK(group.first == access.View().FaceRow(selected, 0));
+                        }
+                        bool ordinary = true;
+                        for (DNDS::rowsize slot = 0; slot < faces.size(); ++slot)
+                        {
+                            const auto other = topology.Other(cell, faces[slot], slot);
+                            ordinary = ordinary && other != DNDS::UnInitIndex && other != cell;
+                            const I ordinal = maps.Regular().enabled ? maps.Regular().row[slot]
+                                : routes.ordinals[metric.activeFaces.faces.offsets[cell] + slot];
+                            CHECK(ordinal == view.RawFaceOrdinal(selected, topology, cell, faces[slot], slot));
+                        }
+                        if (!maps.Regular().enabled)
+                            CHECK(routes.Interior(cell) == ordinary);
+                        interior += ordinary;
+                    }
+                    if (!maps.Regular().enabled)
+                        CHECK(routes.interiorCount == interior);
+                    else
+                        CHECK_FALSE(routes.rows);
+                    // A sparse constraint must override the geometric class
+                    // even if its owner's faces look entirely ordinary.
+                    if (interior)
+                    {
+                        I owner = 0;
+                        while (owner < metrics.NumCell() && routes.rows && !routes.Interior(owner))
+                            ++owner;
+                        REQUIRE(owner < metrics.NumCell());
+                        F::Detail::ImmersedRows wall{R::Array<F::Detail::ImmersedRow>(R::RowLayout::Dense(1, 1)),
+                                                     R::Array<DNDS::real>(R::RowLayout::Dense(0, 1))};
+                        {
+                            auto write = wall.rows.Write();
+                            write.View()(0, 0).cell = owner;
+                        }
+                        const auto masked = F::Detail::CartesianSweepStorage::Build(view, topology, settings.storage, false, &wall);
+                        const auto maskedRead = masked.AcquireRead();
+                        const auto &maskedRoutes = maskedRead.View().routes;
+                        REQUIRE_FALSE(masked.Regular().enabled);
+                        REQUIRE(maskedRoutes.rows);
+                        CHECK(maskedRoutes.rows[owner] == -2);
+                        CHECK_FALSE(maskedRoutes.Interior(owner));
+                        CHECK(maskedRoutes.interiorCount == interior - 1);
+                    }
+                } });
+        }
 }
 
 TEST_CASE("Cartesian bank independently selects every operator-capability combination")

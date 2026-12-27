@@ -20,6 +20,12 @@ source publication: agreement of dimension, body summaries and global row
 count cannot detect arbitrary mixing of independent imports with equal
 summaries.
 
+`PrepareBatch` accepts a common slot list with absent entries on nonmembers.
+It agrees membership, policy and body inventory before creating isolated
+query contexts. Each member posts one rank-major directory row containing
+its owned count and body bounds. The coordinator joins after all local
+posts. Single-source preparation uses the same procedure with one slot.
+
 Only selected owned Line2/Tri3 simplices are prepared and indexed locally.
 Original labels, source rows and representation errors remain in the source
 arrays. P2 is refused by boundary ingress and primitive preparation. Quad4
@@ -77,11 +83,23 @@ Let `K = maximumRequestsPerRound`, `E = maximumPointBytes`, `P` be ranks,
    source rank. Senders retain ungranted packets for later rounds.
 3. Granted request headers, radii and capped canonical exact-point encodings
    travel through one sparse Runtime route. An owner receives at most K.
-4. Owners return parity contributions or a nearest winning owner-row reference.
-5. Nearest requesters deduplicate and fetch winning records, coordinates and
-   errors **within the same round**, then compare exact witnesses locally.
+4. Owners return parity contributions or nearest winning row references.
+   In the same reply each owner includes the identity, coordinates and error
+   for each distinct winning primitive once per requesting peer.
+5. Requesters resolve references in issue order and compare exact witnesses.
+   No additional geometry exchange is needed.
 
-The last step is essential. Each owner can serve at most one unique winner per
+`BoundaryQueryBatch::Run` issues the ready parity and nearest lists for
+all sources together. A rank shares the largest local K across all its
+lists and also enforces each list's own cap. Retained packets count before
+refilling. Grants share a separate receive window of the same size. Rotate
+the first list and first peer so a list can advance even when there are
+more lists than credits. Idle ranks still serve their own memberships.
+For different point limits use the largest E on this rank. Count metadata
+scales with the sum of participating peer counts. The bound on point
+payload is O(max K × max E) for each direction, up to fixed protocol copies.
+
+Keeping geometry in the credited reply is essential. Each owner can serve at most one unique winner per
 request it just accepted; thus its geometry-send row list is also at most K.
 Delaying winner fetches across rounds would lose this bound. Input and output
 queries stay local. Retained storage is O(F_r + Q_r + P B), plus source label
@@ -114,8 +132,8 @@ candidate-rank requests, served requests, local candidates, exact tests, winner
 references and deduplicated winner fetches. Point and winner byte counters are
 logical encoded/application payload bytes summed over remote peers, excluding
 loopback, MPI envelopes and Runtime discovery internals. `controls` records
-proposal/grant exchanges; `headers` records request/reply fields and request
-route count metadata. They are not a measurement of all MPI wire bytes.
+proposal/grant record traffic and `headers` records request/reply fields.
+Shared route discovery costs are excluded from the per-list counters. They are not a measurement of all MPI wire bytes.
 
 Peak counters bound pending packets, received packets, one outgoing or incoming
 point payload buffer, fetched winner rows and served winner rows. The byte peak

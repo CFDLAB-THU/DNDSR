@@ -2,6 +2,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT
 #include "doctest.h"
 #include "Geom/Access/MeshFacade.hpp"
+#include "Geom/Cartesian/CartesianActiveSpace.hpp"
 #include <cuda_runtime.h>
 #include <optional>
 
@@ -192,6 +193,80 @@ namespace
     }
 
     template <int dim>
+    void CheckProjectedPlacement(const C::CartesianCellSpace<dim> &space, R::ExecutionContext context)
+    {
+        std::vector<uint8_t> flags(size_t(space.Cells().NumOwned()));
+        for (size_t row = 0; row < flags.size(); ++row)
+            flags[row] = row % 2 == 0;
+        const auto numbering = C::CartesianCellNumbering::Build(space.Cells(), flags);
+        const auto projected = C::CartesianActiveSpace<dim>::Build(space, numbering);
+        const auto hostRead = projected.AcquireRead();
+        const auto want = hostRead.View();
+        REQUIRE(want.projectedCells);
+        const bool wasTracking = R::AllocationDiagnostics::Enabled();
+        if (!wasTracking)
+            R::AllocationDiagnostics::Enable();
+        const auto before = R::AllocationDiagnostics::Snapshot();
+        const auto placed = projected.Placed(context.device, context);
+        const auto after = R::AllocationDiagnostics::Snapshot();
+        if (!wasTracking)
+            R::AllocationDiagnostics::Enable(false);
+        bool projectedKeys = false;
+        for (const auto &record : after.allocations)
+        {
+            if (record.device != context.device || std::any_of(before.allocations.begin(), before.allocations.end(),
+                                                               [&](const auto &old)
+                                                               { return old.identity == record.identity; }))
+                continue;
+            for (const auto &name : record.names)
+            {
+                projectedKeys |= name == "Geom/Cartesian/ActiveSpace/cellKeys";
+                for (const auto *shadow : {"cellKeys", "cellOwners", "cellFaces", "faceCells", "sideOffsets", "cellFacePeriodicBits"})
+                    CHECK(name.find(std::string("Geom/Cartesian/TreeMesh/") + shadow) != 0);
+            }
+        }
+        CHECK(projectedKeys);
+        CHECK(placed.LeafSpace().Mesh().GetDevice() == R::Device::Host());
+        auto read = placed.AcquireRead(context);
+        CHECK(read.View().publicationIdentity == want.publicationIdentity);
+        R::Array<CellProbe<dim>> cells(R::RowLayout::Dense(want.localCells, 1), context.device);
+        R::Array<FaceProbe<dim>> faces(R::RowLayout::Dense(want.localFaces, 1), context.device);
+        {
+            auto cellWrite = cells.Write(context);
+            auto faceWrite = faces.Write(context);
+            const I rows = std::max(want.localCells, want.localFaces);
+            if (rows)
+                ProbeMesh<<<unsigned((rows + 63) / 64), 64, 0, R::CUDAStream(context)>>>(read.View(), cellWrite.View(), faceWrite.View());
+            REQUIRE(cudaGetLastError() == cudaSuccess);
+            const auto done = R::Completion::Record(context);
+            read.Complete(done);
+            cellWrite.Complete(done);
+            faceWrite.Complete(done);
+        }
+        const auto hostCells = cells.To(R::Device::Host(), context);
+        const auto hostFaces = faces.To(R::Device::Host(), context);
+        const auto cr = hostCells.Read();
+        const auto fr = hostFaces.Read();
+        for (I cell = 0; cell < want.localCells; ++cell)
+        {
+            const auto expected = ProbeCell(want, cell);
+            const auto got = cr.View()(cell, 0);
+            CHECK(got.anchor == expected.anchor);
+            CHECK(got.ownerLocal == expected.ownerLocal);
+            CHECK(got.neighborSum == expected.neighborSum);
+            Near(got.center, expected.center);
+        }
+        for (I face = 0; face < want.localFaces; ++face)
+        {
+            const auto expected = ProbeFace(want, face);
+            const auto got = fr.View()(face, 0);
+            CHECK(got.first == expected.first);
+            CHECK(got.second == expected.second);
+            CHECK(got.zone == expected.zone);
+        }
+    }
+
+    template <int dim>
     void CheckDeviceMesh(D::SfcOrdering order, bool adaptive, int ordinal)
     {
         const auto communication = R::CommunicationContext::Duplicate(MPI_COMM_WORLD);
@@ -225,6 +300,8 @@ namespace
         const auto stream = R::CreateCUDAStream(ordinal);
         const auto context = R::ExecutionContext::CUDA(ordinal, stream);
         const auto device = context.device;
+        if (adaptive)
+            CheckProjectedPlacement(space, context);
         std::optional<C::CartesianCellSpace<dim>> placed(space.Placed(device, context));
         CHECK(placed->Publication() == space.Publication());
         CHECK(placed->Mesh().Publication() == mesh.Publication());

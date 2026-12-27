@@ -333,6 +333,8 @@ TEST_CASE("CUDA temporal statistics match CPU cell and wall moments after detach
     const auto a = *cpu.ReadStatistics(), b = *gpu.ReadStatistics();
     CHECK(a.metadata == b.metadata);
     REQUIRE(a.metadata.at("boundary").at("samples") == 2);
+    CHECK(a.metadata.at("lastFluxTime").get<double>() == doctest::Approx(.0003));
+    CHECK(a.metadata.at("boundarySampling") == "acceptedEndpoint");
     const auto compare = [](const auto &left, const auto &right)
     {
         REQUIRE(left.RowCount() == right.RowCount());
@@ -390,10 +392,23 @@ TEST_CASE("Per-boundary flux and tangential force integration matches between CP
     const std::vector<int> zones{7, 8};
     const auto cpuIntegrals = cpuDomain.MeasureBoundaryFluxes(zones);
     const auto cudaIntegrals = cudaDomain.MeasureBoundaryFluxes(zones);
+    // Exercise retained grouping and a different ordering on the same
+    // flux field. Scheduling must not perturb floating-point totals.
+    const auto repeated = cudaDomain.MeasureBoundaryFluxes(zones);
+    const auto reversed = cudaDomain.MeasureBoundaryFluxes({8, 7});
+    REQUIRE(repeated.size() == 2);
+    REQUIRE(reversed.size() == 2);
     REQUIRE(cpuIntegrals.size() == 2);
     REQUIRE(cudaIntegrals.size() == 2);
     for (size_t i = 0; i < zones.size(); ++i)
     {
+        for (const auto *other : {&repeated[i], &reversed[1 - i]})
+        {
+            CHECK(other->zone == zones[i]);
+            CHECK(other->area == cudaIntegrals[i].area);
+            CHECK(other->flux == cudaIntegrals[i].flux);
+            CHECK(other->tangentialForce == cudaIntegrals[i].tangentialForce);
+        }
         CHECK(cpuIntegrals[i].zone == zones[i]);
         CHECK(cudaIntegrals[i].zone == zones[i]);
         CHECK(cudaIntegrals[i].area == doctest::Approx(cpuIntegrals[i].area).epsilon(1e-12));

@@ -17,8 +17,9 @@ w = [1/2-1/(6a), -1/(6a(a-1)), 1/2+1/(6(a-1))]
 
 Each common nonlinear iteration makes **one** correction to H+theta*I for Um,
 refreshes Fm, makes **one** correction to I for Ue, refreshes Fe, then observes
-I+H. This matches Euler's default thetaM2=0/thetaMMG=1; it is not a maximum of
-separate H/I norms and does not contain completed inner nonlinear solves.
+the stopping residual. On common support this is I+H, matching Euler's
+default thetaM2=0/thetaMMG=1. [Moving walls](#moving-wall-stage-rates)
+can give the two equations different independent rows.
 Defaults a=.55/theta=.9146 follow Euler. Cauchy's positive-scale correction
 profile requires 0<a<2/3. U2R1 is available for reaction-dominated problems.
 Temporal pMG and U3R1 are deferred.
@@ -27,8 +28,8 @@ Temporal pMG and U3R1 are deferred.
 
 The method owns initial/intermediate state, initial/intermediate/endpoint rates
 and resOther. The controller owns the endpoint trial. Begin copies initial
-state and seeds both rate guesses with F(U0,t0). PrepareCoupledStage/Complete-
-CoupledStage enforce intermediate/endpoint order. AssembleStoppingResidual
+state and seeds both rate guesses with F(U0,t0). `PrepareCoupledStage` and
+`CompleteCoupledStage` enforce intermediate/endpoint order. `AssembleStoppingResidual`
 closes each iteration. The method does not choose convergence, mutate accepted
 state, advance a clock or retain accepted-step history.
 
@@ -39,17 +40,27 @@ the initial guess or last refreshed rate for that stage. Correction operators
 can consume it while separately refreshing spectral auxiliary values and
 chemical-Jacobian samples, without another reconstruction or chemical-rate pass.
 
-Callbacks may refresh ghosts but preserve owned rate-input values, bindings,
-other-stage inputs and forcing. Version/binding checks stay outside hot loops.
-The controller serializes calls, agrees ordering and coordinates failures before
-MPI. Callbacks complete outputs before returning and retain no temporary raw
-views. Outputs guarantee owned values only. The equation operations use the
-domain compute stream. A host observation must wait for its producing work.
+The ODE method asks the controller to evaluate a rate for a specified state,
+time and stage. It makes the same request for both stages. Cauchy prepares
+the spatial inputs together, coordinates the halo exchanges, then publishes
+the rates through the ODE completion callbacks. These callbacks preserve
+owned input values, bindings, other-stage inputs and forcing. Version checks
+stay outside hot loops. The equation operations use the rank compute stream.
+A host observation waits for its producing work.
+
+Midpoint solver setup is a separate operation. For a fixed support,
+`DomainInitialization` binds the solver to the method's intermediate storage
+before stepping. The initialization copy gives providers admissible values
+for validation. It produces no physical history. A restart prepares a
+replacement binding with the detached stepper before publication. For
+moving IBM, stage geometry can change the support. The stage controller
+prepares that binding once the stage geometry is known.
 
 The midpoint and endpoint have independent states, rates, source derivatives
-and durable reconstruction coefficients. Their serialized corrections share
-temporary FV scratch. On a new trial the midpoint copies the endpoint's warm
-reconstruction, and both rates start at F(U0,t0). Exact internal restart
+and durable reconstruction coefficients. On common support their serialized
+corrections share temporary FV scratch. On a new trial the midpoint copies
+the endpoint's warm reconstruction, and both rates start at F(U0,t0).
+Exact internal restart
 restores the saved midpoint and endpoint reconstructions and the active
 method fields. Accepted-step restart uses the configured checkpoint contents.
 
@@ -82,12 +93,38 @@ with nonzero initial weights, dropping an initial defect is an explicit
 choice and equivalence to the full equations assumes consistent initial
 data. Initial admission and refreshed endpoint checks remain separate.
 
+### Moving wall stage rates
+
+For each stage, `NonlinearSolveGroup::AdvanceCoupledStage` batches spatial
+residuals before asking each session for its `CoupledStageRate`. Ordinary
+rates finish locally. In the single-domain moving ACM case, a stage with
+history targets needs a donor exchange. All ranks participate, including
+those with no local targets.
+
+Inside the method's `CompleteEquation` callback,
+[`PublishExtended`](../../src/Cauchy/Core/StageCoordinator.cpp) finishes
+the spatial rate and waits for its producer. The
+[history extension](../../src/CFV/Prepare/ImmersedExtension.cpp) binds
+the means and rate to the same prepared donor plan on each call. A
+`TransferGroup` starts both pulls before either wait. The CPU fits the
+means first, then uses the wall gradient in the momentum-rate fit.
+Dependent rows receive three velocity rates and zero in the constraint
+slot. The method checks that the input state is unchanged before advancing
+to the next stage. Only the endpoint writes extended means back to the
+trial, after that check. These synchronous history transfers are separate
+from [projected face sampling](CauchyIteration.md#projected-immersed-traces).
+
+When the midpoint needs a separate immersed operator, the controller
+measures H+theta*I on the midpoint's independent rows and I on the
+endpoint's. It uses the larger norm for each component. Both stage
+continuity checks still apply.
+
 ## Common control and current validation
 
 `DITRSequential2StagePolicy` observes after both corrections, once per iteration.
 `LastCoupledTargetRatio` takes the maximum of the ordered component result
-on I+H and the two ACM stage continuity ratios when present. All component
-norms remain observable. Compressible flow defaults to density.
+on the stopping residual and the two ACM stage continuity ratios when
+present. All component norms remain observable. Compressible flow defaults to density.
 ACM defaults to relative tests of velocity and pressure and checks spatial
 continuity against a separate running maximum at each stage. See
 [common convergence control](CauchyImplicit.md#ordered-component-conditions).

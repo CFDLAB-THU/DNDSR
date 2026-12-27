@@ -191,6 +191,8 @@ namespace CartesianVolumeTest
     {
         Case<dim> fixture(ordering, adaptive, S::SolidCase::Low, level);
         const auto base = F::FiniteVolumePlan::ConstructMetrics(fixture.space, fixture.mask);
+        CHECK(base.NumCell() == fixture.geometry.physical.owned);
+        CHECK(base.NumCellProc() == I(fixture.geometry.cellToLeaf.size()));
         CHECK_THROWS(base.AcquireVolumeQuadratureRead(6));
         CHECK_THROWS(base.WithCellQuadratures({{0, false, true, true}}));
         const auto sparse = base.WithCellQuadratures({{6, false, false, false}});
@@ -283,7 +285,7 @@ namespace CartesianVolumeTest
             auto write = host.Write();
             for (I cell = 0; cell < base.NumCellProc(); ++cell)
             {
-                const auto key = geometry.View().CellKey(cell);
+                const auto key = geometry.View().CellKey(fixture.geometry.cellToLeaf[size_t(cell)]);
                 Point center = Point::Zero();
                 const double half = std::ldexp(.5, -int(key.level));
                 for (int axis = 0; axis < dim; ++axis)
@@ -399,12 +401,12 @@ namespace CartesianVolumeTest
                 const auto parents = raw.FaceCells(face);
                 I active = DNDS::UnInitIndex, other = DNDS::UnInitIndex;
                 for (int p = 0; p < 2; ++p)
-                    if (parents[p] != DNDS::UnInitIndex && fixture.geometry.active[size_t(parents[p])])
+                    if (parents[p] != DNDS::UnInitIndex && fixture.geometry.leafActive[size_t(parents[p])])
                     {
                         if (active == DNDS::UnInitIndex)
-                            active = parents[p];
+                            active = fixture.geometry.leafToCell[size_t(parents[p])];
                         else
-                            other = parents[p];
+                            other = fixture.geometry.leafToCell[size_t(parents[p])];
                     }
                 if (active == DNDS::UnInitIndex)
                     continue;

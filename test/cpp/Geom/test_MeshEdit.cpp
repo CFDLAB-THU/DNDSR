@@ -2,6 +2,7 @@
 #include "doctest.h"
 #include "NativeMeshOverlapFixture.hpp"
 #include "Geom/Geometry/MeshEdit.hpp"
+#include "Geom/Geometry/CoordinateEditBatch.hpp"
 #include "Geom/Unstructured/NativeMeshBuilder.hpp"
 #include "Geom/IO/NativeMeshArchive.hpp"
 #include "DNDS/Serializer/SerializerJSON.hpp"
@@ -321,4 +322,133 @@ int main(int argc, char **argv)
     const auto result = doctest::Context(argc, argv).run();
     MPI_Finalize();
     return result;
+}
+
+TEST_CASE("Grouped coordinate transforms match standalone owner and ghost rows")
+{
+    DNDS::MPIInfo mpi;
+    mpi.setWorld();
+    auto first = G::OverlapTest::BuildNativeFixture(mpi).mesh;
+    auto second = G::OverlapTest::BuildNativeFixture(mpi).mesh;
+    auto reference = G::OverlapTest::BuildNativeFixture(mpi).mesh;
+    auto move = [](const G::tPoint &point) -> G::tPoint
+    { return point + G::tPoint{0.125, -0.25, 0.5}; };
+    reference->TransformCoords(move);
+    auto control = R::CommunicationContext::Duplicate(mpi.comm);
+    std::vector<G::tPoint> unchanged;
+    {
+        auto read = first->AcquireRead();
+        for (DNDS::index row = 0; row < first->NumNodeProc(); ++row)
+            unchanged.push_back(read.HostView().Coord(row));
+    }
+    const auto beforeFailure = first->versions.Stamp();
+    CHECK_THROWS(G::CoordinateEditBatch::Apply(control, {G::CoordinateEditBatch::Input{*first, move},
+                                                         G::CoordinateEditBatch::Input{*second, {}, G::CoordinateEditBatch::Method::NearPlane, 8, 0}}));
+    CHECK(beforeFailure.Valid());
+    {
+        auto read = first->AcquireRead();
+        for (DNDS::index row = 0; row < first->NumNodeProc(); ++row)
+            CHECK(read.HostView().Coord(row).isApprox(unchanged[size_t(row)]));
+    }
+    G::CoordinateEditBatch::Apply(control, {G::CoordinateEditBatch::Input{*first, move},
+                                            std::nullopt,
+                                            G::CoordinateEditBatch::Input{*second, move}});
+    auto expected = reference->AcquireRead();
+    auto a = first->AcquireRead();
+    auto b = second->AcquireRead();
+    REQUIRE(first->NumNodeProc() == reference->NumNodeProc());
+    REQUIRE(second->NumNodeProc() == reference->NumNodeProc());
+    for (DNDS::index row = 0; row < reference->NumNodeProc(); ++row)
+    {
+        CHECK(a.HostView().Coord(row).isApprox(expected.HostView().Coord(row)));
+        CHECK(b.HostView().Coord(row).isApprox(expected.HostView().Coord(row)));
+    }
+}
+
+TEST_CASE("Grouped affine, rigid, and rectification match standalone edits")
+{
+    DNDS::MPIInfo mpi;
+    mpi.setWorld();
+    auto control = R::CommunicationContext::Duplicate(mpi.comm);
+    auto a = G::OverlapTest::BuildNativeFixture(mpi).mesh;
+    auto b = G::OverlapTest::BuildNativeFixture(mpi).mesh;
+    auto c = G::OverlapTest::BuildNativeFixture(mpi).mesh;
+    auto ar = G::OverlapTest::BuildNativeFixture(mpi).mesh;
+    auto br = G::OverlapTest::BuildNativeFixture(mpi).mesh;
+    auto cr = G::OverlapTest::BuildNativeFixture(mpi).mesh;
+    const Eigen::Matrix3d linear = (Eigen::Vector3d{1.25, 1.5, 2}).asDiagonal();
+    const G::tPoint offset{0.1, 0.2, 0.3};
+    ar->ApplyGeometryTransform(Eigen::Matrix3d::Identity(), 2);
+    br->ApplyAffineGeometryTransform(linear, offset);
+    cr->RectifyBoundaryCoordinates([](G::t_index)
+                                   { return 1; });
+    G::CoordinateEditBatch::Input rigid{*a, {}, G::CoordinateEditBatch::Method::Rigid, 0, 2};
+    G::CoordinateEditBatch::Input affine{*b, {}, G::CoordinateEditBatch::Method::Affine};
+    affine.linear = linear;
+    affine.offset = offset;
+    G::CoordinateEditBatch::Input boundary{*c, {}, G::CoordinateEditBatch::Method::Boundary};
+    boundary.componentForZone = [](G::t_index)
+    { return 1; };
+    boundary.volumeBoundary = true;
+    G::CoordinateEditBatch::Apply(control, {rigid, affine, boundary});
+    for (auto pair : {std::make_pair(a, ar), std::make_pair(b, br), std::make_pair(c, cr)})
+    {
+        auto result = pair.first->AcquireRead(), expected = pair.second->AcquireRead();
+        REQUIRE(pair.first->NumNodeProc() == pair.second->NumNodeProc());
+        for (DNDS::index row = 0; row < pair.first->NumNodeProc(); ++row)
+            CHECK(result.HostView().Coord(row).isApprox(expected.HostView().Coord(row)));
+    }
+}
+
+TEST_CASE("Mixed coordinate and boundary rows use their own rank order and an idle controller")
+{
+    DNDS::MPIInfo mpi;
+    mpi.setWorld();
+    const auto control = R::CommunicationContext::Duplicate(mpi.comm);
+    MPI_Comm forward, reverse;
+    MPI_Comm_split(mpi.comm, mpi.rank < 2 ? 0 : MPI_UNDEFINED, mpi.rank, &forward);
+    MPI_Comm_split(mpi.comm, mpi.rank < 3 ? 0 : MPI_UNDEFINED, -mpi.rank, &reverse);
+    {
+        using Input = G::CoordinateEditBatch::Input;
+        std::vector<std::optional<Input>> edits(3);
+        DNDS::ssp<G::UnstructuredMesh> translated, rectified;
+        std::vector<G::tPoint> before;
+        const G::tPoint delta{.25, -.125, .75};
+        if (forward != MPI_COMM_NULL)
+        {
+            translated = G::OverlapTest::BuildNativeFixture(DNDS::MPIInfo(forward)).mesh;
+            auto read = translated->AcquireRead();
+            for (DNDS::index i = 0; i < translated->NumNodeProc(); ++i)
+                before.push_back(read.HostView().Coord(i));
+            edits[0].emplace(Input{*translated, [&](const auto &p) -> G::tPoint
+                                   { return p + delta; }});
+        }
+        if (reverse != MPI_COMM_NULL)
+        {
+            rectified = G::OverlapTest::BuildNativeFixture(DNDS::MPIInfo(reverse)).mesh;
+            edits[2].emplace(Input{*rectified, {}, G::CoordinateEditBatch::Method::Boundary});
+            edits[2]->componentForZone = [](G::t_index)
+            { return 1; };
+            edits[2]->volumeBoundary = true;
+        }
+        G::CoordinateEditBatch::Apply(control, edits);
+        if (translated)
+        {
+            auto read = translated->AcquireRead();
+            for (DNDS::index i = 0; i < translated->NumNodeProc(); ++i)
+                CHECK(read.HostView().Coord(i).isApprox(before[i] + delta));
+        }
+        if (rectified)
+        {
+            auto read = rectified->AcquireRead();
+            const auto view = read.HostView();
+            for (DNDS::index b = 0; b < view.NumBnd(); ++b)
+                for (auto node : view.BoundaryNodes(b))
+                    CHECK(view.Coord(node)[0] == 0.);
+        }
+    }
+    if (forward != MPI_COMM_NULL)
+        MPI_Comm_free(&forward);
+    if (reverse != MPI_COMM_NULL)
+        MPI_Comm_free(&reverse);
 }

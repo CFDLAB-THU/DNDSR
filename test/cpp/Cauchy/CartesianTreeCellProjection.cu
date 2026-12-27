@@ -22,7 +22,7 @@ namespace
         for (T::Solid solid : {T::Solid::Low, T::Solid::All})
         {
             T::Fixture<dim> fixture(true, solid, dim - 1, true, false);
-            const auto &g = fixture.geometry;
+            const auto g = T::CompactGeometry(fixture.geometry);
             const auto host = DNDS::CFV::FiniteVolumePlan::ConstructMetrics(fixture.space, fixture.mask);
             const auto stream = T::R::CreateCUDAStream(T::TestDevice().ordinal);
             const auto context = T::R::ExecutionContext::CUDA(T::TestDevice().ordinal, stream);

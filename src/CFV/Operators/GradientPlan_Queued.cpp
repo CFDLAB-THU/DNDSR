@@ -23,13 +23,13 @@ namespace DNDS::CFV
         DNDS_check_throw_info(boundaryValues.GetDevice() == Device() && boundaryValues.Layout().Kind() == R::RowLayoutKind::Table &&
                                   boundaryValues.RowCount() == NumBoundaryQuadrature() && boundaryValues.Layout().Width() == components,
                               "gradient boundary value shape or placement differs");
-        for (const auto *input : {&mean.Owned(), &mean.Ghost(), &boundaryValues})
-            DNDS_check_throw_info(gradient.Owned().Identity() != input->Identity() &&
-                                      !Algebra::Detail::Overlaps(gradient.Owned().Storage(), input->Storage()),
+        for (const R::Array<real> &input : {std::cref(mean.Owned()), std::cref(mean.Ghost()), std::cref(boundaryValues)})
+            DNDS_check_throw_info(gradient.Owned().Identity() != input.Identity() &&
+                                      !Algebra::Detail::Overlaps(gradient.Owned().Storage(), input.Storage()),
                                   "gradient output overlaps its inputs");
         if (Device().space == R::MemorySpace::CUDA && !IsCartesian())
-            for (const auto *array : {&mean.Owned(), &mean.Ghost(), &gradient.Owned()})
-                DNDS_check_throw_info(array->Layout().Kind() == R::RowLayoutKind::Table, "CUDA gradient requires combined AoS fields");
+            for (const R::Array<real> &array : {std::cref(mean.Owned()), std::cref(mean.Ghost()), std::cref(gradient.Owned())})
+                DNDS_check_throw_info(array.Layout().Kind() == R::RowLayoutKind::Table, "CUDA gradient requires combined AoS fields");
     }
     void GradientPlan::ValidateWorkspace(const GradientWorkspace &workspace, index components) const
     {
@@ -57,7 +57,7 @@ namespace DNDS::CFV
         if (IsCartesian())
         {
             Detail::SubmitCartesianGradient(_data->Cartesian(), _data->metrics, _data->regionRows.Get(region),
-                                            engine, stream, mean, boundaryValues, gradient, nullptr, workspace, region);
+                                            engine, stream, mean, boundaryValues, gradient, {}, workspace, region);
             return;
         }
         // Neither topology nor periodic metadata is uploaded during submission.
@@ -97,7 +97,7 @@ namespace DNDS::CFV
         if (IsCartesian())
         {
             Detail::SubmitCartesianGradient(_data->Cartesian(), _data->metrics, _data->regionRows.Get(region),
-                                            engine, stream, mean, boundaryValues, gradient, &limited, workspace, region);
+                                            engine, stream, mean, boundaryValues, gradient, std::ref(limited), workspace, region);
             return;
         }
         auto geometry = std::make_shared<FiniteVolumeTopologyRead>(_data->metrics.AcquireTopologyRead());

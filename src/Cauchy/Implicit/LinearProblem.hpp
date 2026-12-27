@@ -92,7 +92,7 @@ namespace DNDS::Cauchy
         /// ACM applies it to the boundary part of its assembled Jacobian.
         /// Compressible Roe linearization and RHS BCs are independent of it.
         bool scalarBoundaryDerivative = true;
-        /// The combined CPU operator supplies both sides of interface fluxes.
+        /// The combined operator supplies both sides of interface fluxes.
         JacobianAssemblyMap mapping{};
     };
 
@@ -224,7 +224,7 @@ namespace DNDS::Cauchy
         /// Ordinary successful actions need no reset; errors remain sticky.
         void ResetQueuedActionStatus(Runtime::EagerEngine &, const Runtime::ExecutionStream &) const;
         DiagonalStorage DiagonalMode() const { return _diagonalStorage; }
-        std::vector<std::vector<index>> Columns() const { return Layout().rows.CopyColumns(); }
+        std::vector<std::vector<index>> Columns() const { return HostPattern().CopyColumns(); }
         /// Native host symbolic publication, shared with a compatible provider.
         /// No index conversion, sorting or rank-local filtering is performed.
         const LinearPatternStorage &HostPattern() const { return Layout().hostRows ? *Layout().hostRows : Layout().rows; }
@@ -239,9 +239,9 @@ namespace DNDS::Cauchy
             DNDS_check_throw_info(columns && columns->CopyColumns() == Columns(), "linear producer stencil differs");
             _validatedColumns = columns;
         }
-        std::vector<index> Order() const { return Layout().rows.CopyOrder(); }
-        std::vector<index> Core() const { return Layout().rows.CopyCore(); }
-        std::vector<index> HaloDependent() const { return Layout().rows.CopyDependent(); }
+        std::vector<index> Order() const { return HostPattern().CopyOrder(); }
+        std::vector<index> Core() const { return HostPattern().CopyCore(); }
+        std::vector<index> HaloDependent() const { return HostPattern().CopyDependent(); }
         void Validate() const { ValidateMatrix(); }
         Runtime::Array<real> &Diagonal() { return _diagonal; }
         const Runtime::Array<real> &Diagonal() const { return _diagonal; }

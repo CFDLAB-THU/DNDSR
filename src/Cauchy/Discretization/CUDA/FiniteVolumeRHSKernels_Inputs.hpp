@@ -55,6 +55,7 @@ namespace DNDS::Cauchy::CUDA::Detail
         Pair<2> pressureMinimum;
         Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::FixedRows<2>> preparedMean;
         CellCenterViscosityView centerViscosity;
+        RHSInput boundaryData;
         Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::FixedRows<Components, Components>> incoming;
         bool hasPreparedMean = false, hasIncoming = false, hasWave = false, hasPressure = false;
     };
@@ -99,6 +100,7 @@ namespace DNDS::Cauchy::CUDA::Detail
         if (fields.hasPressure)
             result.pressureMinimum = ProjectRHSField<Runtime::FixedRows<2, 2>>(fields.pressureMinimum);
         result.centerViscosity = fields.centerViscosity;
+        result.boundaryData = fields.boundaryData;
         result.hasPreparedMean = fields.hasPreparedMean;
         result.hasIncoming = fields.hasIncoming;
         result.hasWave = fields.hasWave;

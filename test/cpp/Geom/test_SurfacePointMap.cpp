@@ -149,6 +149,8 @@ TEST_CASE("Distributed mesh-independent surface location agrees across routing m
     G::SurfaceSearchSettings settings;
     settings.maxGap = 0.03;
     settings.coarseBoxesPerRank = 3;
+    settings.requestBytes = 5 * sizeof(uint64_t);
+    settings.replyBytes = 17 * sizeof(uint64_t);
     auto unchecked = std::make_shared<R::CommunicationContext>(mpi.comm, false);
     // A caller's retained binding must not occupy the locator's private tag.
     const auto retainedTag = unchecked->Reserve(0);

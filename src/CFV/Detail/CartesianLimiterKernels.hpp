@@ -82,16 +82,16 @@ namespace DNDS::CFV::Detail
 #else
             entry = bank.Select(topology, cell);
 #endif
-            const auto faces = topology.Faces(cell);
+            const auto faces = topology.ActiveIncidences(cell);
             for (index slot = 0; slot < faces.size(); ++slot)
             {
-                const index face = faces[slot], opposite = topology.Other(cell, face, rowsize(slot));
+                const index face = faces[slot].face, opposite = faces[slot].neighbor;
                 const bool mirror = opposite == UnInitIndex;
-                const auto parent = mesh.FaceInParent(face, topology.Back(cell, face, rowsize(slot)) ? 0 : 1);
-                if (mirror && !bank.Mirror(topology.Zone(cell, face, rowsize(slot))))
+                const auto parent = mesh.FaceInParent(face, faces[slot].back ? 0 : 1);
+                if (mirror && !bank.Mirror(faces[slot].zone))
                     continue;
                 const index neighbor = mirror ? cell : opposite;
-                const index ordinal = bank.RawFaceOrdinal(entry, topology, cell, face, rowsize(slot));
+                const index ordinal = bank.RawFaceOrdinal(entry, topology.mesh, cell, faces[slot]);
                 for (index i = team.lane; i < entries; i += team.lanes)
                 {
                     const index mode = i % orderModes, component = i / orderModes;

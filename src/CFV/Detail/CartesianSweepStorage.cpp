@@ -1,4 +1,6 @@
 #include "CartesianSweepStorage.hpp"
+#include "ImmersedRows.hpp"
+#include "Geom/Access/GeometryRows.hpp"
 #include <map>
 #include <set>
 
@@ -29,6 +31,10 @@ namespace DNDS::CFV::Detail
         index quadratures = 0;
         bool quantized = false;
         CartesianRegularSweep regular;
+        R::Array<int32_t> rows{R::RowLayout::Dense(0, 1)};
+        R::Array<uint8_t> ordinals{R::RowLayout::Dense(0, 1)};
+        R::Array<CartesianSweepGroup> entries{R::RowLayout::Dense(0, 1)};
+        index interiorCount = 0;
     };
 
     namespace
@@ -65,7 +71,8 @@ namespace DNDS::CFV::Detail
     template <int dim>
     CartesianSweepStorage CartesianSweepStorage::Build(const CartesianReconstructionBankView<dim> &bank,
                                                        const CartesianNumericalTopologyView<dim> &topology,
-                                                       const ReconstructionStorageSettings &storage, bool packRaw)
+                                                       const ReconstructionStorageSettings &storage, bool packRaw,
+                                                       const ImmersedRows *immersed)
     {
         storage.Validate();
         bank.ValidateDevice(R::Device::Host());
@@ -78,11 +85,25 @@ namespace DNDS::CFV::Detail
         const int n = bank.modes;
         const index sourceWidth = n * (1 + data->quadratures);
         const index inverseWidth = storage.inverseTriangle ? n * (n + 1) / 2 : n * n;
-        // A representative is temporary setup scratch. The publication stores
-        // only class/level routes, never one numerical ID or matrix per cell.
-        std::map<std::pair<index, unsigned>, index> representatives;
+        // Save the result of the single raw-key lookup performed during
+        // discovery. Face ordinals follow the actual CSR incidence order.
+        struct Representative
+        {
+            index cell;
+            int32_t id;
+        };
+        std::map<std::pair<index, unsigned>, Representative> representatives;
+        const auto owned = topology.mesh.ownedCells;
+        const auto *offsets = topology.activeFaces.faces.offsets;
+        const bool cache = dim == 3 && (n == 9 || n == 19) && !topology.implicitAllActive &&
+                           offsets && owned > 0 && owned < std::numeric_limits<int32_t>::max();
+        std::vector<int32_t> ids(cache ? owned : 0, -1);
+        std::vector<uint8_t> slots(cache ? offsets[owned] : 0);
         auto &regular = data->regular;
-        regular.enabled = !topology.implicitAllActive && topology.mesh.ownedCells > 0 &&
+        // Equal geometric signatures do not rule out a sparse numerical
+        // wall constraint. It must take precedence over a uniform shortcut.
+        regular.enabled = (!immersed || !immersed->rows.RowCount()) &&
+                          !topology.implicitAllActive && topology.mesh.ownedCells > 0 &&
                           topology.activeFaces.owned.RowCount() == topology.mesh.ownedCells;
         for (index cell = 0; cell < topology.mesh.ownedCells; ++cell)
         {
@@ -92,8 +113,17 @@ namespace DNDS::CFV::Detail
                 continue;
             }
             uint8_t ordinals[CartesianReconstructionBankView<dim>::Capacity];
-            const auto selected = bank.Select(topology, cell, regular.enabled ? ordinals : nullptr);
-            representatives.emplace(std::make_pair(selected.raw, selected.level), cell);
+            const auto selected = bank.Select(topology, cell, cache || regular.enabled ? ordinals : nullptr);
+            const auto found = representatives.emplace(std::make_pair(selected.raw, selected.level),
+                                                       Representative{cell, cache ? int32_t(representatives.size()) : 0});
+            if (cache)
+            {
+                ids[cell] = found.first->second.id;
+                const auto count = topology.FaceCount(cell);
+                DNDS_check_throw_info(count > 0 && offsets[cell + 1] - offsets[cell] == size_t(count),
+                                      "inconsistent Cartesian sweep incidence offsets");
+                std::copy_n(ordinals, count, slots.data() + offsets[cell]);
+            }
             regular.enabled = regular.enabled && representatives.size() == 1 && topology.FaceCount(cell) == 2 * dim;
             // Check every incidence, including seams. Equal keys alone do
             // not certify the mesh's accumulation order or exclude self images.
@@ -107,8 +137,29 @@ namespace DNDS::CFV::Detail
             }
         }
         index faceRows = 0;
-        for (const auto &[key, cell] : representatives)
-            faceRows = IndexBounds::Add<index>(faceRows, topology.Faces(cell).size(), "shared Cartesian sweep faces");
+        for (const auto &[key, rep] : representatives)
+            faceRows = IndexBounds::Add<index>(faceRows, topology.Faces(rep.cell).size(), "shared Cartesian sweep faces");
+        const bool mixed = cache && !regular.enabled && !representatives.empty();
+        if (mixed)
+        {
+            data->entries = R::Array<CartesianSweepGroup>(R::RowLayout::Dense(representatives.size(), 1));
+            data->rows = R::Array<int32_t>(R::RowLayout::Dense(owned, 1));
+            data->ordinals = R::Array<uint8_t>(R::RowLayout::Dense(slots.size(), 1));
+            auto write = data->ordinals.Write();
+            std::copy(slots.begin(), slots.end(), write.View<R::FixedRows<1, 1>>().data);
+            if (immersed)
+            {
+                const auto read = immersed->rows.Read();
+                const auto band = Geom::ReadGeometryRows<1>(read);
+                for (index k = 0; k < band.RowCount(); ++k)
+                {
+                    const auto cell = band(k, 0).cell;
+                    DNDS_check_throw_info(cell >= 0 && cell < owned && ids[cell] >= 0,
+                                          "invalid or repeated Cartesian immersed sweep owner");
+                    ids[cell] = -2 - int32_t(k);
+                }
+            }
+        }
         data->groups = R::Array<index>(R::RowLayout::Dense(bank.lookup.RowCount(), 2 * (bank.height + 1)));
         data->matrices = R::Array<real>(storage.Layout(faceRows, n * n), R::Device::Host(), storage.Allocation());
         data->sources = R::Array<real>(storage.Layout(faceRows, sourceWidth), R::Device::Host(), storage.Allocation());
@@ -123,12 +174,25 @@ namespace DNDS::CFV::Detail
                 for (index col = 0; col < index(data->groups.Layout().Width()); ++col)
                     groups.View()(row, col) = 0;
             index first = 0, group = 0;
-            for (const auto &[key, cell] : representatives)
+            auto entryWrite = data->entries.Write();
+            const auto entries = entryWrite.View<R::FixedRows<1, 1>>();
+            for (const auto &[key, rep] : representatives)
             {
+                const auto cell = rep.cell;
                 const auto entry = bank.Select(topology, cell);
                 groups.View()(entry.raw, 2 * entry.level) = first + 1;
                 groups.View()(entry.raw, 2 * entry.level + 1) = group + 1;
                 const auto faces = topology.Faces(cell);
+                if (mixed)
+                {
+                    bool interior = true;
+                    for (rowsize slot = 0; slot < faces.size(); ++slot)
+                    {
+                        const index other = topology.Other(cell, faces[slot], slot);
+                        interior = interior && other != UnInitIndex && other != cell;
+                    }
+                    entries(rep.id, 0) = {entry, first, interior};
+                }
                 if (storage.Raw())
                     for (int j = 0; j < n; ++j)
                         for (int i = storage.inverseTriangle ? j : 0; i < n; ++i)
@@ -190,6 +254,17 @@ namespace DNDS::CFV::Detail
                 first += faces.size();
                 ++group;
             }
+            if (mixed)
+            {
+                auto rowWrite = data->rows.Write();
+                const auto rows = rowWrite.View<R::FixedRows<1, 1>>();
+                for (index cell = 0; cell < owned; ++cell)
+                {
+                    rows(cell, 0) = ids[cell];
+                    if (ids[cell] >= 0 && entries(ids[cell], 0).interior)
+                        ++data->interiorCount;
+                }
+            }
         }
         if (packRaw && storage.PackedRawB())
         {
@@ -201,7 +276,7 @@ namespace DNDS::CFV::Detail
             data->inverse32 = Quantize(data->inverse, storage);
             data->inverse = Empty<real>(inverseWidth, storage);
         }
-        // Read validates the assembled descriptor while all seven leases are held.
+        // Validate while all table and route leases are held.
         const Read validated(data, R::ExecutionContext::Host());
         return CartesianSweepStorage(std::move(data));
     }
@@ -227,6 +302,10 @@ namespace DNDS::CFV::Detail
         data->quadratures = _data->quadratures;
         data->quantized = quantized;
         data->groups = _data->groups.To(device, context);
+        data->rows = _data->rows.To(device, context);
+        data->ordinals = _data->ordinals.To(device, context);
+        data->entries = _data->entries.To(device, context);
+        data->interiorCount = _data->interiorCount;
         auto matrices32 = _data->matrices32, sources32 = _data->sources32, inverse32 = _data->inverse32;
         const bool packB = quantized || data->settings.PackedRawB(), packInverse = data->settings.PackedInverse();
         if (packB && !matrices32.RowCount())
@@ -250,10 +329,16 @@ namespace DNDS::CFV::Detail
           _sources(_data->sources.Read(context)), _inverse(_data->inverse.Read(context)),
           _matrices32(_data->matrices32.Read(context)), _sources32(_data->sources32.Read(context)),
           _inverse32(_data->inverse32.Read(context)),
-          _view{_groups.View(), _matrices.View(), _sources.View(), _inverse.View(),
-                _matrices32.View(), _sources32.View(), _inverse32.View(), _data->modes,
-                _data->quadratures, _data->settings.Raw(), _data->settings.inverseTriangle, _data->quantized}
+          _rows(_data->rows.Read(context)), _ordinals(_data->ordinals.Read(context)), _entries(_data->entries.Read(context)),
+          _view{_groups.View(), _matrices.View(), _sources.View(), _inverse.View(), _matrices32.View(), _sources32.View(), _inverse32.View(), _data->modes, _data->quadratures, _data->settings.Raw(), _data->settings.inverseTriangle, _data->quantized, {}}
     {
+        // The mixed sweep advances these pointers by one record. Check
+        // the physical pitch before erasing the view, even on an empty rank.
+        const auto rows = Geom::ReadGeometryRows<1>(_rows);
+        const auto ordinals = Geom::ReadGeometryRows<1>(_ordinals);
+        const auto entries = Geom::ReadGeometryRows<1>(_entries);
+        R::ValidateViewDevices(context.device, rows, ordinals, entries);
+        _view.routes = {rows.RowCount() ? rows.data : nullptr, ordinals.data, entries.data, _data->interiorCount};
         _view.ValidateDevice(context.device);
     }
     void CartesianSweepStorage::Read::Complete(const R::Completion &done)
@@ -265,6 +350,9 @@ namespace DNDS::CFV::Detail
         _matrices32.Complete(done);
         _sources32.Complete(done);
         _inverse32.Complete(done);
+        _rows.Complete(done);
+        _ordinals.Complete(done);
+        _entries.Complete(done);
     }
     CartesianSweepStorage::Read CartesianSweepStorage::AcquireRead(R::ExecutionContext context) const { return Read(_data, context); }
     R::Device CartesianSweepStorage::Device() const { return _data->groups.GetDevice(); }
@@ -293,8 +381,14 @@ namespace DNDS::CFV::Detail
         add("Cartesian/sweepMatrices32", _data->matrices32);
         add("Cartesian/sweepSources32", _data->sources32);
         add("Cartesian/sweepInverse32", _data->inverse32);
+        if (_data->rows.RowCount())
+        {
+            add("Cartesian/sweepRoute", _data->rows);
+            add("Cartesian/sweepOrdinals", _data->ordinals);
+            add("Cartesian/sweepDirectory", _data->entries);
+        }
         return report;
     }
-    template CartesianSweepStorage CartesianSweepStorage::Build(const CartesianReconstructionBankView<2> &, const CartesianNumericalTopologyView<2> &, const ReconstructionStorageSettings &, bool);
-    template CartesianSweepStorage CartesianSweepStorage::Build(const CartesianReconstructionBankView<3> &, const CartesianNumericalTopologyView<3> &, const ReconstructionStorageSettings &, bool);
+    template CartesianSweepStorage CartesianSweepStorage::Build(const CartesianReconstructionBankView<2> &, const CartesianNumericalTopologyView<2> &, const ReconstructionStorageSettings &, bool, const ImmersedRows *);
+    template CartesianSweepStorage CartesianSweepStorage::Build(const CartesianReconstructionBankView<3> &, const CartesianNumericalTopologyView<3> &, const ReconstructionStorageSettings &, bool, const ImmersedRows *);
 }

@@ -39,7 +39,7 @@ namespace
             throw std::runtime_error(cg_get_error());
     }
 
-    void WriteFixture(const std::string &path, bool multizone)
+    void WriteFixture(const std::string &path, bool multizone, bool embedded = false)
     {
         int file = -1;
         CG(cg_open(path.c_str(), CG_MODE_WRITE, &file));
@@ -49,7 +49,7 @@ namespace
             ~Close() { cg_close(file); }
         } close{file};
         int base;
-        CG(cg_base_write(file, "Base", 2, 2, &base));
+        CG(cg_base_write(file, "Base", 2, embedded ? 3 : 2, &base));
         auto zone = [&](const char *name, const std::vector<double> &x, const std::vector<double> &y,
                         const std::vector<cgsize_t> &cells, const std::vector<cgsize_t> &edges,
                         bool wall)
@@ -60,6 +60,11 @@ namespace
             CG(cg_zone_write(file, base, name, sizes, Unstructured, &result));
             CG(cg_coord_write(file, base, result, RealDouble, "CoordinateX", x.data(), &coordinate));
             CG(cg_coord_write(file, base, result, RealDouble, "CoordinateY", y.data(), &coordinate));
+            if (embedded)
+            {
+                std::vector<double> z(x.size(), 2.5);
+                CG(cg_coord_write(file, base, result, RealDouble, "CoordinateZ", z.data(), &coordinate));
+            }
             CG(cg_section_write(file, base, result, "Cells", QUAD_4, 1, count, 0, cells.data(), &section));
             CG(cg_section_write(file, base, result, "Exterior", BAR_2, count + 1,
                                 count + cgsize_t(edges.size() / 2), 0, edges.data(), &section));
@@ -95,7 +100,7 @@ namespace
         DNDS::MPIInfo mpi;
         std::string path;
 
-        Fixture(const DNDS::MPIInfo &mpiIn, bool multizone) : mpi(mpiIn)
+        Fixture(const DNDS::MPIInfo &mpiIn, bool multizone, bool embedded = false) : mpi(mpiIn)
         {
             long long pid = getpid();
             MPI_Bcast(&pid, 1, MPI_LONG_LONG, 0, mpi.comm);
@@ -106,7 +111,7 @@ namespace
             if (mpi.rank == 0)
                 try
                 {
-                    WriteFixture(path, multizone);
+                    WriteFixture(path, multizone, embedded);
                 }
                 catch (const std::exception &error)
                 {
@@ -304,4 +309,28 @@ TEST_CASE("Native CGNS import errors agree collectively and permit valid retry")
         CHECK_THROWS(G::ReadNativeCGNS(mpi, fixture.path, mpi.rank == 0 ? 3 : 2, BoundaryIds(), reader));
     }
     CheckState(G::ReadNativeCGNS(mpi, fixture.path, 2, BoundaryIds(), reader, {1, true}), mpi, Expected(false));
+}
+
+TEST_CASE("Native CGNS planar Z policy is collective and preserves embedded coordinates")
+{
+    DNDS::MPIInfo mpi;
+    mpi.setWorld();
+    Fixture fixture(mpi, false, true);
+    if (mpi.rank == 0)
+    {
+        auto zero = G::ReadNativeCGNSSerial(fixture.path, 2, BoundaryIds(), G::CGNSZPolicy::ZeroZ);
+        auto preserved = G::ReadNativeCGNSSerial(fixture.path, 2, BoundaryIds(), G::CGNSZPolicy::PreserveZ);
+        auto z = zero.coordinates.Read();
+        auto p = preserved.coordinates.Read();
+        for (I i = 0; i < zero.coordinates.RowCount(); ++i)
+        {
+            CHECK(z.View()(i, 2) == 0);
+            CHECK(p.View()(i, 2) == 2.5);
+        }
+    }
+    MPI_Barrier(mpi.comm);
+    if (mpi.size > 1)
+        CHECK_THROWS(G::ReadNativeCGNS(mpi, fixture.path, 2, BoundaryIds(), 0, {}, {}, G::NativeSerialDistribution::Even,
+                                       mpi.rank == 0 ? G::CGNSZPolicy::ZeroZ : G::CGNSZPolicy::PreserveZ));
+    CHECK_NOTHROW(G::ReadNativeCGNS(mpi, fixture.path, 2, BoundaryIds(), 0, {}, {}, G::NativeSerialDistribution::Even, G::CGNSZPolicy::PreserveZ));
 }

@@ -1,3 +1,4 @@
+#include "Cauchy/Implicit/CartesianPseudoTimeScale.hpp"
 #include "CartesianTreeCellFixture.hpp"
 #include "Cauchy/Implicit/NonlinearSolver.hpp"
 #include "Cauchy/State/EquationTimeStepper.hpp"
@@ -146,7 +147,7 @@ namespace
                              g.physical.centers[size_t(cell)][a] + extent[a] >= bounds.first[a];
             result[size_t(cell)] = intersects;
         }
-        return result;
+        return T::CompactOwned(g, result);
     }
     struct Spectrum
     {
@@ -174,8 +175,8 @@ namespace
         result.cells = T::Read(auxiliary.cellSpectralSum->Owned());
         result.step = plan.StableStep(state, auxiliary, .71);
         T::R::Array<double> inverse(T::R::RowLayout::Dense(g.physical.owned, 1), lane.Context().device);
-        C::NonlinearOperators operators(plan.Metrics(), plan.PrepareAdmissibility(), lane.Context());
-        operators.PreparePseudoTime(engine, lane, state, rhs, auxiliary.cellSpectralSum->Owned(), inverse, {},
+        C::NonlinearOperators operators(plan.Metrics(), plan.PrepareAdmissibility(), lane.Context(), T::C::PreparePseudoTimeScale(plan, lane.Context()));
+        operators.PreparePseudoTime({engine, lane}, state, rhs, auxiliary.cellSpectralSum->Owned(), inverse, {},
                                     {1.7, 0, .9, 2, false, false});
         engine.Synchronize();
         result.inverse = T::Read(inverse);
@@ -204,7 +205,7 @@ namespace
             const auto solid = scenario == 2 ? T::Solid::All : T::Solid::Low;
             T::Fixture<dim> fixture(scenario == 0, solid, dim - 1, scenario == 0, false, scenario ? 0 : 2,
                                     dim == 2 ? T::D::SfcOrdering::Hilbert : T::D::SfcOrdering::Morton);
-            const auto &g = fixture.geometry;
+            const auto g = T::CompactGeometry(fixture.geometry);
             const auto band = Band(fixture, solid, dim - 1);
             if (scenario == 0)
             {
@@ -286,7 +287,7 @@ namespace
     Error Advance(const T::Fixture<dim> &fixture, bool acm, const std::string &method, int steps, int backend, bool lifecycle = false)
     {
         INFO("time dim=", dim, ", ACM=", acm, ", method=", method, ", steps=", steps, ", backend=", backend);
-        const auto &g = fixture.geometry;
+        const auto g = T::CompactGeometry(fixture.geometry);
         auto settings = SourceTimeSettings(g, acm, true, backend);
         settings.implicit.sourceJacobianMode = method == "trapz" ? "rhsQuadrature" : "center";
         C::DomainExecutionContext execution(settings.execution);
@@ -337,7 +338,7 @@ namespace
             {
                 operations.Copy(trial, accepted);
                 plan.Execute(trial, *reconstruction, *workspace, execution, C::FiniteVolumeEvaluation::Spatial(rhs, time));
-                stages.UpdateFlow(engine, lane, accepted, rhs, trial, {}, 1, {dt, 0, 1});
+                stages.UpdateFlow({engine, lane}, accepted, rhs, trial, {}, 1, {dt, 0, 1});
             }
             else
             {
@@ -428,7 +429,7 @@ namespace
     void ThermalRetry()
     {
         T::Fixture<2> fixture(false, T::Solid::Low, 0, false, false, 1);
-        const auto &g = fixture.geometry;
+        const auto g = T::CompactGeometry(fixture.geometry);
         for (int backend : {0, 2})
         {
             const auto settings = SourceTimeSettings(g, false, true, backend);
@@ -446,14 +447,14 @@ namespace
             plan.Execute(trial, *reconstruction, *workspace, execution, C::FiniteVolumeEvaluation::Spatial(rhs, 0));
             C::QueuedEquationOperations(lane).Copy(low, rhs);
             C::TimeStageOperators stages(plan.Metrics(), lane.Context());
-            const auto blend = stages.MeasureBlend(engine, lane, initial, trial, rhs, low, plan.ThermalConstraints(), {Tau, 0, 1});
+            const auto blend = stages.MeasureBlend({engine, lane}, initial, trial, rhs, low, plan.ThermalConstraints(), {Tau, 0, 1});
             CHECK((blend.safe[0] == 0 || T::ActiveCount(g) == 0));
             CHECK((blend.safe[1] == 0 || T::ActiveCount(g) == 0));
-            const auto limited = stages.LimitPhysicalStep(engine, lane, initial, rhs, plan.PrepareAdmissibility(), Tau, .9, 1, 2);
+            const auto limited = stages.LimitPhysicalStep({engine, lane}, initial, rhs, plan.PrepareAdmissibility(), Tau, .9, 1, 2);
             CHECK(T::Global(limited.limitedCells) > 0);
             CHECK(GlobalMin(limited.minimumAlpha) > 0);
             CHECK(GlobalMin(limited.minimumAlpha) < 1);
-            stages.UpdateFlow(engine, lane, initial, rhs, trial, {}, 1, {Tau, 0, 1});
+            stages.UpdateFlow({engine, lane}, initial, rhs, trial, {}, 1, {Tau, 0, 1});
             engine.Synchronize();
             const auto rejected = T::Read(trial.CoupledField().Owned());
             for (I cell = 0; cell < g.physical.owned; ++cell)
@@ -465,15 +466,15 @@ namespace
             SameBits(T::Read(initial.CoupledField().Owned()), baseline);
             C::NonlinearOperators operators(plan.Metrics(), plan.PrepareAdmissibility(), lane.Context());
             if (T::ActiveCount(g))
-                CHECK_THROWS(operators.ValidateMeans(engine, lane, trial));
+                CHECK_THROWS(operators.ValidateMeans({engine, lane}, trial));
             else
-                CHECK_NOTHROW(operators.ValidateMeans(engine, lane, trial));
+                CHECK_NOTHROW(operators.ValidateMeans({engine, lane}, trial));
             // A caller-owned retry uses the same operator and accepted input;
             // fixed dt is not secretly clipped by source setup or UpdateFlow.
             C::QueuedEquationOperations(lane).Copy(trial, initial);
-            stages.UpdateFlow(engine, lane, initial, rhs, trial, {}, 1, {.05 * Tau, 0, 1});
+            stages.UpdateFlow({engine, lane}, initial, rhs, trial, {}, 1, {.05 * Tau, 0, 1});
             engine.Synchronize();
-            CHECK_NOTHROW(operators.ValidateMeans(engine, lane, trial));
+            CHECK_NOTHROW(operators.ValidateMeans({engine, lane}, trial));
             T::CheckHoleCopy(g, trial.CoupledField().Owned(), baseline);
         }
     }

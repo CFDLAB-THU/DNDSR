@@ -1,5 +1,7 @@
 #pragma once
 
+#include "DNDS/Core/OptionalRef.hpp"
+
 #include "Cauchy/Discretization/FiniteVolumeReconstructionStateInternal.hpp"
 #include "Cauchy/Discretization/LimitedVRInternal.hpp"
 #include "Cauchy/State/EquationDofAlgebra.hpp"
@@ -16,7 +18,6 @@
 
 namespace DNDS::Cauchy
 {
-    class ImmersedTrace;
     namespace R = Runtime;
     namespace FiniteVolumeDetail
     {
@@ -126,7 +127,16 @@ namespace DNDS::Cauchy
         const bool captureBoundaryFlux;
         struct HostWallColumns;
         std::shared_ptr<HostWallColumns> hostWallColumns;
-        void PrepareHostWallColumns();
+        /// Borrow these arrays only to describe a field to SpatialPreparation.
+        /// Host columns or device flux data retain the storage for the workspace.
+        struct WallBuffers
+        {
+            const R::Array<real> &send, &receive;
+        };
+        WallBuffers PrepareHostWallColumns();
+        WallBuffers PrepareWallBuffers();
+        /// The controller installs a binding only on multi-rank fitted domains.
+        std::optional<R::TransferBinding> wallBinding;
 
         mutable std::optional<BoundaryForceReduction> boundaryForceReduction;
         mutable std::optional<BoundaryFluxReduction> boundaryFluxReduction;
@@ -217,6 +227,12 @@ namespace DNDS::Cauchy
         };
         std::shared_ptr<PositivityWorkspace> positivity;
         std::unique_ptr<LimitedVRWorkspace> limitedVR;
+        /// Bound once after field construction, consumed only by SpatialBatch.
+        struct LimiterRoutes
+        {
+            R::TransferBinding branches, seeds, temporary;
+        };
+        std::optional<LimiterRoutes> limiterRoutes;
         ThermalPolicy thermal;
         /// Setup-resolved fixed-flow leaf. It owns immutable kernel reads; the
         /// surrounding Workspace still owns the only reconstruction/RHS
@@ -286,7 +302,12 @@ namespace DNDS::Cauchy
         /// their allocation/publication identity; each evaluation pins the
         /// numeric rows through its final dependent consumer.
         std::optional<BoundaryInputs> incoming;
-        std::shared_ptr<ImmersedTrace> immersed;
+        /// Final face values stay with this workspace's residual publication.
+        /// The sampling route and bound mean storage belong to the stage.
+        std::optional<R::Array<real>> immersed;
+        struct LoadObservation;
+        std::shared_ptr<const LoadObservation> physicalLoads;
+        std::shared_ptr<class ImmersedColumnWorkspace> immersedColumns;
         /// Operator-owned packed auxiliary channels needed by flux profiles
         /// whose RHS cannot be evaluated from one face pair alone. Ordinary
         /// fluxes avoid this allocation and their existing fused path.
@@ -397,7 +418,6 @@ namespace DNDS::Cauchy
         static EquationDofs BindBoundary(const EquationDofs &state, const std::vector<Field> &fields, index rows);
         Workspace(std::shared_ptr<const Data> data, EquationDofs &state,
                   std::optional<Physics::Chemistry::ChemicalWorkerPool> pool, bool meanTrial, bool capture);
-        void BindHalos(EquationDofs &state);
         void RefreshDirectGradients(const EquationDofs &state, bool ghost, real time);
         /// Queue physical-gradient copies/projections without acquiring
         /// mutable payload leases on the controller. Native direct gradients
@@ -516,7 +536,7 @@ namespace DNDS::Cauchy
         void SubmitDeviceRHS(R::EagerEngine &, const R::ExecutionStream &,
                              const EquationDofs &, EquationDofs &, CFV::ReconstructionRegion,
                              real time, OptionalRef<const AuxiliaryValues> auxiliary = {},
-                             OptionalRef<const R::Array<real>> incoming = {});
+                             OptionalRef<const R::Array<real>> incoming = {}, OptionalRef<const R::Array<real>> shield = {});
         struct RHSSubmission
         {
             NumericalStatus fluxStatus{}, sourceStatus{};
@@ -526,6 +546,17 @@ namespace DNDS::Cauchy
             std::atomic<bool> completed{false};
             bool published = false; ///< Controller-only publication guard.
         };
+        /// Read only owned physical gradients. A mixed modal wall uses
+        /// LVR's P1 target, never a VR coefficient row.
+        const R::Array<real> &WallGradient(bool equilibrium, const R::Array<real> &means) const;
+        void SubmitWallDonors(R::EagerEngine &, const R::ExecutionStream &, const EquationDofs &);
+        void SubmitHostWallDonors(R::EagerEngine &, const R::ExecutionStream &, const EquationDofs &);
+        OptionalRef<const R::TransferBinding> WallBinding() const
+        {
+            if (wallBinding)
+                return std::cref(*wallBinding);
+            return {};
+        }
         void SubmitHostWallColumns(R::EagerEngine &, const R::ExecutionStream &, const EquationDofs &state,
                                    EquationDofs &residual, R::Array<real> &faceValues, CFV::ReconstructionRegion region,
                                    std::shared_ptr<const RHSSubmission> canonical = {});
@@ -541,7 +572,7 @@ namespace DNDS::Cauchy
             OptionalRef<const AuxiliaryValues> auxiliary = {},
             OptionalRef<R::Array<real>> faceOutput = {},
             OptionalRef<const R::Array<real>> incoming = {},
-            const R::Array<real> *incomingShield = nullptr);
+            OptionalRef<const R::Array<real>> incomingShield = {});
         /// Publish one CPU region's diagnostics after successful execution.
         /// Empty CUDA records are harmless; CheckDeviceFluxStatus is the
         /// device segment's numerical-failure observation boundary.

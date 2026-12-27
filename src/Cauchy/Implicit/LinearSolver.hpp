@@ -75,6 +75,9 @@ namespace DNDS::Cauchy
         /// outlive Solve. No solver-specific worker pool is created when bound.
         std::optional<Streams> streams;
         std::optional<NumericalReductions> reductions;
+        /// A coarse solve can leave a nonzero increment in held equations.
+        /// Project each cycle before the next full operator application.
+        std::function<void(Runtime::EagerEngine &, const Runtime::ExecutionStream &, Runtime::Array<real> &)> projectCycle{};
     };
     /// Local to this solver instance. Logical inbound payloads exclude MPI
     /// control traffic. Storage counts numerical tables, excluding scratch.
@@ -122,6 +125,11 @@ namespace DNDS::Cauchy
         /// report; finite fixed-count or iteration-limited results are usable
         /// without being certified converged. Unevaluated residual norms are NaN.
         Field Solution() const;
+
+    private:
+        friend class RankLinearSystem;
+        Linear::LinearIterationReport SolveCombined(const Field &rhs, const std::shared_ptr<RankExecution> &rank,
+                                                    const std::shared_ptr<Runtime::CommunicationContext> &transfers);
     };
 
     /// The same domain-local solve policy on a complete logical equation
@@ -142,8 +150,11 @@ namespace DNDS::Cauchy
     /// LinearSolver. Numerical scopes and transfer requests remain separate.
     class DofLinearSolver
     {
+        friend class IndependentLinearSystems;
+        friend class LinearPreparation;
         struct Data;
         std::shared_ptr<Data> _data;
+        explicit DofLinearSolver(std::shared_ptr<Data> data) : _data(std::move(data)) {}
 
     public:
         using HaloBinder = LinearSolver::HaloBinder;

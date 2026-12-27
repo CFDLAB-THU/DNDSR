@@ -1,3 +1,4 @@
+#include "Cauchy/Core/DomainPlacement.hpp"
 #include "Cauchy/Core/DomainExecutionContext.hpp"
 
 #include "Cauchy/Config/SimulationConfig.hpp"
@@ -6,6 +7,7 @@
 #include "DNDS/Runtime/Execution/CUDAExecution.hpp"
 
 #include "DNDS/Runtime/Communication/NCCLTransfer.hpp"
+#include "DNDS/Runtime/Communication/CommunicationWorker.hpp"
 #include <mutex>
 
 namespace DNDS::Cauchy
@@ -62,20 +64,62 @@ namespace DNDS::Cauchy
                                   "invalid domain CUDA device ordinal");
             return size_t(settings.hostThreads);
         }
-        Runtime::ExecutionStream CreateDomainStream(Runtime::EagerEngine &engine, const ExecutionSettings &settings)
+        Runtime::Device ExecutionDevice(const ExecutionSettings &settings)
         {
-            if (settings.device == "cpu")
+            return settings.device == "cpu" ? Runtime::Device::Host() : Runtime::Device::CUDA(settings.deviceOrdinal);
+        }
+
+        Runtime::ExecutionStream CreateRankStream(Runtime::EagerEngine &engine, Runtime::Device device)
+        {
+            if (device == Runtime::Device::Host())
                 return engine.CreateCPUStream();
-            // The engine owns the launcher/native stream. These handles share
-            // the context; they do not create a second stream lifetime system.
-            return engine.CreateStream(std::make_shared<Runtime::CUDALauncher>(settings.deviceOrdinal));
+            DNDS_check_throw_info(device.space == Runtime::MemorySpace::CUDA, "unsupported rank execution device");
+            return engine.CreateStream(std::make_shared<Runtime::CUDALauncher>(device.ordinal));
         }
     }
+
+    RankExecution::RankExecution(Runtime::Device device, size_t workers, bool checked)
+        : _engine(workers, checked ? std::make_shared<Runtime::AccessTrackingContext>() : nullptr),
+          _compute(CreateRankStream(_engine, device)), _communication(CreateRankStream(_engine, device)) {}
+
+    RankExecution::RankExecution(const ExecutionSettings &settings)
+        : RankExecution(ExecutionDevice(settings), ResolveHostThreads(settings), settings.checkAccess) {}
+
+    std::shared_ptr<Runtime::CommunicationWorker> RankExecution::PayloadWorker(const ExecutionSettings &settings)
+    {
+        if (settings.communicationExecution != "worker")
+            return {};
+        DNDS_check_throw_info(Device() == Runtime::Device::Host(), "MPI communication worker requires CPU execution");
+        if (!_payloadWorker)
+            _payloadWorker = std::make_shared<Runtime::CommunicationWorker>();
+        return _payloadWorker;
+    }
+
+    std::shared_ptr<RankExecution> RankExecution::Create(const SimulationConfig &config, const DomainPlacement &placement)
+    {
+        std::optional<Runtime::Device> device;
+        size_t workers = 0;
+        bool checked = false;
+        // Control-only ranks never create CUDA resources. Match the strictest
+        // access policy on both ends of every connection, even on split ranks.
+        for (const auto &domain : config.Domains())
+            checked |= domain.settings.execution.checkAccess;
+        for (const auto id : placement.LocalDomains())
+        {
+            const auto &settings = config.Domains()[id].settings.execution;
+            workers = std::max(workers, ResolveHostThreads(settings));
+            const auto selected = ExecutionDevice(settings);
+            DNDS_check_throw_info(!device || *device == selected, "local domains require one execution device per rank");
+            device = selected;
+        }
+        return std::make_shared<RankExecution>(device.value_or(Runtime::Device::Host()), workers, checked);
+    }
+
     struct DomainExecutionContext::Data
     {
         std::optional<Physics::Chemistry::ChemicalWorkerPool> workers;
-        Runtime::EagerEngine engine;
-        Runtime::ExecutionStream compute, communication, reduction;
+        std::shared_ptr<RankExecution> rank;
+        Runtime::ExecutionStream reduction;
         bool ncclReduction;
         std::shared_ptr<IterationChecks> checks;
         std::shared_ptr<Runtime::CommunicationContext> reductionContext;
@@ -84,17 +128,15 @@ namespace DNDS::Cauchy
         std::shared_ptr<EvaluationPublication> publication;
 
         Data(const ExecutionSettings &settings,
-             std::optional<Physics::Chemistry::ChemicalWorkerPool> workerCapacity)
+             std::optional<Physics::Chemistry::ChemicalWorkerPool> workerCapacity,
+             std::shared_ptr<RankExecution> execution)
             : workers(std::move(workerCapacity)),
-              engine(ResolveHostThreads(settings),
-                     settings.checkAccess
-                         ? std::make_shared<Runtime::AccessTrackingContext>()
-                         : nullptr),
-              compute(CreateDomainStream(engine, settings)),
-              communication(CreateDomainStream(engine, settings)),
-              reduction(settings.device == "cuda" && settings.nonlinearReduction == "mpi" ? engine.CreateCPUStream() : communication),
+              rank(execution ? std::move(execution) : std::make_shared<RankExecution>(settings)),
+              reduction(settings.device == "cuda" && settings.nonlinearReduction == "mpi" ? rank->Engine().CreateCPUStream() : rank->Communication()),
               ncclReduction(settings.nonlinearReduction == "nccl")
         {
+            DNDS_check_throw_info(rank->Device() == ExecutionDevice(settings) && (!settings.checkAccess || rank->Engine().ChecksAccess()),
+                                  "domain and rank execution resources disagree");
             DNDS_check_throw_info(settings.device == "cpu" || !workers,
                                   "CUDA perfect-gas context cannot retain CPU chemistry workers");
         }
@@ -108,7 +150,10 @@ namespace DNDS::Cauchy
                 // Drain earlier compute work before a controller-side fallback
                 // binds packet metadata. Registered event progress prevents a
                 // worker wait from starving the foreign MPI operation.
-                engine.Synchronize();
+                // An explicit controller Close has already drained all lanes.
+                // It forbids new stream events, but publication is still owed.
+                if (!rank->Engine().IsClosed())
+                    rank->Compute().Record().WaitHost();
                 if (publication)
                 {
                     publication->Completion().WaitHost();
@@ -125,8 +170,8 @@ namespace DNDS::Cauchy
 
     DomainExecutionContext::DomainExecutionContext(
         const ExecutionSettings &settings,
-        std::optional<Physics::Chemistry::ChemicalWorkerPool> workers)
-        : _data(std::make_shared<Data>(settings, std::move(workers)))
+        std::optional<Physics::Chemistry::ChemicalWorkerPool> workers, std::shared_ptr<RankExecution> rank)
+        : _data(std::make_shared<Data>(settings, std::move(workers), std::move(rank)))
     {
     }
 
@@ -136,7 +181,7 @@ namespace DNDS::Cauchy
         {
             _data->reductionContext = Runtime::CommunicationContext::Duplicate(parent->Communicator(), parent->ChecksCollectivePreflight());
             if (_data->ncclReduction)
-                _data->reductionProvider = Runtime::NCCLTransferProvider::Create(_data->reductionContext, _data->compute.Context().device);
+                _data->reductionProvider = Runtime::NCCLTransferProvider::Create(_data->reductionContext, _data->rank->Device());
         }
         return _data->reductionContext;
     }
@@ -145,26 +190,27 @@ namespace DNDS::Cauchy
     std::shared_ptr<IterationChecks> DomainExecutionContext::NonlinearChecks() const
     {
         if (!_data->checks)
-            _data->checks = std::make_shared<IterationChecks>(_data->compute);
+            _data->checks = std::make_shared<IterationChecks>(_data->rank->Compute());
         return _data->checks;
     }
 
+    const std::shared_ptr<RankExecution> &DomainExecutionContext::Rank() const
+    {
+        DNDS_check_throw_info(_data, "empty domain execution context");
+        return _data->rank;
+    }
     Runtime::EagerEngine &DomainExecutionContext::Engine() const
     {
         DNDS_check_throw_info(_data, "empty domain execution context");
-        return _data->engine;
+        return _data->rank->Engine();
     }
-
     const Runtime::ExecutionStream &DomainExecutionContext::ComputeStream() const
     {
-        DNDS_check_throw_info(_data, "empty domain execution context");
-        return _data->compute;
+        return Rank()->Compute();
     }
-
     const Runtime::ExecutionStream &DomainExecutionContext::CommunicationStream() const
     {
-        DNDS_check_throw_info(_data, "empty domain execution context");
-        return _data->communication;
+        return Rank()->Communication();
     }
 
     const std::optional<Physics::Chemistry::ChemicalWorkerPool> &
@@ -186,7 +232,7 @@ namespace DNDS::Cauchy
         std::lock_guard<std::mutex> lock(_data->dependencyMutex);
         DNDS_check_throw_info(!_data->publication || _data->publication->Published(),
                               "previous interface publication has not completed");
-        _data->engine.RegisterProgress(
+        Engine().RegisterProgress(
             std::make_shared<ImportedEvaluationProgress>(dependency));
         _data->publication = std::make_shared<EvaluationPublication>(std::move(dependency));
     }

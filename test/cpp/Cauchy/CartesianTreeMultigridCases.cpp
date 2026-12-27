@@ -40,7 +40,7 @@ namespace
                                                                                                  : T::Solid::None,
                                     dim - 1, scenario == 0, false, scenario ? 0 : 2,
                                     scenario == 0 ? T::D::SfcOrdering::Hilbert : T::D::SfcOrdering::Morton);
-            const auto &g = fixture.geometry;
+            const auto g = T::CompactGeometry(fixture.geometry);
             const auto settings = T::Settings(g, false, T::Mode{});
             const T::C::FiniteVolume host(T::C::PreparedDomainGeometry(fixture.space, fixture.mask), settings,
                                           T::C::EquationSystem::Resolve(settings.equation));
@@ -56,7 +56,7 @@ namespace
                 upload(x, xv);
                 upload(y, yv);
                 T::C::PolynomialMultigridOperations operations(lane, plan.Metrics());
-                for (const std::vector<I> selected : {std::vector<I>{}, std::vector<I>{4, 0}})
+                for (const std::vector<I> &selected : {std::vector<I>{}, std::vector<I>{4, 0}})
                 {
                     const auto included = [&](I col) { return selected.empty() || std::find(selected.begin(), selected.end(), col) != selected.end(); };
                     upload(out, Matrix::Constant(g.physical.owned, 5, T::Sentinel));
@@ -304,7 +304,7 @@ namespace
                                                                                                  : T::Solid::Low,
                                     0, scenario < 2, false, scenario == 2 ? 0 : 2,
                                     scenario == 1 ? T::D::SfcOrdering::Hilbert : T::D::SfcOrdering::Morton);
-            const auto &g = fixture.geometry;
+            const auto g = T::CompactGeometry(fixture.geometry);
             const T::C::PreparedDomainGeometry source(fixture.space, fixture.mask);
             for (bool selected : {false, true})
             {
@@ -337,7 +337,7 @@ namespace
             const auto other = CartesianTreeP1Test::StoredGeometry(stored, fixture.geometry);
             for (int backend : {0, 2})
             {
-                const auto a = Cycle(T::C::PreparedDomainGeometry(fixture.space, fixture.mask), fixture.geometry, settings, acm, backend);
+                const auto a = Cycle(T::C::PreparedDomainGeometry(fixture.space, fixture.mask), T::CompactGeometry(fixture.geometry), settings, acm, backend);
                 const auto b = Cycle(T::C::PreparedDomainGeometry(mesh), other, settings, acm, backend);
                 I active = 0;
                 for (I row = 0; row < fixture.geometry.physical.owned; ++row)
@@ -345,8 +345,8 @@ namespace
                     {
                         REQUIRE(active < other.physical.owned);
                         CHECK((fixture.geometry.physical.centers[size_t(row)] - other.physical.centers[size_t(active)]).norm() < 1e-12);
-                        SameValues(a.means.middleRows(row, 1), b.means.middleRows(active, 1));
-                        SameValues(a.forcing.middleRows(row, 1), b.forcing.middleRows(active, 1));
+                        SameValues(a.means.middleRows(active, 1), b.means.middleRows(active, 1));
+                        SameValues(a.forcing.middleRows(active, 1), b.forcing.middleRows(active, 1));
                         ++active;
                     }
                 CHECK(active == other.physical.owned);

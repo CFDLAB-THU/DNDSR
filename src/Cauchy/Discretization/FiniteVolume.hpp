@@ -15,6 +15,11 @@
 #include "CFV/Plans/GradientPlan.hpp"
 #include "DNDS/Runtime/Execution/EagerEngine.hpp"
 
+namespace DNDS::Runtime
+{
+    class CommunicationWorker;
+}
+
 namespace DNDS::CFV
 {
     struct DonorInputs;
@@ -35,6 +40,12 @@ namespace DNDS::Geom
 
 namespace DNDS::Cauchy
 {
+    namespace Detail
+    {
+        struct BoundaryPacketGroup;
+        struct BoundaryPacketBatch;
+    }
+    class FieldMigrationBatch;
     class PreparedDomainGeometry;
     class DomainExecutionContext;
     class OutputStaging;
@@ -58,6 +69,8 @@ namespace DNDS::Cauchy
 
     private:
         friend class FiniteVolume;
+        friend class SpatialBatch;
+        friend class SpatialPreparation;
         struct Data;
         std::shared_ptr<Data> _data;
     };
@@ -189,6 +202,19 @@ namespace DNDS::Cauchy
                                         const Runtime::ExecutionStream &) const;
         friend class InterfaceDonorPublication;
         struct Data;
+        friend class ImmersedObservations;
+        friend struct DomainProblem;
+        friend struct DomainState;
+        /// Owned host initialization. Domain setup admits all local results
+        /// together. The standalone entry points guard one supplied mesh.
+        void InitializeLocal(EquationDofs &, const FlowProfileSettings &, const FlowState &) const;
+        void InitializeConservativeLocal(EquationDofs &, const std::vector<real> &) const;
+        void InitializeConstantLocal(EquationDofs &, const FlowState &, const std::map<std::string, real> &,
+                                     real, std::optional<Physics::Chemistry::ChemicalWorkerPool>,
+                                     const std::map<std::string, real> &) const;
+        void InitializeFieldLocal(EquationDofs &, const std::optional<Physics::Chemistry::ChemicalWorkerPool> &) const;
+        friend class FiniteVolumePreparation;
+        friend class SpatialPreparation;
         struct LimitedVRGeometry;
         struct LimitedVRWorkspace;
         template <class GeometryView>
@@ -199,9 +225,8 @@ namespace DNDS::Cauchy
         std::shared_ptr<const Data> _data;
         explicit FiniteVolume(std::shared_ptr<const Data> data) : _data(std::move(data)) {}
         FiniteVolume(PreparedDomainGeometry, const DomainSettings &, const EquationSystem &,
-                     Diagnostics::SetupProgress, std::optional<CFV::FiniteVolumePlan>,
-                     std::optional<CFV::VariationalReconstructionPlan> = {}, const FiniteVolume *source = nullptr,
-                     CFV::DerivedDataTransfer *transfer = nullptr);
+                     Diagnostics::SetupProgress, std::shared_ptr<Runtime::CommunicationWorker>,
+                     std::optional<CFV::FiniteVolumePlan> = {});
         void ValidateBoundaryLayout(const BoundaryInputs &input) const;
         enum class BoundaryTarget
         {
@@ -444,6 +469,11 @@ namespace DNDS::Cauchy
         void Execute(EquationDofs &state, ReconstructionState &reconstruction,
                      Workspace &workspace, DomainExecutionContext &context,
                      FiniteVolumeEvaluation evaluation) const;
+        /// Refresh face products on a quiescent domain. The unused step-start
+        /// vector receives the kernel's cell accumulation. Solver rates,
+        /// reconstruction iterations and limiter history are not advanced.
+        void ObserveBoundary(EquationDofs &state, EquationDofs &scratch, ReconstructionState &reconstruction,
+                             Workspace &workspace, DomainExecutionContext &context, real time) const;
         /// Same synchronous collective/access contract as Evaluate. Only this
         /// trial's private scratch and distinct residual are written; state
         /// owned values and ordinary reconstruction are unchanged.
@@ -464,21 +494,32 @@ namespace DNDS::Cauchy
         void RestoreReconstructionGuess(ReconstructionState &state, const EquationDofs &guess,
                                         OptionalRef<const Runtime::Array<real>> limitedVRHistory = {},
                                         std::optional<Runtime::ExecutionStream> stream = {}) const;
+        /// Restore a private trial or replacement. The controller owns
+        /// failure agreement before publishing any of the new states.
+        /// All inputs must be ready on the supplied producer stream.
+        void RestoreLocalReconstructionGuess(ReconstructionState &state, const EquationDofs &guess,
+                                             OptionalRef<const Runtime::Array<real>> limitedVRHistory,
+                                             const Runtime::ExecutionStream &stream) const;
         /// Copy one complete durable polynomial publication, including the
         /// finalized limiter/PP coefficients and LVR history. Used when a new
         /// DITR midpoint starts from the accepted endpoint publication while
         /// both stages continue to share scratch.
         void BeginLimitedVRStage(ReconstructionState &state) const;
+        /// A controller may provide the outer failure agreement when
+        /// copying independent domains in one local phase.
         void CopyReconstructionState(ReconstructionState &destination,
                                      const ReconstructionState &source,
-                                     std::optional<Runtime::ExecutionStream> stream = {}) const;
+                                     std::optional<Runtime::ExecutionStream> stream = {},
+                                     bool collectiveChecks = true) const;
         /// Exact checkpoint restore of both warm and finalized coefficient
         /// publications. Unlike RestoreReconstructionGuess this never infers or
-        /// recomputes limiter/PP output from the warm state.
+        /// recomputes limiter/PP output from the warm state. An exact restart controller
+        /// admits both stages before publication and passes collectiveChecks=false.
         void RestoreReconstructionState(ReconstructionState &state,
                                         const EquationDofs &warm, const EquationDofs &finalized,
                                         OptionalRef<const Runtime::Array<real>> limitedVRHistory = {},
-                                        std::optional<Runtime::ExecutionStream> stream = {}) const;
+                                        std::optional<Runtime::ExecutionStream> stream = {},
+                                        bool collectiveChecks = true) const;
         std::optional<Runtime::Array<real>> LimitedVRHistory(const ReconstructionState &state) const;
         std::optional<Runtime::Array<real>> LimitedVRAlpha(const Workspace &workspace) const;
         /// Local reset; caller coordinates failures and joins workspace work.
@@ -738,7 +779,16 @@ namespace DNDS::Cauchy
         /// Construct a detached destination with fresh routing and workspaces.
         FiniteVolume Redistribute(CFV::DerivedDataTransfer &, CFV::DerivedDataPolicy,
                                   Runtime::ExecutionContext, Diagnostics::SetupProgress = {}) const;
-        void TransferReconstruction(ReconstructionState &, const ReconstructionState &, CFV::DerivedDataTransfer &) const;
+        /// Append coefficient and history rows without starting an exchange.
+        void CollectReconstructionTransfer(FieldMigrationBatch &, size_t slot, ReconstructionState &,
+                                           const ReconstructionState &, CFV::DerivedDataTransfer &) const;
+        /// Restore local publication state after the batch has completed.
+        void PublishReconstructionTransfer(ReconstructionState &, const ReconstructionState &) const;
+        /// One boundary permutation and payload for the distinct publications
+        /// retained by this domain at a redistribution boundary.
+        std::vector<BoundaryInputs> TransferBoundaryPackets(const FiniteVolume &source, const std::vector<BoundaryInputs> &inputs,
+                                                            CFV::DerivedDataTransfer &transfer,
+                                                            std::optional<Physics::Chemistry::ChemicalWorkerPool> workers) const;
         BoundaryInputs TransferBoundaryInputs(const FiniteVolume &source, const BoundaryInputs &,
                                               CFV::DerivedDataTransfer &, BoundaryMigrationCache &,
                                               std::optional<Physics::Chemistry::ChemicalWorkerPool> workers = {}) const;
@@ -748,7 +798,7 @@ namespace DNDS::Cauchy
         /// reconstruction state or scratch, and does not enable an unavailable
         /// solver capability. Drop the source handle to release CPU numerical
         /// caches. Reference mesh/configuration and host setup metadata remain.
-        FiniteVolume Placed(Runtime::Device device, Runtime::ExecutionContext context) const;
+        FiniteVolume Placed(Runtime::Device device, Runtime::ExecutionContext context, std::shared_ptr<RankExecution> rank = {}) const;
         Runtime::Device Device() const { return Metrics().Device(); }
         bool SharesPlan(const FiniteVolume &other) const { return _data && _data == other._data; }
         const CFV::FiniteVolumePlan &Metrics() const;
@@ -783,7 +833,8 @@ namespace DNDS::Cauchy
         std::vector<BoundaryPoint> BoundaryFaces() const;
         /// Materialize a caller-owned canonical face-center snapshot.
         Runtime::Array<BoundaryPoint>::ReadLease ReadBoundaryFaces() const;
-        /// Direct owned-boundary selection for a physical coupling adapter.
+        /// Local owned-boundary selection. The coupling controller admits
+        /// all zone counts and propagates setup failures across participants.
         /// The result retains the reference mesh without exposing a mutable
         /// owner handle through the solver's read-only mesh facade.
         Geom::BoundaryPatch BuildBoundaryPatch(int zone) const;
@@ -894,7 +945,7 @@ namespace DNDS::Cauchy
         void BuildRANSWallFunctionTargets();
         const Runtime::MetadataBuffer<uint8_t> &WallFunctionConstraintMasks() const;
         bool HasRANSWallFunctionTargets() const;
-        /// Prepare the complete equation mean-state predicate. Mixtures require
+        /// Prepare the rank-local equation mean-state predicate. Mixtures require
         /// their retained worker pool exactly once here; subsequent row checks
         /// perform no EOS inversion or worker acquisition.
         AdmissibilityPolicy PrepareAdmissibility(
@@ -909,6 +960,10 @@ namespace DNDS::Cauchy
         bool Admissible(const EquationDofs &state,
                         const AdmissibilityPolicy &policy) const;
         index LastFaceFallbacks(const Workspace &workspace) const;
+        /// Owned contributions. Read after RHS publication. The stage coordinator
+        /// reduces independent count and minimum slots before applying a blend.
+        index LocalFaceFallbacks(const Workspace &) const;
+        std::pair<index, real> LocalPositivityStats(const Workspace &) const;
         /// Prepare the correction's mean-state signals. For centered RANS,
         /// prepare the common mean gradient used by dTau and the source Jacobian.
         /// Quadrature derivatives stay paired with their original rates.
@@ -964,6 +1019,14 @@ namespace DNDS::Cauchy
         std::vector<BoundaryFluxIntegral> LastBoundaryFluxIntegrals(
             const Workspace &workspace, const std::vector<int> &zones,
             std::optional<Runtime::ExecutionStream> stream = {}) const;
+
+        /// Rank-local wall products for the progress coordinator. An empty
+        /// flux vector on a requested zone means the face cache is stale.
+        Vector3 LocalBoundaryForce(const Workspace &, const std::vector<int> &,
+                                   std::optional<Runtime::ExecutionStream>) const;
+        std::vector<BoundaryFluxIntegral> LocalBoundaryFluxIntegrals(
+            const Workspace &, const std::vector<int> &, std::optional<Runtime::ExecutionStream>) const;
+
         /// All conservative blocks plus mean thermodynamic/species fields and
         /// reconstructed boundary traces. Reads the supplied spatial workspace;
         /// does not modify the production reconstruction or any state values.
@@ -973,21 +1036,38 @@ namespace DNDS::Cauchy
 
     private:
         friend class Domain;
-        std::shared_ptr<const BoundaryOutputGeometry> StatisticsBoundary() const;
+        friend class HistoryBatch;
+        friend class DomainInitialization;
+        friend struct Detail::BoundaryPacketGroup;
+        /// The controller admits ordered identities before combining boundary
+        /// parents. Only the FV owner writes the unpublished shield columns.
+        static void TransferAdmittedBoundaryPackets(Detail::BoundaryPacketBatch &);
+        /// Rank-local FV rows for accepted-step samples. No extraction or file ownership.
+        std::shared_ptr<const BoundaryOutputGeometry> PrepareBoundarySamples() const;
+        struct BoundaryPreparation;
+        /// Prepare all missing file layouts on the control group. Nonmember
+        /// slots are empty, including on ranks that own no numerical domain.
+        static void PrepareBoundaryObservations(const std::shared_ptr<Runtime::CommunicationContext> &,
+                                                const std::vector<OptionalRef<const FiniteVolume>> &);
+        /// Standalone one-slot entry to the same geometry preparation.
+        std::shared_ptr<const BoundaryOutputGeometry> PrepareBoundaryObservation() const;
         /// A null cell destination skips volume evaluation and transfer, including on CUDA.
         void CaptureHostFields(const EquationDofs &, const Workspace &, bool capture,
                                const std::optional<Physics::Chemistry::ChemicalWorkerPool> &,
                                Runtime::EagerEngine &, const Runtime::ExecutionStream &, OutputStaging &,
-                               Runtime::Array<real> *, std::optional<Runtime::Array<real>> &) const;
+                               OptionalRef<Runtime::Array<real>>, std::optional<Runtime::Array<real>> &) const;
         OptionalRef<const EquationDofs> LastSpatialResidual(const Workspace &) const;
         std::optional<real> LastBoundaryFluxTime(const Workspace &) const;
         void InvalidateSpatialObservation(Workspace &) const;
-        /// Pack the observation and stage immutable host fields on the supplied lane.
-        PreparedVisualization PackVisualization(const EquationDofs &, const ReconstructionState &, const Workspace &,
-                                                real time, int hdfDeflateLevel,
-                                                const std::optional<Physics::Chemistry::ChemicalWorkerPool> &workers,
-                                                Runtime::EagerEngine &, const Runtime::ExecutionStream &, OutputStaging &,
-                                                std::optional<BoundaryFluxOrigin> origin = {}) const;
+        /// Local compatibility and packing. The controller prepares the
+        /// boundary geometry and agrees on flux availability before packing.
+        bool HasVisualizationFlux(const EquationDofs &, const Workspace &, real time,
+                                  const std::optional<BoundaryFluxOrigin> &) const;
+        PreparedVisualization PackLocalVisualization(const EquationDofs &, const ReconstructionState &, const Workspace &,
+                                                     real time, int hdfDeflateLevel,
+                                                     const std::optional<Physics::Chemistry::ChemicalWorkerPool> &workers,
+                                                     Runtime::EagerEngine &, const Runtime::ExecutionStream &, OutputStaging &,
+                                                     bool capture, std::optional<BoundaryFluxOrigin> origin) const;
 
     public:
         /// Complete numerical observation before returning immutable host file
@@ -1032,6 +1112,12 @@ namespace DNDS::Cauchy
                                                         std::optional<Physics::Chemistry::ChemicalWorkerPool>,
                                                         AuxiliaryInputs, bool exchangeMeans,
                                                         OptionalRef<CFV::FVField> barthOutput = {}) const;
+        /// Verify local provenance and bind the center samples used to
+        /// produce a raw gradient. No halo is posted by either helper.
+        OptionalRef<const Runtime::Array<real>> CheckGradientInputs(const EquationDofs &, MeanGradients &,
+                                                                    real time, const AuxiliaryInputs &, bool exchangeMeans) const;
+        AuxiliaryPreparation PrepareGradientProperties(EquationDofs &, AuxiliaryValues &, MeanGradients &,
+                                                       real time, std::optional<Physics::Chemistry::ChemicalWorkerPool>, AuxiliaryInputs) const;
         /// Publish the queued gradient/auxiliary generations after completion.
         void FinishMeanGradientAuxValues(const EquationDofs &, AuxiliaryValues &, MeanGradients &,
                                          AuxiliaryPreparation &) const;
@@ -1043,17 +1129,29 @@ namespace DNDS::Cauchy
         /// @see docs/architecture/CauchyDispatch.md (CUDA flux Jacobian).
         void PrepareDeviceJacobian(const EquationDofs &, const AuxiliaryValues &, const Runtime::Array<real> &inversePseudoTime,
                                    LinearProblemContext &, JacobianPreparation, real time, const JacobianContext &) const;
+        void MarkRestoredGuess(ReconstructionState &) const;
+        /// Check an unpublished exact stage against the endpoint layout. No
+        /// writers or MPI. A rejected sibling must leave even mutation epochs
+        /// unchanged. The caller admits all stages before reserving writers.
+        void ValidateLocalReconstructionState(const ReconstructionState &, const EquationDofs &warm,
+                                              const EquationDofs &finalized, OptionalRef<const Runtime::Array<real>> history,
+                                              const Runtime::ExecutionStream &) const;
         ReconstructionRestore ReserveReconstructionRestoreImpl(ReconstructionState &state, const EquationDofs &guess,
                                                                OptionalRef<const Runtime::Array<real>> limitedVRHistory,
                                                                std::shared_ptr<ReconstructionState> retained, bool collectiveChecks = true,
                                                                OptionalRef<const EquationDofs> finalized = {},
                                                                std::optional<Runtime::ExecutionStream> stream = {}) const;
-        std::shared_ptr<Workspace> BuildWorkspaceImpl(EquationDofs &state,
-                                                      std::optional<Physics::Chemistry::ChemicalWorkerPool> workers,
-                                                      bool meanOnly, WorkspaceOptions options = WorkspaceOptions()) const;
         friend class NonlinearSolver;
+        friend class SpatialBatch;
+        struct SpatialFrame;
         void ExecuteImpl(EquationDofs &, ReconstructionState &, Workspace &, DomainExecutionContext &,
                          FiniteVolumeEvaluation, OptionalRef<SpatialPublication>) const;
+        enum class SpatialPurpose
+        {
+            Solver,
+            Observe,
+            FinalizeForObservation
+        };
         void EvaluateImpl(EquationDofs &state, OptionalRef<EquationDofs> residual,
                           ReconstructionState &reconstruction, Workspace &workspace, Runtime::EagerEngine &engine,
                           const Runtime::ExecutionStream &compute,
@@ -1061,7 +1159,7 @@ namespace DNDS::Cauchy
                           OptionalRef<AuxiliaryValues> auxiliary = {},
                           OptionalRef<const QueuedEvaluationDependency> dependency = {}, OptionalRef<Runtime::Array<real>> sourceDerivative = {},
                           const std::function<void()> &submitResidualConsumer = {}, OptionalRef<SpatialPublication> publication = {},
-                          bool seedSweep = false) const;
+                          bool seedSweep = false, SpatialPurpose purpose = SpatialPurpose::Solver) const;
         void ValidateEquationSourceJacobian(const EquationDofs &state,
                                             const JacobianContext &context, real time) const;
         bool AddEquationSourceJacobian(const EquationDofs &state,

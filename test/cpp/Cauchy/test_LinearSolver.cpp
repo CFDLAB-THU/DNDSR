@@ -2,6 +2,9 @@
 #include "doctest.h"
 #include <cstdlib>
 #include "Cauchy/Implicit/LinearSolver.hpp"
+#include "Cauchy/Implicit/LinearPreparation.hpp"
+#include "Cauchy/Discretization/FiniteVolume.hpp"
+#include "CartesianFixture.hpp"
 #include "Cauchy/Physics/EquationSystem.hpp"
 #include "Cauchy/Config/SimulationConfig.hpp"
 #include "Cauchy/State/EquationDofs.hpp"
@@ -589,6 +592,146 @@ TEST_CASE("GMRES fixed ILU corrections match one Arnoldi step of the distributed
                 CHECK(read.View<R::UniformTableRows>()(iCell, j) == doctest::Approx(value).epsilon(2e-12));
                 CHECK(layout.View()(iCell, j) == doctest::Approx(value).epsilon(2e-12));
             }
+    }
+}
+// Count only the synchronous controller thread during preparation.
+static thread_local int setupVotes = -1;
+extern "C" int MPI_Allreduce(const void *send, void *receive, int count, MPI_Datatype type, MPI_Op operation, MPI_Comm comm)
+{
+    if (setupVotes >= 0)
+        ++setupVotes;
+    return PMPI_Allreduce(send, receive, count, type, operation, comm);
+}
+
+TEST_CASE("Independent operator preparation shares votes across Krylov and physical-field halos")
+{
+    using Batch = C::LinearPreparation;
+    const DNDS::MPIInfo control(MPI_COMM_WORLD);
+    // Reverse the member order and leave one controller idle at np >= 3.
+    MPI_Comm members = MPI_COMM_NULL;
+    const bool active = control.size < 3 || control.rank + 1 < control.size;
+    MPI_Comm_split(control.comm, active ? 0 : MPI_UNDEFINED, -control.rank, &members);
+    std::shared_ptr<R::CommunicationContext> context;
+    std::optional<C::FiniteVolume> plan;
+    std::optional<C::EquationDofs> rhs;
+    std::vector<std::optional<Batch::Input>> requests(3);
+    if (active)
+    {
+        context = R::CommunicationContext::Adopt(members);
+        C::DomainSettings controls;
+        controls.numerics.reconstruction = "constant";
+        controls.numerics.positivity = false;
+        controls.implicit.nIterCellSmoothScale = 0;
+        plan.emplace(CauchyTest::PeriodicQuads(DNDS::MPIInfo(context->Communicator()), 4),
+                     controls, C::EquationSystem::Resolve(controls.equation));
+        auto state = C::EquationDofs::Coupled(plan->Equation().Schema(), plan->Metrics().BuildField(5));
+        // Exercise heterogeneous physical widths and non-AoS layouts on
+        // the same five-component linear row space as the FV matrix.
+        C::EquationSchema schema{"mock-coupled", "identity", "identity", {}};
+        A::DofBundle fields(state.Space());
+        for (int width : {3, 2})
+        {
+            C::EquationBlockSchema block;
+            block.name = "part" + std::to_string(width);
+            for (int j = 0; j < width; ++j)
+                block.components.push_back({block.name + std::to_string(j), "", block.name});
+            fields.Add(block.name, Field(state.Space(), width == 3 ? R::RowLayout::ColMajor(0, width) : R::RowLayout::TiledColMajor(0, width, 8)));
+            schema.blocks.push_back(std::move(block));
+        }
+        rhs.emplace(C::EquationDofs::Separate(std::move(schema), std::move(fields)));
+        for (int k : {0, 2})
+        {
+            auto problem = plan->BuildLinearProblem(state, C::DiagonalStorage::Block);
+            const auto graph = problem->Columns();
+            auto diagonal = problem->Diagonal().Write();
+            auto blocks = problem->OffDiagonal().Write();
+            for (DNDS::index i = 0; i < plan->Metrics().NumCell(); ++i)
+            {
+                const auto block = Diagonal(i);
+                for (int j = 0; j < 25; ++j)
+                    diagonal.View()(i, j) = block.data()[j];
+                for (DNDS::index j = 0; j < DNDS::index(graph[i].size()); ++j)
+                    blocks.View()(i, j) = Off(i, graph[i][j]);
+            }
+            C::LinearSolveSettings settings;
+            settings.method = k ? "gmres" : "jacobi";
+            settings.maxIterations = 4;
+            settings.subspace = 3;
+            settings.relativeTolerance = 1e-9;
+            settings.exchangeBetweenSweeps = k != 0;
+            requests[k].emplace(Batch::Input{*plan, std::move(problem), *rhs, settings, {true, k != 0}});
+        }
+    }
+
+    if (control.rank == 0)
+        requests[2]->settings.method = "invalid";
+    CHECK_THROWS(Batch::Build(control, requests));
+    if (control.rank == 0)
+        requests[2]->settings.method = "gmres";
+    if (control.size > 1)
+    {
+        if (control.rank == 0)
+            requests[2]->settings.relativeTolerance = 1e-7;
+        CHECK_THROWS(Batch::Build(control, requests));
+        if (control.rank == 0)
+            requests[2]->settings.relativeTolerance = 1e-9;
+    }
+    setupVotes = 0;
+    auto one = Batch::Build(control, {requests.front()});
+    const int baseline = setupVotes;
+    setupVotes = 0;
+    auto both = Batch::Build(control, requests);
+    CHECK(setupVotes == baseline);
+    setupVotes = -1;
+    CHECK(baseline > 0);
+    // Reject a disagreement about who observes the linear products before
+    // any rank can enter the standalone binding provider.
+    if (control.size > 1)
+    {
+        if (!control.rank)
+            requests[2]->coordinated = true;
+        CHECK_THROWS(Batch::Build(control, requests));
+    }
+    if (active)
+        for (int k : {0, 2})
+            requests[k]->coordinated = true;
+    auto managed = Batch::Build(control, requests);
+    REQUIRE(both.size() == requests.size());
+    CHECK_FALSE(both[1]);
+    CHECK(bool(both[0]) == active);
+    CHECK(bool(both[2]) == active);
+    if (!active)
+        return;
+
+    for (int k : {0, 2})
+    {
+        REQUIRE(both[k]);
+        REQUIRE(managed[k]);
+        CHECK_THROWS_WITH_AS(managed[k]->Solve(*rhs), doctest::Contains("linear batch"), std::exception);
+        CHECK(managed[k]->Work().solves == 0);
+        const auto &request = *requests[k];
+        C::DofLinearSolver direct(request.problem, *rhs, [&](Field &field)
+                                  { return plan->BindHalo(field); }, request.settings, request.execution);
+        for (int pass = 1; pass <= 2; ++pass)
+        {
+            {
+                auto write = rhs->WriteOwned();
+                const auto layout = write.ComponentLayout();
+                for (DNDS::index i = 0; i < plan->Metrics().NumCell(); ++i)
+                    for (int j = 0; j < 5; ++j)
+                        layout.View()(i, j) = pass * RHS(control.rank, i, j);
+            }
+            const auto reference = direct.Solve(*rhs);
+            const auto grouped = both[k]->Solve(*rhs);
+            REQUIRE(reference.usable);
+            REQUIRE(grouped.usable);
+            CHECK(grouped.iterations == reference.iterations);
+            const auto a = direct.Solution().ReadOwned(), b = both[k]->Solution().ReadOwned();
+            const auto x = a.ComponentLayout(), y = b.ComponentLayout();
+            for (DNDS::index i = 0; i < plan->Metrics().NumCell(); ++i)
+                for (int j = 0; j < 5; ++j)
+                    CHECK(y.View()(i, j) == doctest::Approx(x.View()(i, j)).epsilon(2e-13));
+        }
     }
 }
 TEST_CASE("Cauchy linear controls and rank-local access failures reject collectively before transfers")

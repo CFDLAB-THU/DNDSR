@@ -68,9 +68,11 @@ namespace DNDS::Cauchy::CUDA
                         const auto nextIncidences = s.geometry.incidences[firstIncidence + nextBlock];
                         if (nextIncidences.size() == 1)
                         {
-                            const auto next = s.geometry.Point(cell, nextIncidences[0]);
-                            const auto mean = s.means[next.other];
-                            const auto derivative = s.pressureDerivative[next.other];
+                            // All incidences in a block share the symbolic column.
+                            // Prefetch that row without evaluating face quadrature.
+                            const index next = s.geometry.columns(cell, nextBlock);
+                            const auto mean = s.means[next];
+                            const auto derivative = s.pressureDerivative[next];
                             for (int j = 0; j < N; ++j)
                             {
                                 __pipeline_memcpy_async(cacheRow(slot) + j, &mean[j], sizeof(real));
@@ -86,7 +88,7 @@ namespace DNDS::Cauchy::CUDA
                     __pipeline_wait_prior(0);
                     stage(block + 1, int((block + 1) & 1));
                     const auto incidences = s.geometry.incidences[firstIncidence + block];
-                    const auto destination = output(cell, block);
+                    const auto destination = output(s.mapping.Row(cell), s.mapping.Slot(cell, block));
                     const auto store = [&](int i, int j, real value)
                     {
                         destination[Algebra::DenseBlockEntry<N>(i, j, N, output.rowMajorBlocks)] = value;
@@ -318,9 +320,9 @@ namespace DNDS::Cauchy::CUDA
     {
         Check(context, s, selected, status);
         output.ValidateDevice(context.device);
-        DNDS_check_throw_info(output.RowNumber() == s.geometry.columns.RowCount() && output.blockSize == s.parameters.components,
+        DNDS_check_throw_info((s.mapping || output.RowNumber() == s.geometry.columns.RowCount()) && output.blockSize == s.parameters.components,
                               "frozen CUDA Jacobian block shape differs");
-        Table(output.values, s.geometry.incidences.RowCount(), s.parameters.components * s.parameters.components);
+        Table(output.values, s.mapping ? output.values.RowCount() : s.geometry.incidences.RowCount(), s.parameters.components * s.parameters.components);
         DNDS_check_throw_info(!output.values.data || (output.values.data != s.means.data && output.values.data != s.pressure.data &&
                                                       output.values.data != s.pressureDerivative.data && output.values.data != s.radius.data &&
                                                       output.values.data != s.magnitudes.data),

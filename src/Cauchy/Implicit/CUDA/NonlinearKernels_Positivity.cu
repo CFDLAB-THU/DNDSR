@@ -2,26 +2,31 @@
 #include "Cauchy/Implicit/CUDA/NonlinearKernels_Detail.hpp"
 #include <limits>
 
+#include <type_traits>
+
 namespace DNDS::Cauchy::CUDA
 {
     namespace R = Runtime;
     namespace D = NonlinearDetail;
     namespace
     {
+        template <class Rows>
         struct SelectedIncrement
         {
-            LinearReadRows values;
+            const Rows &values;
             index row;
             real scale;
-            NonlinearSelection selection;
+            // The forecast uses every component. Only solved corrections
+            // apply the component mask. Neither row uses the wall metadata.
+            const decltype(NonlinearSelection::active) *active = nullptr;
             DNDS_DEVICE_CALLABLE real operator[](index j) const
             {
-                return selection.active[j] ? scale * values(row, j) : 0;
+                return !active || (*active)[j] ? scale * values(row, j) : 0;
             }
         };
         struct ScaledIncrement
         {
-            SelectedIncrement values;
+            const SelectedIncrement<LinearReadRows> &values;
             real factor;
             DNDS_DEVICE_CALLABLE real operator[](index j) const { return factor * values[j]; }
         };
@@ -48,10 +53,10 @@ namespace DNDS::Cauchy::CUDA
                                       : std::numeric_limits<real>::quiet_NaN();
             }
         }
-        template <class Cells>
-        __global__ void PseudoTime(Cells cells, LinearReadRows mean, LinearWriteRows defect,
+        template <bool Forecast, class Cells>
+        __global__ void PseudoTime(const __grid_constant__ Cells cells, const __grid_constant__ LinearReadRows mean, const __grid_constant__ LinearWriteRows defect,
                                    LinearReadRows spectral, LinearReadRows smoothScale, LinearWriteRows inverseTau, LinearWriteRows alpha,
-                                   PseudoTimeParameters parameters, NonlinearSummaryOutput scratch)
+                                   const __grid_constant__ PseudoTimeParameters parameters, NonlinearSummaryOutput scratch)
         {
             NonlinearSummary local;
             for (index iCell = index(blockIdx.x) * blockDim.x + threadIdx.x; iCell < mean.RowCount(); iCell += index(gridDim.x) * blockDim.x)
@@ -77,14 +82,14 @@ namespace DNDS::Cauchy::CUDA
                     continue;
                 }
                 real fraction = 1;
-                if (parameters.positivity)
+                if constexpr (Forecast)
                 {
                     // PP POLICY -- forecast the WHOLE coupled defect. Only
                     // flow thermal bounds restrict this scalar; RANS scalar
                     // bounds never restrict RHS/dTau alpha. This is not final
                     // mean acceptance and is not an explicit time-step repair.
                     const ThermalAdmissibilityDetail::PointRow<LinearReadRows> old{mean, iCell};
-                    const SelectedIncrement delta{defect.ConstView(), iCell, parameters.forecastScale / (inverse * volume), {}};
+                    const SelectedIncrement<LinearWriteRows> delta{defect, iCell, parameters.forecastScale / (inverse * volume)};
                     fraction = parameters.thermal.IncrementFraction(old, delta, parameters.relax, 2, parameters.compressionPower);
                     if (!(std::isfinite(fraction) && fraction >= 0 && fraction <= 1))
                     {
@@ -136,8 +141,8 @@ namespace DNDS::Cauchy::CUDA
             }
         }
         template <class Cells>
-        __global__ void Correction(Cells cells, LinearReadRows mean, LinearReadRows increment, LinearWriteRows candidate,
-                                   CorrectionParameters parameters, NonlinearSummaryOutput scratch)
+        __global__ void Correction(const __grid_constant__ Cells cells, const __grid_constant__ LinearReadRows mean, const __grid_constant__ LinearReadRows increment, LinearWriteRows candidate,
+                                   const __grid_constant__ CorrectionParameters parameters, NonlinearSummaryOutput scratch)
         {
             NonlinearSummary local;
             for (index iCell = index(blockIdx.x) * blockDim.x + threadIdx.x; iCell < mean.RowCount(); iCell += index(gridDim.x) * blockDim.x)
@@ -149,7 +154,7 @@ namespace DNDS::Cauchy::CUDA
                     continue;
                 }
                 const ThermalAdmissibilityDetail::PointRow<LinearReadRows> old{mean, iCell};
-                const SelectedIncrement change{increment, iCell, parameters.scale, parameters.selection};
+                const SelectedIncrement<LinearReadRows> change{increment, iCell, parameters.scale, &parameters.selection.active};
                 real alpha = 1, fix = 1;
                 // PP POLICY -- preserve CPU/Euler solved-increment order:
                 // thermal forecast -> final thermal line search -> separately
@@ -185,7 +190,7 @@ namespace DNDS::Cauchy::CUDA
                         Fail(local, iCell, 3);
                     }
                 }
-                const auto rans = parameters.admissibility.rans;
+                const auto &rans = parameters.admissibility.rans;
                 const index first = parameters.admissibility.ransFirst;
                 if (valid && rans.components)
                 {
@@ -271,8 +276,17 @@ namespace DNDS::Cauchy::CUDA
                               "CUDA pseudo-time outputs alias");
         R::CheckKernelArgumentBudget<Cells, LinearReadRows, LinearWriteRows, LinearReadRows, LinearReadRows,
                                      LinearWriteRows, LinearWriteRows, PseudoTimeParameters, NonlinearSummaryOutput>();
-        PseudoTime<<<unsigned(scratch.RowCount()), D::Threads, 0, ::DNDS::Runtime::CUDAStream(context)>>>(
-            cells, mean, defect, spectral, smoothScale, inverseTau, alpha, parameters, scratch);
+        // A uniform flag still reserves the thermal forecast workspace.
+        // Select the specialization once per launch, keeping one row body.
+        const auto launch = [&](auto forecast)
+        {
+            PseudoTime<decltype(forecast)::value><<<unsigned(scratch.RowCount()), D::Threads, 0, ::DNDS::Runtime::CUDAStream(context)>>>(
+                cells, mean, defect, spectral, smoothScale, inverseTau, alpha, parameters, scratch);
+        };
+        if (parameters.positivity)
+            launch(std::true_type{});
+        else
+            launch(std::false_type{});
         D::Finish(context, scratch, result);
     }
     template <class Cells>

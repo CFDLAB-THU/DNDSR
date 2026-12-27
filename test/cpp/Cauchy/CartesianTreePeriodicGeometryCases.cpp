@@ -190,7 +190,7 @@ namespace
                         const double sign = (periodic == (holeSide == 0)) ? 1. : -1.;
                         for (int component = 0; component < 3; ++component)
                             CHECK(sample.normal[size_t(component)] == doctest::Approx(component == axis ? sign : 0.).epsilon(2e-12).scale(1));
-                        CHECK(mask.IsActive(sample.cell));
+                        CHECK(mask.IsActive(fv.PreparedGeometry().CartesianNumbering().CellToLeaf(sample.cell)));
                         seamSamples += periodic;
                     }
                     CHECK(P::Global(seamSamples) > 0);

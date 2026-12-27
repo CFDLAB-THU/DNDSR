@@ -1,5 +1,7 @@
 #include "Geom/Interface/BoundaryInterface.hpp"
 #include "DNDS/MPI/CollectiveStage.hpp"
+#include "DNDS/MPI/ControlRanks.hpp"
+#include "Geom/Setup/QueryRound.hpp"
 #include "DNDS/Core/OMP.hpp"
 #include "Geom/Unstructured/UnstructuredMeshState.hpp"
 
@@ -180,72 +182,121 @@ namespace DNDS::Geom
                                                                      const R::Array<index> &queryIds, InterfaceRoutingMode mode, InterfaceSearchSettings settings)
     {
         DNDS_check_throw_info(coupling, "distributed interface needs a coupling context");
+        R::CommunicationDetail::AgreePolicy(coupling->Communicator(), coupling->ChecksCollectivePreflight());
+        std::vector<Input> inputs;
+        coupling->LocalStage([&]
+                             { inputs.push_back({std::move(donor), points, queryIds, mode, settings}); });
+        auto maps = MatchBatch(coupling, std::move(inputs));
+        return std::move(maps.front());
+    }
+
+    std::vector<DistributedInterfacePointMap> DistributedInterfacePointMap::MatchBatch(
+        const std::shared_ptr<R::CommunicationContext> &coupling, std::vector<Input> inputs)
+    {
+        DNDS_check_throw_info(coupling, "distributed interface needs a coupling context");
         const MPIInfo mpi(coupling->Communicator());
         R::CommunicationDetail::AgreePolicy(mpi.comm, coupling->ChecksCollectivePreflight());
-        std::optional<MeshReadAccess> meshRead;
-        std::optional<SurfacePatch> surface;
-        std::vector<int> ownerRanks;
+        struct Slot
+        {
+            std::optional<MeshReadAccess> mesh;
+            std::optional<R::Array<real>::ReadLease> queries;
+            std::vector<int> owners;
+            std::shared_ptr<Detail::DistributedInterfaceMapData> data;
+            index next = 0;
+        };
+        std::vector<Slot> slots;
+        std::vector<DistributedSurfacePointMap::Input> surfaces;
+        size_t requestBytes = SIZE_MAX, replyBytes = SIZE_MAX;
         coupling->LocalStage([&]
                              {
-            if(donor)
+            slots.resize(inputs.size());
+            surfaces.reserve(inputs.size());
+            for (size_t i = 0; i < inputs.size(); ++i)
             {
-                donor->Validate();
-                const auto donorMPI=donor->_data->mesh->getMPI();
-                meshRead.emplace(donor->_data->mesh->AcquireRead(MeshReadRequirements::CellFlux()));
-                surface.emplace(donor->SurfaceGeometry());
-                std::vector<int> ranks(donorMPI.size);
-                for(int rank=0;rank<donorMPI.size;++rank) ranks[rank]=rank;
-                ownerRanks.resize(donorMPI.size);
-                MPI_Group domainGroup=MPI_GROUP_NULL,couplingGroup=MPI_GROUP_NULL;
-                MPI_Comm_group(donorMPI.comm,&domainGroup);
-                MPI_Comm_group(mpi.comm,&couplingGroup);
-                const int status=MPI_Group_translate_ranks(domainGroup,donorMPI.size,ranks.data(),couplingGroup,ownerRanks.data());
-                MPI_Group_free(&domainGroup);
-                MPI_Group_free(&couplingGroup);
-                DNDS_check_throw_info(status==MPI_SUCCESS&&std::none_of(ownerRanks.begin(),ownerRanks.end(),[](int rank){return rank==MPI_UNDEFINED;}),
-                                      "donor domain is not a subgroup of the coupling communicator");
+                auto &[donor, points, ids, mode, settings] = inputs[i];
+                auto &slot = slots[i];
+                DNDS_check_throw_info(mode == InterfaceRoutingMode::CoarseBoxes || mode == InterfaceRoutingMode::AllGatherBoundary,
+                                      "unknown interface routing mode");
+                if (donor)
+                {
+                    donor->Validate();
+                    const auto group = donor->_data->mesh->getMPI();
+                    slot.mesh.emplace(donor->_data->mesh->AcquireRead(MeshReadRequirements::CellFlux()));
+                    slot.owners = MPI::ControlRanks(group.comm, group.size, mpi.comm);
+                }
+                slot.queries.emplace(points.Read());
+                surfaces.push_back({donor ? donor->SurfaceGeometry() : SurfacePatch::Create({}, R::Array<real>(R::RowLayout::Dense(0, 6))),
+                                    std::move(points), std::move(ids),
+                                    mode == InterfaceRoutingMode::CoarseBoxes ? SurfaceRoutingMode::CoarseBoxes : SurfaceRoutingMode::AllGatherSurface,
+                                    settings});
+                requestBytes = std::min(requestBytes, settings.requestBytes);
+                replyBytes = std::min(replyBytes, settings.replyBytes);
+            } });
+        const auto maps = DistributedSurfacePointMap::MatchBatch(mpi, std::move(surfaces), coupling);
+        if (maps.empty())
+            return {};
+
+        // Resolve volume metadata only for winning surface elements. Keep the
+        // geometry and cell owners distinct and return into original query
+        // order. Every slot shares this bounded round, including empty owners.
+        std::vector<DistributedInterfacePointMap> results;
+        std::vector<size_t> active;
+        coupling->LocalStage([&]
+                             {
+            results.reserve(inputs.size());
+            for (size_t i = 0; i < inputs.size(); ++i)
+            {
+                auto &slot = slots[i];
+                slot.data = std::make_shared<Detail::DistributedInterfaceMapData>(coupling, std::move(inputs[i].donor));
+                slot.data->matches.resize(size_t(maps[i].Size()));
+                if (maps[i].Size())
+                    active.push_back(i);
+                results.push_back(DistributedInterfacePointMap(slot.data));
+            } });
+        using Request = std::pair<int, std::array<uint64_t, 3>>;
+        Setup::RoundCounters traffic;
+        size_t cursor = 0;
+        Setup::PullRows<3>(coupling, requestBytes, replyBytes, 6, [&]() -> std::optional<Request>
+                           {
+            if (active.empty())
+                return {};
+            if (cursor >= active.size())
+                cursor = 0;
+            const auto i = active[cursor];
+            const auto row = slots[i].next++;
+            const auto match = maps[i].Get(row);
+            if (slots[i].next == maps[i].Size())
+            {
+                active[cursor] = active.back();
+                active.pop_back();
             }
             else
-                surface.emplace(SurfacePatch::Create({},R::Array<real>(R::RowLayout::Dense(0,6))));
-            DNDS_check_throw_info(mode == InterfaceRoutingMode::CoarseBoxes || mode == InterfaceRoutingMode::AllGatherBoundary,"unknown interface routing mode"); });
-        const auto map = DistributedSurfacePointMap::Match(mpi, *surface, points, queryIds,
-                                                           mode == InterfaceRoutingMode::CoarseBoxes ? SurfaceRoutingMode::CoarseBoxes : SurfaceRoutingMode::AllGatherSurface, settings, coupling);
-        // Attach mesh semantics only AFTER generic geometric location. The
-        // locator's selected-element route is also reusable for other clients'
-        // element data, rather than embedding volume rows in search packets.
-        R::Array<index> links, received;
-        coupling->LocalStage([&]
-                             {
-            links = R::Array<index>(R::RowLayout::Dense(donor ? donor->Size() : 0, 6));
-            received = R::Array<index>(R::RowLayout::Dense(map.Size(), 6));
-            auto write = links.Write();
-            for (index iElement = 0; donor && iElement < donor->Size(); ++iElement)
-            {
-                const auto record = donor->Element(iElement);
-                const auto global = donor->Cells().LocalToGlobal(record.cell);
-                const index row[]{record.boundary,record.cell,record.originalId,ownerRanks[donor->Cells().Owner(global)],donor->Cells().OwnerLocalRow(global),donor->OriginalCellId(record.cell)};
-                std::copy_n(row,6,write.View()[iElement].data());
-            } });
-        const auto route = map.BuildElementDataRoute();
-        auto binding = R::PayloadPlan(route, links.Layout(), received.Layout(), R::ElementSchema::Arithmetic<index>()).Bind(links, received, R::TransferTransport::Direct, {R::TransferMode::Transient, route.Context(), 0});
-        binding.Begin().Wait();
-        std::shared_ptr<Detail::DistributedInterfaceMapData> data;
-        coupling->LocalStage([&]
-                             {
-            data = std::make_shared<Detail::DistributedInterfaceMapData>(coupling,donor);
-            data->matches.resize(size_t(map.Size()));
-            auto read = received.Read();
-            const auto queries = points.Read();
-            const auto rows = read.View<R::FixedRows<6>>();
-            OMP::ForSetupRows(0, map.Size(), [&](index iQuery)
-            {
-                const auto match = map.Get(iQuery);
-                DNDS_check_throw_info(rows(iQuery,2) == match.elementId,"selected surface metadata ID mismatch");
-                data->matches[size_t(iQuery)] = {{match.queryId,match.element,rows(iQuery,0),rows(iQuery,1),match.elementId,
-                    match.reference,match.projectedPoint,match.surfacePoint,match.distance},match.geometryRank,int(rows(iQuery,3)),rows(iQuery,4),rows(iQuery,5)};
-                for (int axis=0;axis<3;++axis) data->matches[size_t(iQuery)].geometry.queryPoint[axis]=queries.View()(iQuery,axis);
-            }); });
-        return DistributedInterfacePointMap(std::move(data));
+                ++cursor;
+            return Request{match.geometryRank, {i, uint64_t(row), uint64_t(match.element)}}; }, [&](const uint64_t *request, std::vector<uint64_t> &reply)
+                           {
+            const auto &slot = slots.at(request[0]);
+            DNDS_check_throw_info(slot.data->donor, "selected geometry owner has no donor patch");
+            const auto &donor = *slot.data->donor;
+            const auto record = donor.Element(index(request[2]));
+            const auto &cells = donor.Cells();
+            const auto global = cells.LocalToGlobal(record.cell);
+            reply = {uint64_t(record.boundary), uint64_t(record.cell), uint64_t(record.originalId),
+                     uint64_t(slot.owners.at(cells.Owner(global))), uint64_t(cells.OwnerLocalRow(global)),
+                     uint64_t(donor.OriginalCellId(record.cell))}; }, [&](int owner, const auto &request, auto reply)
+                           {
+            const auto &slot = slots.at(request[0]);
+            const auto row = index(request[1]);
+            const auto match = maps[request[0]].Get(row);
+            DNDS_check_throw_info(reply.size() == 6 && owner == match.geometryRank && index(reply[2]) == match.elementId,
+                                  "selected surface metadata ID or owner mismatch");
+            auto &entry = slot.data->matches[size_t(row)];
+            entry = {{match.queryId, match.element, index(reply[0]), index(reply[1]), match.elementId,
+                      match.reference, match.projectedPoint, match.surfacePoint, match.distance},
+                     owner, int(reply[3]), index(reply[4]), index(reply[5])};
+            const auto queries = slot.queries->template View<R::FixedRows<3>>();
+            for (int axis = 0; axis < 3; ++axis)
+                entry.geometry.queryPoint[axis] = queries(row, axis); }, traffic);
+        return results;
     }
     void DistributedInterfacePointMap::Validate() const
     {

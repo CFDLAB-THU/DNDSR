@@ -1,9 +1,31 @@
 #include "CartesianSolidSnapshot.hpp"
-#include "CartesianTreeArchiveData.hpp"
+#include "CartesianArchiveBatch.hpp"
+#include "Geom/DyadicTree/LeafContacts.hpp"
+#include "DNDS/Core/OMP.hpp"
+#include "Geom/Setup/EntityHaloBatch.hpp"
+#include "Geom/Setup/MeshGroup.hpp"
+#include "Geom/Setup/PartitionOrder.hpp"
 #include <set>
 
 namespace DNDS::Geom::Cartesian
 {
+    template <int dim>
+    std::pair<CartesianCellSpace<dim>, CartesianSolidMask<dim>> CartesianSolidSnapshot<dim>::ReadMesh(
+        const std::shared_ptr<Runtime::CommunicationContext> &context, const Serializer::SerializerBaseSSP &serializer,
+        Serializer::ArrayGlobalOffset partition, DyadicTree::BalanceMode *balance)
+    {
+        auto input = CartesianArchiveBatch::Read(dim, context, serializer, partition);
+        const auto mode = std::get<CartesianArchiveBatch::Image<dim>>(*input).rows.mode;
+        std::vector<CartesianArchiveBatch::Slot> slots;
+        context->LocalStage([&]
+                            { slots.emplace_back(std::move(input)); });
+        auto result = CartesianArchiveBatch::Restore(context, std::move(slots));
+        if (balance)
+            *balance = mode;
+        return {std::get<CartesianCellSpace<dim>>(std::move(*result.spaces.front())),
+                std::get<CartesianSolidMask<dim>>(std::move(*result.masks.front()))};
+    }
+
     template <int dim>
     void CartesianSolidSnapshot<dim>::Data::ValidateRows() const
     {
@@ -63,13 +85,13 @@ namespace DNDS::Geom::Cartesian
                                   tree.OwnedCount() == keys.RowCount(),
                               "solid snapshot physical geometry or owned row count differs");
         const auto read = keys.Read();
-        for (index row = 0; row < tree.OwnedCount(); ++row)
-        {
+        const auto view = read.View();
+        OMP::ForSetupRows(0, tree.OwnedCount(), [&](index row)
+                          {
             const auto key = tree.OwnedNode(row);
             for (int axis = 0; axis < dim; ++axis)
-                DNDS_check_throw_info(read.View()(row, axis) == key.anchor[axis], "solid snapshot cell anchor differs");
-            DNDS_check_throw_info(read.View()(row, dim) == key.level, "solid snapshot cell level differs");
-        }
+                DNDS_check_throw_info(view(row, axis) == key.anchor[axis], "solid snapshot cell anchor differs");
+            DNDS_check_throw_info(view(row, dim) == key.level, "solid snapshot cell level differs"); });
     }
 
     template <int dim>
@@ -85,175 +107,453 @@ namespace DNDS::Geom::Cartesian
     }
 
     template <int dim>
-    CartesianSolidSnapshot<dim> CartesianSolidSnapshot<dim>::Capture(const CartesianCellSpace<dim> &space,
-                                                                     const CartesianSolidMask<dim> &mask,
-                                                                     DyadicTree::BalanceMode balance)
+    std::shared_ptr<const typename CartesianSolidSnapshot<dim>::Data> CartesianSolidSnapshot<dim>::CaptureRows(
+        const CartesianCellSpace<dim> &space, const CartesianSolidMask<dim> &mask, DyadicTree::BalanceMode balance)
     {
         const auto &mesh = space.Mesh();
         const auto &tree = mesh.Topology();
         const auto context = tree.Context();
-        std::shared_ptr<Data> result;
-        context->LocalStage([&]
+        mask.ValidateFor(space);
+        DNDS_check_throw_info(mesh.GetDevice() == Runtime::Device::Host() && mask.GetDevice() == Runtime::Device::Host() &&
+                                  int(balance) >= 1 && int(balance) <= 3,
+                              "solid snapshot capture requires host data and a valid balance mode");
+        auto result = std::make_shared<Data>();
+        result->context = context;
+        result->root = mesh.Root();
+        result->height = tree.Topology().Height();
+        result->periodicMask = mesh.Periodic().Mask();
+        result->zones = mesh.BoundaryZones();
+        result->generation = mask.Generation();
+        result->keys = tree.OwnedKeys();
+        result->treeMetadata = TreeArchiveDetail::Metadata<dim>(result->height, tree.Codec().Ordering(), balance,
+                                                                tree.Generation(), result->root, result->zones, result->periodicMask, MPIInfo(context->Communicator()).size);
+        const auto solidRead = mask.AcquireRead();
+        const auto solid = solidRead.HostView();
+        const auto meshRead = mesh.AcquireRead();
+        const auto geometry = meshRead.HostView();
+        const size_t count = size_t(space.Cells().NumOwned());
+        result->records = Runtime::BuildArrayRows<SolidCellRecord>(count, [](size_t)
+                                                                   { return size_t(1); }, [&](size_t row, auto out)
+                                                                   { out[0] = solid.Record(index(row)); }, 1);
+        result->holes = Runtime::BuildArrayRows<uint8_t>(count, [](size_t)
+                                                         { return size_t(1); }, [&](size_t row, auto out)
+                                                         { out[0] = !solid.IsActive(index(row)); }, 1);
+        const auto physicalCount = [&](size_t row)
+        {
+            size_t total = 0;
+            for (const auto &face : solid.faces.CellFaces(index(row)))
+                total += face.kind == TreeOverset::ActiveFaceKind::PhysicalSolid;
+            return total;
+        };
+        result->faceZones = Runtime::BuildArrayRows<SolidFaceZoneRecord>(count, physicalCount,
+                                                                         [&](size_t row, auto out)
+                                                                         {
+                                                                             size_t at = 0;
+                                                                             for (const auto &face : solid.faces.CellFaces(index(row)))
+                                                                                 if (face.kind == TreeOverset::ActiveFaceKind::PhysicalSolid)
+                                                                                 {
+                                                                                     const auto route = geometry.FaceInCell(index(row), face.face, face.slot);
+                                                                                     out[at++] = {route.boxSide, route.subface, face.zone};
+                                                                                 }
+                                                                         });
+        result->ValidateRows();
+        return result;
+    }
+
+    template <int dim>
+    CartesianSolidSnapshot<dim> CartesianSolidSnapshot<dim>::CaptureFaceLocal(
+        const CartesianCellSpace<dim> &space, const CartesianSolidMask<dim> &mask, std::string &inventory)
+    {
+        // Build admits only balanced contacts bound to this tree publication
+        // and periodic mask. Rebuilt repeats admission. ValidateFor ties the
+        // captured mask and cell order to that same immutable publication.
+        auto result = CaptureRows(space, mask, DyadicTree::BalanceMode::Face);
+        inventory = result->treeMetadata + "/" + std::to_string(result->generation);
+        return CartesianSolidSnapshot(std::move(result));
+    }
+
+    template <int dim>
+    CartesianSolidSnapshot<dim> CartesianSolidSnapshot<dim>::Capture(const CartesianCellSpace<dim> &space,
+                                                                     const CartesianSolidMask<dim> &mask,
+                                                                     DyadicTree::BalanceMode balance)
+    {
+        using Batch = CartesianSolidSnapshotBatch;
+        auto result = Batch::Capture(space.Mesh().Topology().Context(), {Batch::Source<dim>{space, mask, balance}});
+        return std::get<CartesianSolidSnapshot>(std::move(*result.front()));
+    }
+
+    std::vector<CartesianSolidSnapshotBatch::Snapshot> CartesianSolidSnapshotBatch::Capture(
+        const std::shared_ptr<Runtime::CommunicationContext> &control, const std::vector<SourceSlot> &sources)
+    {
+        using Contacts = DyadicTree::LeafContacts;
+        DNDS_check_throw_info(control, "solid capture requires a control context");
+        const MPIInfo mpi(control->Communicator());
+        std::vector<Snapshot> result;
+        std::vector<MPI::GroupDescription> groups;
+        std::vector<Contacts::Slot> scans;
+        std::vector<DyadicTree::TreeQueryCounters> counters;
+        std::vector<std::vector<uint8_t>> marks;
+        const int n = sources.size() <= size_t(INT_MAX) ? int(sources.size()) : -1;
+        std::array<int, 2> extent{n, -n};
+        MPI::AllreduceInPlace<MPI::Reduction::Min>(extent, mpi.comm);
+        DNDS_check_throw_info(extent[0] >= 0 && extent[0] == -extent[1], "solid capture slot counts differ");
+        int scan = 0;
+        MPI::LocalStage(mpi, [&]
+                        {
+            result.resize(sources.size());
+            groups.resize(sources.size());
+            scans.resize(sources.size());
+            counters.resize(sources.size());
+            marks.resize(sources.size());
+            for (size_t i = 0; i < sources.size(); ++i)
+                if (sources[i])
+                    std::visit([&](const auto &in) {
+                        constexpr int dim = std::decay_t<decltype(in)>::dimension;
+                        using SnapshotType = CartesianSolidSnapshot<dim>;
+                        const auto &mesh = in.space.Mesh();
+                        const auto &tree = mesh.Topology();
+                        auto data = SnapshotType::CaptureRows(in.space, in.mask, in.balance);
+                        groups[i] = {tree.Size(), tree.Rank() == 0, data->treeMetadata + "/" + std::to_string(data->generation)};
+                        result[i].emplace(SnapshotType(std::move(data)));
+                        if (in.balance == DyadicTree::BalanceMode::Face) return;
+                        scans[i].emplace(Contacts::Input<dim>{tree, in.balance, mesh.Periodic().Mask(), 65536, counters[i], marks[i]});
+                        scan = 1;
+                    }, *sources[i]); });
+        MPI::AgreeGroupDescriptions(mpi, groups);
+        if (MPI::AllreduceValue<MPI::Reduction::Max>(scan, mpi.comm))
+        {
+            Contacts::Build(control, scans);
+            MPI::LocalStage(mpi, [&]
                             {
-            mask.ValidateFor(space);
-            DNDS_check_throw_info(mesh.GetDevice() == Runtime::Device::Host() && mask.GetDevice() == Runtime::Device::Host() &&
-                                  int(balance) >= 1 && int(balance) <= 3, "solid snapshot capture requires host data and a valid balance mode");
-            result = std::make_shared<Data>();
-            result->context = context;
-            result->root = mesh.Root();
-            result->height = tree.Topology().Height();
-            result->periodicMask = mesh.Periodic().Mask();
-            result->zones = mesh.BoundaryZones();
-            result->generation = mask.Generation();
-            result->keys = tree.OwnedKeys();
-            result->treeMetadata = TreeArchiveDetail::Metadata<dim>(result->height, tree.Codec().Ordering(), balance,
-                tree.Generation(), result->root, result->zones, result->periodicMask, MPIInfo(context->Communicator()).size);
-            const auto solidRead = mask.AcquireRead();
-            const auto solid = solidRead.HostView();
+                for (const auto &rows : marks)
+                    DNDS_check_throw_info(std::none_of(rows.begin(), rows.end(), [](uint8_t flag) { return flag != 0; }),
+                                          "cannot capture a tree violating its declared balance"); });
+        }
+        return result;
+    }
+
+    /// Keep each permutation and output at a stable address through the
+    /// payload round. Replay also accepts detached archive images, for which
+    /// the source mesh and its old communicator need not still be present.
+    struct CartesianSolidSnapshotBatch::Batch : Setup::MeshMember
+    {
+        template <int dim>
+        struct Job
+        {
+            static constexpr int dimension = dim;
+            CartesianSolidSnapshot<dim> image;
+            const CartesianCellSpace<dim> &target;
+            OptionalRef<const Runtime::RowTransferPlan> route{};
+        };
+        using Request = std::variant<Job<2>, Job<3>>;
+        using Requests = std::vector<std::optional<Request>>;
+        using Records = Runtime::Array<SolidCellRecord>;
+        const Request &request;
+        std::string inventory;
+        Setup::PartitionOrder order;
+        std::variant<std::shared_ptr<CartesianSolidSnapshot<2>::Data>,
+                     std::shared_ptr<CartesianSolidSnapshot<3>::Data>>
+            destination;
+        std::tuple<std::vector<Setup::PartitionColumn<uint32_t>>, std::vector<Setup::PartitionColumn<SolidCellRecord>>,
+                   std::vector<Setup::PartitionColumn<SolidFaceZoneRecord>>, std::vector<Setup::PartitionColumn<uint8_t>>>
+            payloads;
+
+        explicit Batch(const Request &input)
+            : MeshMember(std::visit([](const auto &job)
+                                    { return MPIInfo(job.target.Mesh().Topology().Context()->Communicator()); }, input)),
+              request(input)
+        {
+            std::visit([&](const auto &job)
+                       { Prepare(job); }, input);
+        }
+
+        const std::string &Describe() const { return inventory; }
+
+        template <int dim>
+        void Prepare(const Job<dim> &job)
+        {
+            const auto &source = job.image._data;
+            DNDS_check_throw_info(source, "empty solid snapshot");
+            inventory = std::to_string(dim) + "/" + source->treeMetadata + "/" + std::to_string(source->generation);
+            if (!job.route)
+            {
+                source->ValidateRows();
+                source->ValidateTarget(job.target);
+                return;
+            }
+            const auto &tree = job.target.Mesh().Topology();
+            job.target.ValidateFor(job.target.Mesh());
+            const auto &route = *job.route;
+            DNDS_check_throw_info(route.Valid() && route.Context(), "empty solid snapshot migration route");
+            int relation = MPI_UNEQUAL;
+            MPI_Comm_compare(mpi.comm, route.Context()->Communicator(), &relation);
+            DNDS_check_throw_info((relation == MPI_IDENT || relation == MPI_CONGRUENT) && route.SourceRows() == job.image.NumOwned() &&
+                                      route.DestinationRows() == job.target.Cells().NumOwned(),
+                                  "solid snapshot migration route differs");
+            MPI_Comm_compare(mpi.comm, source->context->Communicator(), &relation);
+            DNDS_check_throw_info(relation == MPI_IDENT || relation == MPI_CONGRUENT,
+                                  "solid snapshot source communicator differs from migration target");
+            auto result = std::make_shared<typename CartesianSolidSnapshot<dim>::Data>(*source);
+            result->context = tree.Context();
+            auto metadata = nlohmann::json::parse(result->treeMetadata);
+            metadata["ordering"] = uint64_t(tree.Codec().Ordering());
+            metadata["generation"] = tree.Generation();
+            metadata["writer_ranks"] = mpi.size;
+            result->treeMetadata = metadata.dump();
+            inventory += "/" + result->treeMetadata;
+            order.Assign(route, true);
+            std::get<0>(payloads).push_back(order.Column(source->keys, result->keys));
+            std::get<1>(payloads).push_back(order.Column(source->records, result->records));
+            std::get<2>(payloads).push_back(order.Column(source->faceZones, result->faceZones));
+            std::get<3>(payloads).push_back(order.Column(source->holes, result->holes));
+            destination = std::move(result);
+        }
+
+        static std::vector<Snapshot> Route(const MPIInfo &control, const Requests &requests,
+                                           std::shared_ptr<Runtime::CommunicationContext> context)
+        {
+            Setup::MeshGroup<Batch> batch(control, std::move(context), requests);
+            auto pending = Setup::PayloadRound<uint32_t, SolidCellRecord, SolidFaceZoneRecord, uint8_t>::Submit(batch);
+            pending.Wait();
+            std::vector<Snapshot> result;
+            MPI::LocalStage(control, [&]
+                            {
+                result.resize(requests.size());
+                for (Batch &member : batch.members)
+                    std::visit([&](const auto &job)
+                               {
+                        using Image = decltype(job.image);
+                        auto &image = std::get<std::shared_ptr<typename Image::Data>>(member.destination);
+                        image->ValidateRows();
+                        image->ValidateTarget(job.target);
+                        result[member.slot].emplace(Image(std::move(image))); }, member.request); });
+            return result;
+        }
+
+        template <int dim>
+        static CartesianSolidMask<dim> Restore(const Job<dim> &job, SolidMaskSummary summary,
+                                               const Records::ReadLease &ghosts, index offset)
+        {
+            using Solid = CartesianSolidMask<dim>;
+            using Faces = TreeOverset::ActiveCellFaces;
+            const auto &space = job.target;
+            const auto &mesh = space.Mesh();
+            const auto &cells = space.Cells();
+            const auto &data = *job.image._data;
+            summary.rootVolumeUnits = uint64_t(1) << (dim * data.height);
+            summary.rootVolume = 1;
+            for (int axis = 0; axis < dim; ++axis)
+                summary.rootVolume *= mesh.Root().side;
+            (void)ElementsGeometry::NonnegativeSumUpper(summary.rootVolume, 0);
+            DNDS_check_throw_info(summary.rootVolume > 0, "solid snapshot root measure is unrepresentable");
+            DNDS_check_throw_info(summary.volumeUnits[0] + summary.volumeUnits[1] + summary.volumeUnits[2] == summary.rootVolumeUnits,
+                                  "solid replay does not cover the complete tree");
+
+            const auto owned = data.records.Read();
+            auto allRecords = Runtime::BuildArrayRows<SolidCellRecord>(size_t(cells.NumLocal()), [](size_t)
+                                                                       { return size_t(1); }, [&](size_t row, auto out)
+                                                                       { out[0] = index(row) < cells.NumOwned() ? owned.BorrowElement(index(row), 0)
+                                                                                                                : ghosts.BorrowElement(offset + index(row) - cells.NumOwned(), 0); }, 1);
+            allRecords.SetName("Geom/Cartesian/SolidMask/localCellRecords", DNDS_ALLOCATION_SITE());
+            // One record halo defines both ghost body identity and activity.
+            // Only owned rows belong in CellActivity. Classify reads both.
+            std::vector<uint8_t> active(size_t(cells.NumOwned()));
+            for (index row = 0; row < cells.NumOwned(); ++row)
+                active[size_t(row)] = owned.BorrowElement(row, 0).IsActive();
+            auto masks = std::make_shared<const typename Solid::Masks>(space, active, std::move(allRecords),
+                                                                       std::vector<SolidBodyCertificate>{}, summary, data.generation);
+            active.resize(size_t(cells.NumLocal()));
+            for (index row = cells.NumOwned(); row < cells.NumLocal(); ++row)
+                active[size_t(row)] = ghosts.BorrowElement(offset + row - cells.NumOwned(), 0).IsActive();
+
+            const auto zoneRead = data.faceZones.Read();
+            const auto zones = zoneRead.View();
             const auto meshRead = mesh.AcquireRead();
             const auto geometry = meshRead.HostView();
-            const size_t count = size_t(space.Cells().NumOwned());
-            result->records = Runtime::BuildArrayRows<SolidCellRecord>(count, [](size_t) { return size_t(1); },
-                [&](size_t row, auto out) { out[0] = solid.Record(index(row)); }, 1);
-            result->holes = Runtime::BuildArrayRows<uint8_t>(count, [](size_t) { return size_t(1); },
-                [&](size_t row, auto out) { out[0] = !solid.IsActive(index(row)); }, 1);
-            const auto physicalCount = [&](size_t row)
+            TreeOverset::InactiveBoundaryPolicy policy;
+            policy.kind = TreeOverset::InactiveBoundaryPolicy::Kind::PhysicalSolid;
+            policy.identity = data.generation;
+            policy.physicalZone = [zones, geometry](index cell, index face, index)
             {
-                size_t total = 0;
-                for (const auto &face : solid.faces.CellFaces(index(row)))
-                    total += face.kind == TreeOverset::ActiveFaceKind::PhysicalSolid;
-                return total;
+                const auto route = geometry.FaceInCell(cell, face);
+                for (const auto &zone : zones[cell])
+                    if (zone.boxSide == route.boxSide && zone.subface == route.subface)
+                        return zone.zone;
+                DNDS_check_throw_info(false, "solid snapshot lacks a physical active-hole face route");
+                return int32_t(0);
             };
-            result->faceZones = Runtime::BuildArrayRows<SolidFaceZoneRecord>(count, physicalCount,
-                [&](size_t row, auto out)
-                {
-                    size_t at = 0;
-                    for (const auto &face : solid.faces.CellFaces(index(row)))
-                        if (face.kind == TreeOverset::ActiveFaceKind::PhysicalSolid)
+            Faces::Input input{mesh.Topology().Context()->Communicator(), cells, geometry.Incidence(), {}, mesh.Publication(), masks->identity, [masks]
+                               { masks->Validate(); }};
+            input.incidence.ValidateDevice(Runtime::Device::Host());
+            DNDS_check_throw_info(input.incidence.cellFaces.owned.RowCount() == size_t(cells.NumOwned()),
+                                  "solid snapshot incidence owned extent mismatch");
+            auto faces = Faces::Classify(input, {}, active, policy);
+            const auto read = faces.AcquireRead();
+            const auto restored = read.HostView();
+            for (index cell = 0; cell < cells.NumOwned(); ++cell)
+            {
+                size_t count = 0;
+                for (const auto &face : restored.CellFaces(cell))
+                    count += face.kind == TreeOverset::ActiveFaceKind::PhysicalSolid;
+                DNDS_check_throw_info(count == zones[cell].size(), "solid snapshot has unused physical face routes");
+            }
+            return Solid(std::make_shared<const typename Solid::State>(std::move(masks), std::move(faces)));
+        }
+
+        static std::vector<Mask> Project(const std::shared_ptr<Runtime::CommunicationContext> &control, const Requests &requests)
+        {
+            const MPIInfo mpi(control->Communicator());
+            Setup::MeshGroup<Batch> batch(mpi, control, requests);
+            if (requests.empty())
+                return {};
+            std::vector<Setup::EntityHaloBatch::Space> spaces;
+            std::vector<uint64_t> totals;
+            MPI::LocalStage(mpi, [&]
+                            {
+                DNDS_check_throw_info(requests.size() <= size_t(INT_MAX) / 6, "too many solid replay slots");
+                spaces.resize(requests.size());
+                totals.resize(6 * requests.size());
+                for (Batch &member : batch.members)
+                    std::visit([&](const auto &job)
+                               {
+                        const auto &cells = job.target.Cells();
+                        spaces[member.slot] = {std::cref(cells), member.mpi.comm};
+                        const auto &tree = job.target.Mesh().Topology();
+                        const auto &data = *job.image._data;
+                        const auto records = data.records.Read();
+                        for (index row = 0; row < cells.NumOwned(); ++row)
                         {
-                            const auto route = geometry.FaceInCell(index(row), face.face, face.slot);
-                            out[at++] = {route.boxSide, route.subface, face.zone};
-                        }
-                });
-            result->ValidateRows(); });
-        Runtime::Detail::IOAgree(result->treeMetadata, MPIInfo(context->Communicator()), false);
-        Setup::AgreeControl(context, std::array<uint64_t, 1>{result->generation});
-        DNDS_check_throw_info(mesh.Periodic().IsBalanced(tree, balance), "cannot capture a tree violating its declared balance");
-        return CartesianSolidSnapshot(std::move(result));
+                            const auto key = tree.OwnedNode(row);
+                            const size_t slot = member.slot * 6 + size_t(records.BorrowElement(row, 0).kind);
+                            ++totals[slot];
+                            totals[slot + 3] += uint64_t(1) << (job.dimension * (data.height - key.level));
+                        } }, member.request); });
+            if (!totals.empty())
+                MPI::AllreduceInPlace<MPI::Reduction::Sum>(MPI::ContiguousView<uint64_t>{totals.data(), totals.size()}, mpi.comm);
+            const auto route = Setup::EntityHaloBatch::Compile(control, spaces);
+            Records source;
+            MPI::LocalStage(mpi, [&]
+                            {
+                source = Records(Runtime::RowLayout::Dense(size_t(route.SourceRows()), 1));
+                auto writer = source.Write();
+                const auto out = writer.View();
+                index first = 0;
+                for (Batch &member : batch.members)
+                    std::visit([&](const auto &job)
+                               {
+                        const auto read = job.image._data->records.Read();
+                        for (index row = 0; row < job.image.NumOwned(); ++row)
+                            out(first++, 0) = read.BorrowElement(row, 0); }, member.request);
+                DNDS_check_throw_info(first == route.SourceRows(), "solid halo owned row extent mismatch"); });
+            const auto ghosts = Setup::Transfer(route, source);
+            std::vector<Mask> result;
+            MPI::LocalStage(mpi, [&]
+                            {
+                const auto read = ghosts.Read();
+                result.resize(requests.size());
+                index first = 0;
+                for (Batch &member : batch.members)
+                {
+                    SolidMaskSummary summary;
+                    const auto begin = totals.begin() + member.slot * 6;
+                    std::copy_n(begin, 3, summary.cells.begin());
+                    std::copy_n(begin + 3, 3, summary.volumeUnits.begin());
+                    std::visit([&](const auto &job)
+                               {
+                        const auto &cells = job.target.Cells();
+                        result[member.slot].emplace(Restore(job, summary, read, first));
+                        first += cells.NumLocal() - cells.NumOwned(); }, member.request);
+                }
+                DNDS_check_throw_info(first == ghosts.RowCount(), "solid halo ghost row extent mismatch"); });
+            return result;
+        }
+    };
+
+    std::vector<CartesianSolidSnapshotBatch::Snapshot> CartesianSolidSnapshotBatch::Routed(
+        const MPIInfo &control, const std::vector<Slot> &slots, std::shared_ptr<Runtime::CommunicationContext> context)
+    {
+        Batch::Requests requests;
+        MPI::LocalStage(control, [&]
+                        {
+            requests.resize(slots.size());
+            for (size_t i = 0; i < slots.size(); ++i)
+                if (slots[i])
+                    std::visit([&](const auto &input)
+                               {
+                        constexpr int dim = std::decay_t<decltype(input)>::dimension;
+                        std::string inventory;
+                        auto image = CartesianSolidSnapshot<dim>::CaptureFaceLocal(input.source, input.mask, inventory);
+                        requests[i].emplace(Batch::Job<dim>{std::move(image), input.target, std::cref(input.route)}); }, *slots[i]); });
+        return Batch::Route(control, requests, std::move(context));
+    }
+
+    std::vector<CartesianSolidSnapshotBatch::Mask> CartesianSolidSnapshotBatch::ReplayTargets(
+        const std::shared_ptr<Runtime::CommunicationContext> &control,
+        const std::vector<CartesianSpaceBatch::Result> &spaces, const std::vector<Snapshot> &images)
+    {
+        DNDS_check_throw_info(control, "solid replay requires a control context");
+        Batch::Requests requests;
+        MPI::LocalStage(MPIInfo(control->Communicator()), [&]
+                        {
+            DNDS_check_throw_info(spaces.size() == images.size(), "archive slot count differs");
+            requests.resize(spaces.size());
+            for (size_t i = 0; i < spaces.size(); ++i)
+            {
+                DNDS_check_throw_info(bool(spaces[i]) == bool(images[i]), "archive slot membership differs");
+                if (images[i])
+                    std::visit([&](const auto &image) {
+                        constexpr int dim = std::is_same_v<std::decay_t<decltype(image)>, CartesianSolidSnapshot<2>> ? 2 : 3;
+                        requests[i].emplace(Batch::Job<dim>{image, std::get<CartesianCellSpace<dim>>(*spaces[i])});
+                    }, *images[i]);
+            } });
+        return Batch::Project(control, requests);
+    }
+
+    std::vector<CartesianSolidSnapshotBatch::Mask> CartesianSolidSnapshotBatch::Replay(
+        const std::shared_ptr<Runtime::CommunicationContext> &control, const std::vector<Slot> &slots,
+        const std::vector<Snapshot> &routed)
+    {
+        DNDS_check_throw_info(control, "solid replay requires a control context");
+        Batch::Requests requests;
+        MPI::LocalStage(MPIInfo(control->Communicator()), [&]
+                        {
+            DNDS_check_throw_info(slots.size() == routed.size(), "solid replay slot count differs");
+            requests.resize(slots.size());
+            for (size_t i = 0; i < slots.size(); ++i)
+            {
+                DNDS_check_throw_info(bool(slots[i]) == bool(routed[i]), "solid replay membership differs");
+                if (slots[i])
+                    std::visit([&](const auto &input)
+                               {
+                        constexpr int dim = std::decay_t<decltype(input)>::dimension;
+                        requests[i].emplace(Batch::Job<dim>{std::get<CartesianSolidSnapshot<dim>>(*routed[i]), input.target}); }, *slots[i]);
+            } });
+        return Batch::Project(control, requests);
     }
 
     template <int dim>
     CartesianSolidMask<dim> CartesianSolidSnapshot<dim>::Replay(const CartesianCellSpace<dim> &space) const
     {
-        const auto &mesh = space.Mesh();
-        const auto &tree = mesh.Topology();
-        const auto context = tree.Context();
-        std::vector<SolidCellRecord> records;
-        std::vector<uint8_t> active;
-        SolidMaskSummary summary;
+        using Batch = CartesianSolidSnapshotBatch::Batch;
+        const auto context = space.Mesh().Topology().Context();
+        Batch::Requests requests;
         context->LocalStage([&]
-                            {
-            DNDS_check_throw_info(_data, "empty solid snapshot");
-            _data->ValidateRows();
-            _data->ValidateTarget(space);
-            const auto values = _data->records.Read();
-            records.resize(size_t(tree.OwnedCount()));
-            active.resize(records.size());
-            summary.rootVolumeUnits = uint64_t(1) << (dim * _data->height);
-            summary.rootVolume = 1;
-            for (int axis = 0; axis < dim; ++axis) summary.rootVolume *= mesh.Root().side;
-            (void)ElementsGeometry::NonnegativeSumUpper(summary.rootVolume, 0);
-            DNDS_check_throw_info(summary.rootVolume > 0, "solid snapshot root measure is unrepresentable");
-            for (index row = 0; row < tree.OwnedCount(); ++row)
-            {
-                const auto key = tree.OwnedNode(row);
-                const auto record = values.View()(row, 0);
-                records[size_t(row)] = record;
-                active[size_t(row)] = record.IsActive();
-                ++summary.cells[size_t(record.kind)];
-                summary.volumeUnits[size_t(record.kind)] += uint64_t(1) << (dim * (_data->height-key.level));
-            } });
-        Setup::AgreeControl(context, std::array<uint64_t, 1>{_data->generation});
-        MPI::AllreduceInPlace<MPI::Reduction::Sum>(summary.cells, context->Communicator());
-        MPI::AllreduceInPlace<MPI::Reduction::Sum>(summary.volumeUnits, context->Communicator());
-        context->LocalStage([&]
-                            { DNDS_check_throw_info(summary.volumeUnits[0] + summary.volumeUnits[1] + summary.volumeUnits[2] == summary.rootVolumeUnits,
-                                                    "solid replay does not cover the complete tree"); });
-        const auto zoneRead = _data->faceZones.Read();
-        const auto zones = zoneRead.View();
-        const auto meshRead = mesh.AcquireRead();
-        const auto geometry = meshRead.HostView();
-        const auto resolve = [zones, geometry](index cell, index face, index)
-        {
-            const auto route = geometry.FaceInCell(cell, face);
-            for (const auto &zone : zones[cell])
-                if (zone.boxSide == route.boxSide && zone.subface == route.subface)
-                    return zone.zone;
-            DNDS_check_throw_info(false, "solid snapshot lacks a physical active-hole face route");
-            return int32_t(0);
-        };
-        auto mask = CartesianSolidMask<dim>::PublishRecords(space, std::move(records), std::move(active), {}, summary, _data->generation, resolve);
-        context->LocalStage([&]
-                            {
-            const auto read = mask.Faces().AcquireRead();
-            const auto restored = read.HostView();
-            for (index cell = 0; cell < space.Cells().NumOwned(); ++cell)
-            {
-                size_t count = 0;
-                for (const auto &face : restored.CellFaces(cell)) count += face.kind == TreeOverset::ActiveFaceKind::PhysicalSolid;
-                DNDS_check_throw_info(count == zones[cell].size(), "solid snapshot has unused physical face routes");
-            } });
-        return mask;
+                            { requests.emplace_back(Batch::Job<dim>{*this, space}); });
+        auto result = Batch::Project(context, requests);
+        return std::get<CartesianSolidMask<dim>>(std::move(*result.front()));
     }
 
     template <int dim>
     CartesianSolidSnapshot<dim> CartesianSolidSnapshot<dim>::Routed(const Runtime::RowTransferPlan &route,
                                                                     const CartesianCellSpace<dim> &target) const
     {
+        using Batch = CartesianSolidSnapshotBatch::Batch;
         const auto context = target.Mesh().Topology().Context();
-        std::shared_ptr<Data> result;
+        Batch::Requests requests;
         context->LocalStage([&]
-                            {
-            DNDS_check_throw_info(_data, "empty solid snapshot");
-            target.ValidateFor(target.Mesh());
-            int relation = MPI_UNEQUAL;
-            const auto routeContext = route.Context();
-            DNDS_check_throw_info(routeContext, "empty solid snapshot migration route");
-            MPI_Comm_compare(context->Communicator(), routeContext->Communicator(), &relation);
-            DNDS_check_throw_info((relation == MPI_IDENT || relation == MPI_CONGRUENT) && route.SourceRows() == NumOwned() &&
-                                  route.DestinationRows() == target.Cells().NumOwned(), "solid snapshot migration route differs");
-            MPI_Comm_compare(context->Communicator(), _data->context->Communicator(), &relation);
-            DNDS_check_throw_info(relation == MPI_IDENT || relation == MPI_CONGRUENT,
-                                  "solid snapshot source communicator differs from migration target");
-            result = std::make_shared<Data>(*_data);
-            result->context = target.Mesh().Topology().Context(); });
-        const auto transfer = [&](const auto &source)
-        {
-            using Array = std::decay_t<decltype(source)>;
-            using Value = typename Array::value_type;
-            Runtime::PayloadPlan payload(route, source.Layout(), Runtime::ElementSchema::For<Value>());
-            Array destination;
-            context->LocalStage([&]
-                                { destination = Array(payload.DestinationLayout()); });
-            auto binding = payload.Bind(source, destination);
-            binding.Begin().Wait();
-            return destination;
-        };
-        result->keys = transfer(_data->keys);
-        result->records = transfer(_data->records);
-        result->faceZones = transfer(_data->faceZones);
-        result->holes = transfer(_data->holes);
-        context->LocalStage([&]
-                            {
-            result->ValidateRows();
-            result->ValidateTarget(target);
-            auto metadata = nlohmann::json::parse(result->treeMetadata);
-            metadata["ordering"] = uint64_t(target.Mesh().Topology().Codec().Ordering());
-            metadata["generation"] = target.Mesh().Topology().Generation();
-            metadata["writer_ranks"] = MPIInfo(context->Communicator()).size;
-            result->treeMetadata = metadata.dump(); });
-        Runtime::Detail::IOAgree(result->treeMetadata, MPIInfo(context->Communicator()), false);
-        return CartesianSolidSnapshot(std::move(result));
+                            { requests.emplace_back(Batch::Job<dim>{*this, target, std::cref(route)}); });
+        auto result = Batch::Route(MPIInfo(context->Communicator()), requests, context);
+        return std::get<CartesianSolidSnapshot<dim>>(std::move(*result.front()));
     }
 
     template <int dim>

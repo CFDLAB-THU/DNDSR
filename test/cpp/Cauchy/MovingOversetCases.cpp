@@ -1,8 +1,13 @@
 #include "doctest.h"
+#include <algorithm>
+#include <array>
 #include <filesystem>
+#include <numeric>
+#include <type_traits>
 #include <unistd.h>
 #include "StaticOversetFixture.hpp"
 #include "Cauchy/Geometry/TreeOversetRuntime.hpp"
+#include "Cauchy/IO/CheckpointMetadata.hpp"
 #include "Cauchy/Implicit/InterfaceLinearization.hpp"
 #include "Cauchy/Physics/ACMFlux.hpp"
 
@@ -18,12 +23,13 @@ namespace
     // Apply the same collective patch on ranks without a local copy of domain zero too.
     void SetLinearIterations(C::Simulation &simulation, const C::SimulationConfig &config, int iterations)
     {
-        for (DNDS::index d = 0; d < DNDS::index(config.Domains().size()); ++d)
+        std::vector<C::ImplicitSettings> batch;
+        for (const auto &domain : config.Domains())
         {
-            auto settings = config.Domains()[d].settings.implicit;
-            settings.linear.iterations = iterations;
-            simulation.ApplyLiveImplicitSettings(d, settings);
+            batch.push_back(domain.settings.implicit);
+            batch.back().linear.iterations = iterations;
         }
+        simulation.ApplyLiveImplicitSettings(batch);
     }
 }
 
@@ -78,6 +84,52 @@ TEST_CASE("Stationary overset transfers at the accepted clock and rebuilds the c
     }
 }
 
+TEST_CASE("Overset positivity totals include every owned row once across dislocated domains")
+{
+    DNDS::MPIInfo world;
+    world.setWorld();
+    const auto measure = [](const DNDS::MPIInfo &mpi, bool split)
+    {
+        auto input = T::Input(mpi.size, split, false);
+        auto &numerics = input["domains"][0]["overrides"]["numerics"];
+        numerics = {{"positivity", true}, {"p1Limiter", "none"}, {"positivityBetaCutoff", 0.}};
+        C::Simulation simulation(C::SimulationConfig::ResolveCollective(input, mpi.comm), mpi.comm, T::Geometry);
+        // A velocity jump away from both foregrounds activates the direct P1
+        // limiter only on the background. Foreground-only ranks contribute (0,1).
+        if (simulation.Local(0))
+        {
+            auto &bg = simulation.GetDomain(0);
+            const auto &fv = bg.Discretization();
+            auto write = bg.Dofs().WriteOwned();
+            const auto layout = write.ComponentLayout();
+            const auto values = layout.View();
+            for (T::I i = 0; i < bg.Dofs().Space().OwnedRows(); ++i)
+                if (fv.Metrics().GetCellCent(i)[1] > 3)
+                {
+                    const auto jump = fv.Equation().Gas().Conservative({1., 10., 0., 0., .01});
+                    for (int j = 0; j < 5; ++j)
+                        values(i, j) = jump[j];
+                }
+        }
+        C::OversetUpdateRequest request;
+        request.reconstruct = false;
+        simulation.UpdateTreeOverset(request);
+        const auto &report = simulation.GetOversetDiagnostics();
+        return std::make_pair(report.limitedRows, report.minimumTheta);
+    };
+    const auto reference = measure(DNDS::MPIInfo(MPI_COMM_SELF), false);
+    REQUIRE(reference.first > 0);
+    CHECK(reference.second < 1);
+    if (world.size > 1)
+        for (bool split : {false, true})
+        {
+            CAPTURE(split);
+            const auto actual = measure(world, split);
+            CHECK(actual.first == reference.first);
+            CHECK(actual.second == doctest::Approx(reference.second).epsilon(1.e-12));
+        }
+}
+
 TEST_CASE("Stationary VR remap preserves a compatible seed and reconstructs on changed supports")
 {
     DNDS::MPIInfo mpi;
@@ -107,6 +159,36 @@ TEST_CASE("Stationary VR remap preserves a compatible seed and reconstructs on c
     request.reconstruct = false;
     simulation.UpdateTreeOverset(request);
     REQUIRE(simulation.Advance(.0001).accepted);
+}
+
+TEST_CASE("Configured foreground sizing follows accepted motion with no analytic regions")
+{
+    DNDS::MPIInfo mpi;
+    mpi.setWorld();
+    for (const bool enabled : {false, true})
+    {
+        auto input = MovingInput(mpi.size, false);
+        auto &group = input["treeOverset"];
+        group["foregroundSizing"] = enabled;
+        group["forceIntervalCuts"] = true;
+        for (auto &body : group["foreground"])
+            body["sizeField"] = "minimumChord";
+        C::Simulation sim(C::SimulationConfig::ResolveCollective(input, mpi.comm), mpi.comm, T::Geometry);
+        for (int epoch = 0; epoch < 3; ++epoch)
+        {
+            REQUIRE(sim.Advance(.0025).accepted);
+            const auto &d = sim.GetOversetDiagnostics();
+            CHECK(d.epoch == uint64_t(epoch));
+            CHECK(d.repartitioned);
+            CHECK(d.sizing.peak[0] == 1);
+            CHECK((d.sizing.peak[2] > 0) == enabled);
+            CHECK(d.sizing.high[0] <= 1.);
+            const auto count = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(d.sizing.sum[0], mpi.comm);
+            CHECK((count > 1024) == enabled);
+            REQUIRE(sim.Advance(.0025).accepted);
+            CHECK(sim.GetOversetDiagnostics().epoch == uint64_t(epoch));
+        }
+    }
 }
 
 TEST_CASE("Moving DITR uses both rank-local donor graphs and rebuilds them on the next assembly")
@@ -145,6 +227,44 @@ TEST_CASE("Moving DITR uses both rank-local donor graphs and rebuilds them on th
             for (auto domain : simulation.Placement().LocalDomains())
                 CHECK(simulation.GetDomain(domain).LocalLinearWork().solves == 0);
         }
+    }
+}
+
+TEST_CASE("Retained moving overset excludes nonmembers through a complete reassembly")
+{
+    DNDS::MPIInfo mpi;
+    mpi.setWorld();
+    if (mpi.size < 4)
+        return;
+    for (bool sharedBackground : {false, true})
+    {
+        CAPTURE(sharedBackground);
+        auto input = MovingInput(mpi.size, true, "ditr");
+        // Rank 3 is control-only. Rank 2 is always BG-only. Each FG owns
+        // one communicator and exists on exactly one simulation rank.
+        input["domains"][0]["ranks"] = sharedBackground ? std::vector<int>{2, 1, 0} : std::vector<int>{2};
+        input["domains"][1]["ranks"] = {0};
+        input["domains"][2]["ranks"] = {1};
+        const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+        C::Simulation run(config, mpi.comm, T::Geometry);
+        const auto epoch = run.GetOversetDiagnostics().epoch;
+        for (int step = 0; step != 2; ++step)
+        {
+            REQUIRE(run.Advance(.005, .005 * (step + 1)).accepted);
+            CHECK(run.Local(0) == (mpi.rank == 2 || (sharedBackground && mpi.rank < 2)));
+            CHECK(run.Local(1) == (mpi.rank == 0));
+            CHECK(run.Local(2) == (mpi.rank == 1));
+            for (int d = 0; d < 3; ++d)
+                if (run.Local(d))
+                {
+                    CHECK(run.GetDomain(d).Time() == run.Time());
+                    CHECK(DNDS::MPIInfo(run.GetDomain(d).Communicator()).size == (sharedBackground && d == 0 ? 3 : 1));
+                }
+                else
+                    CHECK(run.Placement().DomainRank(d) < 0);
+        }
+        CHECK(run.GetOversetDiagnostics().epoch == epoch + 1);
+        CHECK(run.Step() == 2);
     }
 }
 
@@ -241,6 +361,71 @@ TEST_CASE("Moving assembly validates travel, history and external absolute kinem
     REQUIRE(simulation.Advance(.001).accepted);
 }
 
+TEST_CASE("Moving foreground admission rejects a late body collectively and preserves the accepted interval")
+{
+    DNDS::MPIInfo mpi;
+    mpi.setWorld();
+    auto input = MovingInput(mpi.size, mpi.size > 1);
+    if (mpi.size > 1)
+    {
+        // Keep the mismatching rank off both foregrounds. With three or
+        // more ranks it owns no mesh at all.
+        input["domains"][0]["ranks"] = {1};
+        input["domains"][1]["ranks"] = {0};
+        input["domains"][2]["ranks"] = {0};
+    }
+    input["domains"][2]["overrides"]["motion"] = {{"center", {1.65, 0., 0.}}};
+    auto trajectory = std::make_shared<C::PrescribedTrajectory>();
+    trajectory->revision = 17;
+    trajectory->sample = [](double)
+    {
+        C::RigidKinematics sample;
+        sample.center = {1.65, 0., 0.};
+        return sample;
+    };
+    trajectory->travelUpper = [](double, double, double)
+    { return 0.; };
+    const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm).WithTrajectory("right", trajectory);
+    const C::DomainPlacement placement(mpi.comm, config.RankGroups());
+    C::OversetSources sources(config.Domains().size());
+    for (const auto id : placement.LocalDomains())
+        sources[id].emplace(T::Geometry(id, config.Domains()[id], DNDS::MPIInfo(placement.Context(id)->Communicator())));
+    C::OversetDiagnostics diagnostics;
+    std::unique_ptr<C::TreeOversetRuntime> runtime;
+    C::PrepareStaticTreeOverset(config, placement, sources, diagnostics, runtime);
+    const double end = runtime->EndTime();
+    const auto before = runtime->Checkpoint(config, end);
+    const bool fault = mpi.rank == mpi.size - 1;
+    CHECK_THROWS(runtime->Routes(config, placement, fault ? 2 * end : end / 2));
+    auto changed = std::make_shared<C::PrescribedTrajectory>(*trajectory);
+    if (fault)
+        changed->sample = [sample = trajectory->sample, end, single = mpi.size == 1](double time)
+        {
+            auto value = sample(time);
+            if (time > 0 && time != end)
+            {
+                if (single)
+                    throw std::runtime_error("prescribed sample unavailable");
+                // Only presence changes. A numeric zero must remain distinct
+                // from an unspecified derivative in the last body record.
+                value.angularAcceleration = C::Vector3{};
+            }
+            return value;
+        };
+    const auto bad = config.WithTrajectory("right", changed);
+    CHECK_THROWS(runtime->Routes(bad, placement, end / 2));
+    CHECK_NOTHROW(runtime->Routes(config, placement, end / 2));
+    int consumers = 0;
+    const auto consume = [&](const auto &, const auto &, auto &&, auto &&)
+    { ++consumers; };
+    CHECK_THROWS(runtime->Update(bad, placement, {}, diagnostics, end, consume));
+    CHECK(consumers == 0);
+    CHECK(runtime->Checkpoint(config, end) == before);
+    CHECK_NOTHROW(runtime->Update(config, placement, {}, diagnostics, end, consume));
+    CHECK(consumers == 1);
+    CHECK(runtime->EndTime() == 2 * end);
+}
+
 namespace
 {
     std::array<double, 3> PressureOrFlowMoments(C::Simulation &simulation)
@@ -297,14 +482,113 @@ TEST_CASE("Moving free pressure keeps its implicit datum at AMR and on the new d
     CHECK(advanced[1] / advanced[0] == doctest::Approx(-2.).epsilon(1.e-11));
 }
 
+namespace
+{
+    struct RestartCell
+    {
+        std::array<T::I, 2> key;
+        T::I active, age;
+        std::array<double, 5> mean{};
+    };
+
+    // Small fixture oracle. Keep every leaf, including holes with no BG
+    // numerical row. The field comparison is keyed independently of rank
+    // and storage order and cannot be satisfied by a permutation of means.
+    std::vector<RestartCell> RestartCells(const C::Simulation &simulation)
+    {
+        static_assert(std::is_trivially_copyable_v<RestartCell>);
+        const DNDS::MPIInfo comm(simulation.Placement().Control());
+        std::vector<RestartCell> local;
+        for (const auto d : simulation.Placement().LocalDomains())
+        {
+            const auto &domain = simulation.GetDomain(d);
+            const auto &geometry = domain.Discretization().PreparedGeometry();
+            const auto ids = C::CheckpointMetadata::CellIds(domain, true);
+            const auto keys = ids.Read();
+            const auto mask = geometry.Activity()->AcquireRead();
+            std::optional<T::R::Array<uint32_t>::ReadLease> ages;
+            if (geometry.BackgroundAge())
+                ages.emplace(geometry.BackgroundAge()->Read());
+            const auto read = domain.Dofs().ReadOwned();
+            const auto layout = read.ComponentLayout();
+            const auto values = layout.View();
+            REQUIRE(values.ComponentNumber() == 5);
+            for (T::I i = 0; i < ids.RowCount(); ++i)
+            {
+                RestartCell row{{d, keys.View()(i, 0)}, mask.HostView().IsActive(i), ages ? T::I(ages->View()(i, 0)) : -1};
+                if (row.active)
+                {
+                    const auto cell = geometry.IsCartesian() ? geometry.CartesianNumbering().LeafToCell(i) : i;
+                    for (int j = 0; j < 5; ++j)
+                        row.mean[j] = values(cell, j);
+                }
+                local.push_back(row);
+            }
+        }
+        const int bytes = int(local.size() * sizeof(RestartCell));
+        std::vector<int> counts(comm.size), offsets(comm.size);
+        MPI_Allgather(&bytes, 1, MPI_INT, counts.data(), 1, MPI_INT, comm.comm);
+        std::exclusive_scan(counts.begin(), counts.end(), offsets.begin(), 0);
+        std::vector<RestartCell> all((offsets.back() + counts.back()) / sizeof(RestartCell));
+        MPI_Allgatherv(local.data(), bytes, MPI_BYTE, all.data(), counts.data(), offsets.data(), MPI_BYTE, comm.comm);
+        std::sort(all.begin(), all.end(), [](const auto &a, const auto &b)
+                  { return a.key < b.key; });
+        return all;
+    }
+
+    void CompareRestartCells(const std::vector<RestartCell> &expected, const std::vector<RestartCell> &actual, double tolerance)
+    {
+        REQUIRE(expected.size() == actual.size());
+        for (size_t i = 0; i < expected.size(); ++i)
+        {
+            const auto &a = expected[i], &b = actual[i];
+            CAPTURE(a.key[0]);
+            CAPTURE(a.key[1]);
+            if (i)
+                CHECK(expected[i - 1].key != a.key);
+            CHECK(a.key == b.key);
+            CHECK(a.active == b.active);
+            CHECK(a.age == b.age);
+            if (a.active)
+                for (int j = 0; j < 5; ++j)
+                    CHECK(std::abs(a.mean[j] - b.mean[j]) <= tolerance * std::max(1., std::abs(a.mean[j])));
+        }
+    }
+
+    using History = std::array<std::vector<C::NonlinearProgress>, 3>;
+
+    History AdvanceAndObserve(C::Simulation &simulation)
+    {
+        History history;
+        for (auto d : simulation.Placement().LocalDomains())
+            simulation.GetDomain(d).SetProgressObserver([&, d](const auto &row)
+                                                        { history[d].push_back(row); });
+        const auto result = simulation.Advance(.001);
+        for (auto d : simulation.Placement().LocalDomains())
+            simulation.GetDomain(d).SetProgressObserver({});
+        REQUIRE(result.accepted);
+        return history;
+    }
+}
+
 TEST_CASE("Moving restart restores accepted AMR, BG lifetime, interval phase and new rank ownership")
 {
     DNDS::MPIInfo mpi;
     mpi.setWorld();
-    const auto make = [](int n)
+    bool compareStep = false;
+    SUBCASE("ILU at each interval phase") {}
+    SUBCASE("Jacobi after a cut") { compareStep = true; }
+    const auto make = [compareStep](int n)
     {
         auto input = MovingInput(n, false);
         input["treeOverset"]["backgroundMinActiveIntervals"] = 4;
+        // Rank-local ILU changes the preconditioner when the cut moves.
+        // One Jacobi sweep per halo retains the same iteration equations.
+        if (compareStep)
+        {
+            input["defaults"]["implicit"]["linear"]["method"] = "jacobi";
+            input["defaults"]["implicit"]["minIterations"] = 3;
+        }
         return input;
     };
     const auto config = C::SimulationConfig::ResolveCollective(make(mpi.size), mpi.comm);
@@ -322,7 +606,7 @@ TEST_CASE("Moving restart restores accepted AMR, BG lifetime, interval phase and
     int pid = getpid();
     MPI_Bcast(&pid, 1, MPI_INT, 0, mpi.comm);
     const auto path = (std::filesystem::temp_directory_path() / ("cauchy-moving-" + std::to_string(pid) + ".h5")).string();
-    for (int phase = 0; phase < 3; ++phase)
+    for (int phase = 0; phase < (compareStep ? 1 : 3); ++phase)
     {
         if (phase == 1)
             REQUIRE(original.Advance(.002, .007).accepted);
@@ -331,6 +615,16 @@ TEST_CASE("Moving restart restores accepted AMR, BG lifetime, interval phase and
         original.WriteCheckpoint(path, true);
         const auto expected = PressureOrFlowMoments(original);
         const auto metadata = original.OversetCheckpoint();
+        const auto saved = RestartCells(original);
+        const auto savedStep = original.Step();
+        const auto savedTime = original.Time();
+        History history;
+        std::vector<RestartCell> continued;
+        if (compareStep)
+        {
+            history = AdvanceAndObserve(original);
+            continued = RestartCells(original);
+        }
         MPI_Comm readers = MPI_COMM_NULL;
         const int count = phase == 1 ? mpi.size : std::max(1, mpi.size / 2);
         MPI_Comm_split(mpi.comm, mpi.rank < count ? 0 : MPI_UNDEFINED, mpi.rank, &readers);
@@ -343,14 +637,43 @@ TEST_CASE("Moving restart restores accepted AMR, BG lifetime, interval phase and
                 CHECK_THROWS(next.PreparePhysicalInterval());
                 next.ReadCheckpoint(path);
                 CHECK(next.OversetCheckpoint() == metadata);
-                CHECK(next.Time() == original.Time());
-                CHECK(next.Step() == original.Step());
+                CHECK(next.Time() == savedTime);
+                CHECK(next.Step() == savedStep);
+                CompareRestartCells(saved, RestartCells(next), 0.);
                 const auto actual = PressureOrFlowMoments(next);
                 for (size_t i = 0; i < actual.size(); ++i)
                     CHECK(actual[i] == doctest::Approx(expected[i]).epsilon(5.e-12));
                 CHECK(next.PreparePhysicalInterval() == doctest::Approx(phase == 1 ? .003 : .005));
                 CHECK(next.GetOversetDiagnostics().epoch == uint64_t(phase == 2 ? 2 : 1));
-                REQUIRE(next.Advance(.001).accepted);
+                if (!compareStep)
+                    REQUIRE(next.Advance(.001).accepted);
+                else
+                {
+                    const auto replay = AdvanceAndObserve(next);
+                    CHECK(next.Time() == original.Time());
+                    CHECK(next.Step() == original.Step());
+                    CompareRestartCells(continued, RestartCells(next), 5.e-12);
+                    for (auto d : next.Placement().LocalDomains())
+                    {
+                        CAPTURE(d);
+                        REQUIRE_FALSE(history[d].empty());
+                        REQUIRE(replay[d].size() == history[d].size());
+                        CHECK(replay[d].back().terminal);
+                        for (size_t k = 0; k < history[d].size(); ++k)
+                        {
+                            const auto &a = history[d][k], &b = replay[d][k];
+                            CHECK(a.stage == b.stage);
+                            CHECK(a.iteration == b.iteration);
+                            CHECK(a.observedIteration == b.observedIteration);
+                            CHECK(a.converged == b.converged);
+                            CHECK(a.terminal == b.terminal);
+                            CHECK(a.linearIterations == b.linearIterations);
+                            REQUIRE(a.residual.size() == b.residual.size());
+                            for (size_t j = 0; j < a.residual.size(); ++j)
+                                CHECK(std::abs(a.residual[j] - b.residual[j]) <= 5.e-12 * std::max(1., std::abs(a.residual[j])));
+                        }
+                    }
+                }
             }
             MPI_Comm_free(&readers);
         }
@@ -693,14 +1016,15 @@ TEST_CASE("Moving numerical rejection preserves the accepted addresses and suppo
     C::Simulation fresh(config, mpi.comm, T::Geometry);
     for (auto *sim : {&trial, &fresh})
     {
-        for (auto d : sim->Placement().LocalDomains())
+        std::vector<C::ImplicitSettings> controls;
+        for (const auto &domain : config.Domains())
         {
-            auto relaxed = config.Domains()[d].settings.implicit;
+            auto &relaxed = controls.emplace_back(domain.settings.implicit);
             relaxed.iterations = 60;
             relaxed.absoluteTolerance = 1.e-10;
             relaxed.relativeTolerance = 1.e-6;
-            sim->GetDomain(d).UpdateImplicitSettings(relaxed);
         }
+        sim->ApplyLiveImplicitSettings(controls);
         REQUIRE(sim->Advance(.001).accepted);
         CHECK(sim->GetOversetDiagnostics().epoch == 0);
     }

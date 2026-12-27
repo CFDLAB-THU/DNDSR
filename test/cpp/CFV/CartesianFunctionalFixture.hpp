@@ -85,6 +85,13 @@ namespace CartesianFunctionalTest
             S::Geometry result;
             result.physical = P::MakeGeometry(source);
             result.active.assign(result.physical.centers.size(), 1);
+            result.leafPhysical = result.physical;
+            result.leafActive = result.active;
+            for (I leaf = 0; leaf < I(result.active.size()); ++leaf)
+            {
+                result.cellToLeaf.push_back(leaf);
+                result.leafToCell.push_back(leaf);
+            }
             return result;
         }
     };
@@ -97,6 +104,7 @@ namespace CartesianFunctionalTest
         F::FiniteVolumeMetricOptions options;
         options.integrationOrder = settings.intOrder;
         const auto metrics = F::FiniteVolumePlan::ConstructMetrics(space, mask, options);
+        S::CheckMask(geometry, metrics);
         const auto host = F::VariationalReconstructionPlan::ConstructRecCoeff(metrics, settings);
         const auto resident = S::TestDevice() == R::Device::Host() ? metrics : metrics.Placed(S::TestDevice(), S::Context());
         F::ReconstructionResidencyOptions residency;

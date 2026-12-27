@@ -30,6 +30,29 @@ namespace DNDS::Cauchy
             } });
     }
 
+    DomainGeometryArchive DomainGeometryArchive::CaptureLocal(const PreparedDomainGeometry &geometry, std::string &inventory)
+    {
+        return geometry.VisitSource([&](const auto &source) -> DomainGeometryArchive
+                                    {
+            using Source = std::decay_t<decltype(source)>;
+            if constexpr (std::is_same_v<Source, ssp<Geom::UnstructuredMesh>>)
+                return CaptureMaterialLocal(geometry, inventory);
+            else
+            {
+                constexpr int dim = std::is_same_v<Source, CartesianDomainSource<2>> ? 2 : 3;
+                return DomainGeometryArchive(std::make_shared<Data>(
+                    Geom::Cartesian::CartesianSolidSnapshot<dim>::CaptureFaceLocal(source.space, source.solid, inventory)));
+            } });
+    }
+
+    DomainGeometryArchive DomainGeometryArchive::CaptureMaterialLocal(
+        const PreparedDomainGeometry &geometry, std::string &inventory)
+    {
+        const auto &mesh = geometry.UnstructuredOwner();
+        return DomainGeometryArchive(std::make_shared<Data>(
+            Geom::NativeMeshAssembler::CaptureLocal(*mesh->CurrentNativeState(), MPIInfo(geometry.Communicator()), inventory)));
+    }
+
     void DomainGeometryArchive::Write(const std::shared_ptr<Runtime::CommunicationContext> &io,
                                       const Serializer::SerializerBaseSSP &serializer) const
     {
@@ -52,20 +75,7 @@ namespace DNDS::Cauchy
         PreparedDomainGeometry ReadTree(const std::shared_ptr<Runtime::CommunicationContext> &context,
                                         const Serializer::SerializerBaseSSP &serializer, Serializer::ArrayGlobalOffset partition)
         {
-            namespace C = Geom::Cartesian;
-            Runtime::Array<uint8_t> holes;
-            auto mesh = C::CartesianTreeMesh<dim>::ReadArchive(context, serializer, "cartesian_tree", holes, partition);
-            auto snapshot = C::CartesianSolidSnapshot<dim>::ReadArchive(context, serializer, "cartesian_solid", partition);
-            context->LocalStage([&]
-                                {
-                DNDS_check_throw_info(holes.RowCount() == snapshot.NumOwned(), "tree and solid archive row counts differ");
-                const auto h = holes.Read();
-                const auto records = snapshot.Records().Read();
-                for (index row = 0; row < holes.RowCount(); ++row)
-                    DNDS_check_throw_info(h.View()(row, 0) == !records.View()(row, 0).IsActive(),
-                                          "tree archive hole flag disagrees with the complete solid record"); });
-            auto space = C::CartesianCellSpace<dim>::Build(std::move(mesh));
-            auto solid = snapshot.Replay(space);
+            auto [space, solid] = Geom::Cartesian::CartesianSolidSnapshot<dim>::ReadMesh(context, serializer, partition);
             return PreparedDomainGeometry(std::move(space), std::move(solid));
         }
     }

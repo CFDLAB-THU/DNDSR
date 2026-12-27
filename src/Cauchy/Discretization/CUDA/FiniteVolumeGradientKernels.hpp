@@ -16,7 +16,7 @@ namespace DNDS::Cauchy::CUDA
     template <class Stencil>
     struct GradientLimiterGeometryT
     {
-        Runtime::ArrayView<const Stencil, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> stencil;
+        Geom::GeometryRows<Stencil, 1> stencil;
         index ownedCells = 0, allCells = 0;
     };
     using GradientLimiterGeometry = GradientLimiterGeometryT<FiniteVolumeStencilView>;

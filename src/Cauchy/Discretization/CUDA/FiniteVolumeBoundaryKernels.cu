@@ -1,6 +1,7 @@
 #include "DNDS/Runtime/Execution/CUDAStream.hpp"
 #include "Cauchy/Discretization/CUDA/FiniteVolumeBoundaryKernels.hpp"
 #include "Cauchy/Discretization/RANSReconstruction.hpp"
+#include "Cauchy/Boundary/ShiftedWall.hpp"
 #include "DNDS/Runtime/Execution/KernelArguments.hpp"
 #include <cuda_runtime.h>
 
@@ -66,6 +67,12 @@ namespace DNDS::Cauchy::CUDA
                 request.incoming.ValidateDevice(context.device);
                 DNDS_check_throw_info(request.incoming.Width() == request.components, "CUDA interface boundary width differs");
             }
+            if (request.hasShifted)
+            {
+                request.shifted.ValidateDevice(context.device);
+                DNDS_check_throw_info(request.shifted.Width() == ShiftedWall::Width && request.shifted.RowCount() == request.output.RowCount(),
+                                      "CUDA shifted wall target rows differ");
+            }
         }
         template <int Components, bool Mechanical = false, class Stencil>
         __global__ void TraceRows(BoundaryTraceRequestT<Stencil> request)
@@ -83,6 +90,7 @@ namespace DNDS::Cauchy::CUDA
                     const auto sample = BoundaryTracePoint(stencil, range, iFace, iLocal, request.centers);
                     const auto &condition = [&]() -> const auto &
                     { if constexpr (Mechanical) return request.acmBC(sample.zoneSlot,0); else return request.conditions(sample.zoneSlot,0); }();
+                    const bool shifted = request.hasShifted && request.shifted(iPoint, ShiftedWall::Law) >= 0;
                     auto &status = request.status(iPoint, 0);
                     status = {};
                     if (condition.kind == BoundaryKind::Interface)
@@ -120,6 +128,9 @@ namespace DNDS::Cauchy::CUDA
                             for (int mode = 0; mode < request.modes; ++mode)
                                 basis[mode] = request.basis.EvaluateFaceRow(sample.cell, row, 0, mode);
                         }
+                        if (shifted)
+                            for (int mode = 0; mode < request.modes; ++mode)
+                                basis[mode] = request.shifted(iPoint, ShiftedWall::Basis + mode);
                         for (int j = 0; j < Components; ++j)
                             for (int mode = 0; mode < request.modes; ++mode)
                                 point[j] += request.coefficients(sample.cell, j * request.modes + mode) * basis[mode];
@@ -147,7 +158,7 @@ namespace DNDS::Cauchy::CUDA
                             status = NumericalStatus{NumericalError::UnsupportedRequest}.At(sample.cell, iPoint);
                         else
                             for (int j = 0; j < Components; ++j)
-                                request.output(iPoint, j) = request.exterior
+                                request.output(iPoint, j) = request.exterior && !shifted
                                                                 ? exterior[j]
                                                                 : ACM::PenaltyFaceValue(condition.kind, point[j], exterior[j]);
                     }
@@ -163,12 +174,12 @@ namespace DNDS::Cauchy::CUDA
                                     SpanView<const real>{mean.data() + 5, Components - 5}, SpanView<real>{point.data() + 5, Components - 5});
                         const real wallDistance = Components == 7 ? request.wallMean(sample.cell, 0) : 0;
                         status = TryPerfectGasBoundaryState<Components>(condition, parameters.gas, parameters.rans, point, mean, wallDistance,
-                                                                        sample.normal, sample.location, request.time, request.frame, request.exterior);
+                                                                        sample.normal, sample.location, request.time, request.frame, request.exterior && !shifted);
                         if (!status && request.polynomial && (parameters.allowPointFallback || request.forcePointFallback) && Physics::AllowsMeanFallback(status))
                         {
                             point = mean;
                             status = TryPerfectGasBoundaryState<Components>(condition, parameters.gas, parameters.rans, point, mean, wallDistance,
-                                                                            sample.normal, sample.location, request.time, request.frame, request.exterior);
+                                                                            sample.normal, sample.location, request.time, request.frame, request.exterior && !shifted);
                         }
                         if (!status)
                         {

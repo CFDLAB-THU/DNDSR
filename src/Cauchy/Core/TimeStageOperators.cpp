@@ -1,6 +1,6 @@
 #include "Cauchy/Core/TimeStageOperators.hpp"
 #include "Cauchy/Core/CPU/TimeStageKernels.hpp"
-#include "Cauchy/Core/NumericalFailure.hpp"
+#include "Cauchy/Core/LocalNumericalStatus.hpp"
 #include "Cauchy/State/EquationArrayOperands.hpp"
 #include "Cauchy/State/EquationDofAlgebra.hpp"
 #include "Cauchy/Discretization/FiniteVolume.hpp"
@@ -16,6 +16,7 @@ namespace DNDS::Cauchy
 {
     namespace R = Runtime;
     using namespace EquationArrayOperands;
+
     struct TimeStageOperators::Data
     {
         CFV::FiniteVolumePlan geometry;
@@ -35,12 +36,12 @@ namespace DNDS::Cauchy
             DNDS_check_throw_info(false, "CUDA time-stage operators are not compiled");
 #endif
         }
-        void Check(R::EagerEngine &engine, const R::ExecutionStream &stream, const EquationDofs &state,
+        void Check(R::LocalCompute compute, const EquationDofs &state,
                    ExplicitStageCoefficients c) const
         {
             state.Validate();
-            DNDS_check_throw_info(engine.Owns(stream) && stream.Context().device == context.device &&
-                                      (context.device == R::Device::Host() || stream.Context().stream == context.stream) && state.Device() == context.device && state.Space().Same(geometry.Space()),
+            DNDS_check_throw_info(compute.Context().device == context.device &&
+                                      (context.device == R::Device::Host() || compute.Context().stream == context.stream) && state.Device() == context.device && state.Space().Same(geometry.Space()),
                                   "time-stage stream, state space or device differs");
             DNDS_check_throw_info(std::isfinite(c.dt) && c.dt > 0 && std::isfinite(c.historyWeight) && c.historyWeight >= 0 &&
                                       std::isfinite(c.stageWeight) && c.stageWeight >= 0,
@@ -59,7 +60,7 @@ namespace DNDS::Cauchy
             EquationDofOperations::RequireDistinct(rhs, stage);
         }
         template <class Host, class Device>
-        ExplicitBlendStatistics Reduce(R::EagerEngine &engine, const R::ExecutionStream &stream,
+        ExplicitBlendStatistics Reduce(R::LocalCompute compute,
                                        Inputs inputs, Outputs outputs, Host host, Device device)
         {
             if (context.device == R::Device::Host())
@@ -70,10 +71,10 @@ namespace DNDS::Cauchy
                     NumericalStatus status;
                 };
                 const auto result = std::make_shared<Result>();
-                R::SubmitArrayBatch(engine, stream, [result, host](auto, auto input, auto output)
-                                    { host(input, output, result->blend, result->status); }, std::move(inputs), std::move(outputs));
-                engine.Synchronize();
-                RequireNumericalSuccess(result->status, "explicit-stage operator");
+                compute.SubmitArrayBatch([result, host](auto, auto input, auto output)
+                                         { host(input, output, result->blend, result->status); }, std::move(inputs), std::move(outputs));
+                compute.Record().WaitHost();
+                CheckLocalNumericalStatus(result->status, "explicit-stage operator");
                 return result->blend;
             }
 #ifdef DNDS_USE_CUDA
@@ -84,13 +85,13 @@ namespace DNDS::Cauchy
                 partial.SetName("time-stage/reduction/partials", DNDS_ALLOCATION_SITE());
                 summary.SetName("time-stage/reduction/summary", DNDS_ALLOCATION_SITE());
             }
-            R::SubmitArrayBatch(engine, stream, [device](auto context, auto input, auto output, auto scratch, auto value)
-                                { device(context, input, output, scratch, value); }, std::move(inputs), std::move(outputs), std::make_tuple(R::WriteAs<R::FixedRows<1>>(partial), R::WriteAs<R::FixedRows<1>>(summary)));
-            engine.Synchronize();
+            compute.SubmitArrayBatch([device](auto context, auto input, auto output, auto scratch, auto value)
+                                     { device(context, input, output, scratch, value); }, std::move(inputs), std::move(outputs), std::make_tuple(R::WriteAs<R::FixedRows<1>>(partial), R::WriteAs<R::FixedRows<1>>(summary)));
+            compute.Record().WaitHost();
             const auto hostSummary = summary.To(R::Device::Host(), context);
             const auto read = hostSummary.Read();
             const auto value = read.View<R::FixedRows<1>>()(0, 0);
-            RequireNumericalSuccess(value.status, "explicit-stage operator");
+            CheckLocalNumericalStatus(value.status, "explicit-stage operator");
             return value.blend;
 #else
             DNDS_check_throw_info(false, "CUDA time-stage operators are not compiled");
@@ -100,25 +101,26 @@ namespace DNDS::Cauchy
     };
     TimeStageOperators::TimeStageOperators(CFV::FiniteVolumePlan geometry, R::ExecutionContext context)
         : _data(std::make_shared<Data>(std::move(geometry), context)) {}
-    real TimeStageOperators::MinimumStableStep(R::EagerEngine &engine, const R::ExecutionStream &stream,
+    real TimeStageOperators::MinimumStableStep(R::LocalCompute compute,
                                                const R::Array<real> &spectral, real cfl) const
     {
         const auto retained = _data;
-        DNDS_check_throw_info(engine.Owns(stream) && stream.Context().device == retained->context.device &&
-                                  (retained->context.device == R::Device::Host() || stream.Context().stream == retained->context.stream) && spectral.GetDevice() == retained->context.device &&
+        DNDS_check_throw_info(compute.Context().device == retained->context.device &&
+                                  (retained->context.device == R::Device::Host() || compute.Context().stream == retained->context.stream) && spectral.GetDevice() == retained->context.device &&
                                   spectral.RowCount() == retained->geometry.NumCell() && !spectral.Layout().IsVariable() && spectral.Layout().Width() == 1 &&
                                   std::isfinite(cfl) && cfl > 0,
                               "invalid CFL operator stream, spectral field or control");
-        const auto geometry = std::make_shared<CFV::FiniteVolumeRead>(retained->geometry.AcquireRead(stream.Context()));
+        const auto geometry = std::make_shared<CFV::FiniteVolumeRead>(retained->geometry.AcquireRead(compute.Context()));
         Inputs inputs{R::ReadAs<R::UniformTableRows>(spectral)};
-        if (stream.Context().device == R::Device::Host())
+        if (compute.Context().device == R::Device::Host())
         {
             const auto result = std::make_shared<NumericalResult<real>>(std::numeric_limits<real>::max());
-            R::SubmitArrayBatch(engine, stream, [geometry, result, cfl](auto, auto input, auto)
-                                { *result = geometry->VisitCells([&](auto cells)
-                                                                 { return CPU::MinimumStableStep(input[0], cells, cfl); }); }, std::move(inputs), Outputs{});
-            engine.Synchronize();
-            return RequireNumericalSuccess(*result, "MinimumStableStep");
+            compute.SubmitArrayBatch([geometry, result, cfl](auto, auto input, auto)
+                                     { *result = geometry->VisitCells([&](auto cells)
+                                                                      { return CPU::MinimumStableStep(input[0], cells, cfl); }); }, std::move(inputs), Outputs{});
+            compute.Record().WaitHost();
+            CheckLocalNumericalStatus(result->status, "MinimumStableStep");
+            return result->value;
         }
 #ifdef DNDS_USE_CUDA
         if (!retained->stepSummary.RowCount())
@@ -130,26 +132,26 @@ namespace DNDS::Cauchy
             retained->stepIdentity.SetName("physical-step/CFL/identity", DNDS_ALLOCATION_SITE());
             retained->stepSummary.SetName("physical-step/CFL/summary", DNDS_ALLOCATION_SITE());
         }
-        R::SubmitArrayBatch(engine, stream, [geometry, cfl](auto context, auto input, auto, auto identity, auto value)
-                            { geometry->VisitCells([&](auto cells)
-                                                   { return CUDA::MinimumStableStep(context, Table(input[0]), cells, cfl, identity, value); }); }, std::move(inputs), Outputs{}, std::make_tuple(R::ReadAs<R::FixedRows<1>>(retained->stepIdentity), R::WriteAs<R::FixedRows<1>>(retained->stepSummary)));
-        engine.Synchronize();
-        const auto host = retained->stepSummary.To(R::Device::Host(), stream.Context());
+        compute.SubmitArrayBatch([geometry, cfl](auto context, auto input, auto, auto identity, auto value)
+                                 { geometry->VisitCells([&](auto cells)
+                                                        { return CUDA::MinimumStableStep(context, Table(input[0]), cells, cfl, identity, value); }); }, std::move(inputs), Outputs{}, std::make_tuple(R::ReadAs<R::FixedRows<1>>(retained->stepIdentity), R::WriteAs<R::FixedRows<1>>(retained->stepSummary)));
+        compute.Record().WaitHost();
+        const auto host = retained->stepSummary.To(R::Device::Host(), compute.Context());
         const auto read = host.Read();
         const auto value = read.View<R::FixedRows<1>>()(0, 0);
-        RequireNumericalSuccess(value.firstInvalid < 0 ? NumericalStatus{} : NumericalStatus{NumericalError::InvalidState, 1, value.firstInvalid}, "MinimumStableStep");
+        CheckLocalNumericalStatus(value.firstInvalid < 0 ? NumericalStatus{} : NumericalStatus{NumericalError::InvalidState, 1, value.firstInvalid}, "MinimumStableStep");
         return value.value;
 #else
         DNDS_check_throw_info(false, "CUDA physical-step operators are not compiled");
         return 0;
 #endif
     }
-    PhysicalStepLimit TimeStageOperators::LimitPhysicalStep(R::EagerEngine &engine, const R::ExecutionStream &stream,
+    PhysicalStepLimit TimeStageOperators::LimitPhysicalStep(R::LocalCompute compute,
                                                             const EquationDofs &mean, const EquationDofs &residual, AdmissibilityPolicy policy,
                                                             real dt, real relax, real scale, int power) const
     {
-        _data->Check(engine, stream, mean, {dt, 0, 1});
-        _data->Check(engine, stream, residual, {dt, 0, 1});
+        _data->Check(compute, mean, {dt, 0, 1});
+        _data->Check(compute, residual, {dt, 0, 1});
         mean.RequireCompatible(residual);
         EquationDofOperations::RequireDistinct(mean, residual);
         const auto thermal = policy.View().thermal;
@@ -177,7 +179,7 @@ namespace DNDS::Cauchy
                                   "physical-step policy coefficients are missing or invalid");
         Inputs inputs;
         const auto u = AddInput(mean, inputs), r = AddInput(residual, inputs);
-        const auto geometry = std::make_shared<CFV::FiniteVolumeRead>(_data->geometry.AcquireRead(stream.Context()));
+        const auto geometry = std::make_shared<CFV::FiniteVolumeRead>(_data->geometry.AcquireRead(compute.Context()));
         const auto host = [geometry, u, r, policy, dt, relax, scale, power](auto input, auto, auto &blend, auto &status)
         {
             const auto mean = u.Components<const real>(input), residual = r.Components<const real>(input);
@@ -198,23 +200,23 @@ namespace DNDS::Cauchy
 #else
         const auto device = [] {};
 #endif
-        const auto result = _data->Reduce(engine, stream, std::move(inputs), {}, host, device);
+        const auto result = _data->Reduce(compute, std::move(inputs), {}, host, device);
         return {dt, result.limited, result.alpha, false};
     }
-    ExplicitBlendStatistics TimeStageOperators::MeasureBlend(R::EagerEngine &engine, const R::ExecutionStream &stream,
+    ExplicitBlendStatistics TimeStageOperators::MeasureBlend(R::LocalCompute compute,
                                                              const EquationDofs &initial, const EquationDofs &stage, const EquationDofs &high, const EquationDofs &low,
                                                              ThermalBounds bounds, ExplicitStageCoefficients c) const
     {
         for (const auto *state : {&initial, &stage, &high, &low})
         {
-            _data->Check(engine, stream, *state, c);
+            _data->Check(compute, *state, c);
             stage.RequireCompatible(*state);
             DNDS_check_throw_info(state->ComponentNumber() == 5, "explicit conservative blend requires flow5");
             (void)state->CoupledField();
         }
         Inputs inputs;
         const auto a = AddInput(initial, inputs), u = AddInput(stage, inputs), h = AddInput(high, inputs), l = AddInput(low, inputs);
-        const auto geometry = std::make_shared<CFV::FiniteVolumeRead>(_data->geometry.AcquireRead(stream.Context()));
+        const auto geometry = std::make_shared<CFV::FiniteVolumeRead>(_data->geometry.AcquireRead(compute.Context()));
         const auto host = [geometry, a, u, h, l, bounds, c](auto input, auto, auto &blend, auto &status)
         {
             const auto result = geometry->VisitCells([&](auto cells)
@@ -232,15 +234,15 @@ namespace DNDS::Cauchy
 #else
         const auto device = [] {};
 #endif
-        return _data->Reduce(engine, stream, std::move(inputs), {}, host, device);
+        return _data->Reduce(compute, std::move(inputs), {}, host, device);
     }
-    void TimeStageOperators::UpdateFlow(R::EagerEngine &engine, const R::ExecutionStream &stream,
+    void TimeStageOperators::UpdateFlow(R::LocalCompute compute,
                                         const EquationDofs &initial, const EquationDofs &rhs, EquationDofs &stage,
                                         OptionalRef<const EquationDofs> low, real alpha, ExplicitStageCoefficients c) const
     {
         for (const auto *state : {&initial, &rhs, static_cast<const EquationDofs *>(&stage)})
         {
-            _data->Check(engine, stream, *state, c);
+            _data->Check(compute, *state, c);
             DNDS_check_throw_info(state->ComponentNumber() == 5, "explicit flow update requires flow5");
             (void)state->CoupledField();
         }
@@ -248,7 +250,7 @@ namespace DNDS::Cauchy
         DNDS_check_throw_info(alpha >= 0 && alpha <= 1 && (low || alpha == 1), "explicit flux blend lacks low residual or has invalid alpha");
         if (low)
         {
-            _data->Check(engine, stream, *low, c);
+            _data->Check(compute, *low, c);
             stage.RequireCompatible(*low);
             (void)low->CoupledField();
             EquationDofOperations::RequireDistinct(*low, stage);
@@ -257,9 +259,9 @@ namespace DNDS::Cauchy
         Outputs outputs;
         const auto a = AddInput(initial, inputs), r = AddInput(rhs, inputs), y = AddOutput(stage, outputs, true);
         const auto l = low ? std::optional(AddInput(*low, inputs)) : std::nullopt;
-        const auto geometry = std::make_shared<CFV::FiniteVolumeRead>(_data->geometry.AcquireRead(stream.Context()));
-        R::SubmitArrayBatch(engine, stream, [geometry, a, r, y, l, alpha, c](auto context, auto input, auto output)
-                            {
+        const auto geometry = std::make_shared<CFV::FiniteVolumeRead>(_data->geometry.AcquireRead(compute.Context()));
+        compute.SubmitArrayBatch([geometry, a, r, y, l, alpha, c](auto context, auto input, auto output)
+                                 {
             if (context.device == R::Device::Host())
                 geometry->VisitCells([&](auto cells) { return CPU::UpdateExplicitFlow(input[a.firstSlot], input[r.firstSlot], l ? input[l->firstSlot] : Read{}, output[y.firstSlot],
                     cells, c.dt, c.historyWeight, c.stageWeight, alpha); });
@@ -272,13 +274,13 @@ namespace DNDS::Cauchy
                 DNDS_check_throw_info(false, "CUDA time-stage operators are not compiled");
 #endif
             } }, std::move(inputs), std::move(outputs));
-        engine.Synchronize(); // explicit stage acceptance is the next host decision
+        compute.Record().WaitHost(); // explicit stage acceptance is the next host decision
     }
-    void TimeStageOperators::UpdateExtended(R::EagerEngine &engine, const R::ExecutionStream &stream,
+    void TimeStageOperators::UpdateExtended(R::LocalCompute compute,
                                             const EquationDofs &initial, const EquationDofs &rhs, EquationDofs &stage, RANSStateView rans, ExplicitStageCoefficients c) const
     {
         for (const auto *state : {&initial, &rhs, static_cast<const EquationDofs *>(&stage)})
-            _data->Check(engine, stream, *state, c);
+            _data->Check(compute, *state, c);
         _data->CheckInputs(initial, rhs, stage);
         DNDS_check_throw_info(stage.Schema().blocks.front().name == "flow", "explicit update requires flow before scalar repair");
         index ransComponents = 0;
@@ -289,7 +291,7 @@ namespace DNDS::Cauchy
         Inputs inputs;
         Outputs outputs;
         const auto a = AddInput(initial, inputs), r = AddInput(rhs, inputs), y = AddOutput(stage, outputs, true);
-        const auto geometry = std::make_shared<CFV::FiniteVolumeRead>(_data->geometry.AcquireRead(stream.Context()));
+        const auto geometry = std::make_shared<CFV::FiniteVolumeRead>(_data->geometry.AcquireRead(compute.Context()));
         const auto host = [geometry, a, r, y, rans, c](auto input, auto output, auto &, NumericalStatus &status)
         {
             const Binding::ReadBlocks base{a, input}, rhs{r, input};
@@ -314,6 +316,6 @@ namespace DNDS::Cauchy
 #else
         const auto device = [] {};
 #endif
-        _data->Reduce(engine, stream, std::move(inputs), std::move(outputs), host, device);
+        _data->Reduce(compute, std::move(inputs), std::move(outputs), host, device);
     }
 }

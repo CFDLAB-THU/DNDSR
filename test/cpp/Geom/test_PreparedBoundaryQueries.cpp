@@ -158,6 +158,43 @@ namespace
     }
 }
 
+TEST_CASE("Batched boundary workers preserve exact ties, parity and request counts")
+{
+    const DNDS::MPIInfo mpi(MPI_COMM_WORLD);
+    Fixture fixture(mpi, Shape::Square);
+    const auto source = G::ReadBoundaryCGNS(mpi, fixture.path, fixture.Options(G::BoundaryDistribution::ReaderOwned));
+    for (auto backend : {G::BoundingBoxBackend::Native, G::BoundingBoxBackend::CGAL})
+    {
+        G::BoundaryQuerySettings settings;
+        settings.localIndex = backend;
+        const auto prepared = G::PreparedBoundaryQueries::Prepare(source, source.DistributionContext(), settings);
+        // All geometric work belongs to the reader. Only the last rank
+        // originates queries, including when it has no local geometry.
+        const size_t rows = mpi.rank == mpi.size - 1 ? 137 : 0;
+        const auto sample = Point(.5, .5);
+        G::BoundaryQueryCounters one, many;
+        const auto first = prepared.NearestWithin(std::vector<G::BoundaryNearestQuery>(rows ? 1 : 0, {23, sample, 1}), &one);
+        const auto hits = prepared.NearestWithin(std::vector<G::BoundaryNearestQuery>(rows, {23, sample, 1}), &many);
+        CheckBounds(many, settings);
+        CHECK(many.localCandidates == 137 * one.localCandidates);
+        CHECK(many.exactPrimitiveTests == 137 * one.exactPrimitiveTests);
+        REQUIRE(hits.size() == rows);
+        if (rows)
+        {
+            REQUIRE(first.front());
+            for (const auto &hit : hits)
+            {
+                REQUIRE(hit);
+                CHECK(hit->primitive.id == first.front()->primitive.id);
+                CHECK(hit->closest.Point().CanonicalEncoding() == "1/2\n0\n0\n");
+            }
+        }
+        const auto sides = prepared.ClassifyPoints(std::vector<G::BoundaryPointQuery>(rows, {23, sample, 0}), &many);
+        CheckBounds(many, settings);
+        CHECK(sides == std::vector<G::BoundaryPointRelation>(rows, G::BoundaryPointRelation::Inside));
+    }
+}
+
 TEST_CASE("Prepared boundary bounded collectives retain exact square decisions and nearest ties")
 {
     const DNDS::MPIInfo mpi(MPI_COMM_WORLD);
@@ -180,16 +217,17 @@ TEST_CASE("Prepared boundary bounded collectives retain exact square decisions a
                 // Every rank issues work: reader-owned geometry exercises the
                 // P-to-one receive bound, including an otherwise empty rank.
                 for (unsigned axis = 0; axis < 2; ++axis)
-                    for (const auto &sample : std::vector<std::pair<Q::GeometryPoint, G::BoundaryPointRelation>>{
-                             {Point(.5, .5), G::BoundaryPointRelation::Inside},
-                             {Point(0, .5), G::BoundaryPointRelation::Boundary},
-                             {Point(1, 1), G::BoundaryPointRelation::Boundary},
-                             {Point(2, .5), G::BoundaryPointRelation::Outside},
-                             {Q::GeometryPoint::FromCanonicalEncoding("1/3\n1/3\n0\n"), G::BoundaryPointRelation::Inside}})
-                    {
-                        queries.push_back({23, sample.first, axis});
-                        expected.push_back(sample.second);
-                    }
+                    for (int direction : {-1, 1})
+                        for (const auto &sample : std::vector<std::pair<Q::GeometryPoint, G::BoundaryPointRelation>>{
+                                 {Point(.5, .5), G::BoundaryPointRelation::Inside},
+                                 {Point(0, .5), G::BoundaryPointRelation::Boundary},
+                                 {Point(1, 1), G::BoundaryPointRelation::Boundary},
+                                 {Point(2, .5), G::BoundaryPointRelation::Outside},
+                                 {Q::GeometryPoint::FromCanonicalEncoding("1/3\n1/3\n0\n"), G::BoundaryPointRelation::Inside}})
+                        {
+                            queries.push_back({23, sample.first, axis, direction});
+                            expected.push_back(sample.second);
+                        }
                 G::BoundaryQueryCounters counts;
                 CHECK(prepared.ClassifyPoints(queries, &counts) == expected);
                 CheckBounds(counts, settings);

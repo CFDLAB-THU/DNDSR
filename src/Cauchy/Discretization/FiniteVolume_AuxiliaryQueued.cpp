@@ -170,6 +170,11 @@ namespace DNDS::Cauchy
                     result.cartesianLengthKeys = view.metric.Geometry().mesh.cellKeys;
                     result.cartesianLengthSide = view.metric.worldExtentFactor * view.metric.Geometry().mesh.root.side;
                     result.cartesianLevelColumn = data->metrics.Dimension();
+                }
+                else if (view.metric.active)
+                {
+                    result.activity={view.metric.active,nullptr,view.metric.NumCellProc(),1,1,nullptr,R::RowLayoutKind::Table,owner.Device()};
+                    result.hasActivity=true;
                 } });
             return result;
         }
@@ -246,7 +251,7 @@ namespace DNDS::Cauchy
             const auto pin = shared_from_this();
             R::SubmitArrays(engine, stream, [pin](R::ExecutionContext context, auto means, auto faces, auto partial, auto result)
                             { CUDA::ReduceNumericalStatus(context, means, faces, partial, result); }, R::ReadAs<R::FixedRows<1>>(scratch->meanStatus), R::ReadAs<R::FixedRows<1>>(scratch->faceStatus), R::WriteAs<R::FixedRows<1>>(scratch->partial), R::WriteAs<R::FixedRows<1>>(scratch->result));
-            for (const auto *array : AuxiliaryDetail::EquationAuxiliaryArrays(buffers))
+            for (auto array : AuxiliaryDetail::EquationAuxiliaryArrays(buffers))
                 if (array)
                     outputs.emplace_back(*array);
         }
@@ -311,7 +316,7 @@ namespace DNDS::Cauchy
         DNDS_check_throw_info(s.phase == 0 && s.boundaryPending, "auxiliary boundary is not pending");
         s.owner.ValidateBoundaryInputs(input, s.time);
         DNDS_check_throw_info(input.QuadratureValues().Device() == s.owner.Device(), "auxiliary boundary device differs");
-        for (const auto *array : AuxiliaryDetail::EquationAuxiliaryArrays(s.buffers))
+        for (auto array : AuxiliaryDetail::EquationAuxiliaryArrays(s.buffers))
             if (array)
                 FiniteVolumeDetail::RequireDistinctBoundaryOutput(*array, input);
         s.boundary = input;

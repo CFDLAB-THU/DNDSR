@@ -35,12 +35,12 @@ namespace DNDS::CFV
             result._device = device;
             return result;
         }
-        DNDS_DEVICE_CALLABLE index ParentCount() const { return _parents; }
-        DNDS_DEVICE_CALLABLE Index TotalSamples() const { return _parents * _pointsPerParent; }
-        DNDS_DEVICE_CALLABLE Index Begin(index row) const { return Index(row) * _pointsPerParent; }
-        DNDS_DEVICE_CALLABLE Index End(index row) const { return Index(row + 1) * _pointsPerParent; }
-        DNDS_DEVICE_CALLABLE Index RowSize(index) const { return _pointsPerParent; }
-        DNDS_DEVICE_CALLABLE Runtime::Device Residency() const { return _device; }
+        DNDS_HD_INLINE index ParentCount() const { return _parents; }
+        DNDS_HD_INLINE Index TotalSamples() const { return _parents * _pointsPerParent; }
+        DNDS_HD_INLINE Index Begin(index row) const { return Index(row) * _pointsPerParent; }
+        DNDS_HD_INLINE Index End(index row) const { return Index(row + 1) * _pointsPerParent; }
+        DNDS_HD_INLINE Index RowSize(index) const { return _pointsPerParent; }
+        DNDS_HD_INLINE Runtime::Device Residency() const { return _device; }
         void ValidateDevice(Runtime::Device expected) const
         {
             DNDS_check_throw_info(expected.IsValid(), "invalid quadrature execution placement");
@@ -78,14 +78,14 @@ namespace DNDS::CFV
             result._device = device;
             return result;
         }
-        DNDS_DEVICE_CALLABLE index ParentCount() const { return _prefixLength ? _prefixLength - 1 : 0; }
-        DNDS_DEVICE_CALLABLE Index TotalSamples() const { return _prefixLength ? _offsets[_prefixLength - 1] : 0; }
-        DNDS_DEVICE_CALLABLE Index Begin(index row) const { return _offsets[row]; }
-        DNDS_DEVICE_CALLABLE Index End(index row) const { return _offsets[row + 1]; }
-        DNDS_DEVICE_CALLABLE Index RowSize(index row) const { return End(row) - Begin(row); }
-        DNDS_DEVICE_CALLABLE Runtime::Device Residency() const { return _device; }
-        DNDS_DEVICE_CALLABLE index PrefixLength() const { return _prefixLength; }
-        DNDS_DEVICE_CALLABLE const Index *Offsets() const { return _offsets; }
+        DNDS_HD_INLINE index ParentCount() const { return _prefixLength ? _prefixLength - 1 : 0; }
+        DNDS_HD_INLINE Index TotalSamples() const { return _prefixLength ? _offsets[_prefixLength - 1] : 0; }
+        DNDS_HD_INLINE Index Begin(index row) const { return _offsets[row]; }
+        DNDS_HD_INLINE Index End(index row) const { return _offsets[row + 1]; }
+        DNDS_HD_INLINE Index RowSize(index row) const { return End(row) - Begin(row); }
+        DNDS_HD_INLINE Runtime::Device Residency() const { return _device; }
+        DNDS_HD_INLINE index PrefixLength() const { return _prefixLength; }
+        DNDS_HD_INLINE const Index *Offsets() const { return _offsets; }
         void ValidateDevice(Runtime::Device expected) const
         {
             DNDS_check_throw_info(expected.IsValid(), "invalid quadrature execution placement");
@@ -227,10 +227,10 @@ namespace DNDS::CFV
         T *data = nullptr;
         LayoutView layout{};
         Runtime::Device device = Runtime::Device::Unspecified();
-        DNDS_DEVICE_CALLABLE index RowCount() const { return layout.ParentCount(); }
-        DNDS_DEVICE_CALLABLE index RowSize(index row) const { return layout.RowSize(row); }
-        DNDS_DEVICE_CALLABLE T &operator()(index row, index q) const { return data[layout.Begin(row) + q]; }
-        DNDS_DEVICE_CALLABLE SpanView<T, false> operator[](index row) const { return {data + layout.Begin(row), RowSize(row)}; }
+        DNDS_HD_INLINE index RowCount() const { return layout.ParentCount(); }
+        DNDS_HD_INLINE index RowSize(index row) const { return layout.RowSize(row); }
+        DNDS_HD_INLINE T &operator()(index row, index q) const { return data[layout.Begin(row) + q]; }
+        DNDS_HD_INLINE SpanView<T, false> operator[](index row) const { return {data + layout.Begin(row), RowSize(row)}; }
         void ValidateDevice(Runtime::Device expected) const
         {
             layout.ValidateDevice(expected);
@@ -257,11 +257,11 @@ namespace DNDS::CFV
         index rows = 0;
         Runtime::Device device = Runtime::Device::Unspecified();
         index uniformWidth = 0;
-        DNDS_DEVICE_CALLABLE index RowCount() const { return rows; }
-        DNDS_DEVICE_CALLABLE index Begin(index row) const { return offsets ? offsets[row] : row * uniformWidth; }
-        DNDS_DEVICE_CALLABLE index RowSize(index row) const { return offsets ? offsets[row + 1] - offsets[row] : uniformWidth; }
-        DNDS_DEVICE_CALLABLE T &operator()(index row, index q) const { return data[Begin(row) + q]; }
-        DNDS_DEVICE_CALLABLE SpanView<T, false> operator[](index row) const { return {data + Begin(row), RowSize(row)}; }
+        DNDS_HD_INLINE index RowCount() const { return rows; }
+        DNDS_HD_INLINE index Begin(index row) const { return offsets ? offsets[row] : row * uniformWidth; }
+        DNDS_HD_INLINE index RowSize(index row) const { return offsets ? offsets[row + 1] - offsets[row] : uniformWidth; }
+        DNDS_HD_INLINE T &operator()(index row, index q) const { return data[Begin(row) + q]; }
+        DNDS_HD_INLINE SpanView<T, false> operator[](index row) const { return {data + Begin(row), RowSize(row)}; }
         void ValidateDevice(Runtime::Device expected) const
         {
             DNDS_check_throw_info(expected.IsValid() && rows >= 0, "invalid quadrature scalar view");

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Cauchy Domain Operators"
+  short_description: "Build rank-local operators and coordinate domain exchanges"
+  default_prompt: "Use $cauchy-domain-operator to implement or review a DNDSR domain operator and verify its multidomain communication schedule."

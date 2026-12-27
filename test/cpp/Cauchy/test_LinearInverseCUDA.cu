@@ -21,7 +21,7 @@ TEST_CASE("Queued CUDA diagonal SVD and scalar inverses match native CPU actions
     const auto stream = engine.CreateStream(std::make_shared<R::CUDALauncher>(0));
     const auto context = stream.Context();
     for (I rows : {I(0), I(131)})
-        for (int width : {5, 6, 7})
+        for (int width : {4, 5, 6, 7})
             for (auto mode : {C::DiagonalStorage::Entries, C::DiagonalStorage::Block})
                 for (int refinement : {0, 2})
                     for (auto kernel : {C::CUDADiagonalInverse::BatchedSVD, C::CUDADiagonalInverse::GuardedLU})
@@ -259,7 +259,7 @@ TEST_CASE("Queued inverses preserve independent diagonal and inverse matrix layo
     R::EagerEngine engine;
     const auto stream = engine.CreateStream(std::make_shared<R::CUDALauncher>(0));
     const auto context = stream.Context();
-    for (int width : {5, 6, 7})
+    for (int width : {4, 5, 6, 7})
         for (const auto diagonalLayout : {A::MatrixTableLayout::AoS, A::MatrixTableLayout::SoA, A::MatrixTableLayout::AoSoA32})
             for (const auto kernel : {C::CUDADiagonalInverse::BatchedSVD, C::CUDADiagonalInverse::GuardedLU})
             {

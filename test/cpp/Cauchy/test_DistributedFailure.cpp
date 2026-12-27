@@ -15,6 +15,9 @@ int main(int argc, char **argv)
         DNDS_check_throw_info(mpi.size >= 2, "failure fixture needs at least two ranks");
         if (mode == "factory")
         {
+            // Match the CLI and pyCauchy controller. The peer is deliberately
+            // stranded in the callback, so a recoverable group vote is unsafe.
+            const DNDS::MPI::SolverFailureScope solverFailures(mpi.comm);
             auto config = DNDS::Cauchy::SimulationConfig::ResolveCollective(DNDS::Cauchy::Json::object(), mpi.comm);
             DNDS::Cauchy::Simulation simulation(config, mpi.comm, [&](auto, const auto &, const auto &) -> DNDS::ssp<DNDS::Geom::UnstructuredMesh>
                                                 {

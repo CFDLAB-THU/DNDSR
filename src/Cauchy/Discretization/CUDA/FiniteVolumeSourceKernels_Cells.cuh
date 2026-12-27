@@ -7,7 +7,7 @@
 namespace DNDS::Cauchy::CUDA::Detail
 {
     template <int Width>
-    DNDS_DEVICE_CALLABLE auto CompactSourceRows(SourceInput input)
+    DNDS_HD_INLINE auto CompactSourceRows(const SourceInput &input)
     {
         return Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::FixedRows<Width, Width>>{
             input.data, nullptr, input.rows, Width, Width, nullptr, Runtime::RowLayoutKind::Table, input.device};

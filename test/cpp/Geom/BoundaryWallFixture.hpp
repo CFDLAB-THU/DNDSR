@@ -27,7 +27,7 @@ namespace BoundaryWallTest
         std::string path;
         DNDS::Geom::BoundaryCGNSOptions options;
         Fixture(DNDS::MPIInfo communicator, int dimension, const std::vector<Box> &boxes,
-                bool quads = false, double warp = 0) : mpi(communicator)
+                bool quads = false, double warp = 0, double notchOuter = 0, bool openNotchBase = false) : mpi(communicator)
         {
             long long pid = getpid();
             MPI_Bcast(&pid, 1, MPI_LONG_LONG, 0, mpi.comm);
@@ -90,6 +90,35 @@ namespace BoundaryWallTest
                                             connectivity.push_back(face[vertex]);
                                     }
                                 }
+                        if (notchOuter > 0)
+                        {
+                            DNDS_check_throw_info(!quads, "notched wall fixture uses segments and triangles");
+                            points = {{0,0,0},{notchOuter,0,0},{notchOuter,5,0},{4,5,0},
+                                      {4,1,0},{2,1,0},{2,5,0},{0,5,0}};
+                            connectivity.clear();
+                            if (dimension == 3)
+                            {
+                                for (int i = 0; i < 8; ++i)
+                                    points.emplace_back(points[i].x(), points[i].y(), 2.);
+                                constexpr int triangles[][3] = {{1,2,5},{1,5,6},{2,3,5},{3,4,5},{1,6,8},{6,7,8}};
+                                for (const auto &t : triangles)
+                                {
+                                    for (int j = 2; j >= 0; --j) connectivity.push_back(t[j]);
+                                    for (int j = 0; j < 3; ++j) connectivity.push_back(8+t[j]);
+                                }
+                            }
+                            // A supplied half-wall fixture has no physical
+                            // segment between the two bottom seam vertices.
+                            DNDS_check_throw_info(!openNotchBase || dimension == 2, "open notched fixture is 2D");
+                            for (cgsize_t a = openNotchBase ? 2 : 1; a <= 8; ++a)
+                            {
+                                const cgsize_t b = a%8+1;
+                                if (dimension == 2)
+                                    connectivity.insert(connectivity.end(), {a,b});
+                                else
+                                    connectivity.insert(connectivity.end(), {a,b,b+8,a,b+8,a+8});
+                            }
+                        }
                         if (box.reverse)
                             for (size_t cell = 0; cell < connectivity.size(); cell += size_t(nodes))
                                 std::reverse(connectivity.begin() + cell, connectivity.begin() + cell + size_t(nodes));

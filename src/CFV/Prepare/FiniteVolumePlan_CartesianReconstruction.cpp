@@ -1,4 +1,9 @@
 #include "CFV/Detail/CartesianReconstruction.hpp"
+#include "CFV/Detail/ReconstructionPreparation.hpp"
+#include "CFV/Detail/InverseSummaries.hpp"
+#include "CFV/Transition/DerivedDataTransfer.hpp"
+#include "DNDS/MPI/CollectiveStage.hpp"
+#include "CFV/Detail/PrepareImmersedRows.hpp"
 #include "CFV/Detail/CartesianRadialReconstructionKernels.hpp"
 #include "DNDS/Core/Permutation.hpp"
 #include "Geom/Setup/RecordBatch.hpp"
@@ -12,23 +17,62 @@ namespace DNDS::CFV
     {
         auto stage = progress.Stage("VR/CartesianSharedTemplates");
         const auto communication = metrics.Communication();
+        using Preparation = Detail::CartesianOperatorPreparation;
+        Preparation::VR request{std::move(settings), capabilities, packRaw};
+        std::string controls;
+        communication->LocalStage([&]
+                                  { controls = Preparation::DescribeVR(metrics, request); });
+        Geom::Setup::AgreeControl(communication, controls);
         std::shared_ptr<Detail::ReconstructionData> data;
+        Detail::InverseSummaries summaries;
         communication->LocalStage([&]
                                   {
-            metrics.Validate();
-            settings.Validate();
-            DNDS_check_throw_info(metrics.Device() == R::Device::Host(), "prepare Cartesian reconstruction on the host");
-            DNDS_check_throw_info(settings.intOrder == metrics._data->intOrder && settings.intOrder == metrics._data->faceIntOrder,
-                                  "Cartesian reconstruction requires matching cell/face quadrature orders"); });
-        // Exact agreement precedes publication and every transfer; valid but
-        // different rules/weights on adjacent ranks cannot silently coexist.
-        nlohmann::ordered_json controls;
-        communication->LocalStage([&]
-                                  { controls = settings; controls["capabilities"] = capabilities.Mask(); controls["pack_raw_on_host"] = packRaw; });
-        Geom::Setup::AgreeControl(communication, controls.dump());
-        communication->LocalStage([&]
-                                  { std::visit([&](const auto &geometry)
-                                               {
+            data = Preparation::AssembleVR(metrics, request);
+            if (capabilities.inverseDiagnostics)
+            {
+                summaries.Prepare(1);
+                summaries.Add(0, data->inverseDiagnostics);
+            } });
+        summaries.Reduce(communication->Communicator());
+        return VariationalReconstructionPlan(std::move(data));
+    }
+}
+
+namespace DNDS::CFV::Detail
+{
+    namespace R = Runtime;
+    std::string CartesianOperatorPreparation::DescribeVR(const FiniteVolumePlan &metrics, VR &request)
+    {
+        metrics.Validate();
+        auto &settings = request.settings;
+        if (const auto &wall = metrics._data->options.immersed)
+        {
+            DNDS_check_throw_info(!metrics.Axisymmetric() && request.capabilities.sweeps, "immersed reconstruction requires Cartesian sweeps");
+            for (const auto &[zone, bc] : wall->zones)
+                settings.boundaryZoneWeights[zone] = {0, 0, 0, 0};
+        }
+        settings.Validate();
+        DNDS_check_throw_info(metrics.IsCartesian() && metrics.Device() == R::Device::Host(),
+                              "prepare Cartesian reconstruction on the host");
+        DNDS_check_throw_info(settings.intOrder == metrics._data->intOrder && settings.intOrder == metrics._data->faceIntOrder,
+                              "Cartesian reconstruction requires matching cell/face quadrature orders");
+        DNDS_check_throw_info(!request.rebuild || request.rebuild->IsCartesian(), "invalid Cartesian VR transfer");
+        nlohmann::ordered_json controls = settings;
+        controls["capabilities"] = request.capabilities.Mask();
+        controls["pack_raw_on_host"] = request.packRawMatricesOnHost;
+        controls["rebuild"] = bool(request.rebuild);
+        return controls.dump();
+    }
+
+    std::shared_ptr<ReconstructionData> CartesianOperatorPreparation::AssembleVR(
+        const FiniteVolumePlan &metrics, const VR &request)
+    {
+        const auto &settings = request.settings;
+        const auto capabilities = request.capabilities;
+        const bool packRaw = request.packRawMatricesOnHost;
+        std::shared_ptr<ReconstructionData> data;
+        std::visit([&](const auto &geometry)
+                   {
                 using Geometry = std::decay_t<decltype(geometry)>;
                 if constexpr (!std::is_same_v<Geometry, Detail::UnstructuredFiniteVolumeData>)
                 {
@@ -39,8 +83,10 @@ namespace DNDS::CFV
                                     { if constexpr (std::is_same_v<std::decay_t<decltype(view)>, CartesianFiniteVolumeView<dim>>) metric = view; });
                     const auto mesh = metric.mesh;
                     const auto topology = metric.NumericalTopology();
+                    auto sharedCapabilities = capabilities;
+                    if (metrics._data->options.immersed) sharedCapabilities.linearSystem = true;
                     auto payload = std::make_shared<Detail::CartesianReconstructionData>(
-                        Detail::CartesianReconstructionBank<dim>::Build(topology, settings, geometry.faceRule, capabilities,
+                        Detail::CartesianReconstructionBank<dim>::Build(topology, settings, geometry.faceRule, sharedCapabilities,
                                                                        metrics._data->options.wbapMirrorZones, metric.axisymmetric));
                     if (metric.axisymmetric)
                     {
@@ -72,13 +118,14 @@ namespace DNDS::CFV
                             }
                         }
                         const auto palette = payload->radialBoundaryWeights.Read();
+                        const auto weights = Geom::ReadGeometryRows<4>(palette);
                         const bool needsOperator = capabilities.sweeps || capabilities.linearSystem ||
                             capabilities.localPreconditioner || capabilities.inverseDiagnostics;
                         for (index cell = 0; needsOperator && cell < mesh.ownedCells; ++cell)
                             if (topology.IsActive(cell))
                             {
                                 Detail::CartesianRadialReconstructionRow<dim> row;
-                                DNDS_check_throw_info(row.PrepareCell(metric, shared.View(), recipe, palette.View(), cell,
+                                DNDS_check_throw_info(row.PrepareCell(metric, shared.View(), recipe, weights, cell,
                                     capabilities.sweeps || capabilities.localPreconditioner || capabilities.inverseDiagnostics),
                                     "radial Cartesian reconstruction has an invalid/nonconvergent physical operator");
                             }
@@ -88,7 +135,10 @@ namespace DNDS::CFV
                     if (capabilities.sweeps && !metric.axisymmetric)
                     {
                         const auto bankRead = std::get<Detail::CartesianReconstructionBank<dim>>(payload->bank).AcquireRead();
-                        payload->sweeps.emplace(Detail::CartesianSweepStorage::Build(bankRead.View(), topology, settings.storage, packRaw));
+                        if (const auto &wall = metrics._data->options.immersed)
+                            payload->immersed.emplace(Detail::PrepareImmersedModal(topology,*wall,bankRead.View(),settings.svdTolerance,settings.svdAbsoluteTolerance));
+                        payload->sweeps.emplace(Detail::CartesianSweepStorage::Build(bankRead.View(), topology, settings.storage, packRaw,
+                                                                                     payload->immersed ? &*payload->immersed : nullptr));
                     }
                     std::vector<LocalIndex> boundaries;
                     for (index cell = 0; cell < mesh.ownedCells; ++cell)
@@ -122,6 +172,8 @@ namespace DNDS::CFV
                         summary.cells = 0;
                         const auto radialRecipe = payload->radialParameters.Read();
                         const auto radialPalette = payload->radialBoundaryWeights.Read();
+                        const auto recipes = Geom::ReadGeometryRows<1>(radialRecipe);
+                        const auto weights = Geom::ReadGeometryRows<4>(radialPalette);
                         for (index cell = 0; cell < mesh.ownedCells; ++cell)
                         {
                             if (!topology.IsActive(cell)) continue;
@@ -130,7 +182,7 @@ namespace DNDS::CFV
                             if (metric.axisymmetric)
                             {
                                 Detail::CartesianRadialReconstructionRow<dim> row;
-                                DNDS_check_throw_info(row.PrepareCell(metric, view, radialRecipe.View()(0, 0), radialPalette.View(), cell, true),
+                                DNDS_check_throw_info(row.PrepareCell(metric, view, recipes(0, 0), weights, cell, true),
                                     "radial Cartesian inverse diagnostics did not converge");
                                 const auto &diagnostics = row.diagnostics;
                                 spectrum = {diagnostics.modes, diagnostics.rank, diagnostics.relativeCutoff,
@@ -185,26 +237,55 @@ namespace DNDS::CFV
                     payload->boundaryFaces.SetName("CFV/Cartesian/boundaryFaces", DNDS_ALLOCATION_SITE());
                     payload->core.SetName("CFV/Cartesian/coreRows", DNDS_ALLOCATION_SITE());
                     payload->dependent.SetName("CFV/Cartesian/dependentRows", DNDS_ALLOCATION_SITE());
-                    if (capabilities.sweeps || capabilities.linearSystem || capabilities.localPreconditioner)
+                    if (capabilities.sweeps || capabilities.linearSystem || capabilities.localPreconditioner || capabilities.wbap)
                         Detail::PrepareCartesianLaunchDescriptor(metrics, *payload, R::ExecutionContext::Host());
-                } }, metrics._data->payload); });
-        if (capabilities.inverseDiagnostics)
+                } }, metrics._data->payload);
+        return data;
+    }
+
+    std::string CartesianOperatorPreparation::Describe(Input &input)
+    {
+        const auto gradient = DescribeGradient(input);
+        const auto vr = input.vr ? DescribeVR(input.metrics, *input.vr) : std::string{};
+        return nlohmann::ordered_json::array({input.metrics.Dimension(), gradient, vr}).dump();
+    }
+
+    CartesianOperatorPreparation::Result CartesianOperatorPreparation::AssembleLocal(
+        const Input &input, InverseSummaries &summaries, size_t slot)
+    {
+        std::optional<VariationalReconstructionPlan> reconstruction;
+        if (const auto &vr = input.vr)
         {
-            auto &summary = data->inverseDiagnostics;
-            index local[]{summary.cells, summary.filteredCells, summary.discardedModes, summary.rankZeroCells}, global[4]{};
-            const auto comm = metrics.Communicator();
-            MPI::Allreduce(local, global, 4, DNDS_MPI_INDEX, MPI_SUM, comm);
-            real condition = 0;
-            MPI::Allreduce(&summary.maxCondition, &condition, 1, DNDS_MPI_REAL, MPI_MAX, comm);
-            const index candidate = summary.maxCondition == condition && summary.maxConditionCell != UnInitIndex ? summary.maxConditionCell : INT64_MAX;
-            index globalCell = INT64_MAX;
-            MPI::Allreduce(&candidate, &globalCell, 1, DNDS_MPI_INDEX, MPI_MIN, comm);
-            std::array<index, 20> counts{};
-            MPI::Allreduce(summary.rankCounts.data(), counts.data(), int(counts.size()), DNDS_MPI_INDEX, MPI_SUM, comm);
-            summary = {global[0], global[1], global[2], global[3], condition,
-                       globalCell == INT64_MAX ? UnInitIndex : globalCell, counts};
+            auto stage = input.progress.Stage("VR/CartesianSharedTemplates");
+            if (vr->rebuild)
+                vr->rebuild->Record("CFV/Cartesian/VR/operators", 0, false,
+                                    "rebuild bounded shared template palette for destination incidence classes");
+            auto data = AssembleVR(input.metrics, *vr);
+            if (vr->capabilities.inverseDiagnostics)
+                summaries.Add(slot, data->inverseDiagnostics);
+            reconstruction.emplace(VariationalReconstructionPlan(std::move(data)));
         }
-        return VariationalReconstructionPlan(std::move(data));
+        auto stage = input.progress.Stage("FV/CartesianGradientTemplates");
+        return {AssembleGradient(input), std::move(reconstruction)};
+    }
+
+    std::vector<std::optional<CartesianOperatorPreparation::Result>> CartesianOperatorPreparation::Build(
+        const MPIInfo &control, const std::vector<std::optional<Input>> &slots)
+    {
+        std::vector<std::optional<ReconstructionPreparation::Input>> sweeps;
+        std::vector<std::optional<Result>> result;
+        MPI::LocalStage(control, [&]
+                        {
+            sweeps.resize(slots.size());
+            result.resize(slots.size());
+            for (const auto &slot : slots)
+                if (slot)
+                    DNDS_check_throw_info(slot->metrics.IsCartesian(), "Cartesian gradients require a tree"); });
+        auto plans = ReconstructionPreparation::BuildOperators(control, sweeps, slots);
+        for (size_t i = 0; i < plans.size(); ++i)
+            if (auto &gradient = plans[i].gradient)
+                result[i].emplace(Result{std::move(*gradient), std::move(plans[i].reconstruction)});
+        return result;
     }
 }
 
@@ -370,7 +451,7 @@ namespace DNDS::CFV::Detail
                 auto shallow = std::make_shared<CartesianReconstructionData>(source);
                 if (changeRetention)
                     shallow->hostSource.reset();
-                if (sharedMetrics && (capabilities.sweeps || capabilities.linearSystem || capabilities.localPreconditioner))
+                if (sharedMetrics && (capabilities.sweeps || capabilities.linearSystem || capabilities.localPreconditioner || capabilities.wbap))
                     PrepareCartesianLaunchDescriptor(metrics, *shallow, context);
                 payload = std::move(shallow);
             }
@@ -383,6 +464,8 @@ namespace DNDS::CFV::Detail
             std::visit([&](const auto &bank)
                        { placed = std::make_shared<CartesianReconstructionData>(bank.Placed(device, context)); }, source.bank);
             placed->sweepPrecision = options.matrixPrecision;
+            if (source.immersed)
+                placed->immersed = source.immersed->Placed(device, context);
             if (source.radialParameters.RowCount())
             {
                 auto parameters = source.radialParameters.Clone();
@@ -409,7 +492,7 @@ namespace DNDS::CFV::Detail
             placed->identityAxes = source.identityAxes;
             if (options.retainHostPayloads)
                 placed->hostSource = data;
-            if (capabilities.sweeps || capabilities.linearSystem || capabilities.localPreconditioner)
+            if (capabilities.sweeps || capabilities.linearSystem || capabilities.localPreconditioner || capabilities.wbap)
                 PrepareCartesianLaunchDescriptor(metrics, *placed, context);
             payload = std::move(placed);
         }

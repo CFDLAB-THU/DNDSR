@@ -208,7 +208,7 @@ namespace DNDS::Geom
             std::optional<Runtime::Array<index>> globals;
             FieldTransferDetail::LocalStage(mesh.mpi, communication, [&]
                                             {
-                MeshAdjacencyRead read(Adj::Cell2Cell, cells, cells, Adj_PointToLocal, pair.owned, &pair.ghost);
+                MeshAdjacencyRead read(Adj::Cell2Cell, cells, cells, Adj_PointToLocal, pair.owned, std::cref(pair.ghost));
                 Runtime::RowBuilder rows(size_t(cells.NumOwned()), sizeof(index));
                 for (index row = 0; row < cells.NumOwned(); ++row)
                 {

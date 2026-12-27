@@ -13,6 +13,12 @@
 #include <vector>
 #ifdef DNDS_USE_AMGX
 #    include DNDS_AMGX_C_HEADER
+#    if defined(__GNUC__) && !defined(_WIN32)
+// A substituted older shared object has neither symbol. It may still
+// serve narrow patterns but cannot authorize widened scalar indexing.
+#        pragma weak AMGX_geometric_wide_offsets_version
+#        pragma weak AMGX_config_set_block_inverse_wide
+#    endif
 #    include <cuda_runtime_api.h>
 #    include <cublas_v2.h>
 #endif
@@ -163,12 +169,34 @@ namespace DNDS::Algebra
 #endif
     }
 
+    bool AmgXPatternFits(index rows, index entries, int width, bool separateDiagonal,
+                         AmgXPatternUse use, bool geometric, int aggregateSize, int wideVersion) noexcept
+    {
+        constexpr index limit = std::numeric_limits<int>::max();
+        if (!((width >= 1 && width <= 10) || width == 19) || rows < 0 || rows > limit / width ||
+            entries < 0 || entries > limit)
+            return false;
+        const index blocks = entries + (separateDiagonal ? rows : 1);
+        const index square = index(width) * width;
+        if (blocks > limit || uint64_t(blocks) > std::numeric_limits<size_t>::max() / sizeof(real) / square)
+            return false;
+        if (blocks <= limit / square)
+            return true;
+        // Keep headroom for the fork's grid-stride selector iteration.
+        constexpr index strideReserve = index(1) << 24;
+        return wideVersion == 1 && use == AmgXPatternUse::NativeAttachment &&
+               geometric && separateDiagonal && width == 5 && (aggregateSize == 2 || aggregateSize == 4) &&
+               blocks <= limit - strideReserve && rows * square <= limit - strideReserve;
+    }
+
     struct AmgXPreconditioner::State
     {
         Runtime::Device device;
         Runtime::Array<int> offsets, columns;
         std::optional<Runtime::Array<int>::ReadLease> offsetRead, columnRead;
         bool separateDiagonal = false, geometricAggregation = false, measureFirstCorrection = false;
+        AmgXPatternUse patternUse = AmgXPatternUse::General;
+        int aggregateSize = 0, wideVersion = 0;
         std::optional<Runtime::Array<real>> geometricWeights;
         uint64_t weightEpoch = 0;
         index rows = 0, entries = 0;
@@ -288,6 +316,7 @@ namespace DNDS::Algebra
                               "the selected AmgX BLOCK_JACOBI hierarchy requires native row-major blocks; transposition is not implemented");
         _state->device = device;
         _state->geometricAggregation = settings.geometricAggregation;
+        _state->aggregateSize = settings.aggregateSize;
         _state->measureFirstCorrection = settings.measureFirstCorrection;
 #ifdef DNDS_USE_AMGX
         std::lock_guard<std::mutex> lock(Provider().mutex);
@@ -298,7 +327,14 @@ namespace DNDS::Algebra
         // also for coarse resetup and runtime-selected modal block widths.
         // Register before solver construction; never silently use native AmgX.
         static const AMGX_block_inverse inverse{ComputeAmgXBlockInverse};
-        Check(AMGX_config_set_block_inverse(_state->config, &inverse));
+        if (AMGX_geometric_wide_offsets_version && AMGX_config_set_block_inverse_wide &&
+            AMGX_geometric_wide_offsets_version() == 1)
+        {
+            Check(AMGX_config_set_block_inverse_wide(_state->config, &inverse, 1));
+            _state->wideVersion = 1;
+        }
+        else
+            Check(AMGX_config_set_block_inverse(_state->config, &inverse));
         Check(AMGX_matrix_create(&_state->matrix, _state->provider->handle, AMGX_mode_dDDI));
         Check(AMGX_vector_create(&_state->rhs, _state->provider->handle, AMGX_mode_dDDI));
         Check(AMGX_vector_create(&_state->solution, _state->provider->handle, AMGX_mode_dDDI));
@@ -311,7 +347,7 @@ namespace DNDS::Algebra
     index AmgXPreconditioner::RowNumber() const { return _state->rows * _state->blockSize; }
 
     void AmgXPreconditioner::SetPattern(const Runtime::Array<int> &offsetArray, const Runtime::Array<int> &columnArray,
-                                        int blockSize, bool separateDiagonal)
+                                        int blockSize, bool separateDiagonal, AmgXPatternUse use)
     {
         DNDS_check_throw_info(!_state->nativeValues && !(_state->geometricAggregation && _state->uploaded),
                               "AmgX native attachment freezes the pattern; create another provider for a new pattern");
@@ -320,16 +356,11 @@ namespace DNDS::Algebra
         const auto offsets = offsetRead.View(), columns = columnRead.View();
         CheckScalarTable(offsets, Runtime::Device::Host());
         CheckScalarTable(columns, Runtime::Device::Host());
-        DNDS_check_throw_info(offsets.rows >= 1 && offsets.rows - 1 <= std::numeric_limits<int>::max() / blockSize &&
-                                  columns.rows <= std::numeric_limits<int>::max(),
-                              "AmgX block CSR exceeds int32 range");
+        DNDS_check_throw_info(offsets.rows >= 1, "missing AmgX block row offsets");
         const index rows = offsets.rows - 1;
-        // The selected provider's Vector resize still multiplies native block
-        // counts in int32. Validate numeric extent as well as CSR indices before
-        // entering upload/attachment; wide M=19 blocks reach this limit first.
-        const index numericBlocks = columns.rows + (separateDiagonal ? rows : 1);
-        DNDS_check_throw_info(numericBlocks <= std::numeric_limits<int>::max() / (blockSize * blockSize),
-                              "AmgX native numeric extent exceeds provider int32 arithmetic");
+        DNDS_check_throw_info(AmgXPatternFits(rows, columns.rows, blockSize, separateDiagonal, use,
+                                              _state->geometricAggregation, _state->aggregateSize, _state->wideVersion),
+                              "AmgX CSR, vector or numeric extent exceeds the qualified provider and attachment profile");
         DNDS_check_throw_info(offsets(0, 0) == 0 && offsets(rows, 0) == columns.rows, "invalid AmgX CSR endpoints");
         std::vector<int> row;
         for (index iRow = 0; iRow < rows; ++iRow)
@@ -364,6 +395,7 @@ namespace DNDS::Algebra
         _state->entries = columns.rows;
         _state->blockSize = blockSize;
         _state->separateDiagonal = separateDiagonal;
+        _state->patternUse = use;
         _state->pattern = true;
         _state->uploaded = _state->vectorsBound = _state->solverSetup = _state->ready = false;
     }
@@ -384,7 +416,8 @@ namespace DNDS::Algebra
                                                   std::optional<Runtime::ArrayView<const real>> diagonal)
     {
         DNDS_check_throw_info(context.device == GetDevice() && _state->pattern, "AmgX update needs its device and pattern");
-        DNDS_check_throw_info(!_state->nativeValues, "AmgX native attachment cannot be updated through public upload");
+        DNDS_check_throw_info(!_state->nativeValues && _state->patternUse != AmgXPatternUse::NativeAttachment,
+                              "AmgX native attachment cannot be updated through public upload");
         CheckScalarTable(values, GetDevice());
         DNDS_check_throw_info(values.rows == _state->entries * _state->blockSize * _state->blockSize, "AmgX value count mismatch");
         DNDS_check_throw_info(bool(diagonal) == _state->separateDiagonal, "AmgX separate diagonal is missing or unexpected");

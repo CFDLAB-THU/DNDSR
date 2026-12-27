@@ -9,6 +9,9 @@ namespace DNDS::Cauchy
     /// constructs the same descriptor list collectively. Nonmembers retain only
     /// metadata, never a dummy mesh/domain runtime. Destruction of the last
     /// handle occurs on an MPI-permitted thread before MPI finalization.
+    /// Each distinct ordered membership needs one blocking MPI subgroup
+    /// creation on its members. Copies for additional domains use batched
+    /// duplication rounds. Every domain retains an isolated tag namespace.
     class DomainPlacement
     {
         struct State;

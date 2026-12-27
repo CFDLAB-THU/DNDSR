@@ -18,9 +18,13 @@ namespace DNDS::Geom
     /// File/schema/codec acceptance stays coordinated independently of optional
     /// compute-transfer preflight. Loading creates fresh default-on contexts;
     /// execution policy is not persisted in the file.
+    /// A non-null flag opts shared native archives into an even read if the
+    /// writer rank count changed. It is set on this path so the caller can
+    /// recut the distributed mesh. Default and per-rank reads stay strict.
     NativeOwnedMeshData ReadNativeMeshArchiveOwned(
         const MPIInfo &mpi, Serializer::SerializerBaseSSP serializer, const std::string &name,
-        Serializer::ArrayGlobalOffset partition = Serializer::ArrayGlobalOffset_Unknown);
+        Serializer::ArrayGlobalOffset partition = Serializer::ArrayGlobalOffset_Unknown,
+        bool *repartitionOnRankChange = nullptr);
     /// Collective owned-row checkpoint, including every published family,
     /// named definition, periodic companion and persistent identity. The source
     /// remains read-protected. Finish asynchronous producers before calling;

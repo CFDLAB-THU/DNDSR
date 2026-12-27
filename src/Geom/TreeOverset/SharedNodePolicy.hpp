@@ -2,6 +2,7 @@
 
 #include "SharedDistanceField.hpp"
 #include "SpatialOverlay.hpp"
+#include "Geom/Setup/UniqueRowLookup.hpp"
 #include <chrono>
 #include <map>
 #include <set>
@@ -70,7 +71,6 @@ namespace DNDS::Geom::TreeOverset
                                                 const std::vector<real> &displacement, real clearance,
                                                 NodePolicyCounters &counters, ForegroundPolicy policy)
         {
-            using Field = SharedDistanceField<dim>;
             const auto &tree = overlay.Tree();
             const auto context = tree.Context();
             const RootGeometry<dim> world(overlay.Root(), tree.Topology().Height());
@@ -112,12 +112,12 @@ namespace DNDS::Geom::TreeOverset
                 found = tree.IntersectBoxes(boxes);
                 counters.queries = found->counters;
             }
-            std::vector<Runtime::RowRequest> requests;
+            Setup::UniqueRowLookup lookup;
 
             context->LocalStage([&]
                                 {
             hits.resize(materialRows.size());
-            std::map<typename Field::Key, size_t> unique;
+            if (found) tree.ValidateFor(*found);
             const auto read=found ? found->leaves.Read() : overlay.ReadOwnedHits();
             for(size_t row=0;row<materialRows.size();++row)
             {
@@ -126,18 +126,17 @@ namespace DNDS::Geom::TreeOverset
                     // Lattice outward rounding can add a layer. Pruning in
                     // normalized coordinates retains all closed guard contacts.
                     if(!world.Intersects(guards[row],world.NormalizedCellBounds(hit.key))) continue;
-                    auto [it,inserted]=unique.emplace(hit.key,keys.size());
+                    auto [slot,inserted]=lookup.Add(hit.owner,hit.local);
                     if (inserted)
                     {
                         keys.push_back(hit.key);
-                        requests.push_back({hit.owner, hit.local, index(it->second)});
                     }
-                    hits[row].push_back(it->second);
+                    hits[row].push_back(slot);
                 }
                 DNDS_check_throw_info(!hits[row].empty(),"FG guard has no BG trace support");
                 counters.guardIncidences+=hits[row].size();
             } });
-            const Runtime::RowTransferPlan route(context, tree.OwnedCount(), index(requests.size()), requests);
+            const auto route = lookup.Route(context, tree.OwnedCount());
             counters.fetchedLeaves = keys.size();
             if (policy == ForegroundPolicy::SharedQ1Boundary)
                 batch.halo = field.FetchBoundary(route, field.Owners(), counters.sentBytes, counters.receivedBytes, counters.exchange, batch.owners);

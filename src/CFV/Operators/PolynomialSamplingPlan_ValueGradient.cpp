@@ -21,8 +21,7 @@ namespace DNDS::CFV
         const int dimension = _dimension;
         ValidateField(mean, components);
         ValidateField(coefficients, components * modes);
-        const std::array<R::Array<real> *, 4> arrays{
-            outputs.values, outputs.gradients[0], outputs.gradients[1], outputs.gradients[2]};
+        const auto arrays = outputs.InDerivativeOrder();
         // Access is tracked by payload buffer, independently of metadata
         // handles. Byte overlap alone misses aliases of zero-byte storage.
         const auto overlaps = [](const R::Array<real> &a, const R::Array<real> &b)
@@ -41,8 +40,8 @@ namespace DNDS::CFV
             DNDS_check_throw_info(output.GetDevice() == R::Device::Host() && !output.Layout().IsVariable() &&
                                       output.RowCount() == Size() && output.Layout().Width() == components,
                                   "polynomial sample bundle output shape/placement mismatch");
-            for (const auto *input : {&mean.Owned(), &mean.Ghost(), &coefficients.Owned(), &coefficients.Ghost()})
-                DNDS_check_throw_info(!overlaps(output, *input),
+            for (const R::Array<real> &input : {std::cref(mean.Owned()), std::cref(mean.Ghost()), std::cref(coefficients.Owned()), std::cref(coefficients.Ghost())})
+                DNDS_check_throw_info(!overlaps(output, input),
                                       "polynomial sample output overlaps an input");
             for (int iPrevious = 0; iPrevious < iOutput; ++iPrevious)
                 DNDS_check_throw_info(!arrays[iPrevious] || !overlaps(output, *arrays[iPrevious]),
@@ -53,7 +52,7 @@ namespace DNDS::CFV
         // the reference for other layouts, cache policies, widths and ghosts.
         bool table = mean.Owned().Layout().Kind() == R::RowLayoutKind::Table &&
                      coefficients.Owned().Layout().Kind() == R::RowLayoutKind::Table;
-        for (const auto *output : arrays)
+        for (const auto output : arrays)
             table &= !output || output->Layout().Kind() == R::RowLayoutKind::Table;
         if (_basisRows.RowCount() || _outputRows.RowCount() || _needsGhost || dimension != 2 || components != 6 || modes != 9 || _cachedDerivatives != 3 ||
             !arrays[1] || !arrays[2] || !table)

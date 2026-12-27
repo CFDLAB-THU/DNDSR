@@ -950,6 +950,7 @@ TEST_CASE("Rejected reservations cancel while failed or skipped writes stay inva
     auto initial = output.Version();
     {
         auto pin = input.Write();
+        CHECK_FALSE(input.Storage().IsReadyForRead());
         CHECK_THROWS(R::SubmitArrays(engine, stream, kernel, R::Read(input), R::Write(output)));
     }
     CHECK(output.Storage().IsIdle());
@@ -964,11 +965,14 @@ TEST_CASE("Rejected reservations cancel while failed or skipped writes stay inva
     }
     CHECK_THROWS(input.Write()); // Pending read excludes immediate writer.
     CHECK_NOTHROW(input.Read());
+    CHECK_FALSE(input.Storage().IsIdle());
+    CHECK(input.Storage().IsReadyForRead());
     R::SubmitArrays(engine, stream, [](R::ExecutionContext, R::ArrayView<double> value)
                     {
         value(17, 4) = 9;
         throw std::runtime_error("partial update"); }, R::Write(output));
     R::SubmitArrays(engine, stream, kernel, R::Read(output), R::Write(skipped));
+    CHECK_FALSE(output.Storage().IsReadyForRead());
     gate->Signal();
     CHECK_THROWS(engine.Synchronize());
     CHECK(input.IsValid());
@@ -976,6 +980,8 @@ TEST_CASE("Rejected reservations cancel while failed or skipped writes stay inva
     CHECK_FALSE(skipped.IsValid());
     CHECK(output.Version() == initial);
     CHECK(output.Storage().IsIdle());
+    CHECK_FALSE(output.Storage().IsReadyForRead());
+    CHECK(input.Storage().IsReadyForRead());
     CHECK_THROWS(output.Read());
     CHECK_THROWS(skipped.Read());
 }

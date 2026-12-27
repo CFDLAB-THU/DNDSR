@@ -445,6 +445,24 @@ TEST_CASE("OffsetAscendIndexMapping empty ghost set")
     std::vector<DNDS::index> emptyPull;
     OffsetAscendIndexMapping mapping(myOffset, nLocal, std::move(emptyPull), gm, mpi);
 
+    SUBCASE("owned-only local construction agrees with the collective map")
+    {
+        // Only rank zero constructs this map. A collective here deadlocks.
+        if (mpi.rank == 0)
+        {
+            OffsetAscendIndexMapping local(myOffset, nLocal, OffsetAscendIndexMapping::OwnedOnly{mpi.size});
+            CHECK(local.ghostSizes == mapping.ghostSizes);
+            CHECK(local.ghostStart == mapping.ghostStart);
+            CHECK(local.ghostIndex == mapping.ghostIndex);
+            CHECK(local.pushIndexSizes == mapping.pushIndexSizes);
+            CHECK(local.pushIndexStarts == mapping.pushIndexStarts);
+            CHECK(local.pushingIndexGlobal == mapping.pushingIndexGlobal);
+            DNDS::index row = -1;
+            CHECK(local.searchInMain(myOffset + 7, row));
+            CHECK(row == 7);
+        }
+    }
+
     SUBCASE("searchInMain still works")
     {
         for (DNDS::index i = 0; i < nLocal; i++)

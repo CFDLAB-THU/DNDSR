@@ -137,70 +137,81 @@ namespace DNDS::Cauchy
     void FiniteVolume::InitializeConservative(EquationDofs &state, const std::vector<real> &values) const
     {
         Metrics().Communication()->LocalStage([&]
-                                              {
-            Metrics().Validate();
-            state.RequireSchema(_data->equation.Schema());
-            _data->equation.ResolveKernelProfile(state.Device());
-            index width = 0;
-            for (const auto &block : _data->equation.Schema().blocks) width += index(block.components.size());
-            DNDS_check_throw_info(state.Space().Same(Metrics().Space()) && index(values.size()) == width &&
-                                      std::all_of(values.begin(), values.end(), [](real v) { return std::isfinite(v); }),
-                                  "conservative initializer row space or values differ from equation");
-            auto local = values;
-            const auto frame = _data->motion.At(0);
-            if (frame.moving)
-                RotateInputVectors(local, InputVectorOffsets(state.Schema()), [&](const Vector3 &v) { return frame.LocalVector(v); });
-            if (Metrics().IsCartesian())
-                DNDS_check_throw_info(PrepareAdmissibility().View().Admissible(local), "Cartesian initialization baseline is inadmissible");
-            auto output = state.WriteOwned();
-            index offset = 0;
-            for (const auto &block : _data->equation.Schema().blocks)
-            {
-                const auto rows = output.Block(block.name);
-                CPU::FillConstantRows(rows, {local.data() + offset, rows.ComponentNumber()});
-                offset += index(block.components.size());
-            } });
+                                              { InitializeConservativeLocal(state, values); });
+    }
+    void FiniteVolume::InitializeConservativeLocal(EquationDofs &state, const std::vector<real> &values) const
+    {
+        Metrics().Validate();
+        state.RequireSchema(_data->equation.Schema());
+        _data->equation.ResolveKernelProfile(state.Device());
+        index width = 0;
+        for (const auto &block : _data->equation.Schema().blocks)
+            width += index(block.components.size());
+        DNDS_check_throw_info(state.Space().Same(Metrics().Space()) && index(values.size()) == width &&
+                                  std::all_of(values.begin(), values.end(), [](real v)
+                                              { return std::isfinite(v); }),
+                              "conservative initializer row space or values differ from equation");
+        auto local = values;
+        const auto frame = _data->motion.At(0);
+        if (frame.moving)
+            RotateInputVectors(local, InputVectorOffsets(state.Schema()), [&](const Vector3 &v)
+                               { return frame.LocalVector(v); });
+        if (Metrics().IsCartesian())
+            DNDS_check_throw_info(PrepareAdmissibility().View().Admissible(local), "Cartesian initialization baseline is inadmissible");
+        auto output = state.WriteOwned();
+        index offset = 0;
+        for (const auto &block : _data->equation.Schema().blocks)
+        {
+            const auto rows = output.Block(block.name);
+            CPU::FillConstantRows(rows, {local.data() + offset, rows.ComponentNumber()});
+            offset += index(block.components.size());
+        }
     }
     void FiniteVolume::InitializeField(EquationDofs &state, const std::optional<Physics::Chemistry::ChemicalWorkerPool> &workers) const
     {
         MPI::LocalStage(MPIInfo(Metrics().Communicator()), [&]
-                        {
-            if (_data->settings.initialField.Empty()) return;
-            DNDS_check_throw_info(_data->settings.initialProfile.kind == "constant", "spatial overrides require a constant background profile");
-            Metrics().Validate();
-            state.RequireSchema(_data->equation.Schema());
-            _data->equation.ResolveKernelProfile(state.Device());
-            DNDS_check_throw_info(state.Space().Same(Metrics().Space()), "initial field row space differs from mesh");
-            const int order = _data->settings.initialField.integrationOrder;
-            const auto metrics = Metrics().WithCellQuadratures({{order, false, true, true}});
-            const auto quadrature = metrics.AcquireVolumeQuadratureRead(order);
-            const auto frame = _data->motion.At(0);
-            auto output = state.WriteOwned();
-            const auto layout = output.ComponentLayout();
-            if (!layout.View().RowCount()) return;
-            const int requested = int(std::min<index>(
-                OMP::DistributedThreads(), layout.View().RowCount()));
-            std::vector<Physics::Chemistry::ChemicalWorkerPool::Lease> leases;
-            if (_data->equation.HasMixture())
-            {
-                DNDS_check_throw_info(workers,
-                                      "mixture initial field requires chemistry workers");
-                leases = workers->AcquireUpTo(requested);
-            }
-            const int workerNumber = _data->equation.HasMixture()
-                                         ? int(leases.size())
-                                         : requested;
-            const auto scales = ResolveReferenceScales(_data->settings.equation);
-            std::vector<std::unique_ptr<InitialFieldEvaluator>> evaluators;
-            evaluators.reserve(size_t(workerNumber));
-            for (int iWorker = 0; iWorker < workerNumber; ++iWorker)
-                evaluators.push_back(std::make_unique<InitialFieldEvaluator>(
-                    _data->settings.initialField, _data->equation, scales,
-                    _data->equation.HasMixture()
-                        ? std::move(leases[size_t(iWorker)])
-                        : Physics::Chemistry::ChemicalWorkerPool::Lease{}));
-            RequireNumericalSuccess(quadrature.VisitTyped([&](auto points) {
-                return InitializeProgrammedField(points, layout.View(), frame, evaluators, InputVectorOffsets(state.Schema())); }),
-                "InitializeProgrammedField"); });
+                        { InitializeFieldLocal(state, workers); });
+    }
+    void FiniteVolume::InitializeFieldLocal(EquationDofs &state, const std::optional<Physics::Chemistry::ChemicalWorkerPool> &workers) const
+    {
+        if (_data->settings.initialField.Empty())
+            return;
+        DNDS_check_throw_info(_data->settings.initialProfile.kind == "constant", "spatial overrides require a constant background profile");
+        Metrics().Validate();
+        state.RequireSchema(_data->equation.Schema());
+        _data->equation.ResolveKernelProfile(state.Device());
+        DNDS_check_throw_info(state.Space().Same(Metrics().Space()), "initial field row space differs from mesh");
+        const int order = _data->settings.initialField.integrationOrder;
+        const auto metrics = Metrics().WithCellQuadratures({{order, false, true, true}});
+        const auto quadrature = metrics.AcquireVolumeQuadratureRead(order);
+        const auto frame = _data->motion.At(0);
+        auto output = state.WriteOwned();
+        const auto layout = output.ComponentLayout();
+        if (!layout.View().RowCount())
+            return;
+        const int requested = int(std::min<index>(
+            OMP::DistributedThreads(), layout.View().RowCount()));
+        std::vector<Physics::Chemistry::ChemicalWorkerPool::Lease> leases;
+        if (_data->equation.HasMixture())
+        {
+            DNDS_check_throw_info(workers,
+                                  "mixture initial field requires chemistry workers");
+            leases = workers->AcquireUpTo(requested);
+        }
+        const int workerNumber = _data->equation.HasMixture()
+                                     ? int(leases.size())
+                                     : requested;
+        const auto scales = ResolveReferenceScales(_data->settings.equation);
+        std::vector<std::unique_ptr<InitialFieldEvaluator>> evaluators;
+        evaluators.reserve(size_t(workerNumber));
+        for (int iWorker = 0; iWorker < workerNumber; ++iWorker)
+            evaluators.push_back(std::make_unique<InitialFieldEvaluator>(
+                _data->settings.initialField, _data->equation, scales,
+                _data->equation.HasMixture()
+                    ? std::move(leases[size_t(iWorker)])
+                    : Physics::Chemistry::ChemicalWorkerPool::Lease{}));
+        RequireNumericalSuccess(quadrature.VisitTyped([&](auto points)
+                                                      { return InitializeProgrammedField(points, layout.View(), frame, evaluators, InputVectorOffsets(state.Schema())); }),
+                                "InitializeProgrammedField");
     }
 }

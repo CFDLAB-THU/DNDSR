@@ -9,7 +9,7 @@ namespace DNDS::Cauchy::CPU
                                              EquationBlockArrayView<const real> species, EquationBlockArrayView<real> target,
                                              Physics::Thermodynamics::IdealGasMixture::PointEvaluator &evaluator, int independent,
                                              real dt, const Physics::Chemistry::ReactorStepSettings &controls, real sourceScale,
-                                             index begin, index end, Runtime::ArrayView<const uint8_t> activity) noexcept
+                                             index begin, index end, Geom::GeometryRows<uint8_t, 1> activity) noexcept
         {
             auto rhoY = evaluator.SpeciesInput();
             for (index iCell = begin; iCell < end; ++iCell)
@@ -39,7 +39,7 @@ namespace DNDS::Cauchy::CPU
                                         EquationBlockArrayView<const real> species, EquationBlockArrayView<real> target,
                                         Physics::Thermodynamics::IdealGasMixture::PointEvaluator &evaluator, int independent,
                                         real dt, const Physics::Chemistry::ReactorStepSettings &controls, real sourceScale,
-                                        Runtime::ArrayView<const uint8_t> activity) noexcept
+                                        Geom::GeometryRows<uint8_t, 1> activity) noexcept
     {
         // A caller explicitly lending one mutable reactor context requests one
         // serial range. The pool overload supplies actual private OMP workers.
@@ -50,7 +50,7 @@ namespace DNDS::Cauchy::CPU
                                         EquationBlockArrayView<const real> species, EquationBlockArrayView<real> target,
                                         SpanView<Physics::Thermodynamics::IdealGasMixture::PointEvaluator> workers, int independent,
                                         real dt, const Physics::Chemistry::ReactorStepSettings &controls, real sourceScale,
-                                        Runtime::ArrayView<const uint8_t> activity) noexcept
+                                        Geom::GeometryRows<uint8_t, 1> activity) noexcept
     {
         if (workers.empty())
             return {NumericalError::InvalidInput, 1, -1};

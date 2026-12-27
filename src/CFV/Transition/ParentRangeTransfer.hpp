@@ -1,6 +1,7 @@
 #pragma once
 
 #include "DNDS/Core/IndexBounds.hpp"
+#include "DNDS/Core/OptionalRef.hpp"
 #include "DNDS/Runtime/Communication/RowTransfer.hpp"
 #include <numeric>
 
@@ -18,14 +19,29 @@ namespace DNDS::CFV
         Runtime::RowTransferPlan _parents;
         std::vector<index> _source, _destination;
 
-        static Runtime::RowLayout GroupedLayout(const std::vector<index> &offsets, index width)
+        /// An absent prefix denotes exactly one record per parent. Keep its
+        /// layout fixed-width so Runtime also skips the row length exchange.
+        struct Ranges
         {
-            std::vector<size_t> sizes(offsets.size() - 1);
-            for (size_t row = 0; row < sizes.size(); ++row)
-                sizes[row] = IndexBounds::Multiply<size_t>(offsets[row + 1] - offsets[row], width,
-                                                           "CFV parent payload length");
-            return Runtime::RowLayout::Ragged(sizes);
-        }
+            OptionalRef<const std::vector<index>> offsets;
+            index operator[](index row) const { return offsets ? (*offsets)[row] : row; }
+
+            Runtime::RowLayout Layout(const Runtime::RowLayout &physical, index rows, index width, bool &alias) const
+            {
+                const bool table = physical.Kind() == Runtime::RowLayoutKind::Table && physical.Width() == width;
+                alias = table && (!offsets || physical.Stride() == width);
+                if (!offsets)
+                {
+                    DNDS_check_throw_info(physical.IsVariable() || physical.Width() == width, "CFV parent row width differs");
+                    return alias ? physical.WithRowCount(size_t(rows)) : Runtime::RowLayout::Dense(rows, width);
+                }
+                std::vector<size_t> sizes(size_t(rows), 0);
+                for (size_t row = 0; row < sizes.size(); ++row)
+                    sizes[row] = IndexBounds::Multiply<size_t>((*offsets)[row + 1] - (*offsets)[row], width,
+                                                               "CFV parent payload length");
+                return Runtime::RowLayout::Ragged(sizes);
+            }
+        };
 
         template <class T>
         static Runtime::Array<T> GroupedAlias(const Runtime::Array<T> &values,
@@ -36,6 +52,20 @@ namespace DNDS::CFV
         }
 
     public:
+        /// Local check for a complete migration. The route already checked
+        /// index bounds and established collision flags in both directions.
+        static void ValidateParents(const Runtime::RowTransferPlan &parents)
+        {
+            index sends = 0, receives = 0;
+            for (const auto &rows : parents.SendRows())
+                sends = IndexBounds::Add<index>(sends, rows.size(), "CFV parent send count");
+            for (const auto &rows : parents.ReceiveRows())
+                receives = IndexBounds::Add<index>(receives, rows.size(), "CFV parent receive count");
+            DNDS_check_throw_info(parents.Valid() && !parents.HasCollisions() && !parents.Reverse().HasCollisions() &&
+                                      sends == parents.SourceRows() && receives == parents.DestinationRows(),
+                                  "CFV migration requires a complete exclusive parent route");
+        }
+
         ParentRangeTransfer(Runtime::RowTransferPlan parents, std::vector<index> sourceOffsets)
             : _parents(std::move(parents)), _source(std::move(sourceOffsets))
         {
@@ -45,13 +75,7 @@ namespace DNDS::CFV
                 DNDS_check_throw_info(_source.size() == size_t(_parents.SourceRows()) + 1 &&
                                           !_source.empty() && _source.front() == 0,
                                       "CFV parent prefix differs from source ownership");
-                index sends = 0, receives = 0;
-                for (const auto &rows : _parents.SendRows())
-                    sends = IndexBounds::Add<index>(sends, rows.size(), "CFV parent send count");
-                for (const auto &rows : _parents.ReceiveRows())
-                    receives = IndexBounds::Add<index>(receives, rows.size(), "CFV parent receive count");
-                DNDS_check_throw_info(!_parents.HasCollisions() && sends == _parents.SourceRows() && receives == _parents.DestinationRows(),
-                                      "CFV migration requires a complete exclusive parent route");
+                ValidateParents(_parents);
                 sourceCounts = Runtime::Array<index>(Runtime::RowLayout::Dense(_parents.SourceRows(), 1));
                 destinationCounts = Runtime::Array<index>(Runtime::RowLayout::Dense(_parents.DestinationRows(), 1));
                 auto write = sourceCounts.Write();
@@ -91,21 +115,39 @@ namespace DNDS::CFV
         template <class T>
         void Copy(const Runtime::Array<T> &source, Runtime::Array<T> &destination, index width) const
         {
+            CopyImpl(_parents, {std::cref(_source)}, {std::cref(_destination)}, source, destination, width);
+        }
+
+        /// One row per parent. No unit prefixes, count payload or per-row
+        /// metadata. Table aliases preserve each rank's own physical stride.
+        template <class T>
+        static void CopyRows(const Runtime::RowTransferPlan &parents, const Runtime::Array<T> &source,
+                             Runtime::Array<T> &destination, index width)
+        {
+            CopyImpl(parents, {}, {}, source, destination, width);
+        }
+
+    private:
+        template <class T>
+        static void CopyImpl(const Runtime::RowTransferPlan &parents, Ranges from, Ranges to,
+                             const Runtime::Array<T> &source, Runtime::Array<T> &destination, index width)
+        {
             namespace R = Runtime;
             R::Array<T> input, output;
             std::optional<R::Array<T>> hostSource;
             R::RowLayout sourceGroups, destinationGroups;
             bool directOutput = false;
-            _parents.Context()->LocalStage([&]
-                                           {
-                DNDS_check_throw_info(width >= 0 && source.RowCount() >= _source.back() &&
-                                          destination.RowCount() >= _destination.back(),
+            parents.Context()->LocalStage([&]
+                                          {
+                if (!from.offsets)
+                    ValidateParents(parents);
+                DNDS_check_throw_info(width >= 0 && source.RowCount() >= from[parents.SourceRows()] &&
+                                          destination.RowCount() >= to[parents.DestinationRows()],
                                       "CFV child payload is shorter than its parent ranges");
-                sourceGroups = GroupedLayout(_source, width);
-                destinationGroups = GroupedLayout(_destination, width);
-                const auto contiguous = [width](const R::RowLayout &layout)
-                { return layout.Kind() == R::RowLayoutKind::Table && layout.Width() == width && layout.Stride() == width; };
-                if (contiguous(source.Layout()))
+                bool directInput = false;
+                sourceGroups = from.Layout(source.Layout(), parents.SourceRows(), width, directInput);
+                destinationGroups = to.Layout(destination.Layout(), parents.DestinationRows(), width, directOutput);
+                if (directInput)
                     input = GroupedAlias(source, sourceGroups);
                 else
                 {
@@ -117,45 +159,50 @@ namespace DNDS::CFV
                     auto write = input.Write();
                     const auto src = read.View();
                     const auto dst = write.View();
-                    for (index parent = 0; parent < _parents.SourceRows(); ++parent)
-                        for (index point = _source[parent]; point < _source[parent + 1]; ++point)
+                    for (index parent = 0; parent < parents.SourceRows(); ++parent)
+                        for (index point = from[parent]; point < from[parent + 1]; ++point)
                         {
                             DNDS_check_throw_info(src.RowSize(point) == width, "CFV child record width differs");
                             for (index j = 0; j < width; ++j)
-                                dst(parent, (point - _source[parent]) * width + j) = src(point, j);
+                                dst(parent, (point - from[parent]) * width + j) = src(point, j);
                         }
                 }
-                directOutput = contiguous(destination.Layout());
                 output = directOutput ? GroupedAlias(destination, destinationGroups) : R::Array<T>(destinationGroups); });
-            const bool onHost = input.GetDevice() == R::Device::Host() && output.GetDevice() == R::Device::Host();
+            // Use the original endpoint policy even on ranks where packing
+            // produced two host temporaries. Transport must match on all ranks.
+            const bool onHost = source.GetDevice() == R::Device::Host() && destination.GetDevice() == R::Device::Host();
             const auto device = input.GetDevice() != R::Device::Host() ? input.GetDevice() : output.GetDevice();
-            R::PayloadPlan(_parents, sourceGroups, destinationGroups, R::ElementSchema::For<T>())
+            R::PayloadPlan(parents, sourceGroups, destinationGroups, R::ElementSchema::For<T>())
                 .Bind(input, output, onHost ? R::TransferTransport::Direct : R::TransferTransport::HostPacked)
                 .Begin({device, nullptr})
                 .Wait();
-            if (!directOutput)
-                _parents.Context()->LocalStage([&]
-                                               {
-                    // Preserve a precomputed ghost suffix while updating owned points.
-                    auto host = destination.GetDevice() == R::Device::Host() ? destination :
-                        destination.To(R::Device::Host());
-                    const auto read = output.Read();
-                    {
-                        auto write = host.Write();
-                        const auto src = read.View();
-                        const auto dst = write.View();
-                        for (index parent = 0; parent < _parents.DestinationRows(); ++parent)
-                            for (index point = _destination[parent]; point < _destination[parent + 1]; ++point)
-                            {
-                                DNDS_check_throw_info(dst.RowSize(point) == width, "CFV destination child record width differs");
-                                for (index j = 0; j < width; ++j)
-                                    dst(point, j) = src(parent, (point - _destination[parent]) * width + j);
-                            }
-                    }
-                    if (destination.GetDevice() != R::Device::Host())
-                        destination.CopyFrom(host, {destination.GetDevice(), nullptr}).Wait(); });
+            // Strides may differ by rank. Every member joins the checked stage,
+            // even when its own destination was filled in place.
+            parents.Context()->LocalStage([&]
+                                          {
+                if (directOutput)
+                    return;
+                // Preserve a precomputed ghost suffix while updating owned points.
+                auto host = destination.GetDevice() == R::Device::Host() ? destination :
+                    destination.To(R::Device::Host());
+                const auto read = output.Read();
+                {
+                    auto write = host.Write();
+                    const auto src = read.View();
+                    const auto dst = write.View();
+                    for (index parent = 0; parent < parents.DestinationRows(); ++parent)
+                        for (index point = to[parent]; point < to[parent + 1]; ++point)
+                        {
+                            DNDS_check_throw_info(dst.RowSize(point) == width, "CFV destination child record width differs");
+                            for (index j = 0; j < width; ++j)
+                                dst(point, j) = src(parent, (point - to[parent]) * width + j);
+                        }
+                }
+                if (destination.GetDevice() != R::Device::Host())
+                    destination.CopyFrom(host, {destination.GetDevice(), nullptr}).Wait(); });
         }
 
+    public:
         template <class T>
         Runtime::Array<T> Move(const Runtime::Array<T> &source, index width,
                                Runtime::TransferLayout policy = {}) const

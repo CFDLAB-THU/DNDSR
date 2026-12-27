@@ -1,7 +1,9 @@
 #include "P1Queries.hpp"
+#include "DNDS/Core/OptionalRef.hpp"
 #include "MappedP1Geometry.hpp"
 #include "P1VolumeCoverage.hpp"
 #include "P1BoundaryQueries.hpp"
+#include "SimplexBoxContact.hpp"
 #ifdef DNDS_GEOM_EXACT_GMP
 #    include <boost/multiprecision/gmp.hpp>
 #else
@@ -12,6 +14,7 @@
 #include <cfenv>
 #include <limits>
 #include <optional>
+#include <functional>
 #include <map>
 
 namespace DNDS::Geom::ElementsGeometry
@@ -125,7 +128,7 @@ namespace DNDS::Geom::ElementsGeometry
             if (polygon.empty() || polygon.back() != point)
                 polygon.push_back(point);
         }
-        Polygon ClipPolygon(const Polygon &input, const Plane &plane, Polygon *crossings = nullptr)
+        Polygon ClipPolygon(const Polygon &input, const Plane &plane, OptionalRef<Polygon> crossings = {})
         {
             Polygon output;
             if (input.empty())
@@ -199,7 +202,7 @@ namespace DNDS::Geom::ElementsGeometry
             result.faces.reserve(input.faces.size() + 1);
             for (const auto &face : input.faces)
             {
-                auto clipped = ClipPolygon(face, plane, dimension == 3 ? &crossings : nullptr);
+                auto clipped = ClipPolygon(face, plane, dimension == 3 ? OptionalRef(crossings) : nullptr);
                 if (!clipped.empty())
                     result.faces.push_back(std::move(clipped));
             }
@@ -317,6 +320,8 @@ namespace DNDS::Geom::ElementsGeometry
         Validate();
         DNDS_check_throw_info(GradualUnderflow(), "certified box expansion requires gradual underflow");
         DNDS_check_throw_info(radius >= 0 && std::isfinite(radius), "invalid geometric sweep/padding radius");
+        if (radius == 0)
+            return *this;
         QueryBox result;
         for (int axis = 0; axis < 3; ++axis)
         {
@@ -361,6 +366,29 @@ namespace DNDS::Geom::ElementsGeometry
         for (int axis = dimension; axis < 3; ++axis)
             DNDS_check_throw_info(box.lower[axis] == 0 && box.upper[axis] == 0,
                                   "centered-ball query has nonzero inactive coordinates");
+        // Directed rounding handles boxes strictly inside or outside the
+        // sphere. Retain exact comparisons for the two boundary thresholds.
+        if (GradualUnderflow())
+        {
+            constexpr real inf = std::numeric_limits<real>::infinity();
+            real nearLower = 0, nearUpper = 0, farLower = 0, farUpper = 0;
+            for (int axis = 0; axis < dimension; ++axis)
+            {
+                const real lo = box.lower[axis], hi = box.upper[axis];
+                const real a = std::max({lo, -hi, real(0)}), b = std::max(-lo, hi);
+                nearLower = std::nextafter(std::fma(a, a, nearLower), -inf);
+                nearUpper = std::nextafter(std::fma(a, a, nearUpper), inf);
+                farLower = std::nextafter(std::fma(b, b, farLower), -inf);
+                farUpper = std::nextafter(std::fma(b, b, farUpper), inf);
+            }
+            const real low = std::nextafter(radius * radius, -inf), high = std::nextafter(radius * radius, inf);
+            if (farUpper <= low)
+                return QueryStatus::Covered;
+            if (nearLower > high)
+                return QueryStatus::Outside;
+            if (farLower > high && nearUpper <= low)
+                return QueryStatus::Intersects;
+        }
         Rational minimum = 0, maximum = 0;
         for (int axis = 0; axis < dimension; ++axis)
         {
@@ -423,6 +451,18 @@ namespace DNDS::Geom::ElementsGeometry
     QueryBox AffineImageBounds(const QueryBox &box, const tGPoint &matrix, const tPoint &offset)
     {
         DNDS_check_throw_info(offset.allFinite(), "nonfinite affine offset");
+        if ((matrix.array() == tGPoint::Identity().array()).all() && GradualUnderflow())
+        {
+            box.Validate();
+            QueryBox result;
+            for (int axis = 0; axis < 3; ++axis)
+            {
+                result.lower[axis] = EncloseSum(box.lower[axis], offset[axis]).lower;
+                result.upper[axis] = EncloseSum(box.upper[axis], offset[axis]).upper;
+            }
+            result.Validate();
+            return result;
+        }
         return AffineBounds(box, Matrix(matrix), Exact(offset));
     }
 
@@ -474,6 +514,8 @@ namespace DNDS::Geom::ElementsGeometry
     QueryBox AffinePreimageBounds(const QueryBox &box, const tGPoint &matrix, const tPoint &offset)
     {
         DNDS_check_throw_info(offset.allFinite(), "nonfinite affine offset");
+        if ((matrix.array() == tGPoint::Identity().array()).all())
+            return AffineImageBounds(box, matrix, -offset);
         const auto inverse = InverseMatrix(matrix);
         ExactPoint translated{};
         const auto exactOffset = Exact(offset);
@@ -989,6 +1031,59 @@ namespace DNDS::Geom::ElementsGeometry
         explicit Data(ExactPoint point) : coordinates(std::move(point)) {}
     };
 
+    struct AffinePreimageMap::Data
+    {
+        const ExactMatrix inverse;
+        const ExactPoint offset;
+        const tPoint originalOffset;
+        const bool identity, diagonal;
+        ExactPoint translated{};
+
+        Data(const tGPoint &matrix, const tPoint &translation)
+            : inverse(InverseMatrix(matrix)), offset(Exact(translation)), originalOffset(translation),
+              identity((matrix.array() == tGPoint::Identity().array()).all()),
+              diagonal((matrix.array() == matrix.diagonal().asDiagonal().toDenseMatrix().array()).all())
+        {
+            for (int row = 0; row < 3; ++row)
+                translated[row] = -Dot(inverse[row], offset);
+        }
+    };
+
+    AffinePreimageMap::AffinePreimageMap(const tGPoint &matrix, const tPoint &offset)
+    {
+        DNDS_check_throw_info(offset.allFinite(), "nonfinite affine offset");
+        _data = std::make_shared<const Data>(matrix, offset);
+    }
+
+    GeometryPoint AffinePreimageMap::Point(const GeometryPoint &world) const
+    {
+        DNDS_check_throw_info(_data && world._data, "affine map or point was moved");
+        if (_data->identity && (_data->originalOffset.array() == 0).all())
+            return world;
+        auto point = Subtract(world._data->coordinates, _data->offset);
+        if (!_data->identity)
+        {
+            if (_data->diagonal)
+                for (int row = 0; row < 3; ++row)
+                    point[row] *= _data->inverse[row][row];
+            else
+            {
+                const auto delta = point;
+                for (int row = 0; row < 3; ++row)
+                    point[row] = Dot(_data->inverse[row], delta);
+            }
+        }
+        return GeometryPoint(std::make_shared<const GeometryPoint::Data>(std::move(point)));
+    }
+
+    QueryBox AffinePreimageMap::Bounds(const QueryBox &world) const
+    {
+        DNDS_check_throw_info(_data, "affine map was moved");
+        if (_data->identity)
+            return AffineImageBounds(world, tGPoint::Identity(), -_data->originalOffset);
+        return AffineBounds(world, _data->inverse, _data->translated);
+    }
+
     BoundaryQueryCapabilities BoundaryCapabilities(Elem::ElemType type)
     {
         DNDS_check_throw_info(type > Elem::UnknownElem && type < Elem::ElemType_NUM, "unknown Elements type in boundary query");
@@ -1001,6 +1096,7 @@ namespace DNDS::Geom::ElementsGeometry
         Elem::ElemType type;
         int count;
         std::array<ExactPoint, 3> nodes;
+        std::array<tPoint, 3> vertices;
         ExactPoint edge0, edge1, normal;
         Rational squared0, squared1, product, determinant;
         QueryBox bounds;
@@ -1010,7 +1106,10 @@ namespace DNDS::Geom::ElementsGeometry
             // The borrowed source may have changed since its view construction.
             DNDS_check_throw_info(face.Coordinates().allFinite(), "nonfinite boundary simplex coordinates");
             for (int node = 0; node < count; ++node)
-                nodes[size_t(node)] = Exact(face.Coordinates().col(node));
+            {
+                vertices[size_t(node)] = face.Coordinates().col(node);
+                nodes[size_t(node)] = Exact(vertices[size_t(node)]);
+            }
             edge0 = Subtract(nodes[1], nodes[0]);
             squared0 = Dot(edge0, edge0);
             DNDS_check_throw_info(squared0 > 0, "degenerate boundary simplex edge");
@@ -1023,6 +1122,15 @@ namespace DNDS::Geom::ElementsGeometry
                 determinant = Dot(normal, normal);
                 DNDS_check_throw_info(determinant > 0, "degenerate boundary triangle");
             }
+        }
+        Rational Oriented(const ExactPoint &point) const
+        {
+            const auto delta = Subtract(point, nodes[0]);
+            if (count == 3)
+                return Dot(normal, delta);
+            DNDS_check_throw_info(nodes[0][2] == 0 && nodes[1][2] == 0 && point[2] == 0,
+                                  "oriented line test requires XY geometry");
+            return edge0[1] * delta[0] - edge0[0] * delta[1];
         }
         bool Contains(const ExactPoint &point) const
         {
@@ -1038,6 +1146,20 @@ namespace DNDS::Geom::ElementsGeometry
             const auto first = Dot(Cross(delta, edge1), normal);
             const auto second = Dot(Cross(edge0, delta), normal);
             return first >= 0 && second >= 0 && first + second <= determinant;
+        }
+
+        bool ContainsScaledInPlane(const ExactPoint &delta, const Rational &scale) const
+        {
+            // delta is the displacement from the first vertex multiplied
+            // by scale > 0. The caller already certified its plane contact.
+            if (count == 2)
+            {
+                const auto projection = Dot(delta, edge0);
+                return projection >= 0 && projection <= scale * squared0;
+            }
+            const auto first = Dot(Cross(delta, edge1), normal);
+            const auto second = Dot(Cross(edge0, delta), normal);
+            return first >= 0 && second >= 0 && first + second <= scale * determinant;
         }
     };
     struct BoundaryClosestWitness::Data
@@ -1066,6 +1188,125 @@ namespace DNDS::Geom::ElementsGeometry
     {
         DNDS_check_throw_info(_data, "boundary simplex was moved");
         return _data->bounds;
+    }
+    int PreparedBoundarySimplex::OrientedSide(const GeometryPoint &point) const
+    {
+        DNDS_check_throw_info(_data && point._data, "boundary simplex or point was moved");
+        const auto side = _data->Oriented(point._data->coordinates);
+        return int(side > 0) - int(side < 0);
+    }
+
+    BoundarySegmentContact PreparedBoundarySimplex::Segment(const GeometryPoint &from, const GeometryPoint &to) const
+    {
+        using Hit = BoundarySegmentContact;
+        DNDS_check_throw_info(_data && from._data && to._data, "boundary simplex or segment was moved");
+        const auto &a = from._data->coordinates;
+        const auto &b = to._data->coordinates;
+        const auto sa = _data->Oriented(a), sb = _data->Oriented(b);
+        if (sa != 0 || sb != 0)
+        {
+            if (sa == 0)
+                return _data->Contains(a) ? Hit::Start : Hit::None;
+            if (sb == 0)
+                return _data->Contains(b) ? Hit::End : Hit::None;
+            if ((sa < 0) == (sb < 0))
+                return Hit::None;
+            // Test the same exact intersection in homogeneous form. The
+            // positive denominator cancels in the edge and barycentric tests.
+            const Rational wa = sb < 0 ? -sb : sb;
+            const Rational wb = sa < 0 ? -sa : sa;
+            ExactPoint delta;
+            for (int i = 0; i < 3; ++i)
+                delta[i] = wa * (a[i] - _data->nodes[0][i]) + wb * (b[i] - _data->nodes[0][i]);
+            return _data->ContainsScaledInPlane(delta, wa + wb) ? Hit::Interior : Hit::None;
+        }
+        // Coplanar. Clip the closed parameter interval by each simplex
+        // half-space. This includes a segment along a shared triangle edge.
+        if (a == b)
+            return _data->Contains(a) ? Hit::Start : Hit::None;
+        Rational lower = 0, upper = 1;
+        for (int i = 0; i < _data->count; ++i)
+        {
+            const auto &x = _data->nodes[i];
+            const auto edge = Subtract(_data->nodes[(i + 1) % _data->count], x);
+            const auto inward = _data->count == 2 ? edge : Cross(_data->normal, edge);
+            const auto first = Dot(inward, Subtract(a, x)), last = Dot(inward, Subtract(b, x));
+            if (first < 0 && last < 0)
+                return Hit::None;
+            if (first < 0)
+                lower = std::max(lower, Rational(first / (first - last)));
+            if (last < 0)
+                upper = std::min(upper, Rational(first / (first - last)));
+            if (upper < lower)
+                return Hit::None;
+        }
+        if (lower < upper)
+            return Hit::Overlap;
+        return lower == 0 ? Hit::Start : lower == 1 ? Hit::End
+                                                    : Hit::Interior;
+    }
+
+    real PreparedBoundarySimplex::SquaredDistanceLower(const QueryBox &query) const
+    {
+        DNDS_check_throw_info(_data, "boundary simplex was moved");
+        query.Validate();
+        if (!GradualUnderflow())
+            return 0;
+
+        // Find a useful direction d. Even an inaccurate projection or
+        // a wrong feature here cannot invalidate the bound below.
+        const auto &v = _data->vertices;
+        const auto &x = query.lower;
+        tPoint d = x - v[0];
+        if (_data->count == 3)
+        {
+            const tPoint a = v[1] - v[0], b = v[2] - v[0];
+            const tPoint n = a.cross(b);
+            const real norm2 = n.squaredNorm();
+            const real u = d.cross(b).dot(n), w = a.cross(d).dot(n);
+            if (u >= 0 && w >= 0 && u + w <= norm2 && norm2 > 0)
+                d = n * (d.dot(n) / norm2);
+            else
+                d.setConstant(std::numeric_limits<real>::infinity());
+        }
+        if (_data->count == 2 || !d.allFinite())
+            for (int i = 0; i < (_data->count == 2 ? 1 : 3); ++i)
+            {
+                const tPoint e = v[(i + 1) % _data->count] - v[i], z = x - v[i];
+                const real n = e.squaredNorm();
+                if (n > 0)
+                {
+                    const tPoint candidate = z - e * std::clamp(z.dot(e) / n, real(0), real(1));
+                    if (candidate.squaredNorm() < d.squaredNorm())
+                        d = candidate;
+                }
+            }
+        // |x-y|^2 >= 2 d.(x-y) - |d|^2 for every d. Minimize the
+        // affine RHS over the point box and the simplex vertices. Round
+        // each operation outwards. Touching or tied facets must survive.
+        const real inf = std::numeric_limits<real>::infinity();
+        const tPoint twice = 2 * d;
+        if (!twice.allFinite())
+            return 0;
+        real base = 0;
+        for (int axis = 0; axis < 3; ++axis)
+            base = std::nextafter(std::fma(-d[axis], d[axis], base), -inf);
+        real lower = inf;
+        for (int i = 0; i < _data->count; ++i)
+        {
+            real bound = base;
+            for (int axis = 0; axis < 3; ++axis)
+            {
+                const bool positive = d[axis] >= 0;
+                const real end = positive ? query.lower[axis] : query.upper[axis];
+                const real delta = std::nextafter(end - v[i][axis], positive ? -inf : inf);
+                bound = std::nextafter(std::fma(twice[axis], delta, bound), -inf);
+            }
+            if (!std::isfinite(bound) || bound <= 0)
+                return 0;
+            lower = std::min(lower, bound);
+        }
+        return lower;
     }
     BoundaryClosestWitness PreparedBoundarySimplex::ClosestPoint(const GeometryPoint &point) const
     {
@@ -1162,10 +1403,11 @@ namespace DNDS::Geom::ElementsGeometry
             return 0;
         }
     }
-    BoundaryRayContribution PreparedBoundarySimplex::RayParity(const GeometryPoint &point, int dimension, unsigned axis) const
+    BoundaryRayContribution PreparedBoundarySimplex::RayParity(const GeometryPoint &point, int dimension, unsigned axis, int direction) const
     {
         DNDS_check_throw_info(_data && point._data, "boundary simplex or query point was moved");
         DNDS_check_throw_info(dimension == _data->count && axis < unsigned(dimension), "parity ray dimension or axis differs from boundary simplex");
+        DNDS_check_throw_info(direction == 1 || direction == -1, "parity ray direction must be +1 or -1");
         const auto &query = point._data->coordinates;
         if (dimension == 2)
         {
@@ -1187,7 +1429,7 @@ namespace DNDS::Geom::ElementsGeometry
             const std::array<Rational, 3> distanceNumerator{
                 denominator * (a[axis] - query[axis]) + delta[axis] * (query[transverse] - a[transverse]),
                 delta[axis], Rational(0)};
-            return {false, InfinitesimalSign(distanceNumerator) == (denominator > 0 ? 1 : -1)};
+            return {false, InfinitesimalSign(distanceNumerator) == direction * (denominator > 0 ? 1 : -1)};
         }
         const Rational denominator = _data->normal[axis];
         if (denominator == 0)
@@ -1207,7 +1449,7 @@ namespace DNDS::Geom::ElementsGeometry
             for (unsigned degree = 0; degree < 3; ++degree)
                 distanceNumerator[degree] += numerator[degree] * (_data->nodes[size_t(vertex)][axis] - query[axis]);
         }
-        return {false, InfinitesimalSign(distanceNumerator) == orientation};
+        return {false, InfinitesimalSign(distanceNumerator) == direction * orientation};
     }
 
     GeometryPoint GeometryPoint::FromCoordinates(const tPoint &point)
@@ -1266,12 +1508,18 @@ namespace DNDS::Geom::ElementsGeometry
         return GeometryPoint(std::make_shared<const Data>(std::move(point)));
     }
     QueryBox GeometryPoint::Bounds() const { return EnclosePoint(_data->coordinates); }
+    tPoint GeometryPoint::Rounded() const
+    {
+        tPoint value;
+        for (int axis = 0; axis < 3; ++axis)
+            value[axis] = _data->coordinates[axis].convert_to<real>();
+        DNDS_check_throw_info(value.allFinite(), "geometry point conversion overflow");
+        return value;
+    }
     PointApproximation GeometryPoint::Approximate() const
     {
         PointApproximation result;
-        for (int axis = 0; axis < 3; ++axis)
-            result.value[axis] = _data->coordinates[axis].convert_to<real>();
-        DNDS_check_throw_info(result.value.allFinite(), "geometry point conversion overflow");
+        result.value = Rounded();
         const auto delta = Subtract(_data->coordinates, Exact(result.value));
         result.errorUpper = SquareRoot(Dot(delta, delta)).upper;
         DNDS_check_throw_info(std::isfinite(result.errorUpper), "geometry point error conversion overflow");
@@ -1676,6 +1924,7 @@ namespace DNDS::Geom::ElementsGeometry
         Elem::ElemType type;
         QueryStatus status;
         bool materialXY = true, worldXY = true;
+        std::unique_ptr<Detail::SimplexBoxContact> contact;
         std::vector<ExactPoint> reference, posed;
         std::vector<Plane> referencePlanes;
         QueryBox bounds;
@@ -1736,6 +1985,12 @@ namespace DNDS::Geom::ElementsGeometry
         {
             data->worldXY = data->materialXY;
             data->bounds = reference.Bounds();
+            if (data->type == Elem::Tet4 || (data->type == Elem::Tri3 && !data->worldXY))
+            {
+                data->contact = std::make_unique<Detail::SimplexBoxContact>();
+                for (index i = 0; i < reference.Coordinates().cols(); ++i)
+                    data->contact->vertices[i] = reference.Coordinates().col(i);
+            }
         }
         else
         {
@@ -1786,6 +2041,18 @@ namespace DNDS::Geom::ElementsGeometry
         if (_data->status == QueryStatus::Inside && _data->materialXY &&
             (_data->type == Elem::Tri3 || _data->type == Elem::Quad4))
             return _data->ClassifyXY(point._data->coordinates);
+        if (_data->type == Elem::Tet4 && _data->status == QueryStatus::Inside && _data->contact &&
+            std::fegetround() == FE_TONEAREST && GradualUnderflow())
+        {
+            tPoint x;
+            for (int d = 0; d < 3; ++d)
+            {
+                x[d] = point._data->coordinates[d].convert_to<real>();
+                if (!std::isfinite(x[d]) || Rational(x[d]) != point._data->coordinates[d])
+                    return PointCell(point).status;
+            }
+            return _data->contact->ClassifyTetrahedron(x);
+        }
         return PointCell(point).status;
     }
     PointCellResult PreparedSimplex::PointCell(const tPoint &point) const
@@ -1801,6 +2068,19 @@ namespace DNDS::Geom::ElementsGeometry
     }
     bool PreparedSimplex::HasBoxContact(const QueryBox &box) const
     {
+        if (_data->status == QueryStatus::Inside)
+        {
+            box.Validate();
+            if ((_data->bounds.lower.array() > box.upper.array()).any() ||
+                (_data->bounds.upper.array() < box.lower.array()).any())
+                return false;
+            if ((_data->bounds.lower.array() >= box.lower.array()).all() &&
+                (_data->bounds.upper.array() <= box.upper.array()).all())
+                return true;
+            if (_data->contact && (box.upper.array() > box.lower.array()).all() &&
+                std::fegetround() == FE_TONEAREST && GradualUnderflow())
+                return _data->contact->Intersects(box, _data->type == Elem::Tet4);
+        }
         if (_data->status != QueryStatus::Inside || !_data->worldXY ||
             (_data->type != Elem::Tri3 && _data->type != Elem::Quad4))
             return ClipCellBox(box).HasContact();
@@ -2047,6 +2327,25 @@ namespace DNDS::Geom::ElementsGeometry
             if (planar)
                 needsClipping |= (geometry.bounds.lower.array() < box.lower.array()).any() ||
                                  (geometry.bounds.upper.array() > box.upper.array()).any();
+        }
+        if (dimension == 3 && std::fegetround() == FE_TONEAREST && GradualUnderflow())
+        {
+            std::vector<const Detail::SimplexBoxContact *> represented;
+            represented.reserve(cells.size());
+            for (const auto &cell : cells)
+                if (const auto *contact = cell._data->contact.get())
+                    represented.push_back(contact);
+            if (represented.size() == cells.size())
+            {
+                // A residual boundary contact requires the full union proof.
+                // In particular do not conflate closed tangency with a hole.
+                const auto status = Detail::SimplexBoxContact::InteriorCover(represented, box);
+                if (status != QueryStatus::Uncertain)
+                {
+                    result.status = status;
+                    return result;
+                }
+            }
         }
         // At a moving outer contour, a single uncovered corner can disprove
         // coverage before constructing any rational clipping vertices. Four
@@ -2440,6 +2739,28 @@ namespace DNDS::Geom::ElementsGeometry
         ExactMatrix inverse{};
         ExactPoint anchor{}, anchorImage{};
         Rational kappa = 0;
+        std::optional<Rational> prismTaper;
+
+        // For homothetic triangular end faces, the two tangential
+        // derivatives scale by (1 + taper*z) about z = 0. Require exact
+        // equality on both edges, including every zero component.
+        std::optional<Rational> HomotheticTaper() const
+        {
+            std::optional<Rational> ratio;
+            for (int edge : {1, 2})
+                for (int d = 0; d < 3; ++d)
+                {
+                    const Rational a = nodes[edge][d] - nodes[0][d];
+                    const Rational b = nodes[edge + 3][d] - nodes[3][d];
+                    if (!ratio && a != 0)
+                        ratio = b / a;
+                    if (ratio ? b != a * *ratio : b != 0)
+                        return {};
+                }
+            if (!ratio || *ratio <= 0)
+                return {};
+            return (*ratio - 1) / (*ratio + 1);
+        }
     };
     MappedP1Geometry MappedP1Geometry::Prepare(const P1GeometryView &cell, real maximumRelativeJacobianDeviation)
     {
@@ -2471,7 +2792,14 @@ namespace DNDS::Geom::ElementsGeometry
         const auto standard = Elem::GetStandardCoord(data->type);
         const int count = data->type == Elem::Pyramid5 ? 4 : int(data->nodes.size());
         Rational kappa = 0;
-        for (int node = 0; node < count; ++node)
+        if (data->type == Elem::Prism6)
+            data->prismTaper = data->HomotheticTaper();
+        // In anchor coordinates J0^-1 J - I has rows (beta*z, 0,
+        // beta*(x-1/3)), (0, beta*z, beta*(y-1/3)) and zero. Its
+        // maximum row sum is exactly (1 + 2/3)*abs(beta).
+        if (data->prismTaper)
+            kappa = 5 * boost::multiprecision::abs(*data->prismTaper) / 3;
+        for (int node = 0; !data->prismTaper && node < count; ++node)
         {
             const auto jacobian = MappedJacobian(data->nodes, data->type, Exact(standard.col(node)));
             for (int row = 0; row < 3; ++row)
@@ -2539,11 +2867,20 @@ namespace DNDS::Geom::ElementsGeometry
             if (query == _data->nodes[node])
                 return MappedPointResult(Type(), Exact(standard.col(index(node))), 0);
         auto seed = _data->anchor;
-        if (_data->kappa == 0)
+        if (_data->kappa == 0 || _data->prismTaper)
         {
             const auto delta = Subtract(query, _data->anchorImage);
-            for (int axis = 0; axis < 3; ++axis)
-                seed[axis] += Dot(_data->inverse[axis], delta);
+            seed[2] += Dot(_data->inverse[2], delta);
+            if (_data->prismTaper && (seed[2] < -1 || seed[2] > 1))
+            {
+                uncertain.status = QueryStatus::Outside;
+                return uncertain;
+            }
+            // Invert the transverse scaling only after proving z is
+            // inside the slab. A positive ratio guarantees positive scale.
+            const Rational scale = _data->prismTaper ? 1 + *_data->prismTaper * seed[2] : Rational(1);
+            for (int axis : {0, 1})
+                seed[axis] += Dot(_data->inverse[axis], delta) / scale;
             if (!MappedReferenceContains(Type(), seed))
             {
                 uncertain.status = QueryStatus::Outside;
@@ -2835,9 +3172,11 @@ namespace DNDS::Geom::ElementsGeometry
         struct Face
         {
             std::string identity;
+            size_t hash = 0;
             int orientation = 0;
             QueryBox bounds;
             real deviation = 0;
+            std::unique_ptr<Detail::SimplexBoxContact> planar;
             std::vector<ExactPoint> vertices;
             std::vector<std::array<size_t, 3>> triangles;
         };
@@ -2863,6 +3202,62 @@ namespace DNDS::Geom::ElementsGeometry
                               "invalid P1 volume face approximation limits");
         ValidateExclusionSettings(exclusion);
     }
+    namespace
+    {
+        struct ReferenceFace
+        {
+            Elem::ElemType type;
+            int count;
+            std::array<int, 4> ids;
+        };
+
+        /// Winding follows the registry's reference cell. Neither coordinates
+        /// nor pose can affect it. Share the exact sign test across all rows.
+        std::vector<ReferenceFace> PrepareReferenceFaces(Elem::ElemType type)
+        {
+            std::vector<ReferenceFace> result;
+            const auto standard = Elem::GetStandardCoord(type);
+            ExactPoint referenceCenter{};
+            for (index node = 0; node < standard.cols(); ++node)
+                for (int axis = 0; axis < 3; ++axis)
+                    referenceCenter[axis] += Rational(standard(axis, node)) / standard.cols();
+            Elem::Element element{type};
+            const std::array<int, 8> identity{0, 1, 2, 3, 4, 5, 6, 7};
+            for (int faceIndex = 0; faceIndex < element.GetNumFaces(); ++faceIndex)
+            {
+                const auto faceType = element.ObtainFace(faceIndex).type;
+                const int count = element.ObtainFace(faceIndex).GetNumNodes();
+                DNDS_check_throw_info((faceType == Elem::Tri3 && count == 3) || (faceType == Elem::Quad4 && count == 4),
+                                      "P1 volume registry has an unsupported boundary face");
+                std::array<int, 4> ids{};
+                element.ExtractFaceNodes(faceIndex, identity, ids);
+                const auto a = Exact(standard.col(ids[0])), b = Exact(standard.col(ids[1])), c = Exact(standard.col(ids[2]));
+                const auto sign = Dot(Cross(Subtract(b, a), Subtract(c, a)), Subtract(a, referenceCenter));
+                DNDS_check_throw_info(sign != 0, "degenerate registry reference face");
+                if (sign < 0)
+                    std::reverse(ids.begin(), ids.begin() + count);
+                result.push_back({faceType, count, ids});
+            }
+            return result;
+        }
+
+        const std::vector<ReferenceFace> &ReferenceFaces(Elem::ElemType type)
+        {
+            static const auto faces = []()
+            {
+                std::array<std::vector<ReferenceFace>, Elem::ElemType_NUM> table;
+                for (int id = 1; id < Elem::ElemType_NUM; ++id)
+                {
+                    const auto element = Elem::ElemType(id);
+                    if (element == Elem::Tet4 || MappedVolumeType(element))
+                        table[id] = PrepareReferenceFaces(element);
+                }
+                return table;
+            }();
+            return faces.at(size_t(type));
+        }
+    }
+
     PreparedP1Volume PreparedP1Volume::Prepare(const PosedGeometryView &cell, P1VolumePreparationSettings settings)
     {
         settings.Validate();
@@ -2884,26 +3279,10 @@ namespace DNDS::Geom::ElementsGeometry
         if (data->status != QueryStatus::Inside)
             return PreparedP1Volume(std::move(data));
         const auto coordinates = cell.Reference().Coordinates();
-        const auto standard = Elem::GetStandardCoord(data->type);
-        ExactPoint referenceCenter{};
-        for (index node = 0; node < standard.cols(); ++node)
-            for (int axis = 0; axis < 3; ++axis)
-                referenceCenter[axis] += Rational(standard(axis, node)) / standard.cols();
-        Elem::Element element{data->type};
-        const std::array<int, 8> identity{0, 1, 2, 3, 4, 5, 6, 7};
-        for (int faceIndex = 0; faceIndex < element.GetNumFaces(); ++faceIndex)
+        const auto &reference = ReferenceFaces(data->type);
+        data->faces.reserve(reference.size());
+        for (const auto &[faceType, count, ids] : reference)
         {
-            const auto faceType = element.ObtainFace(faceIndex).type;
-            const int count = element.ObtainFace(faceIndex).GetNumNodes();
-            DNDS_check_throw_info((faceType == Elem::Tri3 && count == 3) || (faceType == Elem::Quad4 && count == 4),
-                                  "P1 volume registry has an unsupported boundary face");
-            std::array<int, 4> ids{};
-            element.ExtractFaceNodes(faceIndex, identity, ids);
-            const auto a = Exact(standard.col(ids[0])), b = Exact(standard.col(ids[1])), c = Exact(standard.col(ids[2]));
-            const auto sign = Dot(Cross(Subtract(b, a), Subtract(c, a)), Subtract(a, referenceCenter));
-            DNDS_check_throw_info(sign != 0, "degenerate registry reference face");
-            if (sign < 0)
-                std::reverse(ids.begin(), ids.begin() + count);
             tSmallCoords faceCoordinates(3, count);
             for (int node = 0; node < count; ++node)
                 faceCoordinates.col(node) = coordinates.col(ids[node]);
@@ -2913,6 +3292,8 @@ namespace DNDS::Geom::ElementsGeometry
             prepared.bounds = posedFace.Bounds();
             std::vector<GeometryPoint> worldNodes;
             std::vector<std::string> encoded;
+            worldNodes.reserve(count);
+            encoded.reserve(count);
             for (int node = 0; node < count; ++node)
             {
                 worldNodes.push_back(cell.Pose().Apply(GeometryPoint::FromCoordinates(faceCoordinates.col(node))));
@@ -2920,14 +3301,16 @@ namespace DNDS::Geom::ElementsGeometry
             }
             auto key = OrientedFaceIdentity(encoded);
             prepared.identity = std::move(key.first);
+            prepared.hash = std::hash<std::string>{}(prepared.identity);
             prepared.orientation = key.second;
+            const bool planar = faceType == Elem::Tri3 || face.ValidateGeometry() == QueryStatus::Inside;
             if (faceType == Elem::Tri3)
             {
                 for (const auto &point : worldNodes)
                     prepared.vertices.push_back(point._data->coordinates);
                 prepared.triangles.push_back({0, 1, 2});
             }
-            else if (face.ValidateGeometry() == QueryStatus::Inside)
+            else if (planar)
             {
                 // A planar convex Quad4 has exactly the convex polygon image,
                 // even when its bilinear parameterization is not affine. Its
@@ -2968,6 +3351,12 @@ namespace DNDS::Geom::ElementsGeometry
                 prepared.triangles.reserve(approximation.Triangles().size());
                 for (const auto &triangle : approximation.Triangles())
                     prepared.triangles.push_back({size_t(triangle[0]), size_t(triangle[1]), size_t(triangle[2])});
+            }
+            if (data->pose.IsIdentity() && planar)
+            {
+                prepared.planar = std::make_unique<Detail::SimplexBoxContact>();
+                for (int node = 0; node < count; ++node)
+                    prepared.planar->vertices[node] = faceCoordinates.col(node);
             }
             if (prepared.triangles.size() > settings.maximumBoundaryTriangles - data->triangleCount)
             {
@@ -3058,7 +3447,11 @@ namespace DNDS::Geom::ElementsGeometry
             size_t positive = 0, negative = 0;
             const Data::Face *face = nullptr;
         };
-        std::map<std::string, Occurrences> faces;
+        // A patch is short-lived, but a prepared face can participate in
+        // hundreds of patches. Probe a flat, half-empty table and traverse
+        // the distinct faces in input order. Only exact original cyclic
+        // node strings authorize cancellation, even on a hash collision.
+        std::vector<Occurrences> faces;
         bool candidate = false;
         for (const auto &cell : cells)
         {
@@ -3068,34 +3461,50 @@ namespace DNDS::Geom::ElementsGeometry
                 return result;
             }
             candidate = candidate || !ClosedBoxesDisjoint(cell.Bounds(), box);
-            for (const auto &face : cell._data->faces)
-            {
-                ++result.inputFaces;
-                auto &counts = faces[face.identity];
-                if (face.orientation > 0)
-                    ++counts.positive;
-                else
-                    ++counts.negative;
-                if (!counts.face || face.deviation < counts.face->deviation)
-                    counts.face = &face;
-            }
+            result.inputFaces += cell._data->faces.size();
         }
         if (!candidate)
         {
             result.status = QueryStatus::Outside;
             return result;
         }
-        for (const auto &[identity, counts] : faces)
+        DNDS_check_throw_info(result.inputFaces <= (std::vector<size_t>().max_size() - 1) / 2, "P1 patch face table overflow");
+        std::vector<size_t> slots(result.inputFaces * 2 + 1);
+        faces.reserve(result.inputFaces);
+        for (const auto &cell : cells)
+            for (const auto &face : cell._data->faces)
+            {
+                size_t slot = face.hash % slots.size();
+                while (slots[slot])
+                {
+                    const auto *other = faces[slots[slot] - 1].face;
+                    if (other->hash == face.hash && other->identity == face.identity)
+                        break;
+                    if (++slot == slots.size())
+                        slot = 0;
+                }
+                if (!slots[slot])
+                {
+                    faces.push_back({0, 0, &face});
+                    slots[slot] = faces.size();
+                }
+                auto &counts = faces[slots[slot] - 1];
+                if (face.orientation > 0)
+                    ++counts.positive;
+                else
+                    ++counts.negative;
+                if (face.deviation < counts.face->deviation)
+                    counts.face = &face;
+            }
+        for (const auto &counts : faces)
         {
-            (void)identity;
             result.cancelledFacePairs += std::min(counts.positive, counts.negative);
             if (counts.positive == counts.negative)
                 continue;
             ++result.residualFaces;
         }
-        for (const auto &[identity, counts] : faces)
+        for (const auto &counts : faces)
         {
-            (void)identity;
             if (counts.positive == counts.negative)
                 continue;
             const auto &face = *counts.face;
@@ -3104,6 +3513,13 @@ namespace DNDS::Geom::ElementsGeometry
             // A broad rejection here needs no approximation padding at all.
             if (ClosedBoxesDisjoint(face.bounds, box))
                 continue;
+            if (face.planar && std::fegetround() == FE_TONEAREST && GradualUnderflow())
+            {
+                const unsigned nodes = face.vertices.size() == 3 ? 3 : 4;
+                if (face.planar->IntersectsPlanarFace(box, nodes, result.testedTriangles))
+                    return result;
+                continue;
+            }
             const auto expanded = box.Expanded(face.deviation);
             const auto planes = BoxPlanes(expanded);
             for (const auto &triangle : face.triangles)
@@ -3132,13 +3548,18 @@ namespace DNDS::Geom::ElementsGeometry
                 if (probe)
                     coordinates[axis] += ((probe - 1) & (1u << axis)) ? (upper - lower) / 4 : (lower - upper) / 4;
             }
+            const auto enclosure = EnclosePoint(coordinates);
             const GeometryPoint point(std::make_shared<const GeometryPoint::Data>(std::move(coordinates)));
             for (size_t cell = 0; cell < cells.size(); ++cell)
             {
-                if (!point.InBox(cells[cell].Bounds()))
+                if (ClosedBoxesDisjoint(enclosure, cells[cell].Bounds()) || !point.InBox(cells[cell].Bounds()))
                     continue;
                 ++result.pointTests;
-                const auto located = cells[cell].PointCell(point);
+                PointCellResult located;
+                if (const auto &simplex = cells[cell]._data->simplex)
+                    located.status = simplex->ClassifyPoint(point);
+                else
+                    located = cells[cell].PointCell(point);
                 result.exclusionBoxes += located.exclusionBoxes;
                 if (located.Contained())
                 {

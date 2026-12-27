@@ -1,7 +1,7 @@
 #pragma once
 
 #include "Geom/Cartesian/CartesianSolidTypes.hpp"
-#include "DNDS/Runtime/Array/ArrayView.hpp"
+#include "Geom/Access/GeometryRows.hpp"
 #include <cmath>
 
 namespace DNDS::Cauchy
@@ -11,7 +11,7 @@ namespace DNDS::Cauchy
     /// only after numerical activity has been checked; no hole record is read.
     struct CellSourceRateView
     {
-        Runtime::ArrayView<const Geom::Cartesian::SolidCellRecord> solid;
+        Geom::GeometryRows<Geom::Cartesian::SolidCellRecord, 1> solid;
         real relaxationRate = 0;
 
         DNDS_DEVICE_CALLABLE real Rate(index cell) const

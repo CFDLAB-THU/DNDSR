@@ -1,5 +1,6 @@
 #pragma once
 #include "Geom/Elements/Elements.hpp"
+#include "Geom/Geometry/WallSearch.hpp"
 #include "Geom/Interface/BoundaryCondition.hpp"
 #include "Geom/Periodic/PeriodicInfo.hpp"
 #include "Geom/Math/RadialBasisFunction.hpp"
@@ -51,6 +52,8 @@ namespace DNDS::Geom
         mutable std::mutex _cacheMutex;
         friend class UnstructuredMeshState;
         friend class MeshEdit;
+        friend struct CoordinateEditBatch;
+        friend struct BoundaryExtractionBatch;
         friend class PreparedMeshTransition;
         std::shared_ptr<const UnstructuredMeshState> RequireNative() const
         {
@@ -369,8 +372,13 @@ namespace DNDS::Geom
             hdf5OutSetting.coll_on_meta = coll_on_meta;
             hdf5OutSetting.bitshuffleLZ4 = bitshuffleLZ4;
         }
+        /// Collective nonpublishing search on the current owned node coordinates.
+        /// Each rank provides its part of the same named represented wall sets.
+        std::vector<NodalWallResult> SearchNodeWallDistance(const std::vector<WallSelection> &selections,
+                                                            const WallSearchOptions &search = {}, int wallDistExecution = 0) const;
         struct WallDistOptions
         {
+            WallSearchOptions search;
             int subdivide_quad = 1;
             int method = 0;
             int wallDistExecution = 0;
@@ -382,6 +390,7 @@ namespace DNDS::Geom
             DNDS_DECLARE_CONFIG(WallDistOptions)
             {
                 // clang-format off
+                config.field_section(&T::search,"search","Nodal wall search transport");
                 DNDS_FIELD(subdivide_quad, "Subdivide quads for wall distance computation",
                            DNDS::Config::range(0));
                 DNDS_FIELD(method, "Wall distance computation method (0: brute, 1: tree)",
@@ -396,6 +405,9 @@ namespace DNDS::Geom
             }
         };
         void BuildNodeWallDist(const std::function<bool(Geom::t_index)> &fBndIsWall, WallDistOptions options = WallDistOptions{});
+        /// Publish one reference-frame vector per owned node and refresh its
+        /// native halo. The caller verifies geometry and wall-set provenance.
+        void PublishNodeWallDist(Runtime::Array<real> owned);
         index getArrayBytes()
         {
             const auto local = Native().ArrayBytes();

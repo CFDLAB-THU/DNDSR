@@ -1,7 +1,16 @@
 #include "DNDS/Core/IndexBounds.hpp"
+#include "DNDS/Core/CommunicationAnnotations.hpp"
 #include "DNDS/MPI/Failure.hpp"
 #include "Geom/Transition/NativeMeshTransition.hpp"
 #include "Geom/Transition/NativeMeshAssembler.hpp"
+#include "Geom/Setup/EntityHaloBatch.hpp"
+#include "DNDS/MPI/ControlRanks.hpp"
+#include "Geom/Setup/MeshPhases.hpp"
+#include "Geom/Setup/MeshPulls.hpp"
+#include "Geom/Setup/PartitionCounts.hpp"
+#include "Geom/Setup/PartitionRows.hpp"
+#include "Geom/Transition/NodeSupports.hpp"
+#include "DNDS/MPI/GroupDescriptions.hpp"
 #include "Geom/Connectivity/NativeMeshTopology.hpp"
 #include "Geom/Connectivity/NativePeriodicMatch.hpp"
 #include "Geom/Connectivity/AdjacencyRegistry.hpp"
@@ -97,34 +106,6 @@ namespace DNDS::Geom
                         std::sort(target, target + count); });
             return result;
         }
-        PermutationTransfer LocalPermutationTransfer(const std::vector<index> &old2new, index globalCount,
-                                                     const MPIInfo &mpi)
-        {
-            std::vector<index> counts(size_t(mpi.size));
-            const index owned = index(old2new.size());
-            MPI_Allgather(&owned, 1, DNDS_MPI_INDEX, counts.data(), 1, DNDS_MPI_INDEX, mpi.comm);
-            PermutationTransfer result;
-            result.isLocalOnly = true;
-            result.localOld2New = old2new;
-            result.targetRanks.assign(size_t(owned), MPI_int(mpi.rank));
-            result.newGlobalOffsets.resize(size_t(mpi.size + 1));
-            result.newGlobalOffsets[0] = 0;
-            for (int rank = 0; rank < mpi.size; ++rank)
-                result.newGlobalOffsets[size_t(rank + 1)] = result.newGlobalOffsets[size_t(rank)] + counts[size_t(rank)];
-            DNDS_check_throw_info(result.newGlobalOffsets.back() == globalCount,
-                                  "local permutation transfer global extent is inconsistent");
-            const index first = result.newGlobalOffsets[size_t(mpi.rank)];
-            result.newGlobalIndices.resize(size_t(owned));
-            for (size_t row = 0; row < size_t(owned); ++row)
-                result.newGlobalIndices[row] = first + old2new[row];
-            result.pushStart.assign(size_t(mpi.size + 1), 0);
-            result.pushStart[size_t(mpi.rank + 1)] = owned;
-            for (int rank = mpi.rank + 2; rank <= mpi.size; ++rank)
-                result.pushStart[size_t(rank)] = owned;
-            result.pushIndex.resize(size_t(owned));
-            std::iota(result.pushIndex.begin(), result.pushIndex.end(), index(0));
-            return result;
-        }
         /// Pre-face setup ordering needs face neighbors, but enumerating the
         /// whole sub-entity topology is unnecessary. Match the legacy node-set
         /// filter directly over the already-published vertex-sharing Cell2Cell
@@ -217,88 +198,16 @@ namespace DNDS::Geom
             }
             return graph;
         }
-        /// Move row payloads. allowLocalPermutation must be rank-uniform and is
-        /// true only for an explicitly requested full local permutation. The
-        /// local branch preserves independent output storage while avoiding
-        /// self-MPI and payload-plan construction.
-        template <class T>
-        Runtime::Array<T> Move(const Runtime::Array<T> &source, const Runtime::RowTransferPlan &route,
-                               const Runtime::ElementSchema &schema, const MPIInfo &mpi,
-                               bool allowLocalPermutation, std::vector<Runtime::TransferOperation> *pending = nullptr)
-        {
-            const auto &send = route.SendRows(), &receive = route.ReceiveRows();
-            bool localOnly = allowLocalPermutation && source.GetDevice() == Runtime::Device::Host() && !route.HasCollisions() &&
-                             send.size() == size_t(mpi.size) && receive.size() == size_t(mpi.size);
-            for (int peer = 0; localOnly && peer < mpi.size; ++peer)
-                if (peer != mpi.rank && (!send[size_t(peer)].empty() || !receive[size_t(peer)].empty()))
-                    localOnly = false;
-            if (localOnly)
-            {
-                const auto &sendRows = send[size_t(mpi.rank)], &receiveRows = receive[size_t(mpi.rank)];
-                localOnly = sendRows.size() == source.RowCount() &&
-                            receiveRows.size() == source.RowCount() && route.DestinationRows() == source.RowCount();
-                if (localOnly)
-                {
-                    bool identity = true;
-                    for (size_t row = 0; row < source.RowCount(); ++row)
-                        identity = identity && sendRows[row] == receiveRows[row];
-                    if (identity)
-                        return source.Clone();
-
-                    std::vector<size_t> sizes(source.RowCount());
-                    for (size_t row = 0; row < source.RowCount(); ++row)
-                        sizes[receiveRows[row]] = source.RowSize(sendRows[row]);
-                    const auto sourceLayout = source.Layout();
-                    auto localLayout = !sourceLayout.IsVariable()
-                                           ? Runtime::RowLayout::Dense(source.RowCount(), sourceLayout.Width(), sourceLayout.Stride())
-                                       : sourceLayout.IsPadded()
-                                           ? Runtime::RowLayout::Padded(sizes, sourceLayout.Stride())
-                                           : Runtime::RowLayout::Ragged(sizes);
-                    Runtime::Array<T> output(localLayout);
-                    auto input = source.Read();
-                    auto target = output.Write();
-                    auto inputView = input.View();
-                    auto outputView = target.View();
-                    for (size_t row = 0; row < source.RowCount(); ++row)
-                    {
-                        const auto from = sendRows[row], to = receiveRows[row];
-                        std::copy(inputView.Row(from), inputView.Row(from) + sizes[to], outputView.Row(to));
-                    }
-                    return output;
-                }
-            }
-
-            auto payload = Runtime::PayloadPlan(route, source.Layout(), schema);
-            Runtime::Array<T> output(payload.DestinationLayout());
-            Runtime::TransferOptions options;
-            options.mode = Runtime::TransferMode::Transient;
-            // Inherit the route context so Runtime agrees a free tag across
-            // ranks. The accepted mesh can still own persistent bindings while
-            // its replacement is being prepared, even for a synchronous move.
-            options.channel = "native-mesh-transition";
-            auto operation = payload.Bind(source, output, Runtime::TransferTransport::Direct, options).Begin();
-            if (pending)
-                pending->push_back(std::move(operation));
-            else
-                operation.Wait();
-            return output;
-        }
-        void FinishMoves(std::vector<Runtime::TransferOperation> &pending)
-        {
-            for (auto &operation : pending)
-                operation.Wait();
-            pending.clear(); // Retire binding tags as well as completed leases.
-        }
         struct EntityRemap
         {
             index first = 0;
-            const std::vector<index> *newGlobals = nullptr;
+            const std::vector<index> &newGlobals;
             std::vector<std::pair<index, index>> remote;
 
             index operator()(index global) const
             {
-                if (global >= first && global - first < index(newGlobals->size()))
-                    return (*newGlobals)[size_t(global - first)];
+                if (global >= first && global - first < index(newGlobals.size()))
+                    return newGlobals[size_t(global - first)];
                 const auto found = std::lower_bound(remote.begin(), remote.end(), global,
                                                     [](const auto &item, index target)
                                                     { return item.first < target; });
@@ -316,7 +225,7 @@ namespace DNDS::Geom
         // Builder-produced CellCells is a facade for the sorted node-star graph.
         // MeshEdit can detach its slots. Only an existing storage alias follows
         // the canonical sort, including after a collectively agreed row transfer.
-        bool SortRemappedNeighbors(const AdjacencyDescriptor &key, const RArray &rows, const RArray *canonical)
+        bool SortRemappedNeighbors(const AdjacencyDescriptor &key, const RArray &rows, OptionalRef<const RArray> canonical)
         {
             static const auto facade = FacadeKey(size_t(MeshRelation::CellCells));
             return key.order == RelationOrder::SortedUnique ||
@@ -343,156 +252,6 @@ namespace DNDS::Geom
             return ReorderOwnedRows(values, noPermutation, false, false, true, [](index value)
                                     { return value; });
         }
-        NativeOwnedMeshTransitionResult ReorderOwnedPrimaryRows(
-            const NativeOwnedMeshData &source, const MPIInfo &mpi, const std::vector<index> &cellOld2New,
-            index first)
-        {
-            const auto oldCells = source.spaces.at(EntityKind::Cell);
-            DNDS_check_throw_info(oldCells.NumGhost() == 0 && cellOld2New.size() == size_t(oldCells.NumOwned()),
-                                  "primary owned reorder requires a complete owned-cell permutation");
-            std::vector<index> referenced;
-            std::unordered_set<uintptr_t> scannedTargets;
-            auto collectTargets = [&](const AdjacencyDescriptor &key, const RArray &rows)
-            {
-                if (key.to != EntityKind::Cell)
-                    return;
-                if (!scannedTargets.insert(reinterpret_cast<uintptr_t>(rows.SharedStorage().get())).second)
-                    return;
-                auto read = rows.Read();
-                const auto view = read.View();
-                for (index iRow = 0; iRow < view.RowCount(); ++iRow)
-                    for (auto global : view[iRow])
-                        // Only remote numbering needs a closure transfer.
-                        // Keep invalid remote IDs for checked owner lookup.
-                        if (global != UnInitIndex && (global < first || global - first >= oldCells.NumOwned()))
-                            referenced.push_back(global);
-            };
-            for (size_t slot = 0; slot < source.relations.size(); ++slot)
-                if (source.relations[slot])
-                    collectTargets(Bindings()[slot], *source.relations[slot]);
-            for (const auto &[key, rows] : source.namedRelations)
-                if (!(key == NativeSetupFacialCellNeighborsKey()))
-                    collectTargets(key, rows);
-            std::sort(referenced.begin(), referenced.end());
-            referenced.erase(std::unique(referenced.begin(), referenced.end()), referenced.end());
-
-            std::vector<index> remote;
-            std::vector<Runtime::RowRequest> requests;
-            for (auto global : referenced)
-                if (global < first || global - first >= oldCells.NumOwned())
-                {
-                    requests.push_back({oldCells.Owner(global), oldCells.OwnerLocalRow(global), index(remote.size())});
-                    remote.push_back(global);
-                }
-            int anyRemote = remote.empty() ? 0 : 1;
-            MPI_Allreduce(MPI_IN_PLACE, &anyRemote, 1, MPI_INT, MPI_MAX, mpi.comm);
-            RArray newGlobals(Runtime::RowLayout::Dense(size_t(oldCells.NumOwned()), 1));
-            std::vector<index> newGlobalValues(size_t(oldCells.NumOwned()));
-            {
-                auto write = newGlobals.Write();
-                const auto view = write.View<Runtime::FixedRows<1, 1>>();
-                for (index iRow = 0; iRow < view.RowCount(); ++iRow)
-                {
-                    DNDS_check_throw_info(cellOld2New[iRow] >= 0 && cellOld2New[iRow] < oldCells.NumOwned(),
-                                          "owned cell permutation target is out of range");
-                    view(iRow, 0) = newGlobalValues[iRow] = first + cellOld2New[iRow];
-                }
-            }
-            RArray remoteNewGlobals(Runtime::RowLayout::Dense(0, 1));
-            if (anyRemote)
-            {
-                Runtime::RowTransferPlan route(source.communication ? source.communication : std::make_shared<Runtime::CommunicationContext>(mpi.comm), newGlobals.RowCount(), remote.size(), requests);
-                remoteNewGlobals = Move(newGlobals, route, Runtime::ElementSchema::Arithmetic<index>(), mpi, false);
-                auto read = remoteNewGlobals.Read();
-                DNDS_check_throw_info(read.View().RowCount() == remote.size(), "primary owned reorder lost remote cell targets");
-            }
-            EntityRemap remap;
-            remap.first = first;
-            remap.newGlobals = &newGlobalValues;
-            if (anyRemote)
-            {
-                auto read = remoteNewGlobals.Read();
-                const auto view = read.View();
-                remap.remote.reserve(remote.size());
-                for (size_t row = 0; row < remote.size(); ++row)
-                    remap.remote.emplace_back(remote[row], view(row, 0));
-            }
-            auto mappedCell = [&](index value)
-            { return value == UnInitIndex ? value : remap(value); };
-
-            NativeOwnedMeshTransitionResult result;
-            result.sourceSpaces = source.spaces;
-            auto owned = source;
-            // Fixed and named descriptors commonly alias the same immutable
-            // payload. Apply a cell-row permutation once per payload and
-            // transformation, then let aliases retain the same result handle.
-            using ReorderKey = std::tuple<uintptr_t, bool, bool, bool>;
-            std::map<ReorderKey, RArray> reordered;
-            const auto canonical = source.namedRelations.find(CanonicalCellNeighbors());
-            auto reorder = [&](const RArray &rows, const AdjacencyDescriptor &key) -> RArray
-            {
-                const bool sourceCell = key.from == EntityKind::Cell;
-                const bool targetCell = key.to == EntityKind::Cell;
-                const bool sorted = SortRemappedNeighbors(key, rows, canonical == source.namedRelations.end() ? nullptr : &canonical->second);
-                const ReorderKey identity{reinterpret_cast<uintptr_t>(rows.SharedStorage().get()),
-                                          sourceCell, targetCell, sorted};
-                auto found = reordered.find(identity);
-                if (found != reordered.end())
-                    return found->second;
-                auto moved = ReorderOwnedRows(rows, cellOld2New, sourceCell, targetCell, sorted, mappedCell);
-                reordered.emplace(identity, moved);
-                return moved;
-            };
-            auto nodes = source.spaces.at(EntityKind::Node);
-            owned.spaces.insert_or_assign(EntityKind::Cell,
-                                          nodes.CreateSibling(EntityKind::Cell, oldCells.NumOwned()));
-            for (size_t slot = 0; slot < source.relations.size(); ++slot)
-                if (source.relations[slot])
-                {
-                    const auto key = FacadeKey(slot);
-                    auto moved = reorder(*source.relations[slot], key);
-                    owned.relations[slot] = std::move(moved);
-                }
-            owned.namedRelations.clear();
-            for (const auto &[key, rows] : source.namedRelations)
-            {
-                if (key == NativeSetupFacialCellNeighborsKey())
-                    continue;
-                auto moved = reorder(rows, key);
-                owned.namedRelations.emplace(key, std::move(moved));
-            }
-            if (source.cellInfo)
-                owned.cellInfo = ReorderOwnedRows(*source.cellInfo, cellOld2New, true, false, false, [](const ElemInfo &value)
-                                                  { return value; });
-#define DNDS_REORDER_CELL_COMPANION(member) \
-    if (source.member)                      \
-    owned.member = ReorderOwnedRows(*source.member, cellOld2New, true, false, false, [](const NodePeriodicBits &value) { return value; })
-            DNDS_REORDER_CELL_COMPANION(cellNodesPbi);
-            DNDS_REORDER_CELL_COMPANION(cellFacesPbi);
-            DNDS_REORDER_CELL_COMPANION(cellEdgesPbi);
-#undef DNDS_REORDER_CELL_COMPANION
-            if (source.provenance)
-                for (auto &[kind, ids] : owned.provenance->sourceIds)
-                    if (kind == EntityKind::Cell)
-                        ids = ReorderOwnedRows(ids, cellOld2New, true, false, false, [](index value)
-                                               { return value; });
-            owned.ids[EntityKind::Cell] = ReorderOwnedRows(source.ids.at(EntityKind::Cell), cellOld2New, true, false, false,
-                                                           [](index value)
-                                                           { return value; });
-
-            for (const auto &[kind, old] : source.spaces)
-            {
-                std::vector<index> permutation(cellOld2New);
-                if (kind != EntityKind::Cell)
-                {
-                    permutation.resize(size_t(old.NumOwned()));
-                    std::iota(permutation.begin(), permutation.end(), index(0));
-                }
-                result.transfers.emplace(kind, LocalPermutationTransfer(permutation, old.NumGlobal(), mpi));
-            }
-            result.owned = std::move(owned);
-            return result;
-        }
         void Agree(const MPIInfo &mpi, const std::string &signature, const std::shared_ptr<Runtime::CommunicationContext> &communication)
         {
             int length = mpi.rank == 0 ? IndexBounds::Cast<int>(signature.size(), "Geom MPI schedule length", mpi.rank) : 0;
@@ -502,6 +261,55 @@ namespace DNDS::Geom
             FieldTransferDetail::LocalStage(mpi, communication, [&]
                                             { DNDS_check_throw_info(signature == expected, "native transition schedules differ"); });
         }
+    }
+
+    NativeMeshTransition::Recreation::Recreation(NativeOwnedMeshData &capture, const ReorderInput &request)
+        : retained(request)
+    {
+        const auto &bindings = Bindings();
+        for (auto kind : request.destroyKinds)
+        {
+            DNDS_check_throw_info((kind == EntityKind::Face || kind == EntityKind::Edge) && capture.spaces.count(kind),
+                                  "only existing native Face or Edge families can be reconstructed");
+            starts.emplace(kind, capture.identity.nextIds.at(kind));
+            capture.spaces.erase(kind);
+            capture.ids.erase(kind);
+            capture.identity.nextIds.erase(kind);
+            for (size_t slot = 0; slot < capture.relations.size(); ++slot)
+                if (bindings[slot].from == kind || bindings[slot].to == kind)
+                    capture.relations[slot].reset();
+            for (auto item = capture.namedRelations.begin(); item != capture.namedRelations.end();)
+            {
+                const auto path = item->first.Path();
+                if (std::find(path.begin(), path.end(), kind) != path.end())
+                    item = capture.namedRelations.erase(item);
+                else
+                    ++item;
+            }
+            if (capture.provenance)
+            {
+                capture.provenance->sourceIds.erase(kind);
+                capture.provenance->sourceKinds.erase(kind);
+                if (capture.provenance->sourceIds.empty())
+                    capture.provenance.reset();
+            }
+            if (kind == EntityKind::Face)
+            {
+                capture.faceInfo.reset();
+                capture.cellFacesPbi.reset();
+                capture.faceNodesPbi.reset();
+                capture.relations[size_t(MeshRelation::CellFaceCells)].reset();
+                capture.requirements.faces = capture.requirements.cellFaceNeighbors = capture.requirements.allFaceCellsLocal = false;
+            }
+            else
+            {
+                capture.edgeInfo.reset();
+                capture.cellEdgesPbi.reset();
+                capture.edgeNodesPbi.reset();
+                capture.requirements.edges = false;
+            }
+        }
+        retained.destroyKinds.clear();
     }
 
     NativeMeshTransitionResult NativeMeshTransition::Build(const UnstructuredMeshState &source, const MPIInfo &mpi,
@@ -533,43 +341,11 @@ namespace DNDS::Geom
         Agree(mpi, reconstruction, source.PreparationCommunication());
         if (input.destroyKinds.empty())
             return BuildImpl(source, mpi, input, ghostLayers, nullptr);
-        auto stripped = NativeMeshAssembler::CaptureOwned(source, mpi);
-        const auto &bindings = Bindings();
-        std::map<EntityKind, index> starts;
+        auto capture = NativeMeshAssembler::CaptureOwned(source, mpi);
+        std::optional<Recreation> recreation;
         FieldTransferDetail::LocalStage(mpi, source.PreparationCommunication(), [&]
-                                        {
-            for (auto kind : requested)
-            {
-                starts.emplace(kind,source.NextEntityId(kind));
-                stripped.spaces.erase(kind); stripped.ids.erase(kind); stripped.identity.nextIds.erase(kind);
-                for (size_t slot = 0; slot < stripped.relations.size(); ++slot)
-                    if (bindings[slot].from == kind || bindings[slot].to == kind) stripped.relations[slot].reset();
-                for (auto item = stripped.namedRelations.begin(); item != stripped.namedRelations.end();)
-                {
-                    const auto path = item->first.Path();
-                    if (std::find(path.begin(),path.end(),kind) != path.end()) item = stripped.namedRelations.erase(item);
-                    else ++item;
-                }
-                if (stripped.provenance)
-                {
-                    stripped.provenance->sourceIds.erase(kind); stripped.provenance->sourceKinds.erase(kind);
-                    if (stripped.provenance->sourceIds.empty()) stripped.provenance.reset();
-                }
-                if (kind == EntityKind::Face)
-                {
-                    stripped.faceInfo.reset(); stripped.cellFacesPbi.reset(); stripped.faceNodesPbi.reset();
-                    stripped.relations[size_t(MeshRelation::CellFaceCells)].reset();
-                    stripped.requirements.faces = stripped.requirements.cellFaceNeighbors = stripped.requirements.allFaceCellsLocal = false;
-                }
-                else
-                {
-                    stripped.edgeInfo.reset(); stripped.cellEdgesPbi.reset(); stripped.edgeNodesPbi.reset();
-                    stripped.requirements.edges = false;
-                }
-            } });
-        auto retained = input;
-        retained.destroyKinds.clear();
-        auto moved = BuildOwnedImpl(stripped, mpi, retained, nullptr);
+                                        { recreation.emplace(capture, input); });
+        auto moved = BuildOwnedImpl(capture, mpi, recreation->retained, nullptr);
         // Field source associations are the original publication, not the
         // temporary owned-family projection with equivalent numbering.
         FieldTransferDetail::LocalStage(mpi, source.PreparationCommunication(), [&]
@@ -577,9 +353,10 @@ namespace DNDS::Geom
             moved.sourceSpaces.clear();
             for (const auto &[kind,family] : source._spaces) moved.sourceSpaces.emplace(kind,family.identity); });
         moved.owned = NativeMeshTopology::Build(std::move(moved.owned), mpi, input.destroyKinds.count(EntityKind::Face),
-                                                input.destroyKinds.count(EntityKind::Edge), starts);
+                                                input.destroyKinds.count(EntityKind::Edge), recreation->starts);
         NativeMeshTransitionResult result;
         result.transfers = std::move(moved.transfers);
+        result.incoming = std::move(moved.incoming);
         result.sourceSpaces = std::move(moved.sourceSpaces);
         result.state = AssembleNativeMesh(mpi, std::move(moved.owned), ghostLayers);
         return result;
@@ -643,7 +420,7 @@ namespace DNDS::Geom
                 permutation.localPartitionStarts.assign(size_t(nParts) + 1, 0);
             else
                 permutation = detail::ComputeCellPermutation(graph, rows, source.NumOwned(EntityKind::Cell), nParts, nPartsInner); });
-        auto result = BuildImpl(source, mpi, {}, ghostLayers, &permutation.cellOld2New);
+        auto result = BuildImpl(source, mpi, {}, ghostLayers, std::cref(permutation.cellOld2New));
         FieldTransferDetail::LocalStage(mpi, source.PreparationCommunication(), [&]
                                         { result.state = result.state->WithLocalPartitions(std::move(permutation.localPartitionStarts)); });
         return result;
@@ -651,12 +428,13 @@ namespace DNDS::Geom
 
     NativeMeshTransitionResult NativeMeshTransition::BuildImpl(const UnstructuredMeshState &source, const MPIInfo &mpi,
                                                                const ReorderInput &input, int ghostLayers,
-                                                               const std::vector<index> *cellOld2New)
+                                                               OptionalRef<const std::vector<index>> cellOld2New)
     {
         Runtime::CommunicationDetail::AgreePolicy(mpi.comm, !source.PreparationCommunication() || source.PreparationCommunication()->ChecksCollectivePreflight());
         auto moved = BuildOwnedImpl(NativeMeshAssembler::CaptureOwned(source, mpi), mpi, input, cellOld2New);
         NativeMeshTransitionResult result;
         result.transfers = std::move(moved.transfers);
+        result.incoming = std::move(moved.incoming);
         // Owned capture has deliberately detached ghost mappings. External
         // fields must still validate against the original published spaces.
         FieldTransferDetail::LocalStage(mpi, source.PreparationCommunication(), [&]
@@ -667,26 +445,52 @@ namespace DNDS::Geom
         return result;
     }
 
-    NativeOwnedMeshTransitionResult NativeMeshTransition::ReorderOwnedCells(
-        const NativeOwnedMeshData &source, const MPIInfo &mpi, int nParts, int nPartsInner, bool coreFirst)
+    /// Mesh-local graph construction and relabeling. The primary path
+    /// requests only referenced remote cell numbers. When full topology
+    /// exists the shared owned transition remaps all retained families.
+    struct NativeMeshTransition::Ordering : Setup::MeshPulls
     {
-        Runtime::CommunicationDetail::AgreePolicy(mpi.comm, !source.communication || source.communication->ChecksCollectivePreflight());
-        nParts = std::max(nParts, 1);
-        nPartsInner = std::max(nPartsInner, 1);
-        Agree(mpi, "owned-local:" + std::to_string(nParts) + ":" + std::to_string(nPartsInner) + ":" + std::to_string(coreFirst), source.communication);
-        source.LocalStage(mpi, [&]
-                          { DNDS_check_throw_info(int64_t(nParts) * nPartsInner < std::numeric_limits<int>::max(), "owned local partition count overflows"); });
-        auto cachedFacial = source.namedRelations.find(NativeSetupFacialCellNeighborsKey());
-        const int hasCachedFacialLocal = int(cachedFacial != source.namedRelations.end());
-        int hasCachedFacialAgreed = hasCachedFacialLocal;
-        MPI_Bcast(&hasCachedFacialAgreed, 1, MPI_INT, 0, mpi.comm);
-        source.LocalStage(mpi, [&]
-                          { DNDS_check_throw_info(hasCachedFacialLocal == hasCachedFacialAgreed, "cached facial graph presence differs across ranks"); });
-        std::optional<detail::NativePartitionGraph> facial;
-        if (hasCachedFacialLocal)
+        const NativeOwnedMeshData &source;
+        const int nParts, nPartsInner;
+        const bool coreFirst, hasCachedFacialLocal, primary, checked;
+        detail::CellPermutationResult order;
+        std::vector<index> remote, newGlobalValues;
+        RArray remoteNewGlobals;
+        index first = 0;
+        explicit Ordering(const OrderInput &input)
+            : MeshPulls(input.mpi), source(input.source),
+              nParts(std::max(input.nParts, 1)), nPartsInner(std::max(input.nPartsInner, 1)),
+              coreFirst(input.coreFirst), hasCachedFacialLocal(source.namedRelations.count(NativeSetupFacialCellNeighborsKey())),
+              primary(!source.requirements.faces && !source.spaces.count(EntityKind::Face)),
+              checked(!source.communication || source.communication->ChecksCollectivePreflight()) {}
+
+        bool NeedsStar() const
         {
-            source.LocalStage(mpi, [&]
-                              {
+            return coreFirst && !(source.cellCellsComplete && source.relations[size_t(MeshRelation::CellCells)]);
+        }
+
+        bool NeedsClosure() const
+        {
+            return NeedsStar() || (!hasCachedFacialLocal && source.requirements.faces);
+        }
+
+        DNDS_LOCAL_OPERATOR std::string Describe() const
+        {
+            DNDS_check_throw_info(int64_t(nParts) * nPartsInner < std::numeric_limits<int>::max(), "owned local partition count overflows");
+            return std::to_string(nParts) + ":" + std::to_string(nPartsInner) + ":" + std::to_string(coreFirst) + ":" +
+                   std::to_string(source.dimension) + ":" + std::to_string(hasCachedFacialLocal) + ":" +
+                   std::to_string(NeedsStar()) + ":" + std::to_string(primary) + ":" + std::to_string(source.requirements.faces) +
+                   (checked ? "/checked" : "/local");
+        }
+
+        DNDS_LOCAL_OPERATOR void Compute(const std::optional<NativeCellClosure> &closure)
+        {
+            auto &permutation = order;
+            const auto cachedFacial = source.namedRelations.find(NativeSetupFacialCellNeighborsKey());
+            std::optional<detail::NativePartitionGraph> facial;
+            if (hasCachedFacialLocal)
+            {
+
                 facial.emplace();
                 auto rows = cachedFacial->second.Read();
                 const auto view = rows.View();
@@ -718,26 +522,12 @@ namespace DNDS::Geom
                         const auto global = sourceRow[slot];
                         DNDS_check_throw_info(global >= 0 && global < nGlobal, "cached facial graph contains an invalid cell");
                         target[slot] = METIS::indexToIdx(global);
-                    } }); });
-        }
-        else if (source.requirements.faces)
-            facial.emplace(detail::BuildOwnedPartitionGraph(source, mpi));
-        // Some ingress paths carry a deliberately truncated CellCells relation.
-        // Recover the exact node star for overlap classification on those meshes.
-        std::optional<NativeCellClosure> nodeStar;
-        if (coreFirst)
-        {
-            int complete = int(source.cellCellsComplete && bool(source.relations[size_t(MeshRelation::CellCells)]));
-            int agreed = complete;
-            MPI_Bcast(&agreed, 1, MPI_INT, 0, mpi.comm);
-            source.LocalStage(mpi, [&]
-                              { DNDS_check_throw_info(complete == agreed, "owned node-star coverage differs across ranks"); });
-            if (!complete)
-                nodeStar = BuildNativeCellClosure(source, mpi);
-        }
-        detail::CellPermutationResult permutation;
-        source.LocalStage(mpi, [&]
-                          {
+                    } });
+            }
+
+            else if (source.requirements.faces)
+                facial.emplace(detail::LocalFacialGraph(source, closure.value()));
+            const auto *nodeStar = NeedsStar() ? &closure.value() : nullptr;
             const auto cells = source.spaces.at(EntityKind::Cell);
             const auto cellNumbering = cells.ReadNumbering();
             tLocalMatStruct graph(size_t(cells.NumOwned()));
@@ -763,7 +553,8 @@ namespace DNDS::Geom
                 const auto rows = cone.View();
                 std::unordered_set<index> remoteNodes;
                 for (index cell = cone.NumOwned(); cell < cone.Rows(); ++cell)
-                    for (auto node : rows[cell]) remoteNodes.insert(node);
+                    for (auto node : rows[cell])
+                        remoteNodes.insert(node);
                 for (index cell = 0; cell < cone.NumOwned(); ++cell)
                     for (auto node : rows[cell])
                         if (remoteNodes.count(node))
@@ -774,6 +565,8 @@ namespace DNDS::Geom
             }
             else if (coreFirst || hasCachedFacialLocal || source.requirements.faces)
             {
+                DNDS_check_throw_info(source.relations.at(size_t(MeshRelation::CellCells)),
+                                      "cell ordering requires cell neighbor rows");
                 auto all = source.relations.at(size_t(MeshRelation::CellCells))->Read();
                 const auto allView = all.View();
                 OMP::ForSetupRows(0, cells.NumOwned(), [&](index cell)
@@ -795,15 +588,165 @@ namespace DNDS::Geom
             {
                 const std::vector<std::vector<index>> unusedRows;
                 permutation = detail::ComputeCellPermutation(graph, unusedRows, cells.NumOwned(), nParts, nPartsInner,
-                                                             &hasRemote, coreFirst);
-            } });
-        auto result = !source.requirements.faces && !source.spaces.count(EntityKind::Face)
-                          ? ReorderOwnedPrimaryRows(source, mpi, permutation.cellOld2New,
-                                                    source.spaces.at(EntityKind::Cell)._global->ROffsets()[size_t(mpi.rank)])
-                          : BuildOwnedImpl(source, mpi, {}, &permutation.cellOld2New);
-        result.owned.namedRelations.erase(NativeSetupFacialCellNeighborsKey());
-        result.owned.localPartRanges = std::move(permutation.workers);
-        return result;
+                                                             std::cref(hasRemote), coreFirst);
+            }
+        }
+
+        DNDS_LOCAL_OPERATOR void Request()
+        {
+            if (!primary)
+                return;
+            const auto &cellOld2New = order.cellOld2New;
+            first = source.spaces.at(EntityKind::Cell)._global->ROffsets()[size_t(mpi.rank)];
+            const auto oldCells = source.spaces.at(EntityKind::Cell);
+            DNDS_check_throw_info(oldCells.NumGhost() == 0 && cellOld2New.size() == size_t(oldCells.NumOwned()),
+                                  "primary owned reorder requires a complete owned-cell permutation");
+            auto &referenced = remote;
+            std::unordered_set<uintptr_t> scannedTargets;
+            auto collectTargets = [&](const AdjacencyDescriptor &key, const RArray &rows)
+            {
+                if (key.to != EntityKind::Cell)
+                    return;
+                if (!scannedTargets.insert(reinterpret_cast<uintptr_t>(rows.SharedStorage().get())).second)
+                    return;
+                auto read = rows.Read();
+                const auto view = read.View();
+                for (index iRow = 0; iRow < view.RowCount(); ++iRow)
+                    for (auto global : view[iRow])
+                        // Only remote numbering needs a closure transfer.
+                        // Keep invalid remote IDs for checked owner lookup.
+                        if (global != UnInitIndex && (global < first || global - first >= oldCells.NumOwned()))
+                            referenced.push_back(global);
+            };
+            for (size_t slot = 0; slot < source.relations.size(); ++slot)
+                if (source.relations[slot])
+                    collectTargets(Bindings()[slot], *source.relations[slot]);
+            for (const auto &[key, rows] : source.namedRelations)
+                if (!(key == NativeSetupFacialCellNeighborsKey()))
+                    collectTargets(key, rows);
+            std::sort(referenced.begin(), referenced.end());
+            referenced.erase(std::unique(referenced.begin(), referenced.end()), referenced.end());
+
+            RArray newGlobals(Runtime::RowLayout::Dense(size_t(oldCells.NumOwned()), 1));
+            newGlobalValues.resize(size_t(oldCells.NumOwned()));
+            {
+                auto write = newGlobals.Write();
+                const auto view = write.View<Runtime::FixedRows<1, 1>>();
+                for (index iRow = 0; iRow < view.RowCount(); ++iRow)
+                {
+                    DNDS_check_throw_info(cellOld2New[iRow] >= 0 && cellOld2New[iRow] < oldCells.NumOwned(),
+                                          "owned cell permutation target is out of range");
+                    view(iRow, 0) = newGlobalValues[iRow] = first + cellOld2New[iRow];
+                }
+            }
+
+            Pull(Setup::PullSource(oldCells), remote, {{newGlobals, remoteNewGlobals}});
+        }
+
+        DNDS_LOCAL_OPERATOR NativeOwnedMeshTransitionResult Finish()
+        {
+            const auto &cellOld2New = order.cellOld2New;
+            const auto &oldCells = source.spaces.at(EntityKind::Cell);
+            EntityRemap remap{first, newGlobalValues, {}};
+            if (!remote.empty())
+            {
+                auto read = remoteNewGlobals.Read();
+                const auto view = read.View();
+                DNDS_check_throw_info(view.RowCount() == remote.size(), "primary owned reorder lost remote cell targets");
+                remap.remote.reserve(remote.size());
+                for (size_t row = 0; row < remote.size(); ++row)
+                    remap.remote.emplace_back(remote[row], view(row, 0));
+            }
+            auto mappedCell = [&](index value)
+            { return value == UnInitIndex ? value : remap(value); };
+
+            NativeOwnedMeshTransitionResult result;
+            result.sourceSpaces = source.spaces;
+            auto owned = source;
+            // Fixed and named descriptors commonly alias the same immutable
+            // payload. Apply a cell-row permutation once per payload and
+            // transformation, then let aliases retain the same result handle.
+            using ReorderKey = std::tuple<uintptr_t, bool, bool, bool>;
+            std::map<ReorderKey, RArray> reordered;
+            const auto canonical = source.namedRelations.find(CanonicalCellNeighbors());
+            auto reorder = [&](const RArray &rows, const AdjacencyDescriptor &key) -> RArray
+            {
+                const bool sourceCell = key.from == EntityKind::Cell;
+                const bool targetCell = key.to == EntityKind::Cell;
+                const bool sorted = SortRemappedNeighbors(key, rows, canonical == source.namedRelations.end() ? nullptr : OptionalRef(canonical->second));
+                const ReorderKey identity{reinterpret_cast<uintptr_t>(rows.SharedStorage().get()),
+                                          sourceCell, targetCell, sorted};
+                auto found = reordered.find(identity);
+                if (found != reordered.end())
+                    return found->second;
+                auto moved = ReorderOwnedRows(rows, cellOld2New, sourceCell, targetCell, sorted, mappedCell);
+                reordered.emplace(identity, moved);
+                return moved;
+            };
+            // A local permutation preserves all rank extents. Rebind a
+            // detached owned numbering without a new size discovery.
+            auto global = std::make_shared<GlobalOffsetsMapping>(*oldCells._global);
+            auto ghost = std::make_shared<OffsetAscendIndexMapping>(first, oldCells.NumOwned(),
+                                                                    OffsetAscendIndexMapping::OwnedOnly{mpi.size});
+            EntitySpace next(EntityKind::Cell, oldCells._mpi, oldCells.NumOwned(), 0, oldCells._identity,
+                             oldCells._stamp, std::move(global), std::move(ghost), oldCells._versions);
+            next._publishedMaps = true;
+            next._communication = oldCells._communication;
+            owned.spaces.insert_or_assign(EntityKind::Cell, std::move(next));
+            for (size_t slot = 0; slot < source.relations.size(); ++slot)
+                if (source.relations[slot])
+                {
+                    const auto key = FacadeKey(slot);
+                    auto moved = reorder(*source.relations[slot], key);
+                    owned.relations[slot] = std::move(moved);
+                }
+            owned.namedRelations.clear();
+            for (const auto &[key, rows] : source.namedRelations)
+            {
+                if (key == NativeSetupFacialCellNeighborsKey())
+                    continue;
+                auto moved = reorder(rows, key);
+                owned.namedRelations.emplace(key, std::move(moved));
+            }
+            if (source.cellInfo)
+                owned.cellInfo = ReorderOwnedRows(*source.cellInfo, cellOld2New, true, false, false, [](const ElemInfo &value)
+                                                  { return value; });
+#define DNDS_REORDER_CELL_COMPANION(member) \
+    if (source.member)                      \
+    owned.member = ReorderOwnedRows(*source.member, cellOld2New, true, false, false, [](const NodePeriodicBits &value) { return value; })
+            DNDS_REORDER_CELL_COMPANION(cellNodesPbi);
+            DNDS_REORDER_CELL_COMPANION(cellFacesPbi);
+            DNDS_REORDER_CELL_COMPANION(cellEdgesPbi);
+#undef DNDS_REORDER_CELL_COMPANION
+            if (source.provenance)
+                for (auto &[kind, ids] : owned.provenance->sourceIds)
+                    if (kind == EntityKind::Cell)
+                        ids = ReorderOwnedRows(ids, cellOld2New, true, false, false, [](index value)
+                                               { return value; });
+            owned.ids[EntityKind::Cell] = ReorderOwnedRows(source.ids.at(EntityKind::Cell), cellOld2New, true, false, false,
+                                                           [](index value)
+                                                           { return value; });
+
+            for (const auto &[kind, old] : source.spaces)
+            {
+                std::vector<index> permutation(cellOld2New);
+                if (kind != EntityKind::Cell)
+                {
+                    permutation.resize(size_t(old.NumOwned()));
+                    std::iota(permutation.begin(), permutation.end(), index(0));
+                }
+                result.transfers.emplace(kind, PermutationTransfer::fromLocalPermutation(permutation, old._global, mpi));
+            }
+            result.owned = std::move(owned);
+            return result;
+        }
+    };
+
+    NativeOwnedMeshTransitionResult NativeMeshTransition::ReorderOwnedCells(
+        const NativeOwnedMeshData &source, const MPIInfo &mpi, int nParts, int nPartsInner, bool coreFirst)
+    {
+        auto results = ReorderOwnedCellsBatch(mpi, source.communication, {OrderInput{source, mpi, nParts, nPartsInner, coreFirst}});
+        return std::move(results.front().value());
     }
 
     NativeOwnedMeshTransitionResult NativeMeshTransition::BuildOwned(const NativeOwnedMeshData &source, const MPIInfo &mpi,
@@ -812,23 +755,49 @@ namespace DNDS::Geom
         return BuildOwnedImpl(source, mpi, input, nullptr, true);
     }
 
-    NativeOwnedMeshTransitionResult NativeMeshTransition::BuildOwnedImpl(const NativeOwnedMeshData &source, const MPIInfo &mpi,
-                                                                         const ReorderInput &input,
-                                                                         const std::vector<index> *cellOld2New,
-                                                                         bool validateOwnedProvenance)
+    /// Detached per-mesh storage. Discovery and consumption operate on
+    /// local buffers. RunOwned owns all cross-mesh lookup submissions and
+    /// keeps the retained source alive until the last send has retired.
+    struct NativeMeshTransition::OwnedMove
     {
-        Runtime::CommunicationDetail::AgreePolicy(mpi.comm, !source.communication || source.communication->ChecksCollectivePreflight());
+        const NativeOwnedMeshData &source;
+        MPIInfo mpi;
+        const ReorderInput &input;
+        OptionalRef<const std::vector<index>> cellOld2New;
+        bool validateOwnedProvenance, serialOwned = false;
+        OwnedMove(const NativeOwnedMeshData &source, MPIInfo mpi, const ReorderInput &input,
+                  OptionalRef<const std::vector<index>> cellOld2New, bool validate)
+            : source(source), mpi(mpi), input(input), cellOld2New(cellOld2New), validateOwnedProvenance(validate) {}
+
         NativeOwnedMeshTransitionResult result;
         std::map<EntityKind, EntitySpace> oldSpaces, spaces;
         std::map<AdjacencyDescriptor, NativeNamedRelation> original;
         std::map<EntityKind, std::vector<MPI_int>> placements;
         std::string schedule;
         RArray noGhostRows;
-        source.LocalStage(mpi, [&]
-                          {
+
+        static constexpr int families = int(EntityKind::NUM_KINDS);
+        using Counts = Setup::PartitionCounts<families>;
+        Counts counts;
+        size_t slot = 0;
+        std::vector<int> controlRanks;
+        std::map<EntityKind, PermutationTransfer> allTransfers;
+        std::map<EntityKind, EntityRemap> remap;
+        std::map<AdjacencyDescriptor, RArray> movedRelations;
+        struct Follow
+        {
+            EntityKind follower, leader;
+            const MeshAdjacencyRead &relation;
+        };
+        std::vector<std::vector<Follow>> levels;
+        std::map<EntityKind, std::vector<index>> requested, leaderRanks;
+
+        void Describe()
+        {
             // Build validates against the published order before CaptureOwned detaches ghost maps.
             if (validateOwnedProvenance && input.sourceOrder)
-                input.sourceOrder->Validate([&](EntityKind kind) -> const EntitySpace & { return source.spaces.at(kind); });
+                input.sourceOrder->Validate([&](EntityKind kind) -> const EntitySpace &
+                                            { return source.spaces.at(kind); });
             noGhostRows = BuildIndexRows({});
             DNDS_check_throw_info(input.destroyKinds.empty(), "owned transition requires retained entity kinds");
             int rank = -1, size = 0;
@@ -852,8 +821,10 @@ namespace DNDS::Geom
             for (const auto &map : input.explicitMaps)
             {
                 DNDS_check_throw_info(oldSpaces.count(map.kind) && map.targetRanks.size() == size_t(oldSpaces.at(map.kind).NumOwned()) &&
-                                          placements.emplace(map.kind, map.targetRanks).second, "invalid native placement family or extent");
-                for (auto target : map.targetRanks) DNDS_check_throw_info(target >= 0 && target < mpi.size, "invalid native placement rank");
+                                          placements.emplace(map.kind, map.targetRanks).second,
+                                      "invalid native placement family or extent");
+                for (auto target : map.targetRanks)
+                    DNDS_check_throw_info(target >= 0 && target < mpi.size, "invalid native placement rank");
                 schedule += "m" + std::to_string(int(map.kind)) + ";";
             }
             DNDS_check_throw_info(input.localPermutations.empty() ||
@@ -875,511 +846,726 @@ namespace DNDS::Geom
             for (const auto &follow : input.follows)
                 schedule += "f" + std::to_string(int(follow.follower)) + ":" + std::to_string(int(follow.leader)) + ":" + follow.follower2leader.Signature();
             schedule += cellOld2New ? "local" : "partition";
-            for (const auto &[key, unused] : original) schedule += key.Signature(); });
-        Agree(mpi, schedule, source.communication);
+            for (const auto &[key, unused] : original)
+                schedule += key.Signature();
+            for (const auto &[kind, space] : oldSpaces)
+                schedule += "/e" + std::to_string(int(kind));
+            for (bool present : {bool(source.coords), bool(source.nodeWallDist), bool(source.cellInfo),
+                                 bool(source.bndInfo), bool(source.faceInfo), bool(source.edgeInfo),
+                                 bool(source.cellNodesPbi), bool(source.bndNodesPbi), bool(source.cellFacesPbi),
+                                 bool(source.faceNodesPbi), bool(source.cellEdgesPbi), bool(source.edgeNodesPbi)})
+                schedule += present ? "Y" : "N";
+            if (source.provenance)
+                for (const auto &[kind, rows] : source.provenance->sourceIds)
+                    schedule += "/p" + std::to_string(int(kind));
+            result.sourceSpaces = oldSpaces;
+            // Each space already has the complete per-rank length table.
+            // Reuse it instead of probing the current owner collectively.
+            const auto &cells = oldSpaces.at(EntityKind::Cell);
+            serialOwned = !cellOld2New && cells.NumGlobal() > 0;
+            if (serialOwned)
+            {
+                const auto owner = cells.Owner(0);
+                for (const auto &[kind, old] : oldSpaces)
+                    serialOwned &= old._global->RLengths().at(owner) == old.NumGlobal();
+            }
+            schedule += serialOwned ? "/single" : "/distributed";
+        }
+
         // SharedStorage identifies the complete immutable shape/value record,
         // unlike the allocation identity, which can back distinct row views.
         using PayloadKey = std::tuple<uintptr_t, uintptr_t, EntityKind, EntityKind, MeshAdjState>;
-        auto payloadKey = [](const AdjacencyDescriptor &key, const NativeNamedRelation &values)
+        static PayloadKey PayloadIdentity(const AdjacencyDescriptor &key, const NativeNamedRelation &values)
         {
             return PayloadKey{reinterpret_cast<uintptr_t>(values.rows.owned.SharedStorage().get()),
                               reinterpret_cast<uintptr_t>(values.rows.ghost.SharedStorage().get()),
                               key.from, key.to, values.state};
-        };
+        }
         // Keep one validated adjacency scope per descriptor for this complete
         // transition. Follow placement, remote-map discovery and remapping all
         // consume immutable input rows; reacquiring the same scope would rescan
         // unchanged values. The adjacency layer proves shared content checks;
         // every descriptor still receives its own checked retained scope.
         std::map<AdjacencyDescriptor, std::unique_ptr<MeshAdjacencyRead>> inputReads;
-        auto acquireInput = [&](const AdjacencyDescriptor &key) -> const MeshAdjacencyRead &
+        const MeshAdjacencyRead &AcquireInput(const AdjacencyDescriptor &key)
         {
             auto found = inputReads.find(key);
             if (found == inputReads.end())
             {
                 const auto &values = original.at(key);
-                const auto identity = payloadKey(key, values);
+                const auto identity = PayloadIdentity(key, values);
                 std::vector<AdjacencyDescriptor> aliases;
                 for (const auto &[candidate, payload] : original)
-                    if (payloadKey(candidate, payload) == identity)
+                    if (PayloadIdentity(candidate, payload) == identity)
                         aliases.push_back(candidate);
                 auto reads = MeshAdjacencyRead::AcquireAliases(aliases, oldSpaces.at(key.from), oldSpaces.at(key.to),
-                                                               values.state, values.rows.owned, &values.rows.ghost);
+                                                               values.state, values.rows.owned, std::cref(values.rows.ghost));
                 for (index iAlias = 0; iAlias < index(aliases.size()); ++iAlias)
                     inputReads.emplace(aliases[iAlias], std::make_unique<MeshAdjacencyRead>(std::move(reads[iAlias])));
                 found = inputReads.find(key);
             }
             return *found->second;
-        };
-        source.LocalStage(mpi, [&]
-                          { result.sourceSpaces = oldSpaces; });
-        const int cellOwnerLocal = oldSpaces.at(EntityKind::Cell).NumOwned() ? mpi.rank : -1;
-        int serialOwner = -1;
-        MPI_Allreduce(&cellOwnerLocal, &serialOwner, 1, MPI_INT, MPI_MAX, mpi.comm);
-        int serialOwnedLocal = serialOwner >= 0;
-        for (const auto &[kind, old] : oldSpaces)
-            if ((mpi.rank == serialOwner && old.NumOwned() != old.NumGlobal()) ||
-                (mpi.rank != serialOwner && old.NumOwned() != 0))
-                serialOwnedLocal = 0;
-        int serialOwnedMin = 0;
-        MPI_Allreduce(&serialOwnedLocal, &serialOwnedMin, 1, MPI_INT, MPI_MIN, mpi.comm);
-        const bool serialOwned = !cellOld2New && serialOwnedMin;
-        // Missing published inverse slots need not force a legacy recovery.
-        // Their sparse native inverses are setup scratch only.
-        for (auto slot : {MeshRelation::NodeCells, MeshRelation::NodeBoundaries})
-            if (!original.count(FacadeKey(size_t(slot))))
+        }
+
+        DNDS_LOCAL_OPERATOR bool NeedsSupport(MeshRelation target) const
+        {
+            return !original.count(FacadeKey(size_t(target)));
+        }
+
+        MeshAdjacencyRead ReadCone(MeshRelation sourceSlot) const
+        {
+            const auto &cone = original.at(FacadeKey(size_t(sourceSlot)));
+            const auto &key = Bindings()[size_t(sourceSlot)];
+            return MeshAdjacencyRead(key, oldSpaces.at(key.from), oldSpaces.at(key.to), cone.state,
+                                     cone.rows.owned, std::cref(cone.rows.ghost));
+        }
+
+        DNDS_LOCAL_OPERATOR void InstallSupport(MeshRelation target, const RArray &rows)
+        {
+            original.emplace(FacadeKey(size_t(target)), NativeNamedRelation{{rows, noGhostRows}, Adj_PointToGlobal});
+        }
+
+        DNDS_LOCAL_OPERATOR void PrepareFollows()
+        {
+            const auto boundaryPlacement = source.periodic
+                                               ? AdjacencyDescriptor::Composition(Adj::Bnd2Node, Adj::Cell2Node.Inverted(), RelationSelection::Exact, false,
+                                                                                  "geom.boundary.physical-frame-face", 1, RelationPeriodicPolicy::FrameMatched)
+                                               : Adj::Bnd2Cell;
+            if (source.periodic && !original.count(boundaryPlacement))
             {
-                const auto coneSlot = slot == MeshRelation::NodeCells ? MeshRelation::CellNodes : MeshRelation::BoundaryNodes;
-                const auto &cone = original.at(FacadeKey(size_t(coneSlot)));
-                const auto &key = Bindings()[size_t(coneSlot)];
-                MeshAdjacencyRead read(key, oldSpaces.at(key.from), oldSpaces.at(key.to), cone.state,
-                                       cone.rows.owned, &cone.rows.ghost);
-                auto inverse = AdjacencyRegistry::Inverse(read, mpi);
-                original.emplace(FacadeKey(size_t(slot)), NativeNamedRelation{
-                                                              {inverse.Owned(), BuildIndexRows({})}, Adj_PointToGlobal});
-            }
-        const auto boundaryPlacement = source.periodic
-                                           ? AdjacencyDescriptor::Composition(Adj::Bnd2Node, Adj::Cell2Node.Inverted(), RelationSelection::Exact, false,
-                                                                              "geom.boundary.physical-frame-face", 1, RelationPeriodicPolicy::FrameMatched)
-                                           : Adj::Bnd2Cell;
-        if (source.periodic && !original.count(boundaryPlacement))
-            source.LocalStage(mpi, [&]
-                              {
                 // Full snapshots/archives may predate the optional named
                 // exact relation. The physical facade contract already puts
                 // the boundary's own side in slot 0. Publish a distinct exact
                 // side relation; never change/truncate its coupled support.
                 const auto &physical = original.at(FacadeKey(size_t(MeshRelation::BoundaryCells)));
                 MeshAdjacencyRead read(Adj::Bnd2Cell, oldSpaces.at(EntityKind::Bnd), oldSpaces.at(EntityKind::Cell),
-                                        physical.state, physical.rows.owned, &physical.rows.ghost);
+                                       physical.state, physical.rows.owned, std::cref(physical.rows.ghost));
                 std::vector<std::vector<index>> sides(size_t(read.NumOwned()));
                 for (index boundary = 0; boundary < read.NumOwned(); ++boundary)
                 {
-                    DNDS_check_throw_info(read.RowSize(boundary) >= 1 && !read.ReadEntry(boundary,0).absent,
+                    DNDS_check_throw_info(read.RowSize(boundary) >= 1 && !read.ReadEntry(boundary, 0).absent,
                                           "periodic boundary placement requires its physical side in slot zero");
-                    sides[size_t(boundary)] = {read.ReadEntry(boundary,0).global};
+                    sides[size_t(boundary)] = {read.ReadEntry(boundary, 0).global};
                 }
-                original.emplace(boundaryPlacement,NativeNamedRelation{{BuildIndexRows(sides),BuildIndexRows({})},Adj_PointToGlobal}); });
-        std::vector<FollowSpec> follows = input.follows;
-        if (follows.empty() && placements.count(EntityKind::Cell))
-            for (auto kind : {EntityKind::Node, EntityKind::Bnd})
-                if (!placements.count(kind))
-                    follows.push_back({kind, EntityKind::Cell, kind == EntityKind::Node ? Adj::Node2Cell : boundaryPlacement});
-        for (const auto &follow : follows)
-        {
-            if (serialOwned)
-            {
-                const MeshAdjacencyRead *relation = nullptr;
-                source.LocalStage(mpi, [&]
-                                  {
-                    DNDS_check_throw_info(placements.count(follow.leader) && !placements.count(follow.follower) &&
-                                              follow.follower2leader.from == follow.follower && follow.follower2leader.to == follow.leader,
-                                          "invalid native follow dependency");
-                    auto found = original.find(follow.follower2leader);
-                    if (found == original.end())
-                        for (size_t slot = 0; slot < Bindings().size(); ++slot)
-                            if (Bindings()[slot] == follow.follower2leader) { found = original.find(FacadeKey(slot)); break; }
-                    DNDS_check_throw_info(found != original.end(), "native follow relation is unavailable");
-                    relation = &acquireInput(found->first); });
-                const auto &leaderPlacements = placements.at(follow.leader);
-                const auto leaderFirst = (*oldSpaces.at(follow.leader)._global)(mpi.rank, 0);
-                std::vector<MPI_int> assignment(size_t(relation->NumOwned()), mpi.rank);
-                std::vector<index> converted;
-                source.LocalStage(mpi, [&]
-                                  {
-                    for (index row = 0; row < relation->NumOwned(); ++row)
-                    {
-                        int target = mpi.size;
-                        converted.resize(relation->RowSize(row));
-                        relation->ConvertRowTo(row, Adj_PointToGlobal, converted.data());
-                        for (auto value : converted)
-                        {
-                            const auto global = value;
-                            if (global == UnInitIndex) continue;
-                            DNDS_check_throw_info(global >= leaderFirst && global - leaderFirst < index(leaderPlacements.size()),
-                                                  "native serial follow target is not locally available");
-                            target = std::min(target, int(leaderPlacements[size_t(global - leaderFirst)]));
-                        }
-                        if (target < mpi.size) assignment[size_t(row)] = target;
-                    } });
-                placements.emplace(follow.follower, std::move(assignment));
-                continue;
+                original.emplace(boundaryPlacement, NativeNamedRelation{{BuildIndexRows(sides), BuildIndexRows({})}, Adj_PointToGlobal});
             }
-            const MeshAdjacencyRead *relation = nullptr;
-            std::vector<index> requested;
-            std::vector<Runtime::RowRequest> requests;
-            source.LocalStage(mpi, [&]
-                              {
-                DNDS_check_throw_info(placements.count(follow.leader) && !placements.count(follow.follower) &&
+            std::vector<FollowSpec> follows = input.follows;
+            if (follows.empty() && placements.count(EntityKind::Cell))
+            {
+                for (auto kind : {EntityKind::Node, EntityKind::Bnd})
+                    if (!placements.count(kind))
+                        follows.push_back({kind, EntityKind::Cell, kind == EntityKind::Node ? Adj::Node2Cell : boundaryPlacement});
+            }
+
+            std::map<EntityKind, size_t> ready;
+            for (const auto &[kind, targets] : placements)
+                ready.emplace(kind, 0);
+            for (const auto &follow : follows)
+            {
+                DNDS_check_throw_info(ready.count(follow.leader) && !ready.count(follow.follower) &&
                                           follow.follower2leader.from == follow.follower && follow.follower2leader.to == follow.leader,
                                       "invalid native follow dependency");
                 auto found = original.find(follow.follower2leader);
                 if (found == original.end())
                     for (size_t slot = 0; slot < Bindings().size(); ++slot)
-                        if (Bindings()[slot] == follow.follower2leader) { found = original.find(FacadeKey(slot)); break; }
-                DNDS_check_throw_info(found != original.end(), "native follow relation is unavailable");
-                relation = &acquireInput(found->first);
-                std::vector<index> globals;
-                for (index row = 0; row < relation->NumOwned(); ++row)
-                    for (auto value : relation->GlobalRow(row)) if (value != UnInitIndex) globals.push_back(value);
-                std::sort(globals.begin(), globals.end());
-                globals.erase(std::unique(globals.begin(), globals.end()), globals.end());
-                requested = globals;
-                const auto &leader = oldSpaces.at(follow.leader);
-                for (size_t row = 0; row < requested.size(); ++row)
-                    requests.push_back({leader.Owner(requested[row]), leader.OwnerLocalRow(requested[row]), index(row)}); });
-            RArray ranks(Runtime::RowLayout::Dense(placements.at(follow.leader).size(), 1));
-            {
-                auto write = ranks.Write();
-                for (size_t i = 0; i < ranks.RowCount(); ++i)
-                    write.View()(i, 0) = placements.at(follow.leader)[i];
-            }
-            Runtime::RowTransferPlan route(source.communication ? source.communication : std::make_shared<Runtime::CommunicationContext>(mpi.comm), ranks.RowCount(), requested.size(), requests);
-            auto received = Move(ranks, route, Runtime::ElementSchema::Arithmetic<index>(), mpi, false);
-            source.LocalStage(mpi, [&]
-                              {
-                auto read = received.Read();
-                std::vector<MPI_int> targets(requested.size());
-                for (size_t i = 0; i < requested.size(); ++i)
-                    targets[i] = MPI_int(read.View()(i, 0));
-                std::vector<MPI_int> assignment(size_t(relation->NumOwned()), mpi.rank);
-                for (index row = 0; row < relation->NumOwned(); ++row)
-                {
-                    int target = mpi.size;
-                    for (auto global : relation->GlobalRow(row))
-                        if (global != UnInitIndex)
+                        if (Bindings()[slot] == follow.follower2leader)
                         {
-                            const auto found = std::lower_bound(requested.begin(), requested.end(), global);
-                            DNDS_check_throw_info(found != requested.end() && *found == global,
-                                                  "native follow target fetch lost a leader row");
-                            target = std::min(target, int(targets[size_t(found - requested.begin())]));
+                            found = original.find(FacadeKey(slot));
+                            break;
                         }
-                    if (target < mpi.size) assignment[size_t(row)] = target;
-                }
-                placements.emplace(follow.follower, std::move(assignment)); });
+                DNDS_check_throw_info(found != original.end(), "native follow relation is unavailable");
+                const size_t depth = ready.at(follow.leader);
+                if (levels.size() <= depth)
+                    levels.resize(depth + 1);
+                levels[depth].push_back({follow.follower, follow.leader, AcquireInput(found->first)});
+                ready.emplace(follow.follower, depth + 1);
+            }
         }
-        std::map<EntityKind, Runtime::RowTransferPlan> routes;
-        std::map<EntityKind, Runtime::RowTransferPlan> adjacencyRoutes;
-        std::map<EntityKind, std::vector<index>> sendOld2New;
-        std::map<EntityKind, PermutationTransfer> allTransfers;
-        const auto anchor = oldSpaces.begin()->second;
-        for (const auto &entry : oldSpaces)
+
+        void RequestRemote(EntityKind kind, const std::vector<index> &values, const MeshAdjacencyRead &read)
         {
-            const auto kind = entry.first;
-            const auto &old = entry.second;
-            auto assigned = placements.find(kind);
-            const auto targets = assigned == placements.end() ? std::vector<MPI_int>(size_t(old.NumOwned()), mpi.rank) : assigned->second;
-            PermutationTransfer transfer;
-            if (cellOld2New || !input.localPermutations.empty())
+            const auto &old = oldSpaces.at(kind);
+            const auto &mapping = remap.try_emplace(kind, EntityRemap{(*old._global)(mpi.rank, 0), values, {}}).first->second;
+            if (serialOwned)
+                return;
+            auto &keys = requested[kind];
+            std::vector<index> row;
+            for (index i = 0; i < read.NumOwned(); ++i)
             {
-                std::vector<index> identity(size_t(old.NumOwned()));
-                std::iota(identity.begin(), identity.end(), index(0));
-                const auto selected = input.localPermutations.find(kind);
-                const auto &permutation = cellOld2New                                 ? (kind == EntityKind::Cell ? *cellOld2New : identity)
-                                          : selected == input.localPermutations.end() ? identity
-                                                                                      : selected->second;
-                transfer = PermutationTransfer::fromLocalPermutation(permutation,
-                                                                     old._global, mpi);
+                row.resize(read.RowSize(i));
+                read.ConvertRowTo(i, Adj_PointToGlobal, row.data());
+                for (auto g : row)
+                    if (g != UnInitIndex && (g < mapping.first || g - mapping.first >= old.NumOwned()))
+                        keys.push_back(g);
             }
-            else
-                transfer = PermutationTransfer::fromPartition(targets, old._global, mpi);
-            auto route = NativeRowTransfer(transfer, mpi, source.communication);
-            spaces.emplace(kind, anchor.CreateSibling(kind, index(route.DestinationRows())));
-            if (!cellOld2New)
-            {
-                // Remapping already creates independent owned adjacency data.
-                // Give that array the sender's partition-bucket row order in
-                // the same pass, so each peer reads contiguous rows through
-                // direct MPI datatypes. This is an explicit row permutation,
-                // not a byte-packing workspace or a different transport.
-                auto ordered = route.ReorderSourceByPeer();
-                adjacencyRoutes.emplace(kind, std::move(ordered.first));
-                sendOld2New.emplace(kind, std::move(ordered.second));
-            }
-            routes.emplace(kind, std::move(route));
-            if (cellOld2New || assigned != placements.end() || !input.localPermutations.empty())
-                result.transfers.emplace(kind, transfer);
-            allTransfers.emplace(kind, std::move(transfer));
         }
-        std::map<EntityKind, EntityRemap> remap;
-        std::map<EntityKind, EntityRemap> serialRemaps;
-        if (serialOwned)
+
+        DNDS_LOCAL_OPERATOR void DiscoverLeaders(size_t depth)
+        {
+            if (depth >= levels.size())
+                return;
+            for (const auto &follow : levels[depth])
+            {
+                const auto &values = placements.at(follow.leader);
+                auto &ranks = leaderRanks.try_emplace(follow.leader, values.begin(), values.end()).first->second;
+                RequestRemote(follow.leader, ranks, follow.relation);
+            }
+        }
+
+        DNDS_LOCAL_OPERATOR void AssignFollowers(size_t depth)
+        {
+            if (depth >= levels.size())
+                return;
+            std::vector<index> globals;
+            for (const auto &follow : levels[depth])
+            {
+                const auto &mapping = remap.at(follow.leader);
+                const auto &read = follow.relation;
+                auto &assignment = placements[follow.follower];
+                assignment.assign(size_t(read.NumOwned()), mpi.rank);
+                for (index row = 0; row < read.NumOwned(); ++row)
+                {
+                    globals.resize(read.RowSize(row));
+                    read.ConvertRowTo(row, Adj_PointToGlobal, globals.data());
+                    index target = mpi.size;
+                    for (auto g : globals)
+                        if (g != UnInitIndex)
+                            target = std::min(target, mapping(g));
+                    if (target < mpi.size)
+                        assignment[size_t(row)] = MPI_int(target);
+                }
+            }
+            remap.clear();
+            leaderRanks.clear();
+        }
+
+        DNDS_LOCAL_OPERATOR void PrepareCounts()
+        {
+            std::vector<index> cellNew2Old;
+            if (cellOld2New)
+            {
+                cellNew2Old.assign(cellOld2New->size(), -1);
+                for (size_t oldRow = 0; oldRow < cellOld2New->size(); ++oldRow)
+                {
+                    const auto newRow = (*cellOld2New)[oldRow];
+                    DNDS_check_throw_info(newRow >= 0 && size_t(newRow) < cellNew2Old.size(),
+                                          "owned cell permutation contains an out-of-range row");
+                    DNDS_check_throw_info(cellNew2Old[size_t(newRow)] < 0,
+                                          "owned cell permutation contains a duplicate row");
+                    cellNew2Old[size_t(newRow)] = index(oldRow);
+                }
+                DNDS_check_throw_info(std::all_of(cellNew2Old.begin(), cellNew2Old.end(), [](index row)
+                                                  { return row >= 0; }),
+                                      "owned cell permutation is incomplete");
+            }
+            if (cellOld2New || !input.localPermutations.empty())
+                return;
+            counts.Prepare(mpi.size);
             for (const auto &[kind, old] : oldSpaces)
             {
-                serialRemaps[kind].first = (*old._global)(mpi.rank, 0);
-                serialRemaps[kind].newGlobals = &allTransfers.at(kind).newGlobalIndices;
-            }
-        else
-            for (const auto &spaceEntry : oldSpaces)
-            {
-                const auto kind = spaceEntry.first;
-                const auto &old = spaceEntry.second;
-                // Only Cell numbering changes during a local cell permutation.
-                // Per-descriptor validation below still checks every input row;
-                // building identity maps for other target families adds no proof.
-                if (cellOld2New && kind != EntityKind::Cell)
+                const auto found = placements.find(kind);
+                if (found == placements.end())
                     continue;
-                std::vector<index> globals;
-                std::vector<Runtime::RowRequest> requests;
-                std::vector<index> converted;
-                source.LocalStage(mpi, [&]
-                                  {
-                std::vector<index> referenced;
-                std::set<PayloadKey> scanned;
-                for (const auto &[key, values] : original) if (key.to == kind)
-                {
-                    const auto &read = acquireInput(key);
-                    // Validate every descriptor even when its exact payload was
-                    // already scanned under another semantic name.
-                    if (!scanned.insert(payloadKey(key, values)).second) continue;
-                    for (index row = 0; row < read.NumOwned(); ++row)
-                    {
-                        converted.resize(read.RowSize(row));
-                        read.ConvertRowTo(row, Adj_PointToGlobal, converted.data());
-                        for (auto value : converted)
-                        {
-                            const auto global = value;
-                            if (global != UnInitIndex) referenced.push_back(global);
-                        }
-                    }
-                }
-                std::sort(referenced.begin(), referenced.end());
-                referenced.erase(std::unique(referenced.begin(), referenced.end()), referenced.end());
-                const auto first = (*old._global)(mpi.rank, 0);
-                const auto &newGlobals = allTransfers.at(kind).newGlobalIndices;
-                auto &mapping = remap[kind];
-                mapping.first = first;
-                mapping.newGlobals = &newGlobals;
-                for (auto global : referenced)
-                {
-                    if (global >= first && global - first < old.NumOwned())
-                        continue;
-                    else
-                    {
-                        requests.push_back({old.Owner(global), old.OwnerLocalRow(global), index(globals.size())});
-                        globals.push_back(global);
-                    }
-                } });
-                RArray values(Runtime::RowLayout::Dense(size_t(old.NumOwned()), 1));
-                {
-                    auto write = values.Write();
-                    for (size_t i = 0; i < values.RowCount(); ++i)
-                        write.View()(i, 0) = allTransfers.at(kind).newGlobalIndices[i];
-                }
-                Runtime::RowTransferPlan route(source.communication ? source.communication : std::make_shared<Runtime::CommunicationContext>(mpi.comm), values.RowCount(), globals.size(), requests);
-                auto received = Move(values, route, Runtime::ElementSchema::Arithmetic<index>(), mpi, false);
-                auto read = received.Read();
-                remap.at(kind).remote.reserve(globals.size());
-                for (size_t i = 0; i < globals.size(); ++i)
-                    remap.at(kind).remote.emplace_back(globals[i], read.View()(i, 0));
+                DNDS_check_throw_info(index(found->second.size()) == old.NumOwned(), "placement length mismatch");
+                for (int target : found->second)
+                    counts.Add(int(kind), mpi.rank, target);
             }
-        std::map<AdjacencyDescriptor, RArray> movedRelations;
-        std::vector<Runtime::TransferOperation> pendingMoves;
-        source.LocalStage(mpi, [&]
-                          {
-            // Validate every descriptor before posting the first payload. In
-            // particular, the serial-owned remap does not need the discovery
-            // scan above, so an invalid later alias could otherwise throw with
-            // earlier transfers still active. Tests can reject this admission
-            // coherently; production retains its terminal failure policy.
-            for (const auto &[key, unused] : original)
-                (void)acquireInput(key);
-            pendingMoves.reserve(original.size() + source.spaces.size() * 3 + 12); });
-        auto *pending = cellOld2New ? nullptr : &pendingMoves;
-        // Routing preserves row slots. Sorting belongs to the destination's
-        // semantic descriptor, not the wire payload: sorted and topological
-        // aliases can share one remap/transfer without changing either order.
-        std::map<PayloadKey, int> movedPayloads;
-        std::vector<RArray> movedByOrdinal;
-        std::map<uintptr_t, RArray> sortedPayloads;
-        std::vector<index> cellNew2Old;
-        if (cellOld2New)
-        {
-            cellNew2Old.assign(cellOld2New->size(), -1);
-            for (size_t oldRow = 0; oldRow < cellOld2New->size(); ++oldRow)
-            {
-                const auto newRow = (*cellOld2New)[oldRow];
-                DNDS_check_throw_info(newRow >= 0 && size_t(newRow) < cellNew2Old.size(),
-                                      "owned cell permutation contains an out-of-range row");
-                DNDS_check_throw_info(cellNew2Old[size_t(newRow)] < 0,
-                                      "owned cell permutation contains a duplicate row");
-                cellNew2Old[size_t(newRow)] = index(oldRow);
-            }
-            DNDS_check_throw_info(std::all_of(cellNew2Old.begin(), cellNew2Old.end(), [](index row)
-                                              { return row >= 0; }),
-                                  "owned cell permutation is incomplete");
+            counts.Seal();
         }
-        for (const auto &entry : original)
+
+        /// Bind an owned-only space from the already agreed destination
+        /// offsets. CreateSibling would repeat the same counts collectively.
+        DNDS_LOCAL_OPERATOR void BindDestination(EntityKind kind, const std::vector<index> &offsets)
         {
-            const auto &key = entry.first;
-            const auto &values = entry.second;
-            const auto identity = payloadKey(key, values);
-            const MeshAdjacencyRead *read = nullptr;
-            source.LocalStage(mpi, [&]
-                              {
-                // A byte alias does not establish this descriptor's semantic
-                // constraints (e.g. SortedUnique or removeSelf).
-                read = &acquireInput(key);
-                DNDS_check_throw_info(read->State() == Adj_PointToGlobal, "owned transition requires global adjacency rows"); });
-            auto publish = [&](RArray moved)
-            {
-                movedPayloads.emplace(identity, IndexBounds::Cast<int>(movedByOrdinal.size(), "Geom transition payload ordinal", mpi.rank));
-                movedByOrdinal.push_back(moved);
-                // Retain handles while receives are active. Reading/sorting
-                // occurs only after the explicit join below.
-                movedRelations.emplace(key, std::move(moved));
-            };
-            int candidate = -1;
-            if (auto found = movedPayloads.find(identity); found != movedPayloads.end())
-                candidate = found->second;
-            // Local alias inventories can differ. All ranks must reuse the
-            // same earlier output. Even a local permutation must take the same
-            // branch everywhere to keep the preflight collectives in order.
-            candidate = FieldTransferDetail::AgreeAliasCandidate(mpi, candidate, original.size());
-            if (candidate >= 0)
-            {
-                source.LocalStage(mpi, [&]
-                                  { publish(movedByOrdinal.at(size_t(candidate))); });
-                continue;
-            }
-            if (cellOld2New && key.from != EntityKind::Cell && key.to != EntityKind::Cell)
-            {
-                source.LocalStage(mpi, [&]
-                                  { publish(values.rows.owned); });
-                continue;
-            }
-            std::optional<RArray> globalRows;
-            source.LocalStage(mpi, [&]
-                              {
-                // Owned transition inputs are global and the retained scope
-                // above has already validated their encodings. Reuse the row
-                // layout and fuse remapping with copying, instead of rebuilding
-                // CSR offsets and making a separate conversion pass per row.
-                const EntityRemap *mapping = cellOld2New && key.to != EntityKind::Cell
-                                                 ? nullptr
-                                                 : serialOwned ? &serialRemaps.at(key.to) : &remap.at(key.to);
-                const auto &permutation = cellOld2New ? *cellOld2New : sendOld2New.at(key.from);
-                globalRows.emplace(ReorderOwnedRows(values.rows.owned, permutation,
-                                                     !cellOld2New || key.from == EntityKind::Cell, bool(mapping),
-                                                     false,
-                                                     [&](index value) { return value == UnInitIndex ? value : (*mapping)(value); })); });
-            auto moved = cellOld2New
-                             ? *globalRows
-                             : Move(*globalRows, adjacencyRoutes.at(key.from), Runtime::ElementSchema::Arithmetic<index>(), mpi,
-                                    false, pending);
-            source.LocalStage(mpi, [&]
-                              { publish(std::move(moved)); });
+            const auto &anchor = oldSpaces.begin()->second;
+            DNDS_check_throw_info(offsets.size() == size_t(mpi.size) + 1 && offsets.front() == 0 &&
+                                      offsets.back() == oldSpaces.at(kind).NumGlobal(),
+                                  "partition changes global entity count");
+            auto global = std::make_shared<GlobalOffsetsMapping>();
+            global->ROffsets() = offsets;
+            auto &lengths = global->RLengths();
+            lengths.resize(size_t(mpi.size));
+            for (int r = 0; r < mpi.size; ++r)
+                lengths[r] = offsets[r + 1] - offsets[r];
+            const auto owned = lengths[mpi.rank];
+            auto ghost = std::make_shared<OffsetAscendIndexMapping>(offsets[mpi.rank], owned,
+                                                                    OffsetAscendIndexMapping::OwnedOnly{mpi.size});
+            EntitySpace next(kind, anchor._mpi, owned, 0, anchor._identity, anchor._stamp,
+                             std::move(global), std::move(ghost), anchor._versions);
+            next._publishedMaps = true;
+            next._communication = anchor._communication;
+            spaces.emplace(kind, std::move(next));
         }
-        FinishMoves(pendingMoves);
-        source.LocalStage(mpi, [&]
-                          {
+
+        DNDS_LOCAL_OPERATOR void FinishNumbering()
+        {
+            const bool local = cellOld2New || !input.localPermutations.empty();
+            for (const auto &[kind, old] : oldSpaces)
+            {
+                auto assigned = placements.find(kind);
+                PermutationTransfer transfer;
+                if (local || assigned == placements.end())
+                {
+                    std::vector<index> identity(size_t(old.NumOwned()));
+                    std::iota(identity.begin(), identity.end(), index(0));
+                    const auto selected = input.localPermutations.find(kind);
+                    const auto &permutation = cellOld2New                                 ? (kind == EntityKind::Cell ? *cellOld2New : identity)
+                                              : selected == input.localPermutations.end() ? identity
+                                                                                          : selected->second;
+                    transfer = PermutationTransfer::fromLocalPermutation(permutation, old._global, mpi);
+                }
+                else
+                {
+                    std::vector<index> totals(size_t(mpi.size)), prefixes(size_t(mpi.size));
+                    auto &offsets = result.incoming[kind];
+                    offsets.resize(size_t(mpi.size) + 1);
+                    for (int r = 0; r < mpi.size; ++r)
+                    {
+                        const auto i = r * families + int(kind);
+                        totals[r] = counts.totals[i];
+                        prefixes[r] = counts.inclusive[i];
+                        offsets[r + 1] = CheckedSize::Add(offsets[r], counts.incoming[i]);
+                    }
+                    DNDS_check_throw_info(offsets.back() == totals[mpi.rank], "partition receive count mismatch");
+                    transfer = PermutationTransfer::fromPartitionCounts(std::move(assigned->second), totals, prefixes,
+                                                                        mpi.rank, counts.LocalOnly(int(kind)));
+                }
+                BindDestination(kind, transfer.newGlobalOffsets);
+                if (local || assigned != placements.end())
+                    result.transfers.emplace(kind, transfer);
+                allTransfers.emplace(kind, std::move(transfer));
+            }
+        }
+
+        DNDS_LOCAL_OPERATOR void DiscoverReferences()
+        {
+            std::set<PayloadKey> scanned;
+            for (const auto &[key, values] : original)
+            {
+                const auto &read = AcquireInput(key);
+                DNDS_check_throw_info(read.State() == Adj_PointToGlobal, "owned transition requires global adjacency rows");
+                if ((cellOld2New && key.to != EntityKind::Cell) || !scanned.insert(PayloadIdentity(key, values)).second)
+                    continue;
+                RequestRemote(key.to, allTransfers.at(key.to).newGlobalIndices, read);
+            }
+        }
+
+        /// One sparse query for the union of all descriptors with a common
+        /// leader. Owned keys are always resolved from the original vector.
+        DNDS_LOCAL_OPERATOR bool CompactLookups()
+        {
+            bool any = false;
+            for (auto &[kind, keys] : requested)
+            {
+                std::sort(keys.begin(), keys.end());
+                keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+                any |= !keys.empty();
+            }
+            return any;
+        }
+
+        DNDS_LOCAL_OPERATOR void ConsumeLookups(const RArray::ReadLease &reply, size_t &cursor)
+        {
+            for (auto &[kind, keys] : requested)
+            {
+                auto &remote = remap.at(kind).remote;
+                remote.reserve(keys.size());
+                for (auto g : keys)
+                    remote.emplace_back(g, reply.View()(cursor++, 0));
+            }
+            requested.clear();
+        }
+
+        // Aliases must agree on all members, including zero-row owners.
+        std::vector<int> aliases;
+        DNDS_LOCAL_OPERATOR void DescribePayloads(SpanView<int> packet)
+        {
+            std::map<PayloadKey, int> ordinal;
+            int cursor = 0;
+            for (const auto &[key, values] : original)
+            {
+                auto [it, fresh] = ordinal.emplace(PayloadIdentity(key, values), cursor);
+                const int candidate = fresh ? -1 : it->second;
+                packet[2 * cursor] = candidate;
+                packet[2 * cursor + 1] = -candidate;
+                ++cursor;
+            }
+        }
+        DNDS_LOCAL_OPERATOR void AcceptPayloads(SpanView<const int> packet)
+        {
+            aliases.reserve(original.size());
+            for (size_t i = 0; i < original.size(); ++i)
+                aliases.push_back(packet[2 * i] == -packet[2 * i + 1] ? packet[2 * i] : -1);
+        }
+
+        template <class T>
+        using Columns = std::vector<Setup::PartitionColumn<T>>;
+        using Payloads = std::tuple<Columns<index>, Columns<real>, Columns<ElemInfo>, Columns<NodePeriodicBits>>;
+        Payloads payloads;
+
+        /// Staging records no communication callback. Destination slots are
+        /// stable map nodes or members of the unpublished candidate.
+        template <class T>
+        void Stage(EntityKind kind, const Runtime::Array<T> &sourceRows, Runtime::Array<T> &destination)
+        {
+            const auto &partition = allTransfers.at(kind);
+            if (partition.isLocalOnly)
+            {
+                destination = ReorderOwnedRows(sourceRows, partition.localOld2New, true, false, false,
+                                               [](const T &value)
+                                               { return value; });
+                return;
+            }
+            std::get<Columns<T>>(payloads).push_back({sourceRows, destination, partition.pushStart, partition.pushIndex, result.incoming.at(kind)});
+        }
+
+        DNDS_LOCAL_OPERATOR void PrepareRelations()
+        {
+            size_t ordinal = 0;
+            for (const auto &[key, values] : original)
+            {
+                auto &destination = movedRelations[key];
+                if (aliases.at(ordinal++) >= 0)
+                    continue;
+                if (cellOld2New && key.from != EntityKind::Cell && key.to != EntityKind::Cell)
+                {
+                    destination = values.rows.owned;
+                    continue;
+                }
+                const EntityRemap *mapping = cellOld2New && key.to != EntityKind::Cell ? nullptr : &remap.at(key.to);
+                const auto &partition = allTransfers.at(key.from);
+                // Distributed columns are gathered into sender order once by
+                // the batch. Only a local permutation changes row order here.
+                auto rows = ReorderOwnedRows(values.rows.owned, partition.localOld2New,
+                                             partition.isLocalOnly && (!cellOld2New || key.from == EntityKind::Cell),
+                                             bool(mapping), false, [&](index value)
+                                             { return value == UnInitIndex ? value : (*mapping)(value); });
+                if (partition.isLocalOnly)
+                    destination = std::move(rows);
+                else
+                    Stage(key.from, rows, destination);
+            }
+        }
+
+        DNDS_LOCAL_OPERATOR void FinishRelations()
+        {
+            std::vector<RArray> byOrdinal;
+            for (auto &[key, rows] : movedRelations)
+            {
+                const auto alias = aliases.at(byOrdinal.size());
+                if (alias >= 0)
+                    rows = byOrdinal.at(size_t(alias));
+                byOrdinal.push_back(rows);
+            }
+            std::map<uintptr_t, RArray> sortedPayloads;
             const auto foundCanonical = movedRelations.find(CanonicalCellNeighbors());
             // Hold the original handle while entries are replaced in map order.
             const std::optional<RArray> canonical = foundCanonical == movedRelations.end()
-                ? std::nullopt : std::optional<RArray>(foundCanonical->second);
+                                                        ? std::nullopt
+                                                        : std::optional<RArray>(foundCanonical->second);
             for (auto &[key, moved] : movedRelations)
-                if (SortRemappedNeighbors(key, moved, canonical ? &*canonical : nullptr))
+                if (SortRemappedNeighbors(key, moved, canonical ? OptionalRef(*canonical) : nullptr))
                 {
                     const auto storage = reinterpret_cast<uintptr_t>(moved.SharedStorage().get());
                     auto found = sortedPayloads.find(storage);
                     if (found == sortedPayloads.end())
                         found = sortedPayloads.emplace(storage, SortOwnedTargets(moved)).first;
                     moved = found->second;
-                } });
-        NativeOwnedMeshData owned;
-        owned.communication = source.communication;
-        owned.identity = source.identity;
-        owned.requirements = source.requirements;
-        owned.cellCellsComplete = source.cellCellsComplete;
-        owned.audit = source.audit;
-        owned.ghostSpec = source.ghostSpec;
-        owned.dimension = source.dimension;
-        owned.periodic = source.periodic;
-        owned.periodicInfo = source.periodicInfo;
-        owned.spaces = spaces;
-        auto moveCompanion = [&](const auto &values, EntityKind kind, const Runtime::ElementSchema &schema)
-        {
-            if (cellOld2New)
-                return Move(values, routes.at(kind), schema, mpi, true, pending);
-            // Apply the same explicit sender permutation used by adjacency
-            // arrays. These are ordinary independent arrays in partition-row
-            // order, not an MPI packing workspace. Direct datatypes then see
-            // contiguous peer intervals for coordinates, POD metadata and IDs.
-            using Array = std::decay_t<decltype(values)>;
-            std::optional<Array> ordered;
-            source.LocalStage(mpi, [&]
-                              { ordered.emplace(ReorderOwnedRows(values, sendOld2New.at(kind), true, false, false,
-                                                                 [](auto value)
-                                                                 { return value; })); });
-            return Move(*ordered, adjacencyRoutes.at(kind), schema, mpi, false, pending);
-        };
-        if (source.provenance)
-        {
-            owned.provenance = *source.provenance;
-            for (auto &[kind, values] : owned.provenance->sourceIds)
-                if (!cellOld2New || kind == EntityKind::Cell)
-                    values = moveCompanion(values, kind, Runtime::ElementSchema::Arithmetic<index>());
-        }
-        source.LocalStage(mpi, [&]
-                          {
-            for (size_t slot = 0; slot < source.relations.size(); ++slot)
-                if (source.relations[slot])
-                {
-                    owned.relations[slot] = movedRelations.at(FacadeKey(slot));
                 }
-            for (const auto &[key, unused] : source.namedRelations)
-                owned.namedRelations.emplace(key, movedRelations.at(key)); });
-        auto companion = [&](auto &destination, const auto &originalPair, EntityKind kind, const Runtime::ElementSchema &schema)
-        {
-            if (originalPair)
-                destination = cellOld2New && kind != EntityKind::Cell ? *originalPair
-                                                                      : moveCompanion(*originalPair, kind, schema);
-        };
-        companion(owned.coords, source.coords, EntityKind::Node, Runtime::ElementSchema::Arithmetic<real>());
-        companion(owned.nodeWallDist, source.nodeWallDist, EntityKind::Node, Runtime::ElementSchema::Arithmetic<real>());
-        const auto elementSchema = Runtime::ElementSchema::For<ElemInfo>();
-        companion(owned.cellInfo, source.cellInfo, EntityKind::Cell, elementSchema);
-        companion(owned.bndInfo, source.bndInfo, EntityKind::Bnd, elementSchema);
-        companion(owned.faceInfo, source.faceInfo, EntityKind::Face, elementSchema);
-        companion(owned.edgeInfo, source.edgeInfo, EntityKind::Edge, elementSchema);
-        const auto bits = Runtime::ElementSchema::For<NodePeriodicBits>();
-        companion(owned.cellNodesPbi, source.cellNodesPbi, EntityKind::Cell, bits);
-        companion(owned.bndNodesPbi, source.bndNodesPbi, EntityKind::Bnd, bits);
-        companion(owned.cellFacesPbi, source.cellFacesPbi, EntityKind::Cell, bits);
-        companion(owned.faceNodesPbi, source.faceNodesPbi, EntityKind::Face, bits);
-        companion(owned.cellEdgesPbi, source.cellEdgesPbi, EntityKind::Cell, bits);
-        companion(owned.edgeNodesPbi, source.edgeNodesPbi, EntityKind::Edge, bits);
-        for (const auto &entry : oldSpaces)
-        {
-            const auto kind = entry.first;
-            const auto &old = entry.second;
-            const auto &originalIds = source.ids.at(kind);
-            if (cellOld2New && kind != EntityKind::Cell)
-            {
-                // The combined ID allocation begins with the owned prefix.
-                // Reuse that immutable prefix; assembly builds its new ghosts.
-                source.LocalStage(mpi, [&]
-                                  {
-                    const auto layout = Runtime::RowLayout::Dense(size_t(old.NumOwned()), 1, originalIds.Layout().Stride());
-                    owned.ids.emplace(kind, RArray::FromStorage(layout, originalIds.Storage().Subspan(
-                                                                          0, CheckedSize::Multiply(layout.Elements(), sizeof(index))))); });
-                continue;
-            }
-            const auto &baseRoute = routes.at(kind);
-            // IDs normally have precisely the same owned source rows as all
-            // other companions. Share that validated route; only snapshots
-            // with an additional retained ID suffix need an adjusted extent.
-            int sameExtent = originalIds.RowCount() == baseRoute.SourceRows();
-            MPI_Allreduce(MPI_IN_PLACE, &sameExtent, 1, MPI_INT, MPI_MIN, mpi.comm);
-            auto idRoute = sameExtent ? baseRoute : Runtime::RowTransferPlan::Known(baseRoute.Context(), originalIds.RowCount(), baseRoute.DestinationRows(), baseRoute.SendRows(), baseRoute.ReceiveRows());
-            owned.ids.emplace(kind, sameExtent ? moveCompanion(originalIds, kind, Runtime::ElementSchema::Arithmetic<index>())
-                                               : Move(originalIds, idRoute, Runtime::ElementSchema::Arithmetic<index>(), mpi,
-                                                      bool(cellOld2New), pending));
         }
-        FinishMoves(pendingMoves);
-        owned.retainedRead = source.retainedRead;
-        owned.retainedProvenance = source.retainedProvenance;
-        result.owned = std::move(owned);
-        return result;
+
+        DNDS_LOCAL_OPERATOR void PreparePayloads()
+        {
+            PrepareRelations();
+            auto &owned = result.owned;
+            owned.communication = source.communication;
+            owned.identity = source.identity;
+            owned.requirements = source.requirements;
+            owned.cellCellsComplete = source.cellCellsComplete;
+            owned.audit = source.audit;
+            owned.ghostSpec = source.ghostSpec;
+            owned.dimension = source.dimension;
+            owned.periodic = source.periodic;
+            owned.periodicInfo = source.periodicInfo;
+            owned.spaces = spaces;
+            if (source.provenance)
+            {
+                owned.provenance = *source.provenance;
+                for (auto &[kind, values] : owned.provenance->sourceIds)
+                    if (!cellOld2New || kind == EntityKind::Cell)
+                        Stage(kind, source.provenance->sourceIds.at(kind), values);
+            }
+            auto companion = [&](auto &destination, const auto &originalPair, EntityKind kind)
+            {
+                if (!originalPair)
+                    return;
+                if (cellOld2New && kind != EntityKind::Cell)
+                    destination = *originalPair;
+                else
+                    Stage(kind, *originalPair, destination.emplace());
+            };
+            companion(owned.coords, source.coords, EntityKind::Node);
+            companion(owned.nodeWallDist, source.nodeWallDist, EntityKind::Node);
+            companion(owned.cellInfo, source.cellInfo, EntityKind::Cell);
+            companion(owned.bndInfo, source.bndInfo, EntityKind::Bnd);
+            companion(owned.faceInfo, source.faceInfo, EntityKind::Face);
+            companion(owned.edgeInfo, source.edgeInfo, EntityKind::Edge);
+            companion(owned.cellNodesPbi, source.cellNodesPbi, EntityKind::Cell);
+            companion(owned.bndNodesPbi, source.bndNodesPbi, EntityKind::Bnd);
+            companion(owned.cellFacesPbi, source.cellFacesPbi, EntityKind::Cell);
+            companion(owned.faceNodesPbi, source.faceNodesPbi, EntityKind::Face);
+            companion(owned.cellEdgesPbi, source.cellEdgesPbi, EntityKind::Cell);
+            companion(owned.edgeNodesPbi, source.edgeNodesPbi, EntityKind::Edge);
+            for (const auto &[kind, old] : oldSpaces)
+            {
+                const auto &ids = source.ids.at(kind);
+                DNDS_check_throw_info(ids.RowCount() >= old.NumOwned() && !ids.Layout().IsVariable() &&
+                                          ids.Layout().Width() == 1,
+                                      "missing owned ID prefix");
+                const auto layout = Runtime::RowLayout::Dense(size_t(old.NumOwned()), 1, ids.Layout().Stride());
+                auto prefix = RArray::FromStorage(layout, ids.Storage().Subspan(
+                                                              0, CheckedSize::Multiply(layout.Elements(), sizeof(index))));
+                if (cellOld2New && kind != EntityKind::Cell)
+                    owned.ids.emplace(kind, std::move(prefix));
+                else
+                    Stage(kind, prefix, owned.ids[kind]);
+            }
+            owned.retainedRead = source.retainedRead;
+            owned.retainedProvenance = source.retainedProvenance;
+        }
+
+        DNDS_LOCAL_OPERATOR void PublishPayloads()
+        {
+            FinishRelations();
+            auto &owned = result.owned;
+            for (size_t i = 0; i < source.relations.size(); ++i)
+                if (source.relations[i])
+                    owned.relations[i] = movedRelations.at(FacadeKey(i));
+            for (const auto &[key, unused] : source.namedRelations)
+                owned.namedRelations.emplace(key, movedRelations.at(key));
+            payloads = {};
+        }
+
+        struct Batch
+        {
+            const MPIInfo &control;
+            std::shared_ptr<Runtime::CommunicationContext> context;
+            size_t slots;
+            std::vector<std::reference_wrapper<OwnedMove>> members;
+            const std::shared_ptr<Runtime::CommunicationContext> &Context()
+            {
+                if (!context)
+                    context = Runtime::CommunicationContext::Duplicate(control.comm);
+                return context;
+            }
+        };
+
+        struct Lookup
+        {
+            Batch &batch;
+            std::optional<Setup::EntityHaloBatch::LookupOperation> pending;
+
+            static Lookup Submit(Batch &batch)
+            {
+                Lookup request{batch, {}};
+                std::vector<Setup::EntityHaloBatch::IndexLookup> sets;
+                int any = 0;
+                MPI::LocalStage(batch.control, [&]
+                                {
+                    sets.resize(families * batch.slots);
+                    for (OwnedMove &mesh : batch.members)
+                    {
+                        any |= mesh.CompactLookups();
+                        for (const auto &[kind, keys] : mesh.requested)
+                            sets[mesh.slot * families + size_t(kind)] = {
+                                std::cref(mesh.oldSpaces.at(kind)), mesh.mpi.comm, std::cref(mesh.remap.at(kind).newGlobals), std::cref(keys)};
+                    } });
+                if (MPI::AllreduceValue<MPI::Reduction::Max>(any, batch.control.comm))
+                    request.pending.emplace(Setup::EntityHaloBatch::BeginLookup(batch.Context(), sets));
+                return request;
+            }
+
+            void Wait()
+            {
+                if (!pending)
+                {
+                    for (OwnedMove &mesh : batch.members)
+                        mesh.requested.clear();
+                    return;
+                }
+                auto values = pending->Wait();
+                MPI::LocalStage(batch.control, [&]
+                                {
+                    const auto reply = values.Read();
+                    size_t cursor = 0;
+                    for (OwnedMove &mesh : batch.members)
+                        mesh.ConsumeLookups(reply, cursor);
+                    DNDS_check_throw_info(cursor == size_t(values.RowCount()), "transition lookup reply count differs"); });
+            }
+        };
+
+        struct Numbering
+        {
+            static Counts::Round Submit(const Batch &batch)
+            {
+                Counts::Round pending(batch.control, batch.members.size());
+                for (OwnedMove &mesh : batch.members)
+                    pending.Post(mesh.mpi.comm, mesh.counts);
+                return pending;
+            }
+        };
+
+        using PayloadRound = Setup::PayloadRound<index, real, ElemInfo, NodePeriodicBits>;
+        using Leaders = Setup::MeshPhase<&OwnedMove::DiscoverLeaders, Lookup, &OwnedMove::AssignFollowers>;
+        using NumberingPhase = Setup::MeshPhase<&OwnedMove::PrepareCounts, Numbering, &OwnedMove::FinishNumbering>;
+        using References = Setup::MeshPhase<&OwnedMove::DiscoverReferences, Lookup>;
+        using ColumnsPhase = Setup::MeshPhase<&OwnedMove::PreparePayloads, PayloadRound, &OwnedMove::PublishPayloads>;
+    };
+
+    void NativeMeshTransition::RunOwned(const MPIInfo &control, std::shared_ptr<Runtime::CommunicationContext> context,
+                                        std::vector<std::unique_ptr<OwnedMove>> &moves)
+    {
+        OwnedMove::Batch batch{control, std::move(context), moves.size(), {}};
+        std::vector<size_t> local;
+        std::vector<MPI::GroupDescription> descriptions;
+        MPI::LocalStage(control, [&]
+                        {
+            descriptions.resize(moves.size());
+            for(size_t k=0;k<moves.size();++k)
+                if(moves[k])
+                {
+                    local.push_back(k);
+                    auto &m=*moves[k];
+                    m.Describe();
+                    m.slot = k;
+                    m.controlRanks = MPI::ControlRanks(m.mpi.comm,m.mpi.size,control.comm);
+                    batch.members.emplace_back(m);
+                    m.schedule += !m.source.communication || m.source.communication->ChecksCollectivePreflight() ? "/checked" : "/local";
+                    descriptions[k]={m.mpi.size,m.mpi.rank==0,std::move(m.schedule)};
+                } });
+        MPI::AgreeGroupDescriptions(control, descriptions);
+        MeshTransitionDetail::CompleteNodeSupports(batch, moves.size());
+        std::array<int, 2> limits{};
+        MPI::LocalStage(control, [&]
+                        {
+            for(auto k:local)
+            {
+                auto &m=*moves[k];
+                m.PrepareFollows();
+                limits[0]=std::max(limits[0],int(m.levels.size()));
+                DNDS_check_throw_info(m.original.size()<=size_t((INT_MAX-1)/2),"too many transition relations");
+                limits[1]=std::max(limits[1],int(2*m.original.size()+1));
+            } });
+        MPI::AllreduceInPlace<MPI::Reduction::Max>(limits, control.comm);
+        if (!limits[1])
+            return;
+        const size_t stride = limits[1];
+        DNDS_check_throw_info(moves.size() <= size_t(INT_MAX) / stride, "transition metadata exceeds count range");
+        std::vector<int> metadata;
+        MPI::LocalStage(control, [&]
+                        {
+            metadata.assign(stride*moves.size(),INT_MIN);
+            for(auto k:local) moves[k]->DescribePayloads({metadata.data()+stride*k, index(stride)}); });
+        MPI::AllreduceInPlace<MPI::Reduction::Max>(MPI::ContiguousView<int>{metadata.data(), metadata.size()}, control.comm);
+        MPI::LocalStage(control, [&]
+                        {
+            for(auto k:local) moves[k]->AcceptPayloads({metadata.data()+stride*k, index(stride)}); });
+        // Dependency depth and membership are dynamic. Protocols and
+        // local call targets remain visible at compile time.
+        for (int depth = 0; depth < limits[0]; ++depth)
+            Setup::RunMeshPhases<OwnedMove::Leaders>(batch, size_t(depth));
+        Setup::RunMeshPhases<OwnedMove::NumberingPhase, OwnedMove::References, OwnedMove::ColumnsPhase>(batch);
+    }
+
+    std::vector<std::optional<NativeOwnedMeshTransitionResult>> NativeMeshTransition::MoveCaptured(
+        const MPIInfo &control, const std::shared_ptr<Runtime::CommunicationContext> &context,
+        const std::vector<std::optional<CapturedInput>> &inputs)
+    {
+        std::vector<std::unique_ptr<OwnedMove>> moves;
+        std::vector<std::optional<NativeOwnedMeshTransitionResult>> results;
+        MPI::LocalStage(control, [&]
+                        {
+            if(context) EntitySpace::CheckCommunicator(context->Communicator(),control.comm);
+            moves.resize(inputs.size());
+            results.resize(inputs.size());
+            for(size_t k=0;k<inputs.size();++k)
+                if(inputs[k])
+                {
+                    const auto &input=*inputs[k];
+                    moves[k]=std::make_unique<OwnedMove>(input.source,input.mpi,input.input,nullptr,false);
+                } });
+        RunOwned(control, context, moves);
+        for (size_t k = 0; k < moves.size(); ++k)
+            if (moves[k])
+                results[k].emplace(std::move(moves[k]->result));
+        return results;
+    }
+
+    std::vector<std::optional<NativeOwnedMeshTransitionResult>> NativeMeshTransition::ReorderOwnedCellsBatch(
+        const MPIInfo &control, const std::shared_ptr<Runtime::CommunicationContext> &context,
+        const std::vector<std::optional<OrderInput>> &inputs)
+    {
+        Setup::MeshGroup<Ordering> batch(control, context, inputs);
+        if (inputs.empty())
+            return {};
+        std::array<int, 3> needs{};
+        std::vector<std::optional<CellClosureInput>> sources;
+        MPI::LocalStage(control, [&]
+                        {
+            sources.resize(inputs.size());
+            for(Ordering &m : batch.members)
+            {
+                if(m.NeedsClosure())
+                {
+                    sources[m.slot].emplace(CellClosureInput{m.source,m.mpi});
+                    needs[0]=1;
+                }
+                needs[m.primary?1:2]=1;
+            } });
+        MPI::AllreduceInPlace<MPI::Reduction::Max>(needs, control.comm);
+        std::vector<std::unique_ptr<OwnedMove>> retained;
+        const ReorderInput placement;
+        {
+            auto closures = needs[0] ? BuildNativeCellClosures(control, batch.Context(), sources) : std::vector<std::optional<NativeCellClosure>>{};
+            MPI::LocalStage(control, [&]
+                            {
+                retained.resize(inputs.size());
+                const std::optional<NativeCellClosure> none;
+                for(Ordering &m : batch.members)
+                {
+                    m.Compute(needs[0]?closures[m.slot]:none);
+                    if(!m.primary)
+                        retained[m.slot]=std::make_unique<OwnedMove>(m.source,m.mpi,placement,std::cref(m.order.cellOld2New),false);
+                } });
+        }
+        if (needs[1])
+            Setup::RunMeshPulls<&Ordering::Request>(batch);
+        if (needs[2])
+            RunOwned(control, batch.Context(), retained);
+        std::vector<std::optional<NativeOwnedMeshTransitionResult>> results;
+        MPI::LocalStage(control, [&]
+                        {
+            results.resize(inputs.size());
+            for(Ordering &m : batch.members)
+            {
+                auto &result=results[m.slot].emplace(m.primary?m.Finish():std::move(retained[m.slot]->result));
+                result.owned.namedRelations.erase(NativeSetupFacialCellNeighborsKey());
+                result.owned.localPartRanges=std::move(m.order.workers);
+            } });
+        return results;
+    }
+
+    NativeOwnedMeshTransitionResult NativeMeshTransition::BuildOwnedImpl(const NativeOwnedMeshData &source, const MPIInfo &mpi,
+                                                                         const ReorderInput &input,
+                                                                         OptionalRef<const std::vector<index>> cellOld2New,
+                                                                         bool validateOwnedProvenance)
+    {
+        Runtime::CommunicationDetail::AgreePolicy(mpi.comm, !source.communication || source.communication->ChecksCollectivePreflight());
+
+        std::vector<std::unique_ptr<OwnedMove>> moves;
+        source.LocalStage(mpi, [&]
+                          { moves.emplace_back(std::make_unique<OwnedMove>(source, mpi, input, cellOld2New, validateOwnedProvenance)); });
+        RunOwned(mpi, source.communication, moves);
+        return std::move(moves.front()->result);
     }
 }

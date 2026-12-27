@@ -1,11 +1,15 @@
 #pragma once
 
+#include "DNDS/Core/OptionalRef.hpp"
+
 #include "Cauchy/Implicit/UpdatePolicy.hpp"
 #include "DNDS/Runtime/Communication/CommunicationContext.hpp"
 
 namespace DNDS::Cauchy
 {
     class RankLinearSystem;
+    class IndependentLinearSystems;
+    class SpatialBatch;
     class NumericalReductions;
     /// Immutable setup values shared by prepared domain solve records. This is
     /// configuration, not a controller: no iteration or operator is executed.
@@ -28,6 +32,14 @@ namespace DNDS::Cauchy
     class NonlinearSession
     {
         friend struct NonlinearSolveGroup;
+        friend class Simulation;
+        friend class OutputCoordinator;
+        /// Borrow the cursor only during the enclosing publication callback.
+        const NonlinearSolveState &PublishedState() const;
+        /// Prepare writes only the detached controller record. Publish is
+        /// used exclusively after all replacements pass common admission.
+        void PrepareRebind(NonlinearSession &replacement) const;
+        void PublishRebind(NonlinearSession &&replacement) noexcept;
         struct Data;
         std::shared_ptr<Data> _data;
         explicit NonlinearSession(std::shared_ptr<Data> data)
@@ -47,7 +59,8 @@ namespace DNDS::Cauchy
         void AdvanceStage(int coupledStage);
         DomainLinearRows PrepareLinearRows();
         DomainLinearRows PrepareCoupledRows(int coupledStage);
-        /// Evaluate and globally reduce this domain's stopping residual.
+        /// Standalone evaluation. A grouped native solve must instead call
+        /// NonlinearSolveGroup::ObserveAll for the packed residual.
         void SubmitObservation();
         void Observe();
         /// Publish this round. `coordinatedTerminal` is agreed by the
@@ -84,14 +97,16 @@ namespace DNDS::Cauchy
     struct NonlinearSolveGroup
     {
         std::vector<std::reference_wrapper<NonlinearSession>> domains;
-        RankLinearSystem *rankLinear = nullptr;
+        OptionalRef<RankLinearSystem> rankLinear;
+        OptionalRef<IndependentLinearSystems> independentLinear;
+        OptionalRef<SpatialBatch> spatial;
         std::shared_ptr<Runtime::CommunicationContext> communication;
         /// Common prepared policy, also present on ranks with no local domain.
         /// Standalone callers may resolve it from their one local session.
         std::shared_ptr<const UpdatePolicy> policy;
         /// Simulation-wide diagnostic choice, resolved from all configured
         /// domains, never rank-local membership (which could deadlock checks).
-        const NumericalReductions *reductions = nullptr;
+        OptionalRef<const NumericalReductions> reductions;
         bool collectiveChecks = false;
         std::function<void(int coupledStage, index iteration)> refreshInterfaces;
         std::function<void()> finishInterfaces;
@@ -131,6 +146,12 @@ namespace DNDS::Cauchy
     private:
         index _iteration = 0;
         bool _interrupted = false;
+        bool _measureHistory = false;
+        bool CanObserve() const;
+        bool CanCorrect() const;
+        bool HasLocalHistory() const;
+        void CombineHistory();
+        void ApplyLinear(std::optional<int> coupledStage);
         friend void SolveNonlinearGroup(NonlinearSolveGroup &group);
     };
 
@@ -138,7 +159,7 @@ namespace DNDS::Cauchy
     /// contains no shared nonlinear or coupled-stage iteration loop.
     void SolveNonlinearGroup(NonlinearSolveGroup &group);
     /// Standalone convenience using exactly the same policy with one domain.
-    NonlinearIterationReport SolveNonlinear(NonlinearSession &session);
+    NonlinearIterationReport SolveNonlinear(NonlinearSession &session, OptionalRef<SpatialBatch> observations = {});
     NonlinearIterationReport SolveNonlinear(const NonlinearSolveSetup &setup,
                                             int stage, NonlinearProblem problem);
 }

@@ -2,6 +2,7 @@
 
 #include "CartesianSolid.hpp"
 #include "Geom/Boundary/PreparedBoundaryQueries.hpp"
+#include <variant>
 
 namespace DNDS::Geom::Cartesian
 {
@@ -64,6 +65,7 @@ namespace DNDS::Geom::Cartesian
     template <int dim>
     class PreparedCartesianWall
     {
+        friend class CartesianWallBatch;
         struct Data;
         std::shared_ptr<const Data> _data;
         explicit PreparedCartesianWall(std::shared_ptr<const Data> data) : _data(std::move(data)) {}
@@ -86,6 +88,29 @@ namespace DNDS::Geom::Cartesian
         /// Current face-label contract is deliberately partial with respect to
         /// physical union walls, even when the imported body count is one.
         static constexpr bool CertifiesExposedUnionPatches() { return false; }
+    };
+    /// All independent trees share contact, point and summary rounds.
+    /// Results use the original slot order, including gaps for nonmembers.
+    class CartesianWallBatch
+    {
+        template <int dim>
+        struct Work;
+        struct Member;
+
+    public:
+        template <int dim>
+        struct Input
+        {
+            static constexpr int dimension = dim;
+            const CartesianCellSpace<dim> &space;
+            const PreparedBoundaryQueries &boundary;
+            std::vector<WallBodyZones> zones;
+            std::vector<tPoint> probes;
+            CartesianWallSettings settings;
+        };
+        using Slot = std::optional<std::variant<Input<2>, Input<3>>>;
+        using Result = std::optional<std::variant<PreparedCartesianWall<2>, PreparedCartesianWall<3>>>;
+        static std::vector<Result> Build(const std::shared_ptr<Runtime::CommunicationContext> &control, std::vector<Slot> slots);
     };
     extern template class PreparedCartesianWall<2>;
     extern template class PreparedCartesianWall<3>;

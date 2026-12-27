@@ -1,6 +1,6 @@
 #include "ForegroundSnapshot.hpp"
 #include "Geom/Unstructured/UnstructuredMeshState.hpp"
-#include "Geom/Setup/RecordBatch.hpp"
+#include "Geom/Setup/EntityHaloBatch.hpp"
 #include <cmath>
 
 namespace DNDS::Geom::TreeOverset
@@ -23,36 +23,79 @@ namespace DNDS::Geom::TreeOverset
                                                    const EntityField<real> &cellInterpolationError,
                                                    uint64_t fieldVersion)
     {
-        const auto cells = mesh.Entities(EntityKind::Cell), nodes = mesh.Entities(EntityKind::Node);
-        const auto source = mesh.CurrentNativeState();
-        auto communication = source->PreparationCommunication();
-        if (!communication)
-            communication = Runtime::CommunicationContext::Duplicate(mesh.mpi.comm);
-        Setup::AgreeControl(communication, std::array<uint64_t, 2>{body, fieldVersion});
-        cells.LocalStage([&]
-                         {
-            nodalDistanceAndError.Validate(nodes);
-            cellInterpolationError.Validate(cells);
-            const auto nodal = nodalDistanceAndError.Read(nodes);
-            const auto error = cellInterpolationError.Read(cells);
-            for (index row = 0; row < nodes.NumOwned(); ++row)
-                DNDS_check_throw_info(nodal.View()[size_t(row)].size() == 2, "distance descriptor needs value/error columns");
-            for (index row = 0; row < cells.NumOwned(); ++row)
-                DNDS_check_throw_info(error.View()[size_t(row)].size() == 1, "cell interpolation error needs one column"); });
-        const auto route = nodalDistanceAndError.BuildHaloRoute(nodes);
-        auto binding = route.Bind(nodalDistanceAndError, nodes);
-        auto operation = binding.Begin();
-        operation.Wait();
-        ForegroundSnapshot result{source, cells, body, fieldVersion, {}};
-        cells.LocalStage([&]
-                         {
+        auto context = mesh.CurrentNativeState()->PreparationCommunication();
+        if (!context)
+            context = Runtime::CommunicationContext::Duplicate(mesh.mpi.comm);
+        auto result = CaptureBatch(context, {{&mesh, body, &nodalDistanceAndError, &cellInterpolationError, fieldVersion, {}, {}}});
+        return std::move(*result.front());
+    }
+
+    std::vector<std::optional<ForegroundSnapshot>> ForegroundSnapshot::CaptureBatch(
+        const std::shared_ptr<Runtime::CommunicationContext> &context, const std::vector<Input> &inputs)
+    {
+        using Rows = Setup::EntityHaloRows<real, 4>;
+        DNDS_check_throw_info(context, "missing foreground snapshot context");
+        std::vector<std::optional<ForegroundSnapshot>> snapshots(inputs.size());
+        std::vector<std::optional<EntitySpace>> nodes(inputs.size());
+        std::vector<std::optional<Rows>> fields(inputs.size());
+        std::string signature;
+        context->LocalStage([&]
+                            {
+            for(size_t i=0;i<inputs.size();++i)
+            {
+                const auto &slot = inputs[i];
+                signature += std::to_string(slot.body) + "/" + std::to_string(slot.version) + "/";
+                for (const auto *name : {&slot.distanceName, &slot.errorName})
+                    signature += std::to_string(name->size()) + "/" + *name;
+                if (!slot.mesh) continue;
+                auto &mesh = *slot.mesh;
+                DNDS_check_throw_info(slot.distance && slot.error, "missing foreground fields");
+                nodes[i].emplace(mesh.Entities(EntityKind::Node));
+                const auto cells = mesh.Entities(EntityKind::Cell);
+                slot.distance->Validate(*nodes[i]);
+                slot.error->Validate(cells);
+                const auto nodal = slot.distance->Read(*nodes[i]);
+                const auto errors = slot.error->Read(cells);
+                for(index row = 0; row < cells.NumOwned(); ++row)
+                    DNDS_check_throw_info(errors.View()[size_t(row)].size() == 1, "cell interpolation error needs one column");
+                auto &values = fields[i].emplace(Rows{*nodes[i], mesh.getMPI().comm, 0, {}});
+                values.values.resize(nodes[i]->NumOwned());
+                for(index row=0;row<nodes[i]->NumOwned();++row)
+                {
+                    const auto data = nodal.View()[size_t(row)];
+                    DNDS_check_throw_info((data.size()==2 || data.size()==4) && (!values.columns || values.columns==size_t(data.size())),
+                                          "distance descriptor needs consistent pairs of values and errors");
+                    values.columns = data.size();
+                    for (size_t j = 0; j < values.columns; ++j)
+                        values.values[row][j] = data[j];
+                }
+                snapshots[i].emplace(ForegroundSnapshot{mesh.CurrentNativeState(),cells,slot.body,slot.version,{},{}});
+            } });
+        Setup::AgreeControl(context, signature);
+        if (inputs.empty())
+            return snapshots;
+        Setup::EntityHaloBatch::Exchange(context, fields);
+        context->LocalStage([&]
+                            {
+        for(size_t i=0;i<inputs.size();++i)
+        {
+            if(!fields[i]) continue;
+            const auto &slotInput = inputs[i];
+            auto &mesh = *slotInput.mesh;
+            auto &result = *snapshots[i];
+            const auto &source = result.source;
+            const auto &cells = result.cellSpace;
+            const auto &field = *fields[i];
+            cells.Validate();
+            field.space.Validate();
+            DNDS_check_throw_info(source == mesh.CurrentNativeState(), "foreground changed during capture");
+            const uint32_t body = slotInput.body;
+            const auto errors = slotInput.error->Read(cells);
             const auto meshRead = mesh.AcquireRead(MeshReadRequirements::Primary());
             const auto view = meshRead.HostView();
-            const auto owned = nodalDistanceAndError.Read(nodes);
-            const auto ghosts = binding.GhostValues().Read();
-            const auto errors = cellInterpolationError.Read(cells);
             const auto ids = source->ReadOriginalEntityIds(EntityKind::Cell);
             result.cells.resize(size_t(cells.NumOwned()));
+            if (field.columns == 4) result.numericalDistance.resize(result.cells.size());
             tSmallCoords coordinates;
             for (index row = 0; row < cells.NumOwned(); ++row)
             {
@@ -69,17 +112,21 @@ namespace DNDS::Geom::TreeOverset
                 for (int slot = 0; slot < capability.nodes; ++slot)
                 {
                     const auto node = cone[slot];
-                    // EntityField defaults to unchecked rows. Match the Runtime ghost row policy.
-                    const auto values = node < nodes.NumOwned()
-                                            ? owned.BorrowRow<Runtime::RowLayout, Runtime::AccessBoundsChecks>(size_t(node))
-                                            : ghosts.BorrowRow(size_t(node - nodes.NumOwned()));
-                    DNDS_check_throw_info(values.size() == 2, "ghost distance descriptor needs value/error columns");
+                    const auto &values = field.values.at(size_t(node));
+                    if (field.columns == 4)
+                    {
+                        DNDS_check_throw_info(std::isfinite(values[2]) && values[2] >= 0 && std::isfinite(values[3]) && values[3] >= 0,
+                                              "invalid numerical wall field");
+                        result.numericalDistance[row][slot] = values[2];
+                        result.numericalDistance[row][slot+8] = values[3];
+                    }
                     cell.distance[slot] = values[0];
                     cell.nodalError[slot] = values[1];
                 }
                 cell.interpolationError = errors.View()(size_t(row), 0);
                 cell.Validate(mesh.dim);
-            } });
-        return result;
+            }
+        } });
+        return snapshots;
     }
 }

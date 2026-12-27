@@ -4,6 +4,7 @@
 #include "Cauchy/Geometry/PrepareCartesianDomainGeometry.hpp"
 #include "Cauchy/Core/Simulation.hpp"
 #include "CartesianFixture.hpp"
+#include "Geom/Quadratures/Quadrature.hpp"
 #include "../Geom/BoundaryWallFixture.hpp"
 #include <set>
 
@@ -15,6 +16,37 @@ namespace CartesianGeometryTest
     namespace R = DNDS::Runtime;
     using I = DNDS::index;
     using Point = Eigen::Vector3d;
+
+    // Test data are assembled in physical leaf order; production numerical
+    // arrays use the compact cell order, with owned rows followed by ghosts.
+    inline Eigen::MatrixXd CompactRows(const Eigen::MatrixXd &leaves,
+                                       const T::CartesianCellNumbering &numbering, bool ghosts = false)
+    {
+        const I owned = numbering.Cells().NumOwned();
+        const I count = ghosts ? numbering.Cells().NumGhost() : owned;
+        Eigen::MatrixXd result(count, leaves.cols());
+        for (I row = 0; row < count; ++row)
+        {
+            const I leaf = numbering.CellToLeaf(row + (ghosts ? owned : 0));
+            REQUIRE(leaf >= 0);
+            REQUIRE(leaf < leaves.rows());
+            result.row(row) = leaves.row(leaf);
+        }
+        return result;
+    }
+    inline std::vector<Point> CompactCenters(const C::FiniteVolume &fv)
+    {
+        const auto read = fv.PreparedGeometry().MeshFacade().AcquireRead();
+        const auto mesh = read.HostView();
+        std::vector<Point> result;
+        for (I cell = 0; cell < fv.Metrics().NumCellProc(); ++cell)
+        {
+            const I leaf = fv.Metrics().IsCartesian() ? fv.Metrics().CartesianNumbering().CellToLeaf(cell) : cell;
+            const G::Elem::Quadrature rule(G::Elem::Element{mesh.CellType(leaf)}, 1);
+            result.push_back(mesh.CellMap(leaf, std::get<0>(rule.GetQuadraturePointInfo(0))).point);
+        }
+        return result;
+    }
 
     inline std::shared_ptr<R::CommunicationContext> Communication()
     {

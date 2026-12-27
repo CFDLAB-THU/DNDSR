@@ -82,6 +82,35 @@ namespace DNDS::Runtime
         }
 
     public:
+        /// On the submitting controller, advance every portable operation
+        /// before importing any individual blocking MPI-to-CUDA edge.
+        /// DevicePacked sends can still be waiting on their pack events.
+        /// Restrict this bridge to CUDA consumers. CPU dependencies remain
+        /// queued and native completions are imported directly on the device.
+        /// Use this entry for a mixture of waits and tracked publications.
+        static void ProgressForConsumer(const ExecutionStream &consumer, std::vector<TransferOperation> &operations)
+        {
+            if (operations.empty() || consumer.Context().device.space != MemorySpace::CUDA)
+                return;
+            bool complete;
+            do
+            {
+                complete = true;
+                for (auto &operation : operations)
+                    if (operation.RequiresHostProgress() && !operation.Test())
+                        complete = false; // Keep polling later sends in this pass.
+            } while (!complete);
+        }
+
+        /// Order a consumer after an entire submitted round without taking
+        /// ownership of its operations or draining unrelated engine work.
+        static void EnqueueWait(const ExecutionStream &consumer, std::vector<TransferOperation> &operations)
+        {
+            ProgressForConsumer(consumer, operations);
+            for (const auto &operation : operations)
+                operation.EnqueueWait(consumer);
+        }
+
         MPIProgress()
         {
             int level = 0, main = 0;
@@ -170,6 +199,22 @@ namespace DNDS::Runtime
         {
             CheckThread();
             std::exception_ptr error;
+            // A packed send starts only when its operation observes the
+            // producer event. Peers may import in different orders. Poll
+            // every ticket until a single wait can no longer withhold a
+            // sibling send. Poll removes failed tickets after retirement.
+            while (_managed.size() + _pending.size() > 1)
+            {
+                try
+                {
+                    Poll();
+                }
+                catch (...)
+                {
+                    if (!error)
+                        error = std::current_exception();
+                }
+            }
             for (const auto &event : _managed)
             {
                 try

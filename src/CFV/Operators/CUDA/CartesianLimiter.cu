@@ -12,8 +12,10 @@ namespace DNDS::CFV::Detail
         struct LimiterArguments
         {
             using Mesh = Geom::Cartesian::CartesianMeshKernelView<dim>;
-            decltype(Mesh::cellKeys) cells, faces;
-            decltype(Mesh::cellFaces) cellFaces, faceCells;
+            decltype(Mesh::cellKeys) cells;
+            decltype(Mesh::faceKeys) faces;
+            decltype(Mesh::cellFaces) cellFaces;
+            decltype(Mesh::faceCells) faceCells;
             decltype(Mesh::parentMaps) parents;
             decltype(Mesh::root) root;
             unsigned height;
@@ -22,7 +24,7 @@ namespace DNDS::CFV::Detail
             const void *activityIdentity;
             CartesianActiveFaceArguments activeFaces;
             R::ArrayView<const uint32_t> lookup;
-            R::ArrayView<const int32_t> boundaryZones;
+            decltype(CartesianReconstructionBankView<dim>::boundaryZones) boundaryZones;
             R::ArrayView<const real> secondary;
             R::ArrayView<const index> selected;
             R::PairReadView<real> input;
@@ -82,7 +84,7 @@ namespace DNDS::CFV::Detail
                 return v;
             }
         };
-        __global__ void ValidateActivation(R::ArrayView<const uint8_t> active, R::ArrayView<const real> indicator, R::ArrayView<int> status)
+        __global__ void ValidateActivation(Geom::GeometryRows<uint8_t, 1> active, R::ArrayView<const real> indicator, R::ArrayView<int> status)
         {
             for (index row = index(blockIdx.x) * blockDim.x + threadIdx.x; row < indicator.RowCount(); row += index(gridDim.x) * blockDim.x)
                 if (active(row, 0) && !isfinite(indicator(row, 0)))

@@ -186,7 +186,9 @@ TEST_CASE("CUDA terminal LVR maximum matches standalone publication across split
 
         const DNDS::CFV::LimitedVRTemporalUpdate update{.35, .4, .5, pass == 0, pass != 2};
         const unsigned mergeMask = pass == 0 ? 0 : 3;
-        const auto *mergeBase = mergeMask ? &deviceBase : nullptr;
+        DNDS::OptionalRef<const R::Array<real>> mergeBase;
+        if (mergeMask)
+            mergeBase.Emplace(deviceBase);
         plan.NeighborMaximum(input, reference, {true, false, false, true}, false, false, {1, 1, 1, 1});
         {
             const auto baseGate = base.Read();

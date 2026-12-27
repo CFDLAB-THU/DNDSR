@@ -1,6 +1,6 @@
-#include "Cauchy/Discretization/BoundaryFluxInput.hpp"
 #include "Cauchy/Discretization/FiniteVolume.hpp"
 #include "Cauchy/Discretization/FiniteVolumeWorkspaceInternal.hpp"
+#include "Cauchy/Discretization/PreparedFluxInput.hpp"
 #include "Cauchy/Physics/PointProperties.hpp"
 #include "Cauchy/State/EquationDofAlgebra.hpp"
 #include "DNDS/MPI/CollectiveStage.hpp"
@@ -69,13 +69,9 @@ namespace DNDS::Cauchy
         }
         std::optional<R::Array<real>::ReadLease> incomingRead;
         RHSScalarView incoming;
-        DNDS_check_throw_info(!HasInterfaces() || work.incoming,
-                              "equation flux evaluation needs an incoming interface packet");
-        if (work.incoming)
+        if (const auto rows = FiniteVolumeDetail::PreparedFluxInput(*this, FiniteVolumeDetail::PublishedFaceRows(work), time))
         {
-            ValidateBoundaryInputs(*work.incoming, time);
-            incomingRead.emplace(
-                FiniteVolumeDetail::BoundaryFluxInput(_data->stencil, *work.incoming).Read());
+            incomingRead.emplace(rows->Read());
             incoming = incomingRead->View<R::UniformTableRows>();
         }
         auto evaluator = _data->equation.MakePointEvaluator(work.workers ? work.workers->Acquire() : Physics::Chemistry::ChemicalWorkerPool::Lease{},
@@ -84,7 +80,14 @@ namespace DNDS::Cauchy
         if (work.hostWallColumns)
         {
             R::EagerEngine engine;
-            work.SubmitHostWallColumns(engine, engine.CreateCPUStream(), state, residual,
+            const auto stream = engine.CreateCPUStream();
+            work.SubmitWallDonors(engine, stream, state);
+            if (const auto binding = work.WallBinding())
+            {
+                auto exchange = binding->SubmitAfter(engine, stream, stream.Record());
+                exchange.EnqueueWait(stream);
+            }
+            work.SubmitHostWallColumns(engine, stream, state, residual,
                                        faceOutput ? *faceOutput : work.faceFlux, region);
             engine.Synchronize();
         }

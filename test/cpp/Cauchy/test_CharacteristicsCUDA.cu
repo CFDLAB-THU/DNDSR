@@ -7,6 +7,7 @@
 #include "DNDS/Runtime/Execution/CUDAExecution.hpp"
 #include "DNDS/Runtime/Execution/CUDAStream.hpp"
 #include "DNDS/Runtime/Execution/EagerArray.hpp"
+#include "DNDS/Runtime/Execution/KernelViews.hpp"
 
 namespace C = DNDS::Cauchy;
 namespace K = C::CUDA;
@@ -133,7 +134,7 @@ TEST_CASE("CUDA analytic mean characteristics match CPU inverse and canonical pe
     const auto faceRead = df.Read(context);
     C::FiniteVolumeStencilView view;
     view.topology.faceCells = {cellRead.View<R::RowLayout>(), {}};
-    view.routing = routeRead.View<R::FixedRows<1>>();
+    view.routing = routeRead.View<R::FixedRows<1, 1>>();
     view.metric.faceMeanNorm = faceRead.View<R::FixedRows<3>>();
     view.metric.periodic = {codeRead.View<R::FixedRows<1>>(), parameterRead.View<R::FixedRows<1>>()};
     const auto publication = R::MetadataBuffer<C::FiniteVolumeStencilView>({view}).CopyTo(device, context);
@@ -155,10 +156,10 @@ TEST_CASE("CUDA analytic mean characteristics match CPU inverse and canonical pe
         const auto submit = [&](const auto &geometryPublication)
         {
             R::SubmitArrays(engine, stream, [gas, geometryPublication, checkInverse](R::ExecutionContext c, auto u, auto g, auto l, auto r, auto errors, auto flags)
-                            { K::PrepareFaceCharacteristicMatrices(c, {R::MetadataArrayView(geometryPublication, c.device)}, {u, g}, gas, l, r, errors, flags, checkInverse); }, R::ReadAs<R::TableRows>(dm), R::ReadAs<R::TableRows>(dg), R::WriteAs<R::TableRows>(forward), R::WriteAs<R::TableRows>(inverse), R::WriteAs<R::FixedRows<1>>(status), R::WriteAs<R::FixedRows<1>>(fallback));
+                            { K::PrepareFaceCharacteristicMatrices(c, {R::ProjectKernelView<R::FixedRows<1, 1>>(R::MetadataArrayView(geometryPublication, c.device))}, {u, g}, gas, l, r, errors, flags, checkInverse); }, R::ReadAs<R::TableRows>(dm), R::ReadAs<R::TableRows>(dg), R::WriteAs<R::TableRows>(forward), R::WriteAs<R::TableRows>(inverse), R::WriteAs<R::FixedRows<1>>(status), R::WriteAs<R::FixedRows<1>>(fallback));
             R::SubmitArrays(engine, stream, [gas, geometryPublication, checkInverse](R::ExecutionContext c, auto u, auto g, auto small, auto errors, auto flags)
                             {
-                ExportInlineCharacteristics<<<1, 32, 0, R::CUDAStream(c)>>>({R::MetadataArrayView(geometryPublication, c.device)}, {u, g}, gas, small, errors, flags, checkInverse);
+                ExportInlineCharacteristics<<<1, 32, 0, R::CUDAStream(c)>>>({R::ProjectKernelView<R::FixedRows<1, 1>>(R::MetadataArrayView(geometryPublication, c.device))}, {u, g}, gas, small, errors, flags, checkInverse);
                 DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "inline characteristic test export launch failed"); }, R::ReadAs<R::TableRows>(dm), R::ReadAs<R::TableRows>(dg), R::WriteAs<R::TableRows>(compact), R::WriteAs<R::FixedRows<1>>(inlineStatus), R::WriteAs<R::FixedRows<1>>(inlineFallback));
         };
         submit(publication);

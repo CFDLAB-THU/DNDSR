@@ -29,7 +29,7 @@ namespace DNDS::Cauchy::Steering
 
             // Simulation steering controls (affects numerical trajectory/stopping)
             {"/time/steps", LiveConfigCategory::Steering, "integer", true, false, 0, false, 0, "step",
-             "Accepted step target"},
+             "Accepted steps in this launch, including steps already completed since startup (used when tEnd is zero)"},
             {"/time/tEnd", LiveConfigCategory::Steering, "number", true, false, 0, false, 0, "step",
              "Physical-time target (0 uses step target)"},
             {"/time/wallSeconds", LiveConfigCategory::Steering, "number", true, false, 0, false, 0, "step",

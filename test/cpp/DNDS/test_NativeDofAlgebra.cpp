@@ -105,7 +105,8 @@ TEST_CASE("Reserved DoF scratch reuses prepared level aliases and communicating 
     {
         return R::PayloadPlan(route, field.Owned().Layout(), field.Ghost().Layout(), R::ElementSchema::For<double>()).Bind(field.Owned(), field.Ghost());
     };
-    const auto fineSlot = pool.Prepare(first, fine, bind), coarseSlot = pool.Prepare(first, coarse, bind), nestedSlot = pool.Prepare(second, coarse, bind);
+    const auto fineSlot = pool.Prepare(first, fine, bind), coarseSlot = pool.Prepare(first, coarse, bind), nestedSlot = pool.PrepareOwned(second, coarse);
+    CHECK_THROWS(pool.Acquire(nestedSlot, A::DofScratchPool::Use::Communicating));
     const void *identity = nullptr;
     for (int epoch = 0; epoch < 2; ++epoch)
     {

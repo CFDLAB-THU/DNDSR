@@ -2,6 +2,7 @@
 #include "doctest.h"
 #include "Geom/Connectivity/NativeMeshTopology.hpp"
 #include "Geom/Unstructured/NativeMeshBuilder.hpp"
+#include "Geom/Unstructured/UnstructuredMeshHelpers.hpp"
 #include "Geom/Access/RelationAccess.hpp"
 #include "Geom/Connectivity/NativeMeshClosure.hpp"
 #include "Geom/IO/NativeMeshArchive.hpp"
@@ -414,6 +415,49 @@ TEST_CASE("Construction closure tree agrees across complete graph and node-star 
     }
 }
 
+TEST_CASE("Joint construction closure follows independent graphs and reversed membership")
+{
+    const auto mpi = MPI();
+    auto control = R::CommunicationContext::Duplicate(mpi.comm);
+    MPI_Comm part = MPI_COMM_NULL;
+    MPI_Comm_split(mpi.comm, mpi.rank % 2, mpi.size - 1 - mpi.rank, &part);
+    {
+        const DNDS::MPIInfo group(part);
+        const auto all = Fixture(mpi, 2), local = Fixture(group, 2);
+        auto graph = G::NativeMeshAssembler::CaptureOwned(*all, mpi);
+        graph.cellCellsComplete = true;
+        auto supplied = G::NativeMeshAssembler::CaptureOwned(*local, group);
+        supplied.cellCellsComplete = false;
+        auto inverse = supplied;
+        inverse.relations[size_t(G::MeshRelation::NodeCells)].reset();
+        std::vector<std::optional<G::CellClosureInput>> slots(5);
+        slots[0].emplace(G::CellClosureInput{graph, mpi});
+        slots[1 + mpi.rank % 2].emplace(G::CellClosureInput{inverse, group});
+        // The supplied star belongs to the same subgroup as the inverse.
+        // Each subgroup must get its own slot, including its empty owners.
+        slots[3 + mpi.rank % 2].emplace(G::CellClosureInput{supplied, group});
+        const auto results = G::BuildNativeCellClosures(mpi, control, slots);
+        REQUIRE(results.size() == slots.size());
+        const std::vector<std::vector<I>> expected{{0, 1, 2}, {1, 3, 2}};
+        for (size_t k = 0; k < slots.size(); ++k)
+        {
+            REQUIRE(bool(results[k]) == bool(slots[k]));
+            if (!slots[k])
+                continue;
+            auto rows = results[k]->cellNodes.Read();
+            const auto metadata = results[k]->cellInfo.ReadCombined();
+            REQUIRE(rows.RowCount() == (rows.NumOwned() ? 2 : 0));
+            REQUIRE(metadata.View().RowCount() == rows.RowCount());
+            for (I i = 0; i < rows.RowCount(); ++i)
+            {
+                CHECK(rows.GlobalRow(i) == expected.at(size_t(rows.Source().LocalToGlobal(i))));
+                CHECK(metadata.View()(i, 0).type == G::Elem::Tri3);
+            }
+        }
+    }
+    MPI_Comm_free(&part);
+}
+
 TEST_CASE("Three tetrahedra retain a shared edge with three incident parents")
 {
     const auto mpi = MPI();
@@ -680,6 +724,125 @@ namespace
             }
         }
     }
+}
+
+TEST_CASE("Joint topology creates remote boundary faces while disjoint groups recover named incidence and ancestry")
+{
+    const auto mpi = MPI();
+    const auto control = R::CommunicationContext::Duplicate(mpi.comm);
+    MPI_Comm part = MPI_COMM_NULL;
+    const int color = mpi.rank % 2;
+    MPI_Comm_split(mpi.comm, color, mpi.size - 1 - mpi.rank, &part);
+    {
+        const DNDS::MPIInfo group(part);
+        using K = G::EntityKind;
+        using Topology = G::NativeMeshTopology;
+        auto all = Fixture(mpi, 2);
+        auto sub = RefreshPayloads(G::PrepareNativeMeshTopology(*Fixture(group, 3), group, true, true), group);
+        const auto expected = RefreshOracle(*sub, group);
+        G::ReorderInput move;
+        for (auto kind : {K::Cell, K::Node, K::Bnd, K::Face, K::Edge})
+            move.explicitMaps.push_back({kind, std::vector<DNDS::MPI_int>(size_t(sub->NumOwned(kind)), (group.rank + 1 + int(kind)) % group.size)});
+        sub = G::NativeMeshTransition::Build(*sub, group, move).state;
+        std::vector<std::optional<Topology::Input>> slots(4);
+        slots[0].emplace(Topology::Input{mpi, G::NativeMeshAssembler::CaptureOwned(*all, mpi)});
+        slots[1 + color].emplace(Topology::Input{group, G::NativeMeshAssembler::CaptureOwned(*sub, group), true, true});
+        auto result = Topology::BuildBatch(mpi, control, slots);
+        REQUIRE(result.size() == 4);
+        REQUIRE(result[0]);
+        REQUIRE(result[1 + color]);
+        CHECK_FALSE(result[2 - color]);
+        CHECK_FALSE(result[3]);
+        const auto &boundary = *result[0];
+        CHECK(boundary.spaces.at(K::Face).NumGlobal() == 5);
+        const auto faces = boundary.relations[size_t(G::MeshRelation::BoundaryFaces)]->Read();
+        const auto reference = Topology::Build(slots[0]->owned, mpi);
+        const auto expectedFaces = reference.relations[size_t(G::MeshRelation::BoundaryFaces)]->Read();
+        REQUIRE(faces.View().RowCount() == expectedFaces.View().RowCount());
+        for (I i = 0; i < faces.View().RowCount(); ++i)
+            CHECK(faces.View()(i, 0) == expectedFaces.View()(i, 0));
+        const auto rebuilt = G::AssembleNativeMesh(group, std::move(*result[1 + color]));
+        CHECK(RefreshOracle(*rebuilt, group) == expected);
+        CheckRefreshPayloads(*rebuilt);
+        if (mpi.size > 1)
+        {
+            if (mpi.rank == 0)
+                slots[0]->generatedIdStarts[K::Face] = 100;
+            CHECK_THROWS(Topology::BuildBatch(mpi, control, std::move(slots)));
+            CHECK(RefreshOracle(*sub, group) == expected);
+        }
+    }
+    MPI_Comm_free(&part);
+}
+
+TEST_CASE("Grouped solver mesh preparation preserves primary and retained topology across reversed subgroups")
+{
+    const auto mpi = MPI();
+    const auto control = R::CommunicationContext::Duplicate(mpi.comm);
+    const int color = mpi.rank % 2;
+    MPI_Comm part = MPI_COMM_NULL;
+    MPI_Comm_split(mpi.comm, color, mpi.size - 1 - mpi.rank, &part);
+    {
+        const DNDS::MPIInfo group(part);
+        const auto primary = Fixture(mpi, 2);
+        const auto retained = RefreshPayloads(G::PrepareNativeMeshTopology(*Fixture(group, 3), group, true, true), group);
+        const auto retainedKeys = RefreshOracle(*retained, group);
+        auto primaryOwned = G::NativeMeshAssembler::CaptureOwned(*primary, mpi);
+        auto retainedOwned = G::NativeMeshAssembler::CaptureOwned(*retained, group);
+        G::PrepareMeshOptions options;
+        options.reorderCells = 1;
+        options.reorderParts = 2;
+        options.coreFirst = true;
+        options.buildSerialOut = false;
+        auto volumeOptions = options;
+        volumeOptions.buildEdges = true;
+
+        // Separate singleton preparations are the reference for each slot.
+        const auto primaryReference = G::PrepareNativeMeshForSolverOwned(primaryOwned, mpi, options);
+        const auto retainedReference = G::PrepareNativeMeshForSolverOwned(retainedOwned, group, volumeOptions);
+        const auto primaryTopology = PersistentTopology(*primaryReference, mpi);
+        const auto retainedTopology = PersistentTopology(*retainedReference, group);
+
+        auto makeInputs = [&]
+        {
+            std::vector<std::optional<G::SolverMeshInput>> slots(4);
+            slots[0].emplace(G::SolverMeshInput{mpi, primaryOwned, options});
+            slots[size_t(1 + color)].emplace(G::SolverMeshInput{group, retainedOwned, volumeOptions});
+            return slots;
+        };
+        if (mpi.size > 1)
+        {
+            auto conflicting = makeInputs();
+            if (mpi.rank == 0)
+                conflicting[0]->options.coreFirst = false;
+            CHECK_THROWS(G::PrepareNativeMeshesForSolverOwned(mpi, control, std::move(conflicting)));
+        }
+        const auto result = G::PrepareNativeMeshesForSolverOwned(mpi, control, makeInputs());
+        REQUIRE(result.size() == 4);
+        REQUIRE(result[0]);
+        REQUIRE(result[size_t(1 + color)]);
+        CHECK_FALSE(result[size_t(2 - color)]);
+        CHECK_FALSE(result[3]);
+        CHECK(PersistentTopology(*result[0], mpi) == primaryTopology);
+        CHECK(PersistentTopology(*result[size_t(1 + color)], group) == retainedTopology);
+        CHECK(RefreshOracle(*result[size_t(1 + color)], group) == retainedKeys);
+        CheckRefreshPayloads(*result[size_t(1 + color)]);
+        for (const auto &pair : {std::make_pair(result[0], primaryReference),
+                                 std::make_pair(result[size_t(1 + color)], retainedReference)})
+        {
+            REQUIRE(pair.first->NLocalParts() == pair.second->NLocalParts());
+            for (int worker = 0; worker < pair.first->NLocalParts(); ++worker)
+            {
+                const auto actual = pair.first->LocalPartRanges(worker);
+                const auto expected = pair.second->LocalPartRanges(worker);
+                CHECK(actual.first.begin == expected.first.begin);
+                CHECK(actual.first.end == expected.first.end);
+                CHECK(actual.second.begin == expected.second.begin);
+                CHECK(actual.second.end == expected.second.end);
+            }
+        }
+    }
+    MPI_Comm_free(&part);
 }
 
 TEST_CASE("Ordinary native topology refresh recovers every high ID after reorder and independent redistribution")

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "DNDS/Core/OptionalRef.hpp"
 #include "PiecewiseQ1.hpp"
 #include "RootGeometry.hpp"
 #include <chrono>
@@ -204,7 +205,7 @@ namespace DNDS::Geom::TreeOverset
                 } });
         }
 
-        static Runtime::Array<real> Pack(const std::vector<Row> &rows, const Runtime::Array<int64_t> *owners = nullptr,
+        static Runtime::Array<real> Pack(const std::vector<Row> &rows, OptionalRef<const Runtime::Array<int64_t>> owners = {},
                                          bool cornersOnly = false)
         {
             const auto width = cornersOnly ? CornerWidth : Width;
@@ -282,7 +283,7 @@ namespace DNDS::Geom::TreeOverset
         static std::vector<Row> Fetch(const Runtime::RowTransferPlan &route, const std::vector<Row> &source,
                                       const std::shared_ptr<Runtime::CommunicationContext> &context,
                                       uint64_t &sent, uint64_t &received, TraceExchangeCounters *counters = nullptr,
-                                      const Runtime::Array<int64_t> *owners = nullptr, std::vector<int64_t> *labels = nullptr,
+                                      OptionalRef<const Runtime::Array<int64_t>> owners = {}, OptionalRef<std::vector<int64_t>> labels = {},
                                       bool cornersOnly = false)
         {
             std::vector<Row> result;
@@ -528,7 +529,7 @@ namespace DNDS::Geom::TreeOverset
             context->LocalStage([&]
                                 { ValidateOwners(labels); });
             auto halo = Fetch(route, _owned, context, sent, received, &exchange,
-                              _eagerExchange ? nullptr : &_owners->labels, _eagerExchange ? nullptr : &owners);
+                              _eagerExchange ? nullptr : OptionalRef(_owners->labels), _eagerExchange ? nullptr : OptionalRef(owners));
             if (_eagerExchange)
             {
                 const Runtime::PayloadPlan payload(route, _owners->labels.Layout(), Runtime::ElementSchema::Arithmetic<int64_t>());
@@ -569,7 +570,7 @@ namespace DNDS::Geom::TreeOverset
                                              const Cartesian::CartesianRoot<dim> &root,
                                              const std::vector<std::vector<BodyDistanceStack<dim>>> &stack,
                                              real sourceLipschitz, uint64_t epoch, std::shared_ptr<const Layout> layout,
-                                             bool eagerTraceExchange, const Runtime::Array<int64_t> *base)
+                                             bool eagerTraceExchange, OptionalRef<const Runtime::Array<int64_t>> base)
         {
             const auto context = tree.Context();
             Setup::AgreeControl(context, std::array<uint64_t, 3>{epoch, bool(layout), eagerTraceExchange});

@@ -114,13 +114,15 @@ namespace DNDS::Cauchy
                 data.ownedBlocks->SetName("Cauchy/linear/amgx/localBlocks", DNDS_ALLOCATION_SITE());
                 data.ownedSlots->SetName("Cauchy/linear/amgx/localSlots", DNDS_ALLOCATION_SITE());
             }
-            data.provider->SetPattern(localOffsets, localColumns, int(n), true);
+            data.provider->SetPattern(localOffsets, localColumns, int(n), true,
+                                      problem.HasNativeAMGXValues() ? Algebra::AmgXPatternUse::NativeAttachment : Algebra::AmgXPatternUse::General);
             data.provider->SetGeometricWeights(localWeights);
         }
         else
 #endif
         {
-            data.provider->SetPattern(pattern.Offsets32(), pattern.Columns32(), int(n), true);
+            data.provider->SetPattern(pattern.Offsets32(), pattern.Columns32(), int(n), true,
+                                      problem.HasNativeAMGXValues() ? Algebra::AmgXPatternUse::NativeAttachment : Algebra::AmgXPatternUse::General);
             data.provider->SetGeometricWeights(weights);
         }
         data.Report("provider_created", 0, uint64_t(rows + problem.OffDiagonal().Values().RowCount()) * n * n * sizeof(real));

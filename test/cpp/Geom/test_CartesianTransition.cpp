@@ -1,5 +1,6 @@
 #include "doctest.h"
 #include "Geom/Cartesian/CartesianClosure.hpp"
+#include "Geom/Cartesian/CartesianSpaceBatch.hpp"
 #include "Geom/Cartesian/CartesianTransition.hpp"
 #include "Geom/Cartesian/DistributedSizeField.hpp"
 
@@ -256,4 +257,132 @@ TEST_CASE("Frozen refinement targets move and coarsening vetoes cross ownership 
         tree = next;
         space = adapted;
     }
+}
+
+// Detect regressions to collective tree publication, rank discovery or
+// rebuilding the ghost map inside the local owner-prefix projection.
+static thread_local size_t prefixCollectives = 0;
+extern "C" int MPI_Allreduce(const void *source, void *destination, int count, MPI_Datatype type, MPI_Op op, MPI_Comm comm)
+{
+    ++prefixCollectives;
+    return PMPI_Allreduce(source, destination, count, type, op, comm);
+}
+extern "C" int MPI_Allgather(const void *source, int send, MPI_Datatype sourceType, void *destination, int receive,
+                             MPI_Datatype destinationType, MPI_Comm comm)
+{
+    ++prefixCollectives;
+    return PMPI_Allgather(source, send, sourceType, destination, receive, destinationType, comm);
+}
+extern "C" int MPI_Alltoall(const void *source, int send, MPI_Datatype sourceType, void *destination, int receive,
+                            MPI_Datatype destinationType, MPI_Comm comm)
+{
+    ++prefixCollectives;
+    return PMPI_Alltoall(source, send, sourceType, destination, receive, destinationType, comm);
+}
+
+template <int dim>
+static void CheckOwnerPrefix(D::SfcOrdering order)
+{
+    using Batch = C::CartesianSpaceBatch;
+    const DNDS::MPIInfo world(MPI_COMM_WORLD);
+    // Coupling rank zero is the last world rank. Prefix always refers to
+    // coupling order, including when those ranks are physically dislocated.
+    MPI_Comm coupling = MPI_COMM_NULL;
+    MPI_Comm_split(world.comm, 0, -world.rank, &coupling);
+    const auto control = R::CommunicationContext::Duplicate(coupling);
+    MPI_Comm_free(&coupling);
+    const DNDS::MPIInfo ranks(control->Communicator());
+    const int owners = std::max(1, ranks.size - 1);
+    MPI_Comm prefix = MPI_COMM_NULL;
+    MPI_Comm_split(ranks.comm, ranks.rank < owners ? 0 : MPI_UNDEFINED, ranks.rank, &prefix);
+    const auto full = D::DistributedDyadicTree<dim>::Uniform(control, 6, 2, order);
+    auto cuts = full.Directory().Cuts();
+    cuts[owners] = full.Topology().RootEnd();
+    const auto restricted = full.Repartition(cuts);
+    C::PeriodicAxes<dim> periodic;
+    periodic.enabled[0] = true;
+    C::CartesianRoot<dim> root;
+    root.origin[0] = -1;
+    root.side = 2;
+    std::array<int32_t, 2 * dim> zones;
+    zones.fill(7);
+    const auto space = C::CartesianCellSpace<dim>::Build(C::CartesianTreeMesh<dim>::Build(restricted, root, nullptr, zones, periodic));
+    const auto original = Space(full);
+    const auto reversed = R::CommunicationContext::Duplicate(world.comm);
+    const auto before = prefixCollectives;
+    CHECK_THROWS(Batch::OwnerPrefix(space, {}));
+    CHECK(Batch::OwnerPrefix(space, control).Publication() == space.Publication());
+    if (ranks.size > 1)
+        CHECK_THROWS(Batch::OwnerPrefix(space, reversed));
+    CHECK(prefixCollectives == before);
+
+    if (prefix == MPI_COMM_NULL)
+    {
+        CHECK(space.Cells().NumLocal() == 0);
+        return;
+    }
+    const auto destination = R::CommunicationContext::Duplicate(prefix);
+    MPI_Comm_free(&prefix);
+    const auto count = prefixCollectives;
+    if (owners < ranks.size && full.RankLeafCount(owners))
+        CHECK_THROWS(Batch::OwnerPrefix(original, destination));
+    const auto result = Batch::OwnerPrefix(space, destination);
+    CHECK(prefixCollectives == count);
+    const auto &tree = result.Mesh().Topology();
+    const auto &cells = result.Cells();
+    CHECK(tree.Context() == destination);
+    CHECK(cells.Communication() == destination);
+    CHECK(tree.Size() == owners);
+    CHECK(tree.Rank() == ranks.rank);
+    CHECK(tree.Generation() == restricted.Generation());
+    CHECK(tree.Codec().Ordering() == order);
+    CHECK(tree.OwnedKeys().Identity() == restricted.OwnedKeys().Identity());
+    CHECK(tree.Directory().Cuts() == std::vector<uint64_t>(cuts.begin(), cuts.begin() + owners + 1));
+    CHECK(result.Mesh().BoundaryZones() == zones);
+    CHECK(result.Mesh().Periodic().Mask() == periodic.Mask());
+    CHECK(result.Mesh().Root().origin == root.origin);
+    CHECK(result.Mesh().Root().side == root.side);
+    CHECK(cells.NumGlobal() == space.Cells().NumGlobal());
+    CHECK(cells.NumLocal() == space.Cells().NumLocal());
+    CHECK_FALSE(cells.SameOrder(space.Cells()));
+    CHECK_THROWS(result.ValidateFor(space.Mesh()));
+    CHECK(space.Mesh().Topology().Size() == ranks.size);
+    CHECK(space.Cells().Communication() == control);
+
+    const auto a = space.Mesh().AcquireRead(), b = result.Mesh().AcquireRead();
+    const auto previous = a.HostView(), projected = b.HostView();
+    CHECK(previous.cellKeys.data == projected.cellKeys.data);
+    CHECK(previous.cellOwners.data == projected.cellOwners.data);
+    CHECK(previous.faceOwners.data == projected.faceOwners.data);
+    CHECK(previous.faceCells.data == projected.faceCells.data);
+    CHECK(previous.faceKeys.data == projected.faceKeys.data);
+    CHECK(previous.parentMaps.data == projected.parentMaps.data);
+    CHECK(previous.cellFaces.data == projected.cellFaces.data);
+    CHECK(previous.cellFaces.offsets == projected.cellFaces.offsets);
+    CHECK(previous.cellFaceBits.data == projected.cellFaceBits.data);
+    for (Row i = 0; i < cells.NumLocal(); ++i)
+    {
+        const auto global = cells.LocalToGlobal(i);
+        CHECK(global == space.Cells().LocalToGlobal(i));
+        CHECK(cells.Owner(global) == projected.cellOwners(i, 0));
+        CHECK(cells.OwnerLocalRow(global) == projected.cellOwners(i, 1));
+    }
+
+    // The ordinary Runtime halo must now reach only the new prefix peers.
+    const auto payload = R::BuildArrayRows<Row>(size_t(cells.NumOwned()), [](size_t)
+                                                { return size_t(1); }, [&](size_t i, auto out)
+                                                { out[0] = cells.LocalToGlobal(Row(i)); }, 1);
+    const auto route = cells.BuildRowTransferPlan();
+    CHECK(route.Context() == destination);
+    const auto ghosts = DNDS::Geom::Setup::Transfer(route, payload);
+    const auto read = ghosts.Read();
+    CHECK(ghosts.RowCount() == cells.NumGhost());
+    for (Row i = 0; i < cells.NumGhost(); ++i)
+        CHECK(read.View()(i, 0) == cells.LocalToGlobal(i + cells.NumOwned()));
+}
+
+TEST_CASE("Cartesian coupling publication projects locally onto an ordered owner prefix")
+{
+    CheckOwnerPrefix<2>(D::SfcOrdering::Hilbert);
+    CheckOwnerPrefix<3>(D::SfcOrdering::Morton);
 }

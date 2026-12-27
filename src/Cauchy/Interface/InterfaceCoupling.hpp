@@ -31,6 +31,19 @@ namespace DNDS::Cauchy
     /// No conservative interface flux is imposed by this point-value coupling.
     class InterfaceCoupling
     {
+        friend class DomainInitialization;
+        /// Detached packet handles at a quiescent ownership boundary.
+        /// Both operations are local. The controller remaps published rows
+        /// together with active and paired stage operands between them.
+        struct MigrationHistory
+        {
+            std::vector<std::optional<BoundaryInputs>> incoming, accepted;
+            bool useAccepted;
+            uint64_t mapBuilds;
+            index remoteValueBytes;
+        };
+        MigrationHistory CaptureHistory() const;
+        void PublishHistory(MigrationHistory history);
         struct Data;
         std::shared_ptr<Data> _data;
 
@@ -76,6 +89,14 @@ namespace DNDS::Cauchy
         };
 
     private:
+        static std::vector<index> Describe(const InterfaceDonorPublication &publication);
+        /// Collective stage setup only. Establish schemas, point matches,
+        /// sampling workspaces and stable transfer bindings before value rounds.
+        void PrepareRoutes(const RefreshOperation::State &state);
+        /// Local production only. Check the frozen epoch and sample all donor
+        /// fields and shields into the prepared slots. The outer controller
+        /// owns reservation, agreement, transport and publication.
+        void SampleDonors(const RefreshOperation::State &state, bool valuesOnly);
         RefreshOperation BeginRefreshImpl(
             const std::vector<InterfaceDomainInput> &domains, real time,
             StateEpoch epoch, bool valuesOnly);
@@ -88,7 +109,7 @@ namespace DNDS::Cauchy
         InterfaceCoupling(const SimulationConfig &config, std::shared_ptr<Runtime::CommunicationContext> coupling,
                           const std::vector<std::optional<FiniteVolume>> &localDomains,
                           const std::vector<std::optional<Physics::Chemistry::ChemicalWorkerPool>> &workers = {},
-                          std::vector<VolumeConnection> volume = {}, real volumeTime = 0);
+                          std::vector<VolumeConnection> volume = {}, real volumeTime = 0, std::shared_ptr<RankExecution> rank = {});
         bool HasVolumeTime(int slot, real time) const;
         void SetVolumeRoutes(const SimulationConfig &, std::vector<VolumeConnection> volume, real time, int slot, bool replace = true);
         /// Whether values are refreshed once per coordinated nonlinear round.

@@ -149,7 +149,7 @@ namespace DNDS::Cauchy
             DNDS_FIELD(fieldGrouping, "equationBlocks: separate flow/RANS/species fields; coupled: one physical table with the same logical blocks");
             DNDS_FIELD(communication, "Domain field halo transport: mpi-direct or nccl (device-packed CUDA halos)");
             DNDS_FIELD(nonlinearReduction, "Domain numerical reduction backend: mpi or nccl (device-resident CUDA collectives)");
-            DNDS_FIELD(transferPreflight, "MPI launch validation: collective (default) or abortOnFailure (local checks, fatal MPI abort, no per-launch global agreement); setup remains collective");
+            DNDS_FIELD(transferPreflight, "Batch admission with the master enabled. An explicit collective request enables the master when omitted. abortOnFailure uses local checks and fatal abort. Setup remains collective");
             DNDS_FIELD(hostThreads, "CPU worker count; zero means inline execution");
             DNDS_FIELD(communicationExecution, "MPI payload execution: caller (default) or worker (CPU Direct/HostPacked, requires MPI_THREAD_MULTIPLE)");
             DNDS_FIELD(reconstructionKernel, "auto uses fp64V2 for coupled AoS variational relaxation on GPUs sharing the A100 preset (RTX 30/40/50 series, A100/A800, H100/H200/H20, B200/B300). fp64V2SIMT and fp64V2MMA require a supported compact shape. fp64 uses general FP64 arithmetic. Historical pipeline and comparison selectors require DNDS_CFV_CUDA_ENABLE_V1_KERNELS. Launch dimensions use numerics.cfv.cudaSweep.");
@@ -169,6 +169,9 @@ namespace DNDS::Cauchy
         std::string file, partitionOutput;
         Geom::PartitionOptions partition;
         bool partitionWallDistance = false, repartition = false;
+        Geom::WallSearchOptions wallSearch;
+        int wallDistExecution = 0;
+        bool includeSlipWallDistance = false;
         int hdfChunkSize = 0;
         int hdfDeflateLevel = 0;
         bool hdfBitshuffleLZ4 = false;
@@ -186,6 +189,9 @@ namespace DNDS::Cauchy
             DNDS_FIELD(file, "CGNS file or distributed .dnds.h5 mesh archive; an injected mesh needs no file");
             DNDS_FIELD(partition, "Cell graph partitioning options for CGNS import and distributed mesh repartition");
             DNDS_FIELD(partitionOutput, "Output archive base or .dnds.h5 path for partition-only runs; empty uses Euler mesh naming");
+            config.field_section(&T::wallSearch, "wallSearch", "Material nodal wall search transport");
+            DNDS_FIELD(wallDistExecution, "Wall search batches, 0 concurrent, 1 serial, larger values interleaved", Config::range(0));
+            DNDS_FIELD(includeSlipWallDistance, "Include slip walls in numerical wall distance in addition to no-slip walls");
             DNDS_FIELD(partitionWallDistance, "Include nodal distance vectors to no-slip walls in a partition-only archive");
             DNDS_FIELD(hdfChunkSize, "Partition mesh archive chunk length in stored elements; zero selects contiguous storage. Omitted with compression selects 65536");
             DNDS_FIELD(hdfDeflateLevel, "Legacy partition mesh archive gzip level 0..9");
@@ -721,6 +727,9 @@ namespace DNDS::Cauchy
         ImplicitPositivitySettings positivity;
         PolynomialMultigridSettings multigrid;
         void Validate() const;
+        /// Recheck mutable controls and inherited coarse limits. The equation
+        /// layout and immutable component selection were admitted at setup.
+        void ValidateLiveControls() const { ValidateControls(std::nullopt); }
         /// Resolve one coarse smoother by merging its partial solver settings
         /// into domain defaults and validating the resulting typed controls.
         /// The returned settings disable recursive multigrid. Level 1 is O2.
@@ -755,7 +764,7 @@ namespace DNDS::Cauchy
             DNDS_FIELD(ransRelaxation, "Additional implicit RANS increment multiplier in (0,1], applied before scalar repair");
             DNDS_FIELD(relaxation, "Multiplier on each computed correction in (0,1]");
             DNDS_FIELD(roeDissipation, "Use full equation-owned characteristic dissipation; requires block diagonal");
-            DNDS_FIELD(collectiveChecks, "Optional solver and Runtime halo safety agreements, default on; false also disables extra halo freshness audits. Routing/protocol and numerical collectives remain. Runtime local launch failure then aborts instead of rank-asymmetric recovery");
+            DNDS_FIELD(collectiveChecks, "Optional solver and halo agreements. Simulation defaults to local checks. Explicit false overrides halo audit and collective transfer requests. Required protocol and numerical decisions remain collective");
             DNDS_FIELD(immediateNumericalChecks, "Observe numerical status immediately inside fixed-work nonlinear updates for diagnosis");
             DNDS_FIELD(requireConvergedReconstruction, "Require the requested VR tolerance as well as the mean equation target; false preserves Euler-style fixed-sweep acceptance");
             DNDS_FIELD(rejectUnconvergedStages, "Reject a finite admissible stage or coupled DITR solve at its iteration cap; false advances the final iterate like Euler while retaining an unconverged report");
@@ -873,6 +882,9 @@ namespace DNDS::Cauchy
         bool boundaryFacialFluxes = false;
         /// Resolved by SimulationConfig. The simulation owns the combined solver.
         bool rankLocalLinear = false;
+        /// Derived placement policy. Independent matrices share a phase
+        /// controller but never acquire cross-domain Jacobian entries.
+        bool coordinatedLinear = false;
         StatisticsSettings statistics;
         /// Simulation alone resolves the pressure datum of connected ACM domains.
         bool connectedPressure = false;
@@ -892,6 +904,7 @@ namespace DNDS::Cauchy
             return numerics.limiter == "LVR" ? numerics.limitedVR.o2ReferenceUsePP : GradientPositivity();
         }
         /// Extra halo audits are opt-in and respect the umbrella check switch.
+        bool CheckTransferBatch() const { return implicit.collectiveChecks && execution.transferPreflight == "collective"; }
         bool CheckHaloFreshness() const { return execution.haloFreshnessChecks && implicit.collectiveChecks; }
         DNDS_DECLARE_CONFIG(DomainSettings)
         {
@@ -1008,6 +1021,7 @@ namespace DNDS::Cauchy
         index historyInterval = 1;
         index checkpointInterval = 0;
         index visualizationInterval = -1;
+        index immersedWallInterval = 0;
         DNDS_DECLARE_CONFIG(ImplicitOutputSettings)
         {
             DNDS_FIELD(consoleInterval, "Nonlinear iteration console cadence; zero suppresses ordinary iteration lines");
@@ -1015,6 +1029,7 @@ namespace DNDS::Cauchy
             DNDS_FIELD(checkpointInterval, "Restartable nonlinear-iteration checkpoint cadence; zero disables it");
             DNDS_FIELD(exactCheckpoint, "Save the active nonlinear solve for exact continuation. By default save only the current iterate as fresh initial data at its stage time.");
             DNDS_FIELD(visualizationInterval, "Nonlinear-iteration visualization cadence; -1 inherits checkpointInterval and zero disables it");
+            DNDS_FIELD(immersedWallInterval, "Physical immersed-wall output every N nonlinear iterations. Zero disables it independently of accepted-step output.");
         }
     };
     struct DiagnosticOutputSettings
@@ -1073,6 +1088,7 @@ namespace DNDS::Cauchy
         index interval = -1;
         index checkpointInterval = 1;
         index visualizationInterval = -1;
+        bool immersedWall = false;
         std::vector<OutputSnapshotLocation> checkpointSnapshots;
         std::vector<OutputSnapshotLocation> visualizationSnapshots;
         real checkpointTimeInterval = 0;
@@ -1114,6 +1130,7 @@ namespace DNDS::Cauchy
             DNDS_FIELD(interval, "Deprecated alias for checkpointInterval; leave at -1 in new inputs");
             DNDS_FIELD(checkpointInterval, "Accepted-step checkpoint cadence; zero disables periodic checkpoints");
             DNDS_FIELD(visualizationInterval, "Accepted-step visualization cadence; -1 inherits checkpointInterval and zero disables it");
+            DNDS_FIELD(immersedWall, "Include physical immersed surface loads in accepted visualizations as a separate _ibm.vtkhdf file.");
             config.field_array_of<OutputSnapshotLocation>(&T::checkpointSnapshots, "checkpointSnapshots", "Extra checkpoint locations independent of periodic cadence");
             config.field_array_of<OutputSnapshotLocation>(&T::visualizationSnapshots, "visualizationSnapshots", "Extra visualization locations independent of periodic cadence");
             DNDS_FIELD(checkpointTimeInterval, "Physical-time checkpoint cadence; zero disables it");
@@ -1187,6 +1204,10 @@ namespace DNDS::Cauchy
         real motionRadius = 0, displacement = 0;
         std::vector<CartesianSizeRegionSettings> sizeRegions;
         std::vector<CartesianRegionSettings> sizingExclusions;
+        real sizeMultiplier = 1, sizePadding = 0;
+        std::string sizeField = "diameter";
+        int averageMinPasses = 0;
+        std::string wallDistanceSource = "required", wallDistanceArchive;
         DNDS_DECLARE_CONFIG(TreeForegroundSettings)
         {
             DNDS_FIELD(domain, "Unstructured body");
@@ -1198,6 +1219,14 @@ namespace DNDS::Cauchy
             DNDS_FIELD(farZones, "Exterior faces receiving background values");
             DNDS_FIELD(solidPoint, "Interior point visible from every wall facet");
             DNDS_FIELD(nodalDistanceError, "Additional absolute uncertainty in the supplied wall distances");
+            DNDS_FIELD(wallDistanceSource, "Wall-bearing FG requires explicit preprocess or archive input",
+                       Config::enum_values({"required", "preprocess", "archive"}));
+            DNDS_FIELD(wallDistanceArchive, "Keyed material wall HDF5 sidecar. Required input in archive mode, optional output in preprocess mode");
+            DNDS_FIELD(sizeMultiplier, "Positive multiplier on the material cell size for background refinement");
+            DNDS_FIELD(sizePadding, "Extra physical padding beyond the certified interval displacement");
+            DNDS_FIELD(averageMinPasses, "Synchronous conservative neighbor smoothing passes");
+            DNDS_FIELD(sizeField, "P1 material length used by background refinement",
+                       Config::enum_values({"diameter", "minimumChord", "volume", "maximumEdge"}));
         }
     };
     /// Optional fixed-time consistency experiment. Limits use the same
@@ -1238,13 +1267,16 @@ namespace DNDS::Cauchy
         real motionInterval = 0;
         real overlap = 0, clearance = 0, loadTolerance = .1, localityTolerance = .2;
         bool forceCuts = false;
+        bool forceIntervalCuts = false, foregroundSizing = true;
         DNDS_DECLARE_CONFIG(TreeOversetSettings)
         {
             DNDS_FIELD(background, "Cartesian background domain");
             config.field_section(&T::initialRate, "initialRate", "ACM explicit-start rate admission after remapping");
             config.field_array_of<TreeForegroundSettings>(&T::foreground, "foreground", "Ordered foreground domains");
             DNDS_FIELD(placement, "Initial ownership", Config::enum_values({"retain", "weightedSFC"}));
-            DNDS_FIELD(forceCuts, "Apply the proposed weighted cuts regardless of current load");
+            DNDS_FIELD(forceCuts, "Force weighted cuts on initial assembly");
+            DNDS_FIELD(forceIntervalCuts, "Force weighted cuts at each new mesh interval");
+            DNDS_FIELD(foregroundSizing, "Use posed foreground cells in addition to analytical background sizing");
             DNDS_FIELD(foregroundPolicy, "Staircase A or repaired shared Q1 B", Config::enum_values({"A", "B"}));
             DNDS_FIELD(interfaceZone, "Positive synthetic zone for BG fluid receivers");
             DNDS_FIELD(exposedWallZone, "Physical wall BC for completely solid BG patches, zero rejects exposure");
@@ -1317,6 +1349,11 @@ namespace DNDS::Cauchy
         const OutputSettings &Output() const { return _data->output; }
         const std::vector<InterfaceSettings> &Interfaces() const { return _data->interfaces; }
         const auto &TreeOverset() const { return _data->treeOverset; }
+        /// Shared phases use the full resolved list, including absent domains.
+        /// A member can promote its batch but cannot override another member's
+        /// explicit request for checked execution.
+        bool CheckLocalBatches() const;
+        bool CheckTransferBatches() const;
         bool RankLocalLinear() const { return _data->domains.front().settings.rankLocalLinear; }
         std::vector<DomainRankGroup> RankGroups() const;
     };

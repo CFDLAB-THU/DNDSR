@@ -1,3 +1,4 @@
+#include "Cauchy/Config/ImplicitSchedule.hpp"
 #include "Cauchy/Config/SimulationConfig.hpp"
 #include "Cauchy/Implicit/UpdatePolicy.hpp"
 #include "Geom/Geometry/AnalyticRegion.hpp"
@@ -13,6 +14,71 @@
 
 namespace DNDS::Cauchy
 {
+    void CopyLiveImplicitControls(ImplicitSettings &dest, const ImplicitSettings &source)
+    {
+        dest.iterations = source.iterations;
+        dest.minIterations = source.minIterations;
+        dest.pseudoCFL = source.pseudoCFL;
+        dest.maxPseudoCFL = source.maxPseudoCFL;
+        dest.pseudoGrowth = source.pseudoGrowth;
+        dest.pseudoGrowthStart = source.pseudoGrowthStart;
+        dest.relaxation = source.relaxation;
+        dest.ransRelaxation = source.ransRelaxation;
+        dest.relativeTolerance = source.relativeTolerance;
+        dest.absoluteTolerance = source.absoluteTolerance;
+        dest.linear.iterations = source.linear.iterations;
+        dest.linear.relativeTolerance = source.linear.relativeTolerance;
+        dest.linear.absoluteTolerance = source.linear.absoluteTolerance;
+    }
+
+    std::string ImplicitScheduleMismatch(const ImplicitSettings &reference, const ImplicitSettings &candidate)
+    {
+        const auto signature = [](const ImplicitSettings &s)
+        {
+            const auto linear = [](const ImplicitSettings &level)
+            {
+                Json controls = level.linear;
+                // Independent matrices may choose different physical layouts.
+                controls.erase("matrixStorage");
+                return Json{{"linear", std::move(controls)}, {"sgs", level.sgs}, {"ilu", level.ilu}, {"diagonal", level.diagonal}, {"jacobianAction", level.jacobianAction == "assembled" ? "assembled" : "directEvaluated"}};
+            };
+            auto result = linear(s);
+            const auto &mg = s.multigrid;
+            // ordered_json may relocate children when a sibling is added.
+            Json schedule{{"levels", mg.levels}};
+            if (mg.levels)
+            {
+                const auto counts = LevelSweeps(mg);
+                schedule["cycles"] = mg.cycles;
+                schedule["reuseCoarseRate"] = mg.reuseCoarseRate;
+                // In a coordinated visit the outer iteration budget also
+                // limits the number of finest corrections.
+                result["iterations"] = s.iterations;
+                schedule["preSmooth"] = counts.preSmoothByLevel;
+                schedule["postSmooth"] = counts.postSmoothByLevel;
+                schedule["coarseSmooth"] = counts.coarseSmooth;
+                for (index level = 1; level <= mg.levels; ++level)
+                    schedule["coarseLevelSettings"][std::to_string(level)]["solver"] = linear(s.ResolveCoarseLevel(level));
+            }
+            result["multigrid"] = std::move(schedule);
+            return result;
+        };
+        const auto difference = Json::diff(signature(reference), signature(candidate));
+        return difference.empty() ? std::string{} : difference.front().at("path").get<std::string>();
+    }
+
+    bool SimulationConfig::CheckLocalBatches() const
+    {
+        return std::any_of(Domains().begin(), Domains().end(), [](const auto &d)
+                           { return d.settings.implicit.collectiveChecks; });
+    }
+
+    bool SimulationConfig::CheckTransferBatches() const
+    {
+        return std::any_of(Domains().begin(), Domains().end(), [](const auto &d)
+                           { return d.settings.CheckTransferBatch(); });
+    }
+
     namespace
     {
         std::string RankLinearIncompatibility(const std::vector<DomainConfig> &domains, const TimeSettings &time,
@@ -22,6 +88,7 @@ namespace DNDS::Cauchy
                 return "rankLocal requires an implicit multidomain solve";
             if (cadence && *cadence != "nonlinearIteration")
                 return "rankLocal requires interface refresh at each nonlinear iteration";
+            const bool cuda = domains.front().settings.execution.device == "cuda";
             const auto &first = root["domains"][0]["settings"];
             const bool movingTree = root.contains("treeOverset") && root.at("treeOverset").value("motionInterval", 0.) > 0;
             for (size_t i = 0; i < domains.size(); ++i)
@@ -30,18 +97,18 @@ namespace DNDS::Cauchy
                 const auto &resolved = root["domains"][i]["settings"];
                 const auto &impl = s.implicit;
                 const auto &method = impl.linear.method;
-                if ((method != "ilu" && method != "sgs" && method != "jacobi") ||
+                if ((cuda ? method != "amgx" && method != "jacobi" : method != "ilu" && method != "sgs" && method != "jacobi") ||
                     impl.diagonal != "block" || impl.jacobianAction != "assembled" ||
                     impl.multigrid.levels || impl.sgs.exchangeBetweenSweeps ||
                     (method == "jacobi" && impl.linear.jacobiLocalSweeps != 1))
-                    return "rankLocal requires assembled block ILU, SGS or Jacobi with remote values frozen per sweep";
+                    return "rankLocal requires assembled block Jacobi, CPU ILU/SGS or CUDA AmgX with remote values frozen per sweep";
                 if (!UpdatePolicyRegistry::SupportsRankLinear(impl.updatePolicy, !time.steady && time.method == "ditr"))
                     return "rankLocal requires a compatible nonlinear update policy";
                 if (!movingTree && (s.motion.angularVelocity != Vector3{} || s.motion.translationVelocity != Vector3{}))
                     return "rankLocal requires supported motion";
-                for (auto key : {"linear", "sgs", "ilu", "iterations"})
-                    if (resolved["implicit"][key] != first["implicit"][key])
-                        return "rankLocal linear controls or iteration limits differ on " + domains[i].placement.name;
+                if (resolved["implicit"]["linear"]["matrixStorage"] != first["implicit"]["linear"]["matrixStorage"] ||
+                    impl.iterations != domains.front().settings.implicit.iterations)
+                    return "rankLocal matrix storage or nonlinear iteration limits differ on " + domains[i].placement.name;
                 auto equation = resolved["equation"], reference = first["equation"];
                 equation.erase("acmPressureMean");
                 reference.erase("acmPressureMean");
@@ -59,11 +126,15 @@ namespace DNDS::Cauchy
 
         void ValidateForegroundMotion(const TreeForegroundSettings &body, const MeshSettings &mesh, bool moving)
         {
+            DNDS_check_throw_info(std::isfinite(body.sizeMultiplier) && body.sizeMultiplier > 0 &&
+                                      std::isfinite(body.sizePadding) && body.sizePadding >= 0 &&
+                                      body.averageMinPasses >= 0 &&
+                                      (body.sizeField == "diameter" || body.sizeField == "minimumChord" || body.sizeField == "volume" || body.sizeField == "maximumEdge"),
+                                  "invalid foreground sizing controls");
             if (!body.sizeRegions.empty() || !body.sizingExclusions.empty())
             {
                 const auto &cart = mesh.cartesian;
                 const real floor = std::max(cart.minimumSide, std::ldexp(cart.side, -cart.maximumLevel));
-                DNDS_check_throw_info(moving, "following BG sizing needs a moving overset interval");
                 for (const auto &region : body.sizeRegions)
                 {
                     DNDS_check_throw_info(std::isfinite(region.size) && region.size >= floor && region.size <= cart.baseSize,
@@ -81,15 +152,59 @@ namespace DNDS::Cauchy
         void ValidateImmersedWall(const DomainSettings &s)
         {
             const auto &wall = s.immersedWall;
-            DNDS_check_throw_info(s.equation.system == "incompressibleACM" && s.equation.transport == "Newtonian" &&
-                                      s.equation.viscosity > 0 && s.equation.source == "none" && s.equation.rans.model == "none" &&
-                                      s.numerics.reconstruction == "gradient" && s.numerics.gradient == "greenGauss" &&
-                                      s.numerics.P1Limiter() == "none" && !s.numerics.firstOrderConvection,
-                                  "immersed wall requires laminar Newtonian ACM and unlimited direct Green-Gauss P1");
+            const bool reconstruction = wall.Reconstructed();
+            DNDS_check_throw_info(std::isfinite(wall.activeToInactiveWeight) && wall.activeToInactiveWeight >= 1,
+                                  "immersedWall.activeToInactiveWeight must be finite and at least one");
+            if (reconstruction)
+            {
+                const bool acm = s.equation.system == "incompressibleACM";
+                const bool gas = s.equation.system == "compressible" && s.equation.eos == "perfectGas";
+                DNDS_check_throw_info(wall.Stationary() && !wall.followBand && (acm || gas) &&
+                                          s.equation.source == "none" &&
+                                          (s.numerics.reconstruction == "gradient" || s.numerics.reconstruction == "variational") &&
+                                          !s.numerics.reconstructionSolver.UsesAMG() && !s.numerics.firstOrderConvection &&
+                                          (s.equation.transport == "inviscid" || s.numerics.viscousGradient == "polynomial"),
+                                      "stationary IBM requires ACM or perfect gas, direct P1 or VR relaxation and polynomial viscous gradients");
+                if (s.equation.rans.model != "none")
+                {
+                    const auto &model = s.numerics.wallModel;
+                    DNDS_check_throw_info(s.execution.fieldGrouping == "coupled" && s.equation.rans.desScale > 100 &&
+                                              !model.search.enabled && model.archive.empty() &&
+                                              std::all_of(s.boundaries.begin(), s.boundaries.end(), [](const auto &item)
+                                                          { return item.second.wallFunction == "resolved"; }),
+                                          "immersed RANS requires coupled fields and resolved walls without DES or wall station models");
+                    DNDS_check_throw_info(s.equation.rans.model != "RealizableKE" || s.numerics.reconstruction != "variational" ||
+                                              s.numerics.reconstructionBoundaryFromPolynomial,
+                                          "immersed RealizableKE VR needs a polynomial boundary density for the dissipation target");
+                }
+                DNDS_check_throw_info(wall.wallPenalty >= 0 && std::isfinite(wall.wallPenalty) &&
+                                          wall.absoluteCutoff >= 0 && std::isfinite(wall.absoluteCutoff),
+                                      "invalid immersed fit controls");
+            }
+            else
+                DNDS_check_throw_info(s.equation.system == "incompressibleACM" && s.equation.transport == "Newtonian" &&
+                                          s.equation.viscosity > 0 && s.equation.source == "none" && s.equation.rans.model == "none" &&
+                                          s.numerics.reconstruction == "gradient" && s.numerics.gradient == "greenGauss" &&
+                                          s.numerics.P1Limiter() == "none" && !s.numerics.firstOrderConvection,
+                                      "immersed wall requires laminar Newtonian ACM and unlimited direct Green-Gauss P1");
             const auto &cart = s.mesh.cartesian;
+            if (const int side = cart.wall.symmetrySide; side >= 0)
+            {
+                DNDS_check_throw_info(reconstruction && side < 2 * s.mesh.dimension && !cart.periodicAxes[side / 2],
+                                      "logical wall symmetry requires a nonperiodic stationary reconstructed IBM root side");
+                const auto zone = cart.boundaryZones[side];
+                const auto bc = s.boundaries.find(std::to_string(zone));
+                DNDS_check_throw_info(bc != s.boundaries.end() && bc->second.kind == "slipWall" && bc->second.velocity == Vector3{},
+                                      "logical wall symmetry requires a stationary slipWall root boundary");
+                for (int other = 0; other < 2 * s.mesh.dimension; ++other)
+                    DNDS_check_throw_info(side == other || cart.periodicAxes[other / 2] || cart.boundaryZones[other] != zone,
+                                          "logical wall symmetry needs a distinct root boundary zone");
+            }
             const bool analytic = cart.wall.file.empty();
+            DNDS_check_throw_info(cart.archive.empty() || (reconstruction && !analytic && wall.Stationary()),
+                                  "prebuilt Cartesian immersed input requires stationary reconstructed IBM with an imported wall");
             DNDS_check_throw_info(analytic ? !cart.solids.empty() : cart.solids.empty() && cart.wall.bodies.size() == 1,
-                                  "immersed wall requires analytical disks/spheres or one convex CGNS body");
+                                  "immersed wall requires analytical disks/spheres or one closed CGNS body");
             DNDS_check_throw_info(std::isfinite(wall.followBand) && wall.followBand >= 0 &&
                                       (!wall.followBand || (analytic && cart.wallResolution > 0 &&
                                                             cart.wallResolution <= cart.baseSize && wall.followBand >= 2 * cart.wallResolution)),
@@ -104,12 +219,14 @@ namespace DNDS::Cauchy
             {
                 const auto found = s.boundaries.find(std::to_string(zone));
                 DNDS_check_throw_info(zones.insert(zone).second && found != s.boundaries.end() &&
-                                          found->second.kind == "noSlipWall" && found->second.velocity == Vector3{} &&
+                                          (found->second.kind == "noSlipWall" || (reconstruction && found->second.kind == "slipWall")) &&
+                                          found->second.velocity == Vector3{} &&
                                           found->second.wallFunction == "resolved",
-                                      "each immersed body needs a unique resolved noSlipWall zone without another velocity");
-                for (int a = 0; a < 2 * s.mesh.dimension; ++a)
-                    DNDS_check_throw_info(cart.periodicAxes[a / 2] || cart.boundaryZones[a] != zone,
-                                          "immersed wall zone cannot be shared with a Cartesian root side");
+                                      "each immersed body needs a unique compatible stationary wall zone without another velocity");
+                if (cart.archive.empty())
+                    for (int a = 0; a < 2 * s.mesh.dimension; ++a)
+                        DNDS_check_throw_info(cart.periodicAxes[a / 2] || cart.boundaryZones[a] != zone,
+                                              "immersed wall zone cannot be shared with a Cartesian root side");
             };
             if (!analytic)
                 requireZone(cart.wall.bodies.front().zone);
@@ -187,6 +304,7 @@ namespace DNDS::Cauchy
                                   path + "/immersedWall/bodies", origins);
             auto &cartesian = settings.at("mesh").at("cartesian");
             const auto base = path + "/mesh/cartesian";
+            CompleteArrayDefaults(cartesian.at("meshSizeSources"), Geom::CartesianInput::CartesianMeshSourceSettings{}, base + "/meshSizeSources", origins);
             CompleteArrayDefaults(cartesian.at("sizeRegions"), CartesianSizeRegionSettings{}, base + "/sizeRegions", origins);
             CompleteArrayDefaults(cartesian.at("sizingExclusions"), CartesianRegionSettings{}, base + "/sizingExclusions", origins);
             CompleteArrayDefaults(cartesian.at("solids"), CartesianSolidRegionSettings{}, base + "/solids", origins);
@@ -416,6 +534,20 @@ namespace DNDS::Cauchy
             Config::ValidatePartialJsonSchema(resolved.at("settings"), schema, "/domains/settings");
             // CLI map merges and array replacements can introduce partial entries.
             CompleteDomainEntryDefaults(resolved["settings"], "/domains/" + std::to_string(iDomain) + "/settings", data->provenance);
+            // Resolve omission through field provenance, including CLI
+            // overlays, before the fully expanded settings lose that distinction.
+            const auto prefix = "/domains/" + std::to_string(iDomain) + "/settings/";
+            auto &origin = data->provenance.at(prefix + "implicit/collectiveChecks");
+            if (origin == "schema default")
+            {
+                const auto &execution = resolved["settings"]["execution"];
+                const bool transfer = data->provenance.at(prefix + "execution/transferPreflight") != "schema default" &&
+                                      execution.at("transferPreflight") == "collective";
+                const bool freshness = execution.at("haloFreshnessChecks").get<bool>();
+                resolved["settings"]["implicit"]["collectiveChecks"] = transfer || freshness;
+                if (transfer || freshness)
+                    origin = transfer ? "explicit collective transfer" : "halo freshness audit";
+            }
             auto &numerics = resolved["settings"]["numerics"];
             const auto p1Path = "/domains/" + std::to_string(iDomain) + "/settings/numerics/p1Limiter";
             const auto limiterPath = "/domains/" + std::to_string(iDomain) + "/settings/numerics/limiter";
@@ -502,8 +634,31 @@ namespace DNDS::Cauchy
                 data->provenance["/domains/" + std::to_string(iDomain) + "/settings/numerics/cfv/coreFirst"] = "Cauchy SOR logical ordering";
             }
             DNDS_check_throw_info(domainIndices.emplace(domain.placement.name, iDomain).second, "duplicate Cauchy domain name");
-            DNDS_check_throw_info(data->root["domains"].size() == 1 || domain.settings.execution.device == "cpu",
-                                  "multidomain Cauchy requires CPU kernels on every domain, including " + domain.placement.name);
+            const auto &s = domain.settings;
+            const auto &execution = s.execution;
+            const bool multi = data->root["domains"].size() > 1;
+            if (multi && !data->domains.empty())
+            {
+                const auto &prior = data->domains.front().settings.execution;
+                DNDS_check_throw_info(execution.device == prior.device && execution.communication == prior.communication &&
+                                          execution.nonlinearReduction == prior.nonlinearReduction &&
+                                          (execution.device != "cuda" || execution.checkAccess == prior.checkAccess),
+                                      "multidomain Cauchy requires one compatible numerical backend and transport on " + domain.placement.name);
+            }
+            if (execution.device == "cuda" && (multi || s.immersedWall.enabled))
+            {
+                const auto &k = execution.kernels;
+                DNDS_check_throw_info((execution.communication == "nccl") == (execution.nonlinearReduction == "nccl") &&
+                                          execution.communicationExecution == "caller",
+                                      "CUDA interface transfer and reduction providers must agree on " + domain.placement.name);
+                DNDS_check_throw_info(!s.motion.trajectory && s.motion.translationVelocity == Vector3{} &&
+                                          s.motion.angularVelocity == Vector3{} && !s.implicit.multigrid.levels &&
+                                          !data->root.value("treeOverset", Json::object()).value("motionInterval", 0.),
+                                      "CUDA interfaces require stationary geometry and no FAS on " + domain.placement.name);
+                DNDS_check_throw_info(k.polynomialArithmetic == "fp64" && k.dissipationArithmetic == "fp64" && k.fluxArithmetic == "fp64" &&
+                                          (execution.reconstructionKernel == "auto" || execution.reconstructionKernel == "fp64"),
+                                      "CUDA interfaces require FP64 reconstruction and fluxes on " + domain.placement.name);
+            }
             ValidateDomain(domain, size);
             ResolvedExecutionPlan::Resolve(domain);
             resolved["settings"]["equation"]["rans"]["desMode"] = domain.settings.equation.rans.desMode;
@@ -595,6 +750,18 @@ namespace DNDS::Cauchy
             DNDS_check_throw_info(condition != boundaries.end() && condition->second.kind == "interface", "receiver zone must have an interface boundary condition");
             data->interfaces.push_back(std::move(connection));
         }
+        // Admit the same schedule for every placement before auto chooses the
+        // graph. Falling back to separate matrices cannot repair incompatible
+        // exchange rounds. Steady input may still have the default SSPRK tag.
+        if (data->time.steady || data->time.method != "ssprk3")
+            for (size_t i = 1; i < data->domains.size(); ++i)
+            {
+                const auto &first = data->domains.front();
+                const auto &other = data->domains[i];
+                const auto mismatch = ImplicitScheduleMismatch(first.settings.implicit, other.settings.implicit);
+                DNDS_check_throw_info(mismatch.empty(), "domains " + first.placement.name + " and " + other.placement.name +
+                                                            " require a common implicit schedule, differing at /implicit" + mismatch);
+            }
         // Resolve once from global settings, including on ranks with no local
         // domain. An explicit request must never silently lose donor blocks.
         if (coupling != "perDomain")
@@ -612,6 +779,12 @@ namespace DNDS::Cauchy
             for (auto &domain : data->domains)
                 domain.settings.rankLocalLinear = rankLocal;
         }
+        // Explicit perDomain and auto resolved to perDomain must enter the
+        // same driver, including after loading an already resolved config.
+        const bool coordinated = !data->domains.front().settings.rankLocalLinear &&
+                                 (data->time.steady || data->time.method != "ssprk3");
+        for (auto &domain : data->domains)
+            domain.settings.coordinatedLinear = coordinated;
         if (data->root.contains("treeOverset"))
         {
             const auto &group = data->treeOverset.emplace(data->root.at("treeOverset").get<TreeOversetSettings>());
@@ -622,7 +795,7 @@ namespace DNDS::Cauchy
             DNDS_check_throw_info(group.transferOrder >= 1 && group.transferOrder <= 5, "invalid TreeOverset transfer order");
             DNDS_check_throw_info(group.backgroundMinActiveIntervals >= 0, "negative treeOverset background lifetime");
             DNDS_check_throw_info(!group.foreground.empty() && background.settings.mesh.kind == "cartesian" &&
-                                      (joint || (group.placement == "retain" && !group.forceCuts)) &&
+                                      (joint || (group.placement == "retain" && !group.forceCuts && !group.forceIntervalCuts)) &&
                                       (group.foregroundPolicy == "A" || group.foregroundPolicy == "B") &&
                                       group.interfaceZone > 0 && group.exposedWallZone >= 0 && group.interfaceZone != group.exposedWallZone,
                                   "treeOverset requires a Cartesian background, foregrounds and valid placement, policy and zones");
@@ -696,10 +869,16 @@ namespace DNDS::Cauchy
             if (group.exposedWallZone)
                 requireWall(bg, group.exposedWallZone);
             std::set<index> members{bg};
+            std::set<std::string> distanceArchives;
             for (const auto &body : group.foreground)
             {
                 DNDS_check_throw_info(domainIndices.count(body.domain), "unknown treeOverset foreground domain " + body.domain);
                 const auto d = domainIndices.at(body.domain);
+                DNDS_check_throw_info(body.wallZones.empty() || body.wallDistanceSource == "preprocess" ||
+                                          (body.wallDistanceSource == "archive" && !body.wallDistanceArchive.empty()),
+                                      "treeOverset foreground " + body.domain + " needs wallDistanceSource=preprocess or archive with wallDistanceArchive. Legacy unkeyed nodal vectors are insufficient");
+                DNDS_check_throw_info(body.wallDistanceArchive.empty() || (!body.wallZones.empty() && distanceArchives.insert(body.wallDistanceArchive).second),
+                                      "fitted archives require one unique path per wall-bearing foreground");
                 ValidateForegroundMotion(body, background.settings.mesh, moving);
                 DNDS_check_throw_info(members.insert(d).second && data->domains[d].settings.mesh.kind == "unstructured" &&
                                           (!body.wallZones.empty() || group.foreground.size() == 1) && !body.farZones.empty() &&
@@ -773,6 +952,10 @@ namespace DNDS::Cauchy
             if (data->time.method == "ditr")
                 data->time.ditr.ResolveControls(domain.settings.implicit);
         }
+        for (const int zone : data->output.forceZones)
+            DNDS_check_throw_info(std::any_of(data->domains.begin(), data->domains.end(), [&](const auto &domain)
+                                              { return domain.settings.boundaries.count(std::to_string(zone)); }),
+                                  "force zone " + std::to_string(zone) + " has no boundary condition in any domain");
         const std::vector<std::string> diagnosticLevels{"trace", "debug", "info", "warn", "error", "critical", "off"};
         DNDS_check_throw_info(data->output.interval == -1 && data->output.checkpointInterval >= 0 && data->output.visualizationInterval >= -1 &&
                                   std::isfinite(data->output.checkpointTimeInterval) && data->output.checkpointTimeInterval >= 0 &&
@@ -782,6 +965,7 @@ namespace DNDS::Cauchy
                                   data->output.historyPrecision >= 1 && data->output.historyPrecision <= std::numeric_limits<real>::max_digits10 &&
                                   data->output.implicit.consoleInterval >= 0 && data->output.implicit.historyInterval > 0 &&
                                   data->output.implicit.checkpointInterval >= 0 && data->output.implicit.visualizationInterval >= -1 &&
+                                  data->output.implicit.immersedWallInterval >= 0 &&
                                   (data->output.consoleColor == "auto" || data->output.consoleColor == "always" || data->output.consoleColor == "never") &&
                                   (data->output.consoleBold == "auto" || data->output.consoleBold == "always" || data->output.consoleBold == "never") &&
                                   std::find(diagnosticLevels.begin(), diagnosticLevels.end(), data->output.diagnostics.level) != diagnosticLevels.end() &&
@@ -819,24 +1003,32 @@ namespace DNDS::Cauchy
         const bool selectedInternalVisualization = hasInternalSnapshots(data->output.visualizationSnapshots, "output.visualizationSnapshots");
         const bool internalCheckpointEnabled = data->output.implicit.checkpointInterval > 0 || selectedInternalCheckpoint;
         const bool internalVisualizationEnabled = internalVisualization > 0 || selectedInternalVisualization;
+        const bool internalWall = data->output.implicit.immersedWallInterval > 0;
+        DNDS_check_throw_info((!data->output.immersedWall && !internalWall) ||
+                                  (data->domains.size() == 1 && data->domains.front().settings.immersedWall.enabled),
+                              "physical immersed-wall output requires an IBM domain");
         for (const auto &domain : data->domains)
         {
             const auto &s = domain.settings;
+            DNDS_check_throw_info(s.mesh.kind != "cartesian" || s.mesh.cartesian.wall.symmetrySide < 0 || s.immersedWall.enabled,
+                                  "logical wall symmetry requires stationary reconstructed IBM");
             if (!s.immersedWall.enabled)
                 continue;
             DNDS_check_throw_info(data->domains.size() == 1 && domain.placement.ranks.size() == size_t(size) &&
                                       !data->treeOverset && data->interfaces.empty() && s.mesh.kind == "cartesian" &&
-                                      s.execution.device == "cpu" && !s.bodyForcing.enabled && !s.implicit.multigrid.levels &&
+                                      (s.execution.device == "cpu" || s.immersedWall.Reconstructed()) && !s.bodyForcing.enabled && !s.implicit.multigrid.levels &&
                                       s.motion.angularVelocity == Vector3{} && s.motion.translationVelocity == Vector3{},
-                                  "immersed wall requires a single stationary CPU Cartesian tree on all assigned ranks without overset, FAS or body forcing");
-            DNDS_check_throw_info(SupportsMovingStep(data->time) &&
-                                      !internalCheckpointEnabled && !internalVisualizationEnabled && !s.statistics.enabled,
-                                  "immersed wall requires single-step implicit evolution and accepted-step output without fixed-mask statistics");
+                                  "immersed wall requires one Cartesian tree without overset, FAS or body forcing. Moving and projected walls require CPU");
+            DNDS_check_throw_info((s.immersedWall.Reconstructed() || SupportsMovingStep(data->time)) && !s.statistics.enabled,
+                                  "immersed wall requires single-step implicit evolution without fixed-mask statistics");
+            DNDS_check_throw_info((!internalCheckpointEnabled && !internalVisualizationEnabled) ||
+                                      s.immersedWall.SupportsIterationBoundary(data->time.steady),
+                                  "immersed iteration output requires stationary walls in a steady solve");
             ValidateImmersedWall(s);
         }
         DNDS_check_throw_info(!internalCheckpointEnabled || data->domains.size() == 1,
                               "exact internal checkpoints currently require one domain");
-        DNDS_check_throw_info((!internalCheckpointEnabled && !internalVisualizationEnabled) ||
+        DNDS_check_throw_info((!internalCheckpointEnabled && !internalVisualizationEnabled && !internalWall) ||
                                   data->time.steady || data->time.method != "ssprk3",
                               "internal-iteration output requires an implicit method");
         return SimulationConfig(std::move(data));
@@ -851,6 +1043,8 @@ namespace DNDS::Cauchy
         DNDS_check_throw_info(s.immersedWall.motion.exprtk.exprs.empty(), "immersed trajectory already supplied by ExprTk");
         s.immersedWall.motion.trajectory = std::move(trajectory);
         s.immersedWall.motion.Validate(s.mesh.dimension);
+        ValidateImmersedWall(s);
+        DNDS_check_throw_info(SupportsMovingStep(data->time), "prescribed IBM motion requires single-step implicit time integration");
         return SimulationConfig(std::move(data));
     }
 
@@ -866,6 +1060,8 @@ namespace DNDS::Cauchy
                 DNDS_check_throw_info(entry.motion.exprtk.exprs.empty(), "immersed trajectory already supplied by ExprTk");
                 entry.motion.trajectory = std::move(trajectory);
                 entry.motion.Validate(s.mesh.dimension);
+                ValidateImmersedWall(s);
+                DNDS_check_throw_info(SupportsMovingStep(data->time), "prescribed IBM motion requires single-step implicit time integration");
                 return SimulationConfig(std::move(data));
             }
         DNDS_check_throw_info(false, "unknown immersed motion table ID");

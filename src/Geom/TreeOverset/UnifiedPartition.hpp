@@ -292,37 +292,54 @@ namespace DNDS::Geom::TreeOverset
             return decision;
         }
 
+    private:
+        template <int>
+        friend struct UnifiedMigration;
+
+        // The standalone and joint protocols preserve the same per-peer
+        // record order, material IDs and validation of represented solids.
+        void PackSolid(std::vector<MaterialPayload::SolidRecord> &records, std::vector<std::vector<index>> &peers) const
+        {
+            const auto &overlay = Source().Overlay();
+            const auto &targets = OwnedTargetRanks();
+            peers.resize(size_t(overlay.Tree().Size()));
+            for (size_t row = 0; row < overlay.Owned().size(); ++row)
+            {
+                const auto &cell = overlay.Owned()[row];
+                if (cell.role != MaterialRole::Solid)
+                    continue;
+                peers.at(size_t(targets.at(row))).push_back(index(records.size()));
+                records.push_back(MaterialPayload::EncodeSolid(cell));
+            }
+        }
+
+        std::vector<MaterialCell> UnpackSolid(const Runtime::Array<uint64_t> &rows) const
+        {
+            const auto read = rows.Read();
+            std::vector<MaterialCell> result(size_t(rows.RowCount()));
+            for (size_t row = 0; row < result.size(); ++row)
+            {
+                result[row] = MaterialPayload::DecodeSolid(read.View()[row], Source().Overlay().Poses().size());
+                result[row].Validate(dim);
+            }
+            return result;
+        }
+
+    public:
         /// Auxiliary represented-solid primitives follow the same anchor cuts.
         /// Authoritative FG cells must use native mesh/field migration instead.
         std::vector<MaterialCell> MigrateSolid(Setup::ExchangeCounters *counters = nullptr) const
         {
             DNDS_check_throw_info(HasCandidate(), "solid migration requires a partition proposal");
-            const auto &overlay = Source().Overlay();
-            const auto context = overlay.Tree().Context();
-            const MPIInfo mpi(context->Communicator());
+            const auto context = Source().Overlay().Tree().Context();
             std::vector<MaterialPayload::SolidRecord> records;
             std::vector<std::vector<index>> peers;
             context->LocalStage([&]
-                                {
-                peers.resize(size_t(mpi.size));
-                for (size_t row = 0; row < overlay.Owned().size(); ++row)
-                {
-                    const auto &cell = overlay.Owned()[row];
-                    if (cell.role != MaterialRole::Solid) continue;
-                    peers[size_t(_state->targets[row])].push_back(index(records.size()));
-                    records.push_back(MaterialPayload::EncodeSolid(cell));
-                } });
-            const auto incoming = Setup::ExchangeRecords(context, records, peers);
+                                { PackSolid(records, peers); });
+            const auto incoming = Setup::ExchangeRecords(context, records, std::move(peers));
             std::vector<MaterialCell> result;
             context->LocalStage([&]
-                                {
-                const auto read = incoming.rows.Read();
-                result.resize(size_t(incoming.rows.RowCount()));
-                for (size_t row = 0; row < result.size(); ++row)
-                {
-                    result[row] = MaterialPayload::DecodeSolid(read.View()[row], overlay.Poses().size());
-                    result[row].Validate(dim);
-                } });
+                                { result = UnpackSolid(incoming.rows); });
             if (counters)
                 *counters += incoming.counters;
             return result;

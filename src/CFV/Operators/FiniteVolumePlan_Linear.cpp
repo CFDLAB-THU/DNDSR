@@ -13,7 +13,7 @@ namespace DNDS::CFV
         Require(ReconstructionOperation::LinearSystem);
         if (_data && _data->IsCartesian())
         {
-            Detail::CartesianLinear(_data, Detail::CartesianLinearOperation::Apply, coefficients, output, nullptr, nullptr, periodicVectorStarts);
+            Detail::CartesianLinear(_data, Detail::CartesianLinearOperation::Apply, coefficients, output, {}, {}, periodicVectorStarts);
             return;
         }
         auto meshRead = Metrics()._data->Unstructured().mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux());
@@ -58,7 +58,7 @@ namespace DNDS::CFV
         Require(ReconstructionOperation::LinearSystem);
         if (_data && _data->IsCartesian())
         {
-            Detail::CartesianLinear(_data, Detail::CartesianLinearOperation::RightHandSide, mean, output, nullptr, &boundary, periodicVectorStarts);
+            Detail::CartesianLinear(_data, Detail::CartesianLinearOperation::RightHandSide, mean, output, {}, std::cref(boundary), periodicVectorStarts);
             return;
         }
         auto meshRead = Metrics()._data->Unstructured().mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux());
@@ -106,7 +106,7 @@ namespace DNDS::CFV
         Require(ReconstructionOperation::LinearSystem);
         if (_data && _data->IsCartesian())
         {
-            Detail::CartesianLinear(_data, Detail::CartesianLinearOperation::Residual, coefficients, output, &rhs, nullptr, periodicVectorStarts);
+            Detail::CartesianLinear(_data, Detail::CartesianLinearOperation::Residual, coefficients, output, std::cref(rhs), {}, periodicVectorStarts);
             return;
         }
         Metrics().ValidateField(rhs, coefficients.Width());
@@ -123,7 +123,7 @@ namespace DNDS::CFV
         Require(ReconstructionOperation::LocalPreconditioner);
         if (_data && _data->IsCartesian())
         {
-            Detail::CartesianLinear(_data, Detail::CartesianLinearOperation::Inverse, input, output, nullptr, nullptr, {});
+            Detail::CartesianLinear(_data, Detail::CartesianLinearOperation::Inverse, input, output, {}, {}, {});
             return;
         }
         auto geometry = Metrics().AcquireRead();

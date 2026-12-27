@@ -1,5 +1,6 @@
 #pragma once
 
+#include "DNDS/Core/OptionalRef.hpp"
 #include "DNDS/MPI/Failure.hpp"
 #include "Geom/Access/EntitySpace.hpp"
 #include "Geom/Access/MeshAccess.hpp"
@@ -97,7 +98,7 @@ namespace DNDS::Geom
         };
         MeshAdjacencyRead(AdjacencyDescriptor kind, EntitySpace source, EntitySpace target,
                           MeshAdjState state, const Runtime::Array<index> &owned,
-                          const Runtime::Array<index> *ghost = nullptr)
+                          OptionalRef<const Runtime::Array<index>> ghost = {})
             : _source(std::move(source)), _target(std::move(target)),
               _sourceLease(_source._versions.Read()), _targetLease(_target._versions.Read()),
               _kind(kind), _state(state)
@@ -117,7 +118,7 @@ namespace DNDS::Geom
         MeshAdjacencyRead(AdjacencyDescriptor kind, std::shared_ptr<MeshReadAccess> meshRead, EntitySpace source, EntitySpace target);
         MeshAdjacencyRead(AdjacencyDescriptor kind, EntitySpace source, EntitySpace target,
                           MeshAdjState state, const Runtime::Array<index> &owned,
-                          const Runtime::Array<index> *ghost, bool contentsValidated)
+                          OptionalRef<const Runtime::Array<index>> ghost, bool contentsValidated)
             : _source(std::move(source)), _target(std::move(target)),
               _sourceLease(_source._versions.Read()), _targetLease(_target._versions.Read()),
               _kind(kind), _state(state), _contentsValidated(contentsValidated)
@@ -139,7 +140,7 @@ namespace DNDS::Geom
         static std::vector<MeshAdjacencyRead> AcquireAliases(const std::vector<AdjacencyDescriptor> &kinds,
                                                              EntitySpace source, EntitySpace target, MeshAdjState state,
                                                              const Runtime::Array<index> &owned,
-                                                             const Runtime::Array<index> *ghost = nullptr);
+                                                             OptionalRef<const Runtime::Array<index>> ghost = {});
         MeshAdjacencyRead(const MeshAdjacencyRead &) = delete;
         MeshAdjacencyRead &operator=(const MeshAdjacencyRead &) = delete;
         MeshAdjacencyRead(MeshAdjacencyRead &&other) noexcept
@@ -368,7 +369,7 @@ namespace DNDS::Geom
             // Otherwise an alias writer could finish between the version read
             // and lease acquisition, making a stale scan look current.
             MeshAdjacencyRead result(_kind, _source, _target, _state, _owned,
-                                     _ghost ? &*_ghost : nullptr, true);
+                                     _ghost ? OptionalRef(*_ghost) : nullptr, true);
             const auto ownedVersion = _owned.Version();
             const auto ghostVersion = _ghost ? _ghost->Version() : 0;
             const bool current = _validatedVersions->owned.load(std::memory_order_acquire) == ownedVersion &&

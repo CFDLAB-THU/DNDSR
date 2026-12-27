@@ -1,4 +1,11 @@
-# Runtime allocation explorer
+# DNDSR diagnostics
+
+The [Runtime checker](runtime_check/README.md) and the
+[CUDA aggregate copy checker](cuda_copy_check/README.md) use Clang to inspect
+source code. The optional [PTX weak-data scanner and Compute Sanitizer runner](cuda_check/README.md)
+check built CUDA binaries and execution. Each tool can run independently.
+
+## Runtime allocation explorer
 
 `allocation_explorer.py` converts process-local Runtime allocation snapshots
 into a self-contained, offline HTML tree map. It uses Python's standard library;

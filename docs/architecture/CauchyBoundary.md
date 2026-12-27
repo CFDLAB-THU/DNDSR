@@ -96,11 +96,15 @@ mesh-bound reference frame.
 
 Set `numerics.wallModel.search.enabled` to build wall-normal sampling columns
 in memory after mesh partitioning and before the first RHS evaluation. CPU
-setup and CUDA placement use the same search. The closure supports stationary body-fitted 3-D perfect-gas
+setup computes the column tables once for the prepared mesh. CUDA placement
+uploads them and retains the admitted donor route. The closure supports
+stationary body-fitted 3-D perfect-gas
 Navier–Stokes on linear unstructured cells, with conservative viscous
 reconstruction, the isothermal inviscid mirror, and overlap and polynomial
 FAS disabled. The mixed closure with variational reconstruction uses the
-physical P1 target gradient published by LVR. The Fu closure uses cell means.
+physical P1 target gradient published by LVR. Fitted Fu columns use cell means.
+Stationary Cartesian IBM also supports [fixed wall-normal stations](CartesianImmersedWall.md#fixed-wall-normal-stations)
+with bounded interpolation or finalized variational polynomials.
 
 For example, the following section selects two wall zones and gives zone 23
 a shorter reach. Lengths and region coordinates in `search` are fractions
@@ -137,9 +141,11 @@ Zero stations requests dense sampling. Sparse sampling keeps up to three
 near stations, then favors adjacent pairs in uncovered log-height intervals.
 The setup summary counts empty columns, boundary stops and partition crossings.
 
-The wall owner binds a Runtime Array exchange for ordered donor intervals.
-Only the resulting template is retained for subsequent updates. Native setup
-does not read or write ray files. Existing cases can explicitly select a
+The spatial controller binds the ordered donor intervals with the cell
+halos in one Runtime batch. Each domain keeps its own route and row order.
+A one-rank mesh needs only the local tables. Each RHS evaluation samples
+current donor values using that retained schedule. Native setup does
+not read or write ray files. Existing cases can explicitly select a
 partition-specific `DNDSWMP1` directory with `wallModel.archive`. The two
 input modes are mutually exclusive. Omitting both leaves the wall model off.
 

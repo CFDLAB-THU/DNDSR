@@ -128,6 +128,24 @@ global-index cell/boundary node cones, coordinates and typed companions. It
 returns `NativeOwnedMeshData`, not a finalized mesh state. Primary denotes the
 node/cell topology; owned versus ghost is a separate distinction applying to
 all families, including generated faces and edges.
+
+`ReadSerialMeshesOwned` accepts CGNS paths or raw serial rows per slot.
+Each reader validates and canonicalizes its own records. The controller
+publishes counts, layouts and persistent identity metadata together.
+Reader-owned placement preserves the local arrays and empty prototypes.
+Even placement distributes consecutive rows by entity family in shared
+typed transfers. The offsets from these counts also define the sibling
+spaces. Only an explicit reader holds a global input mesh.
+
+`BuildPrimaryMeshes` inverts the cell and boundary cones together.
+In 1D a separate endpoint incidence keeps the midpoint of a quadratic
+line out of the neighbor test. The builder fetches temporary node stars,
+composes the containment candidates and requests their cones, types and
+periodic images together. Ordered replies retain both physical occurrences
+of a periodic pair even when they share one cell. This temporary closure
+is discarded before the result is returned. The one-mesh builder and
+serial file frontends use a single slot in the same schedule.
+
 `NativeMeshAssembler::CaptureOwned` exports native owned rows in global
 numbering; `Build` executes the supplied GhostSpec, routes payloads and creates
 local-index compute data. Neither needs a legacy mesh candidate.
@@ -154,6 +172,39 @@ intermediate would reintroduce premature assembly. `PrepareNativeMeshTopology`
 is a completed operation on an existing publication; the underlying
 `NativeMeshTopology::Build` consumes and returns owned data.
 
+For multiple meshes, use `NativeMeshTopology::BuildBatch` on their common
+control group. Each slot retains its own communicator, numbering, generated
+ID floors and requested families. The scalar entry forms a one-slot batch.
+The builder enumerates faces and edges from the same cell closure. It
+resolves remote parents, routes boundary associations to their owners and
+recovers surviving identities by periodic incidence keys. Named relations
+and ancestry use separate source and target remap rounds after identity
+recovery. A local phase can request several columns via `Setup::MeshPulls`.
+These columns share one row selection and replies restore request order,
+including repeated rows. Column destinations must outlive completion.
+All members of a mesh declare the same ordered columns even with zero
+requests. Ranks outside a mesh leave its slot empty and still enter the
+common schedule.
+
+`PartitionNativeMeshesOwned` builds the exact graph supports and transfers
+owned rows for the full set of mesh slots. Each graph keeps its own weights,
+target ranks and numbering. A single reader can compute its cut locally with
+METIS. For a graph distributed over several owners, the external ParMETIS
+provider still blocks on that graph's participating ranks during setup.
+The grouped migration accepts explicit target ranks independently of this
+provider. In particular, moving TreeOverset supplies its joint space-filling
+curve cut directly. The scalar `PartitionOwned` wraps the same grouped path.
+
+`PreparedMeshTransition::Batch::PrepareParentRows` retains the sender
+offsets computed during migration and checks the corresponding cell and
+boundary routes together. Call it while the source and detached destination
+are both valid. `CellRows(slot)` then lends the admitted route to the
+numerical migration controller. Peers are numbered in the mesh group,
+including when that group reverses the order of the control ranks.
+Unchanged families still need a valid identity or local permutation.
+A recreated parent without a one-to-one correspondence cannot be replayed
+with this operation.
+
 For an entire construction pipeline use `ReadNativeCGNSOwned` or
 `ReadNativeOpenFOAMOwned`, `NativeMeshPreparation::PartitionOwned`, optional
 `NativeMeshRefinement::{ElevateOwned,BisectOwned}`,
@@ -165,6 +216,25 @@ that creates the final compute ghosts and publishes a read state. Local cell
 worker intervals travel in `NativeOwnedMeshData::localPartRanges`. Final
 assembly publishes both exact intervals for each worker. Redistribution clears
 the old membership because rows may move between ranks.
+
+`PrepareNativeMeshesForSolverOwned` runs the independent permutations,
+topology builds and final assemblies in phase order. Primary-only inputs
+request the new numbers of remote cells they reference. Inputs with faces
+use the retained transition for the full set of families. Both paths retain
+the original rank offsets. The permutation uses cached facial rows when
+available. Otherwise one temporary closure can supply both facial graph
+construction and core classification. The solver recipe preserves custom
+ghost chains and appends them to the default coverage before assembly.
+
+Cauchy passes unstructured file sources to `ReadDomainMeshes`, including
+the foregrounds of a partition-only sized background. File ingress timings
+are per input. Each member's mesh preparation timing includes the shared
+batch wall time and its own conversion to the solver frame. These intervals
+overlap and cannot be summed for total startup time. The rotation and
+positive scale are agreed before transforming owned and ghost coordinates,
+periodic frames and any wall vectors on the detached state. Partition
+archives stay in the file frame. Injected geometry and restored publications
+are admitted separately to avoid a second read or transform.
 
 The completed C++ read helper retains owned data through partition/refinement
 before returning its requested readable mesh. `PrepareMesh` similarly captures
@@ -206,7 +276,10 @@ local work; distributed callers must agree on failures before entering their
 next MPI operation. This local proof does not replace rank-wide agreement for
 reusing an actual transferred payload or EntityGhostMapping.
 
-Construction closure also runs a compiled GhostSpec. When a complete owned
+Construction closure also runs a compiled GhostSpec. `BuildNativeCellClosures`
+accepts one ordered slot per mesh on the supplied control communicator.
+The single-mesh entry uses the same driver. Each mesh can select a different
+support recipe. When a complete owned
 Cell2Cell adjacency is available, the registry traverses that precomputed
 composition; otherwise it traverses Cell2Node and authoritative Node2Cell
 support (building the inverse if absent). The complete-graph recipe explicitly
@@ -217,6 +290,13 @@ Cell2Node adjacency needed by construction while preserving all discovered
 entity mappings. Traversal supports remain registered and validated. The
 default overload still publishes every registered adjacency; an explicit empty
 payload list builds mappings only. Selection must agree across ranks.
+
+The construction and final assembly drivers request the detached sender
+lists from `AdjacencyRegistry::PublishBatch`. Both use the same lists for
+cell types and periodic images, preserving peer and incidence order. The
+typed transfer provider posts all required columns before waiting for
+completion. The lists live only through setup. Standalone `BuildGhosted`
+continues to export reusable per-family transfer mappings.
 
 Specializations are allowed inside the DSL, tree evaluator, adjacency and
 EntityGhostMapping facilities. Those facilities remain responsible for
@@ -481,6 +561,217 @@ are rank-offset addresses. Persistent `(namespace, kind, ID)` identity is
 separate and is never used as an adjacency subscript. Maps must be refreshed
 when numbering changes; equal counts do not prove the same order.
 
+## Coordinated owned refinement
+
+The solver's [owned derivation](../../src/Geom/Unstructured/SolverMeshPreparation.cpp)
+collects all inputs requiring the same refinement round. At a given depth
+it runs [ElevateOwnedBatch and BisectOwnedBatch](../../src/Geom/Refinement/OwnedRefinement.hpp)
+in dependency order. Bisection consumes elevated cones. Ranks outside a
+mesh supply empty slots. Empty owners inside the mesh participate in
+numbering and can still serve neighboring rows. The scalar interfaces
+drive these same operations for one mesh.
+
+Elevation uses the temporary cell closure for shared spans, nodal
+coordinates and original IDs. The local ownership resolver picks the
+lowest incident mesh rank. A grouped sparse pull supplies remote boundary
+parents. Node, cell and boundary prefixes follow each mesh's own rank
+order. `BuildPrimaryMeshes` builds the owned relations before final ghost
+assembly. Scratch span IDs never become published mesh edges.
+
+## Coordinated placement and remapping
+
+Single-mesh callers keep the synchronous transition APIs. Cauchy submits
+an ordered slot list through `PreparedMeshTransition::PrepareBatch`. Each
+rank omits the slots for groups it does not belong to. A member that owns
+zero rows still participates. The retained path shares the same owned
+transition code with `NativeMeshTransition::BuildOwned`.
+
+1. `NativeMeshAssembler::CaptureLocal` pins the source, validates its
+   published ordering and converts owned incidences to global numbering.
+   The caller agrees the exact inventory before consuming it. Ownership
+   here excludes all ghost suffixes throughout the group. It is safe to
+   construct an empty push and pull schedule locally. An empty pull list
+   on one rank alone would be insufficient.
+2. `NativeMeshTransition::RunOwned` resolves explicit and default follow
+   specifications by dependency depth. Each local builder identifies
+   remote leader rows. It coalesces references from all followers of
+   the same leader. The controller submits a combined lookup across mesh
+   groups, waits and returns results to the corresponding local builders.
+   The rank numbers in those results are in the mesh communicator.
+3. The numbering phase packs counts for all entity families. Its provider
+   posts independent reductions, inclusive prefix scans and incoming counts
+   on member communicators before waiting. The resulting offsets also
+   define the new owned spaces. A combined lookup resolves remote references.
+4. The payload phase groups relations and companions by element type.
+   Runtime binds the joint routes and starts one transfer group. The local
+   finish restores each storage layout, attaches aliases and sorts only the
+   required relations. The final assembler builds the ghost closure. All
+   destination handles and field attachments are reserved before publication.
+
+`Setup::RunMeshPhases` expands a fixed sequence of `MeshPhase` types.
+The mesh list and dependency depth are runtime inputs. For each phase the
+driver runs the named local preparation over the members, calls the
+phase provider's `Submit(batch)` once, waits for that round, then runs the
+optional local completion over the members. The provider knows the protocol
+and can combine compatible requests or post independent ones. It owns any
+requests and buffer leases through completion. A control rank with an empty
+member list still enters the provider. The driver can use a blocking
+agreement across the complete batch at a dependency boundary. A per-mesh
+preflight inside the local loop would violate this ordering.
+
+The default follow list moves nodes and boundary records with cells.
+An explicit list replaces that default. TreeOverset includes both and
+also follows retained faces and edges through their cell incidences. A
+shared entity goes to the smallest target rank among its incident cells.
+A physical periodic boundary follows its own side. This preserves
+persistent IDs and ordered topology across an ownership change. Explicit
+destruction and recreation allocates new identities.
+
+Missing inverse supports use a shared sparse incidence exchange. During
+closure, each tree depth has one request phase and one reply phase across
+all participating meshes. Shorter trees return empty work. Publication
+uses the resolved ghost maps again for coordinates, IDs, element metadata
+and periodic data. Traversals have independent registry scratch per slot.
+The standalone ghost API also returns reusable per-family Runtime routes.
+
+State publication compares the mesh inventories and all audit switches
+before exchanging ID evidence. Each ghost sends its claimed persistent ID
+to the owning row. An optional global uniqueness check sends owned IDs to
+hash buckets in the same exchange. Buckets are scoped to a mesh and an
+entity family. Mesh leaders supply missing namespaces and all owners
+contribute their maximum IDs to a single metadata reduction. Validation
+finishes before the detached states can be published.
+
+Native host scalar attachments use the same sender offsets as the retained
+mesh. A registered adapter describes local storage and constructs an
+unpublished result. The controller groups active columns by scalar type
+and initiates all the transfers before waiting. The numerical field layout
+can differ from the application's wire layout. Table stride, padded capacity
+and column ordering are reconstructed from the requested destination
+policy. The compatibility Runtime Field moves its full stride. A field on
+an unchanged family can be rebound without moving the owned values.
+
+The multi-mesh route accepts native host scalar attachments on surviving
+families. A slot may explicitly recreate faces or edges. A field on a
+destroyed family has no automatic transfer. Only the missing families
+enter the grouped topology builder, before final ghost assembly.
+Application-defined collective callbacks and device attachments still
+use the single-mesh API. For `RebuildOutput`, the controller passes all
+requested destination meshes to [NativeMeshOutput::BuildBatch](../../src/Geom/IO/NativeMeshOutput.cpp)
+before publication. Periodic image requests, counts and label replies
+use the same slot order. An invalidated cache occupies an empty slot.
+
+### Grouped input and archive restoration
+
+[ReadMeshArchivesOwned](../../src/Geom/IO/NativeArchiveRows.cpp) reads
+each file on the specified membership. Once all files are closed,
+[OwnedSpaces](../../src/Geom/Setup/OwnedSpaces.cpp) collects family sizes
+in one table. Prefixes follow mesh rank order, even for a reversed subset
+of the control ranks. A full archive restores its saved incidence and
+persistent namespace. A primary archive supplies node cones for grouped
+incidence construction. Legacy primary rows receive a fresh namespace.
+The resulting owned rows can enter graph partitioning before ghost assembly.
+Writers use the captured rank lengths for each entity family. They compare
+the combined metadata before entering the file protocol.
+
+[ReadBoundaryFiles](../../src/Geom/IO/BoundaryIngress.cpp) accepts a mix
+of bare CGNS and HDF5 walls. A designated CGNS reader loads the source.
+Every participating rank receives the label and body inventory. Restored
+or newly constructed cells carry their six-column labels through the same
+permutation as the geometry. Grouped assembly imports the referenced nodes.
+The controller checks primitive identity, body selections and symmetry
+provenance before returning any wall. For partition-only output it captures
+all requested primary meshes and labels before opening the output files.
+
+For fitted wall-distance archives, [MaterialWallDistance](../../src/Geom/TreeOverset/MaterialWallDistance.cpp)
+matches saved node and facet IDs in separate slots of a common directory.
+Both families transfer together after route admission. A slot doing a
+fresh search does not consume archived values. A nonmember contributes
+neither IDs nor values but still participates in control decisions.
+
+### Initial Cartesian construction
+
+[ReadCartesianDomains](../../src/Cauchy/Core/DomainMesh.cpp) supplies
+one ordered table to [StaticMeshBatch](../../src/Geom/Cartesian/StaticMesh.cpp).
+Control ranks outside a membership supply empty slots. A member without
+leaves still participates in its tree's rounds. Each tree keeps its own
+dimension, root, periodic axes, ordering and refinement limits.
+
+1. [StaticTreeSizing](../../src/Geom/Cartesian/StaticTreeSizing.cpp)
+   marks local leaves. [ConstructionBatch](../../src/Geom/DyadicTree/ConstructionBatch.cpp)
+   collects the row and split counts for all participating trees. When
+   necessary, a first recut moves whole parents and their marks before
+   expansion. A second recut can place the children. A settled tree drops
+   out while others complete their dependent rounds.
+2. [LeafContacts](../../src/Geom/DyadicTree/LeafContacts.cpp) batches credit
+   offers, grants, probes and replies. The contact budget applies per tree
+   and rank. On the final balanced round, retain the oriented face contacts.
+   [BuildFresh](../../src/Geom/Cartesian/CartesianSpaceBatch.cpp) checks the
+   publication and periodic axes, builds the local faces and exchanges
+   ghost requests across the batch.
+3. [CartesianSolidBatch](../../src/Geom/Cartesian/CartesianSolidBatch.cpp)
+   sums counts and exact volume units in separate slots of one reduction.
+   One record exchange supplies both ghost activity and solid labels for
+   local face classification. Center masks and whole-box certificates use
+   different validation rules.
+
+[Imported walls](PreparedBoundaryQueries.md) publish their directories in
+one round. A contact-only seed can supply certified SFC intervals for
+later rounds. After each recut, route these intervals to their new owners
+before applying interior exclusions. The seed and final classification
+each use [CartesianWallBatch](../../src/Geom/Cartesian/PreparedCartesianWall.cpp).
+The two stages have different leaf sets.
+
+[Passive sources](../../src/Geom/Cartesian/MaterialSizing.cpp) occupy
+ordered (tree, source) slots for assembly, neighbor smoothing, radius and
+revision. Each scan of the current leaves combines material caps and wall
+bands with the regional field. The source and background-owner routes
+share the same physical and normalized closed-box tests. The last scan
+checks the balanced publication. A source pose callback must be local.
+
+[Stationary repair](../../src/Geom/Cartesian/StationaryWallRefinement.cpp)
+advances the unresolved trees by support and refinement round.
+[Archive restoration](../../src/Geom/Cartesian/CartesianArchiveBatch.cpp)
+rebuilds ownership, contacts and solid data after file access. Collective
+file protocols and distributed ParMETIS calls can still block overlapping
+memberships. `PrepareGroups` coordinates failure across those calls.
+
+### Cartesian placement and motion
+
+A pure SFC recut preserves global leaf ordinals. `CartesianRecut` first
+agrees the cut policy and ownership across the participating slots. An
+unchanged slot keeps its publication. For a changed cut,
+`LeafRepartition` moves the keys. `CartesianSpaceBatch` moves each
+oriented side's neighbor keys and ordinals with the same leaf permutation.
+It reconstructs owned and ghost indices and uses the ordinary local face
+builder. Incidence slots distinguish the two images of a self-periodic
+face. A separate sparse request round publishes the new halo. Solid
+snapshot routing and numerical support numbering use the resulting
+spaces. Adaptation can change the leaf set and needs new contacts.
+
+Two controllers schedule the work around these dependencies.
+
+1. During [queued redistribution](DerivedDataMigration.md#live-cauchy-handoff),
+   `MixedMeshTransition` posts the changed tree keys before starting the
+   independent native remap. The first consumer is `AssembleSpaces`.
+   Both mesh kinds submit their parent routes together.
+2. During joint fitted placement, [UnifiedMigration](../../src/Geom/TreeOverset/NativeMigration.cpp)
+   posts the BG counts while preparing all FG requests. Once counts
+   arrive it posts solid records and any changed leaf keys, runs the
+   batched FG transition, then joins the payloads. The tree manager
+   reassembles activity and checks the motion interval on the candidate
+   partition before publication. Retained placement skips this recut.
+   All domains in a weighted SFC cut share the same ordered ranks.
+
+A fitted overset epoch uses the BG owners as an ordered prefix of the
+coupling communicator. The numerical BG can share the epoch's immutable
+geometry when any omitted ranks own no leaves and have no halo rows.
+`OwnerPrefix` validates that condition and publishes fresh identities and
+the BG communicator. The material mask is all fluid. Overset activity and
+physical interface zones are projected separately using the mask halo
+already obtained in the joint FG and BG assembly. These projections
+are local. The controller coordinates the compact numbering exchange.
+
 ## Closure and sentinels
 
 `NumCell()` counts owned cells; `NumCellProc()` includes ghosts. An entry in a
@@ -499,6 +790,15 @@ rank metadata, not global-sized lookup vectors. Reader-only serial input and
 explicit wall/smoothing surface datasets are separate scaling limits.
 
 ## Physical faces, edges and periodicity
+
+`AdjacencyRegistry::InterpolateBatch` requires a complete parent closure.
+The query callbacks enumerate local incidences and resolve ownership.
+They must perform no communication. The driver gathers one count per
+slot and rank, then reconstructs offsets in each mesh's communicator
+order. The first transfer carries the parent ID, generated entity ID,
+incidence slot and owner's periodic transform. The second transfers
+completed parent rows and periodic images to the parent ghosts. The
+single-mesh `Interpolate` entry runs the same two phases.
 
 Physical FaceCells has two ordered incidence slots. A self-periodic face may
 contain the same cell twice in different slots; a mathematical inverse retains
@@ -592,3 +892,52 @@ configured line quadrature points and searches the finite segments joining
 successive points and endpoints. Its error on a curved wall therefore depends
 on the subdivision. In 3-D, method 1 searches the triangulated surface patches.
 Methods 0 and 20 retain the endpoint-chord approximation for line elements.
+
+## Line partitions and surface closure
+
+For Line2 and Line3 the first two cell slots are endpoints. The native
+`LineEndpointNeighbors()` relation uses shared endpoints, including
+branches. A quadratic midpoint alone never creates a partition edge.
+General cell-to-node incidence and the resulting all-node star still
+include the midpoint. Keep the two queries distinct when choosing a ghost
+recipe. No artificial faces are required to partition a line mesh.
+
+For shells, shared edges determine the partition graph. Two patches
+touching only at a vertex can still appear together in a node star.
+The [boundary snapshot](BoundaryGeometry.md) requests cell-to-node closure.
+Its native read view can report neighbors outside this limited closure as
+unavailable. An operator requiring a complete star must prepare it before
+taking the read lease. A physical absence and an unavailable remote row
+have different encodings.
+
+## Coordinating surface queries and foreground handoff
+
+`DistributedInterfacePointMap::MatchBatch` accepts ordered patches on
+one coupling communicator. A process can supply an empty point table
+and can omit a nonlocal donor. Query IDs need only be unique within their
+local slot. Sparse slots share the coarse-box gather and receiver credits.
+The smallest requested budgets apply to the shared sparse exchange.
+Explicit all-gather slots retain their replicated geometry behavior.
+The receiver arbitrates all proposals within each slot before requesting
+the selected elements' metadata. `DistributedDonorPointRoute::FromSurfaces`
+then verifies donor identities and prepares a return route per patch.
+The single-map entry points run the same sequence with one slot.
+
+For a native foreground recut, retain the sender order and translate peers
+to the coupling rank order while the source and destination are both alive.
+This provides the material row map for activity handoff. A replacement
+without that provenance needs the sparse join on body and persistent cell
+ID. An unchanged order can use a local map once identity is established.
+The resulting activity transfer carries bits for the participating bodies.
+It precedes the decision that can admit a new active row. Solver mean and
+history transfers consume the finalized support separately.
+
+For restart, [`Setup::BuildIdRows`](../../src/Geom/Setup/IdRowBatch.hpp)
+first routes source and target records to a directory within each member
+group. It compares full IDs within a slot. A hash selects the directory
+rank and has no bearing on equality. Each ID must have exactly one source.
+The default bijection also requires one target. Gather mode allows unused
+source rows and repeated target requests, including legacy dense archives.
+The second round replies to each pair in the same order at both ends.
+Runtime then binds the resulting per-group schedules. A nonmember passes
+an absent slot. A member without rows passes typed empty arrays.

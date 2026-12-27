@@ -7,6 +7,13 @@
 
 namespace DNDS::Physics::RANS
 {
+    /// The far-wall sentinel denotes no local support. Bound the distance
+    /// before any turbulence closure forms powers or an inverse square.
+    DNDS_DEVICE_CALLABLE inline real NumericalWallDistance(real d)
+    {
+        return d == veryLargeReal ? std::pow(veryLargeReal, 1. / 6.) : d;
+    }
+
     enum class ModelKind
     {
         None,

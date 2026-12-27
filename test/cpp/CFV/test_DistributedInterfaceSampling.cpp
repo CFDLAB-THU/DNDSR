@@ -3,6 +3,7 @@
 #include "CFV/Plans/DistributedInterfaceSamplingPlan.hpp"
 #include "../Geom/NativeMeshOverlapFixture.hpp"
 #include "../Geom/InterfaceFixture.hpp"
+#include "CartesianSolidNumericsFixture.hpp"
 #include <cstdint>
 #include <limits>
 
@@ -11,6 +12,84 @@ namespace G = DNDS::Geom;
 namespace R = DNDS::Runtime;
 using I = DNDS::index;
 static DNDS::MPIInfo mpi;
+
+TEST_CASE("Cartesian volume routes sample compact rows while retaining geometric donor identities")
+{
+    namespace S = CartesianSolidNumericsTest;
+    const S::Fixture<2> fixture(S::T::D::SfcOrdering::Morton, false, S::SolidCase::Low, true, 2);
+    const auto metrics = C::FiniteVolumePlan::ConstructMetrics(fixture.space, fixture.mask);
+    const auto &leaves = fixture.space.Cells();
+    const auto &numbering = metrics.CartesianNumbering();
+    auto mean = metrics.BuildField(1), gradient = metrics.BuildField(2);
+    struct Candidate
+    {
+        I leaf = -1, id = -1;
+        double x = 0, y = 0;
+    };
+    Candidate candidate;
+    I shifted = 0;
+    {
+        auto u = mean.Owned().Write(), g = gradient.Owned().Write();
+        for (I leaf = 0; leaf < leaves.NumOwned(); ++leaf)
+        {
+            const bool active = fixture.geometry.leafActive[size_t(leaf)];
+            const I cell = numbering.LeafToCell(leaf);
+            CHECK((cell >= 0) == active);
+            if (!active)
+                continue;
+            CHECK(numbering.CellToLeaf(cell) == leaf);
+            shifted += cell != leaf;
+            const auto &p = fixture.geometry.leafPhysical.centers[size_t(leaf)];
+            u.View()(cell, 0) = 4 + 2 * p[0] - .5 * p[1] + 10 * mpi.rank;
+            g.View()(cell, 0) = 2;
+            g.View()(cell, 1) = -.5;
+            // Offset within the independently reconstructed cell so that the
+            // gradient path, as well as the compact mean row, is exercised.
+            candidate = {leaf, leaves.LocalToGlobal(leaf),
+                         p[0] + .1 * fixture.geometry.leafPhysical.side[size_t(leaf)], p[1]};
+        }
+    }
+    const auto shiftedGlobal = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(shifted, mpi.comm);
+    if (mpi.size == 1)
+        CHECK(shiftedGlobal > 0);
+    std::vector<Candidate> candidates(size_t(mpi.size));
+    MPI_Allgather(&candidate, int(sizeof(Candidate)), MPI_BYTE, candidates.data(), int(sizeof(Candidate)), MPI_BYTE, mpi.comm);
+    std::vector<G::DonorPointMatch> matches;
+    for (int owner = 0; owner < mpi.size; ++owner)
+    {
+        const auto &entry = candidates[size_t(owner)];
+        if (entry.leaf < 0)
+            continue;
+        const G::tPoint p{entry.x, entry.y, 0};
+        matches.push_back({I(owner), owner, entry.leaf, entry.id, p, p, G::DonorPointKind::VolumeContainment, 0.});
+    }
+    REQUIRE_FALSE(matches.empty());
+    const auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    const auto publication = fixture.space.Mesh().Publication();
+    const auto validate = [leaves]
+    { leaves.Validate(); };
+    const auto original = [leaves](I leaf)
+    { return leaves.LocalToGlobal(leaf); };
+    const auto route = G::DistributedDonorPointRoute::Prepare(context, leaves, matches, publication, validate, original, {1, 2, 3, 4});
+    C::DistributedInterfaceSamplingPlan sampler(std::make_optional(metrics), std::nullopt, route);
+    auto work = sampler.BuildWorkspace(1);
+    R::Array<double> values(R::RowLayout::Dense(matches.size(), 1));
+    auto binding = sampler.BindResult(work, values);
+    for (int refresh = 0; refresh < 2; ++refresh)
+    {
+        sampler.EvaluateDonors(std::make_optional(C::DonorInputs::Gradient(mean, gradient)), work);
+        binding.Begin().Wait();
+        const auto read = values.Read();
+        for (I row = 0; row < I(matches.size()); ++row)
+        {
+            const auto &m = matches[size_t(row)];
+            CHECK(read.View()(row, 0) == doctest::Approx(4 + refresh + 2 * m.donorPoint[0] - .5 * m.donorPoint[1] + 10 * m.donorRank));
+        }
+        auto write = mean.Owned().Write();
+        for (I cell = 0; cell < metrics.NumCell(); ++cell)
+            write.View()(cell, 0) += 1;
+    }
+}
 
 TEST_CASE("Volume donor routes preserve wide identities and evaluate CFV in the retained physical reference frame")
 {
@@ -68,6 +147,37 @@ TEST_CASE("Volume donor routes preserve wide identities and evaluate CFV in the 
     auto otherTime = identity;
     ++otherTime.time;
     CHECK_THROWS(route.ValidateFor(publication, otherTime));
+    {
+        using Route = G::DistributedDonorPointRoute;
+        auto reverse = matches;
+        std::reverse(reverse.begin(), reverse.end());
+        // Duplicate query IDs across lanes are independent. Include a
+        // deliberately empty lane between two nonempty directions.
+        const auto lanes = Route::PrepareBatch(context, {{cells, matches, publication, validate, originalId, identity},
+                                                         {cells, {}, publication, validate, originalId, identity},
+                                                         {cells, reverse, publication, validate, originalId, otherTime}});
+        REQUIRE(lanes.size() == 3);
+        CHECK(lanes[1].Size() == 0);
+        CHECK(lanes[1].DonorQueryCells().RowCount() == 0);
+        const auto reference = Route::Prepare(context, cells, reverse, publication, validate, originalId, otherTime);
+        for (size_t lane : {0u, 2u})
+        {
+            const auto &single = lane ? reference : route;
+            const auto &merged = lanes.at(lane);
+            CHECK(single.Identity() == merged.Identity());
+            CHECK(single.ReturnRoute().SendRows() == merged.ReturnRoute().SendRows());
+            CHECK(single.ReturnRoute().ReceiveRows() == merged.ReturnRoute().ReceiveRows());
+            const auto oldCells = single.DonorQueryCells().Read(), newCells = merged.DonorQueryCells().Read();
+            const auto oldPoints = single.DonorQueryPoints().Read(), newPoints = merged.DonorQueryPoints().Read();
+            REQUIRE(single.DonorQueryCells().RowCount() == merged.DonorQueryCells().RowCount());
+            for (I i = 0; i < single.DonorQueryCells().RowCount(); ++i)
+            {
+                CHECK(oldCells.View()(i, 0) == newCells.View()(i, 0));
+                for (int axis = 0; axis < 3; ++axis)
+                    CHECK(oldPoints.View()(i, axis) == newPoints.View()(i, axis));
+            }
+        }
+    }
     CHECK_THROWS(route.ValidateFor(std::make_shared<const int>(0), identity));
     {
         auto buffer = route.DonorQueryPoints();
@@ -88,8 +198,13 @@ TEST_CASE("Volume donor routes preserve wide identities and evaluate CFV in the 
     R::Array<double> values(R::RowLayout::Dense(3, 1));
     {
         auto binding = sampler.BindResult(work, values);
-        for (int repeat = 0; repeat < 2; ++repeat)
+        for (int repeat = 0; repeat < 3; ++repeat)
         {
+            {
+                auto write = mean.Owned().Write();
+                for (I row = 0; row < metrics.NumCell(); ++row)
+                    write.View()(row, 0) += repeat == 0 ? 0 : 1;
+            }
             sampler.EvaluateDonors(std::make_optional(C::DonorInputs::Gradient(mean, gradient)), work);
             binding.Begin().Wait();
             const auto read = values.Read();
@@ -97,9 +212,14 @@ TEST_CASE("Volume donor routes preserve wide identities and evaluate CFV in the 
             {
                 const auto match = route.Get(row);
                 CHECK(match.receiverPoint != match.donorPoint);
-                CHECK(read.View()(row, 0) == doctest::Approx(1 + 2 * match.donorPoint[0] - .5 * match.donorPoint[1] + 10 * match.donorRank));
+                CHECK(read.View()(row, 0) == doctest::Approx(1 + repeat + 2 * match.donorPoint[0] - .5 * match.donorPoint[1] + 10 * match.donorRank));
             }
         }
+    }
+    {
+        auto write = mean.Owned().Write();
+        for (I row = 0; row < metrics.NumCell(); ++row)
+            write.View()(row, 0) -= 2;
     }
     auto badId = matches;
     if (mpi.rank == 0)
@@ -241,21 +361,24 @@ TEST_CASE("Distributed polynomial sampling evaluates on cell owners and returns 
             // Reuse a persistent result binding; only donor evaluation changes
             // the scratch output between communication operations.
             auto binding = sampler.BindResult(work, values);
-            sampler.EvaluateDonors(mean, coefficients, work);
+            for (int repeat = 1; repeat <= 2; ++repeat)
             {
-                auto write = work.donorValues.Write();
-                for (I iRow = 0; iRow < work.donorValues.RowCount(); ++iRow)
-                    for (I component = 0; component < 2; ++component)
-                        write.View()(iRow, component) += 0.25;
-            }
-            binding.Begin().Wait();
-            auto read = values.Read();
-            for (I iQuery = 0; iQuery < 3; ++iQuery)
-            {
-                const auto match = map.Get(iQuery);
-                const auto p = match.geometry.donorPoint;
-                CHECK(read.View()(iQuery, 0) == doctest::Approx(1.25 + 2 * p[0] - 0.5 * p[1] + 10 * match.donorRank).epsilon(1e-12));
-                CHECK(read.View()(iQuery, 1) == doctest::Approx(-2.75 + 0.7 * p[0] + 4 * p[1] + 3 * match.donorRank).epsilon(1e-12));
+                sampler.EvaluateDonors(mean, coefficients, work);
+                {
+                    auto write = work.donorValues.Write();
+                    for (I iRow = 0; iRow < work.donorValues.RowCount(); ++iRow)
+                        for (I component = 0; component < 2; ++component)
+                            write.View()(iRow, component) += 0.25 * repeat;
+                }
+                binding.Begin().Wait();
+                const auto read = values.Read();
+                for (I iQuery = 0; iQuery < 3; ++iQuery)
+                {
+                    const auto match = map.Get(iQuery);
+                    const auto p = match.geometry.donorPoint;
+                    CHECK(read.View()(iQuery, 0) == doctest::Approx(1 + 0.25 * repeat + 2 * p[0] - 0.5 * p[1] + 10 * match.donorRank).epsilon(1e-12));
+                    CHECK(read.View()(iQuery, 1) == doctest::Approx(-3 + 0.25 * repeat + 0.7 * p[0] + 4 * p[1] + 3 * match.donorRank).epsilon(1e-12));
+                }
             }
             // The same geometric/sparse-return plan supports a metrics-only
             // P0 donor and a direct physical-gradient P1 donor. Neither path

@@ -1,5 +1,7 @@
 #include "doctest.h"
 #include "Geom/Access/MeshFacade.hpp"
+#include "Geom/Access/GeometryRows.hpp"
+#include "Geom/Cartesian/CartesianSolid.hpp"
 #include <optional>
 #include <type_traits>
 
@@ -8,6 +10,39 @@ namespace
     namespace C = DNDS::Geom::Cartesian;
     namespace D = DNDS::Geom::DyadicTree;
     namespace R = DNDS::Runtime;
+    namespace G = DNDS::Geom;
+    namespace O = G::TreeOverset;
+
+    template <class T, size_t width>
+    using Fixed = R::ArrayView<const T, R::AccessBoundsChecks, R::FixedRows<width, width>>;
+    template <class T>
+    using CSR = R::ArrayView<const T, R::AccessBoundsChecks, R::CSRRows>;
+
+    template <int dim>
+    constexpr bool CartesianViewContract()
+    {
+        using V = C::CartesianMeshKernelView<dim>;
+        static_assert(std::is_same_v<decltype(V::cellKeys), Fixed<uint32_t, dim + 1>>);
+        static_assert(std::is_same_v<decltype(std::declval<const V &>().NumericalKeys()), Fixed<uint32_t, dim + 1>>);
+        static_assert(std::is_same_v<decltype(V::faceKeys), Fixed<uint32_t, dim + 2>>);
+        static_assert(std::is_same_v<decltype(V::cellFaces), CSR<DNDS::index>>);
+        static_assert(std::is_same_v<decltype(V::cellFaceBits), CSR<G::NodePeriodicBits>>);
+        static_assert(std::is_same_v<decltype(V::faceCells), Fixed<DNDS::index, 2>>);
+        static_assert(std::is_same_v<decltype(V::cellOwners), Fixed<DNDS::index, 2>>);
+        static_assert(std::is_same_v<decltype(V::sideOffsets), Fixed<uint8_t, 2 * dim + 1>>);
+        static_assert(std::is_same_v<decltype(V::parentMaps), Fixed<uint8_t, 4>>);
+        static_assert(std::is_same_v<decltype(V::faceOwners), Fixed<int32_t, 1>>);
+        static_assert(std::is_same_v<decltype(V::normalSigns), Fixed<int8_t, 1>>);
+        static_assert(std::is_same_v<decltype(V::faceInfo), Fixed<G::ElemInfo, 1>>);
+        return true;
+    }
+    static_assert(CartesianViewContract<2>() && CartesianViewContract<3>());
+    static_assert(std::is_same_v<decltype(O::ActiveCellFacesView::active), Fixed<uint8_t, 1>>);
+    static_assert(std::is_same_v<decltype(O::ActiveCellFacesView::owned), Fixed<DNDS::index, 1>>);
+    static_assert(std::is_same_v<decltype(O::ActiveCellFacesView::faces), CSR<O::ActiveFaceIncidence>>);
+    static_assert(std::is_same_v<decltype(O::ActiveCellFacesView::receivers), Fixed<O::ActiveFaceReceiver, 1>>);
+    static_assert(std::is_same_v<decltype(C::CartesianSolidMaskView::records), Fixed<C::SolidCellRecord, 1>>);
+    static_assert(std::is_same_v<decltype(C::CellActivityView::flags), Fixed<uint8_t, 1>>);
 
     template <int dim>
     void CheckCartesianHostPlacement(D::SfcOrdering ordering)
@@ -95,6 +130,31 @@ namespace
         CHECK(retained.HostView().localCells == host.localCells);
         if (host.localCells)
             CHECK(retained.HostView().CellVolume(0) == host.CellVolume(0));
+    }
+}
+
+TEST_CASE("Cartesian geometry row readers reject mismatched physical shapes, including empty tables")
+{
+    for (size_t rows : {size_t(0), size_t(2)})
+    {
+        R::Array<DNDS::index> good(R::RowLayout::Dense(rows, 2));
+        R::Array<DNDS::index> wrongWidth(R::RowLayout::Dense(rows, 3));
+        R::Array<DNDS::index> paddedPitch(R::RowLayout::Dense(rows, 2, 3));
+        R::Array<DNDS::index> ragged(R::RowLayout::Ragged(std::vector<size_t>(rows, 2)));
+        R::Array<DNDS::index> padded(R::RowLayout::Padded(std::vector<size_t>(rows, 2), 2));
+        const auto a = good.Read(), b = wrongWidth.Read(), c = paddedPitch.Read(), d = ragged.Read(), e = padded.Read();
+        const auto fixed = G::ReadGeometryRows<2>(a);
+        const auto incidence = G::ReadIncidenceRows(d);
+        static_assert(std::is_same_v<std::decay_t<decltype(fixed)>, Fixed<DNDS::index, 2>>);
+        static_assert(std::is_same_v<std::decay_t<decltype(incidence)>, CSR<DNDS::index>>);
+        CHECK(fixed.RowCount() == rows);
+        CHECK(incidence.RowCount() == rows);
+        CHECK_THROWS(G::ReadGeometryRows<2>(b));
+        CHECK_THROWS(G::ReadGeometryRows<2>(c));
+        CHECK_THROWS(G::ReadGeometryRows<2>(d));
+        CHECK_THROWS(G::ReadGeometryRows<2>(e));
+        CHECK_THROWS(G::ReadIncidenceRows(a));
+        CHECK_THROWS(G::ReadIncidenceRows(e));
     }
 }
 

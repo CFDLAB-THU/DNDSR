@@ -13,7 +13,7 @@ namespace DNDS::Cauchy::CUDA
         using Input = R::ArrayView<const real, R::AccessBoundsChecks, R::TableRows>;
         using Output = R::ArrayView<real, R::AccessBoundsChecks, R::TableRows>;
         using Status = R::ArrayView<NumericalStatus, R::AccessBoundsChecks, R::FixedRows<1>>;
-        using Activity = R::ArrayView<const uint8_t>;
+        using Activity = Geom::GeometryRows<uint8_t, 1>;
         void ValidateActivity(R::Device device, Activity active, index rows)
         {
             if (!active.RowCount())

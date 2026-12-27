@@ -1,4 +1,5 @@
 #include "Cauchy/Config/BuildFeatures.hpp"
+#include "InactiveResiduals.hpp"
 #include "DNDS/Runtime/Execution/CUDAStream.hpp"
 #include "Cauchy/Discretization/CUDA/FiniteVolumeRHSKernels_Shapes.hpp"
 #include "Cauchy/Discretization/CUDA/FiniteVolumeRHSKernels_Compute.hpp"
@@ -20,6 +21,28 @@
 namespace DNDS::Cauchy::CUDA
 {
     namespace R = Runtime;
+    namespace
+    {
+        __global__ void ClearInactive(InactiveRows rows, RHSOutput high, RHSOutput low, bool produceLow)
+        {
+            for (index i = index(blockIdx.x) * blockDim.x + threadIdx.x; i < rows.RowCount(); i += index(gridDim.x) * blockDim.x)
+                for (index j = 0; j < high.Width(); ++j)
+                {
+                    high(rows(i, 0), j) = 0;
+                    if (produceLow)
+                        low(rows(i, 0), j) = 0;
+                }
+        }
+    }
+    void ClearHoleResiduals(R::ExecutionContext context, InactiveRows rows, RHSOutput high, RHSOutput low, bool produceLow)
+    {
+        if (!rows.RowCount())
+            return;
+        R::ValidateViewDevices(context.device, rows, high, low);
+        const unsigned blocks = unsigned(std::min<index>((rows.RowCount() + 127) / 128, 1024));
+        ClearInactive<<<blocks, 128, 0, R::CUDAStream(context)>>>(rows, high, low, produceLow);
+        DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "hole residual initialization failed");
+    }
     using GeometryView = R::ArrayView<const RHSGeometry, R::AccessBoundsChecks, R::FixedRows<1>>;
     using ParametersView = R::ArrayView<const RHSKernelParameters, R::AccessBoundsChecks, R::FixedRows<1>>;
     void EvaluateFluxFaces(R::ExecutionContext context, const RHSGeometryPublication &geometry, ParametersView parameters,

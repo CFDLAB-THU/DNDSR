@@ -20,15 +20,20 @@ namespace DNDS::CFV::Math
     /// retain every strictly positive mode. False means invalid/nonrepresentable
     /// input/output or a nonconverged bounded iteration; callers must propagate
     /// failure rather than using a partially written inverse.
+    /// b and v require rows*columns and min(rows,columns)^2 entries. They
+    /// must be disjoint from each other and the result. For a tall or square
+    /// input, b may reuse its storage after the initial scale scan.
     template <int MaxRows, int MaxColumns = MaxRows>
-    DNDS_DEVICE_CALLABLE bool SmallFilteredInverse(const real *input, int rows, int columns,
-                                                   real *inverse, real relativeCutoff, real absoluteCutoff,
-                                                   SmallInverseDiagnostics &diagnostics, int maximumSweeps = 64)
+    DNDS_DEVICE_CALLABLE bool SmallFilteredInverseWithWorkspace(const real *input, int rows, int columns,
+                                                                real *inverse, real relativeCutoff, real absoluteCutoff,
+                                                                SmallInverseDiagnostics &diagnostics, real *b, real *v,
+                                                                int maximumSweeps = 64)
     {
         static_assert(MaxRows > 0 && MaxColumns > 0);
         constexpr int MaxModes = MaxRows < MaxColumns ? MaxRows : MaxColumns;
         diagnostics = {};
-        if (!input || !inverse || rows <= 0 || columns <= 0 || rows > MaxRows || columns > MaxColumns ||
+        if (!input || !inverse || !b || !v || (input == b && rows < columns) ||
+            rows <= 0 || columns <= 0 || rows > MaxRows || columns > MaxColumns ||
             maximumSweeps <= 0 || !std::isfinite(relativeCutoff) || relativeCutoff < 0 ||
             !std::isfinite(absoluteCutoff) || absoluteCutoff < 0)
             return false;
@@ -44,7 +49,8 @@ namespace DNDS::CFV::Math
             if (value > scale)
                 scale = value;
         }
-        real b[MaxRows * MaxColumns]{}, v[MaxModes * MaxModes]{};
+        for (int i = 0; i < n * n; ++i)
+            v[i] = 0;
         for (int col = 0; col < n; ++col)
         {
             v[col + n * col] = 1;
@@ -160,5 +166,16 @@ namespace DNDS::CFV::Math
         diagnostics.rawCondition = smallest > 0 ? largest / smallest : std::numeric_limits<real>::infinity();
         diagnostics.retainedCondition = diagnostics.rank ? largest / retainedMinimum : std::numeric_limits<real>::infinity();
         return true;
+    }
+
+    template <int MaxRows, int MaxColumns = MaxRows>
+    DNDS_DEVICE_CALLABLE bool SmallFilteredInverse(const real *input, int rows, int columns,
+                                                   real *inverse, real relativeCutoff, real absoluteCutoff,
+                                                   SmallInverseDiagnostics &diagnostics, int maximumSweeps = 64)
+    {
+        constexpr int MaxModes = MaxRows < MaxColumns ? MaxRows : MaxColumns;
+        real b[MaxRows * MaxColumns], v[MaxModes * MaxModes];
+        return SmallFilteredInverseWithWorkspace<MaxRows, MaxColumns>(input, rows, columns, inverse,
+                                                                      relativeCutoff, absoluteCutoff, diagnostics, b, v, maximumSweeps);
     }
 }

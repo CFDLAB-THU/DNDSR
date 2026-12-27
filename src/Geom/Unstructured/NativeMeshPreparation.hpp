@@ -24,6 +24,9 @@ namespace DNDS::Geom
         /// primary until final preparation, avoiding an intermediate Face family.
         /// Existing facial input and all other partition paths are unchanged.
         bool deferNewFacesUntilPreparation = false;
+        /// For surfaces with several disconnected components the serial
+        /// KWAY backend may only request contiguity on a connected graph.
+        bool checkContiguity = false;
     };
 
     class NativeMeshPreparation

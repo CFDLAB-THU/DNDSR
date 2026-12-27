@@ -183,7 +183,7 @@ def main():
         surface, = (
             item for item in snapshot["artifacts"] if item["kind"] == "boundary")
         assert surface["facialFluxes"]["available"]
-        assert math.isclose(surface["facialFluxes"]["observationTime"], 2.5e-5)
+        assert math.isclose(surface["facialFluxes"]["observationTime"], resumed["time"])
         exact = json.loads(config.read_text())
         exact["time"].update({"method": "bdf2", "steps": 1})
         exact["output"].update({

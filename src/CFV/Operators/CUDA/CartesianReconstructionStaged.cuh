@@ -9,20 +9,20 @@ namespace DNDS::CFV::Detail::CartesianStaged
     /// Geometry remains compact and immutable. Only the current cell's shared
     /// face map and coefficient row are staged, never a per-cell operator bank.
     template <bool Pipeline, bool Warp, int dim>
-    __device__ void StageEntry(const CartesianReconstructionKernelView<dim> &view,
+    __device__ void StageEntry(const CartesianSweepOperands<dim> &view,
                                const CartesianReconstructionCellTemplate &entry,
-                               index cell, index slot, real *destination, int rank, int teamSize,
+                               index cell, const Geom::TreeOverset::ActiveFaceIncidence &link,
+                               real *destination, int rank, int teamSize,
                                CartesianRadialReconstructionRow<dim> *radial, int *failure)
     {
-        const auto topology = view.geometry.NumericalTopology();
-        const auto face = topology.Faces(cell)[slot];
-        const auto other = topology.Other(cell, face, rowsize(slot));
+        const auto topology = view.geometry.BorrowTopology();
+        const auto other = link.neighbor;
         const int modes = view.bank.modes, width = modes * int(view.components);
         if (other == cell || *failure)
             return;
         if (radial)
         {
-            if (rank == 0 && (!radial->PrepareFace(rowsize(slot)) || !radial->ProjectFace(view.quantizedSweepMaps)))
+            if (rank == 0 && (!radial->PrepareFace(link) || !radial->ProjectFace(view.quantizedSweepMaps)))
                 *failure = 1;
             Staged::Join<Warp>();
             if (*failure)
@@ -39,7 +39,7 @@ namespace DNDS::CFV::Detail::CartesianStaged
         {
             if (other == UnInitIndex)
                 return;
-            const auto ordinal = view.bank.RawFaceOrdinal(entry, topology, cell, face, rowsize(slot));
+            const auto ordinal = view.Ordinal(entry, topology, cell, link);
             const auto row = view.sweep.FaceRow(entry, ordinal);
             for (int i = rank; i < modes * modes; i += teamSize)
                 if (view.sweep.matrices32.data)
@@ -75,10 +75,10 @@ namespace DNDS::CFV::Detail::CartesianStaged
     }
 
     template <int dim, class Arguments, class Scalar, bool Warp, bool Tensor, bool TF32, bool Pipeline, bool FullUpdate>
-    __global__ void Sweep(Arguments arguments, Runtime::ArrayView<int> status, int teamWords)
+    __global__ void Sweep(const __grid_constant__ Arguments arguments, Runtime::ArrayView<int> status, int teamWords)
     {
         static_assert(!Tensor || Warp);
-        const auto view = arguments.Expand();
+        const auto view = arguments.Borrow();
         extern __shared__ __align__(32) real shared[];
         const int team = Warp ? int(threadIdx.x / 32) : 0;
         const int rank = Warp ? int(threadIdx.x % 32) : int(threadIdx.x);
@@ -102,13 +102,16 @@ namespace DNDS::CFV::Detail::CartesianStaged
         auto *tile = reinterpret_cast<Tile *>(local + tileOffset);
         const int radialOffset = tileOffset + (Tensor ? int(sizeof(Tile) / sizeof(real)) : 0);
         auto *radial = view.geometry.axisymmetric ? reinterpret_cast<CartesianRadialReconstructionRow<dim> *>(local + radialOffset) : nullptr;
-        const auto topology = view.geometry.NumericalTopology();
+        const auto topology = view.geometry.BorrowTopology();
         const index stride = index(gridDim.x) * teams;
         for (index work = index(blockIdx.x) * teams + team; work < view.count; work += stride)
         {
             const index cell = view.all ? work : view.selected(work, 0);
-            if (!view.geometry.IsActive(cell))
+            if (!topology.IsActive(cell))
                 continue;
+            if constexpr (dim == 3)
+                if (arguments.exceptionsOnly && view.sweep.routes.Interior(cell))
+                    continue;
             if (rank == 0)
                 *failure = 0;
             Staged::Join<Warp>();
@@ -162,40 +165,40 @@ namespace DNDS::CFV::Detail::CartesianStaged
                 }
             }
             else
-                entry = view.bank.Select(topology, cell);
-            const auto faces = topology.Faces(cell);
+                entry = view.Select(topology, cell);
+            const auto faces = topology.ActiveIncidences(cell);
             for (int i = rank; i < width; i += teamSize)
                 right[i].value = Scalar(0);
             Staged::Join<Warp>();
             if constexpr (Pipeline)
                 if (faces.size())
                 {
-                    StageEntry<true, Warp>(view, entry, cell, 0, local, rank, teamSize, radial, failure);
+                    StageEntry<true, Warp>(view, entry, cell, faces[0], local, rank, teamSize, radial, failure);
                     Staged::CommitCopies<true>();
                 }
             for (index slot = 0; slot < faces.size(); ++slot)
             {
                 real *current = local + (Pipeline ? int(slot % 2) * entryWords : 0);
                 if constexpr (!Pipeline)
-                    StageEntry<false, Warp>(view, entry, cell, slot, current, rank, teamSize, radial, failure);
+                    StageEntry<false, Warp>(view, entry, cell, faces[slot], current, rank, teamSize, radial, failure);
                 Staged::WaitCopies<Warp, Pipeline>();
                 if (*failure)
                     break;
                 if constexpr (Pipeline)
                     if (slot + 1 < faces.size())
                     {
-                        StageEntry<true, Warp>(view, entry, cell, slot + 1, local + (1 - int(slot % 2)) * entryWords, rank, teamSize, radial, failure);
+                        StageEntry<true, Warp>(view, entry, cell, faces[slot + 1], local + (1 - int(slot % 2)) * entryWords, rank, teamSize, radial, failure);
                         Staged::CommitCopies<true>();
                     }
                 if (*failure)
                     break;
-                const index face = faces[slot], other = topology.Other(cell, face, rowsize(slot));
+                const index face = faces[slot].face, other = faces[slot].neighbor;
                 if (other == cell)
                 {
                     Staged::Join<Warp>();
                     continue;
                 }
-                const auto ordinal = radial ? index(0) : view.bank.RawFaceOrdinal(entry, topology, cell, face, rowsize(slot));
+                const auto ordinal = radial ? index(0) : view.Ordinal(entry, topology, cell, faces[slot]);
                 if (other != UnInitIndex)
                 {
                     Convert<Scalar, Warp>(current, modes, width, !radial && bool(view.sweep.matrices32.data), rank, teamSize);

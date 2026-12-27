@@ -3,6 +3,7 @@
 #include "CartesianGradientFixture.hpp"
 #include "CartesianPolynomialFixture.hpp"
 #include "Geom/Cartesian/CartesianSolid.hpp"
+#include "Geom/Cartesian/CartesianCellNumbering.hpp"
 #include "DNDS/Runtime/Execution/CUDAExecution.hpp"
 #include <limits>
 
@@ -45,6 +46,9 @@ namespace CartesianSolidNumericsTest
     {
         P::Geometry physical;
         std::vector<uint8_t> active;
+        P::Geometry leafPhysical;
+        std::vector<uint8_t> leafActive;
+        std::vector<I> cellToLeaf, leafToCell;
         I solidFaces = 0, parentOneWalls = 0, splitWalls = 0;
     };
     template <int dim>
@@ -97,7 +101,7 @@ namespace CartesianSolidNumericsTest
                                                                 G::AnalyticRegion::Box(dim, .5 * (upper - lower), frame));
             return C::CartesianSolidMask<dim>::Prepare(space, {body});
         }
-        static Geometry BuildGeometry(const C::CartesianCellSpace<dim> &space, SolidCase kind)
+        static Geometry BuildGeometry(const C::CartesianCellSpace<dim> &space, SolidCase kind, bool compact = true)
         {
             Geometry result;
             result.physical = P::MakeGeometry(space);
@@ -138,6 +142,37 @@ namespace CartesianSolidNumericsTest
                         face.zone = WallZone;
                     }
             }
+            result.leafPhysical = result.physical;
+            result.leafActive = result.active;
+            result.leafToCell.assign(result.active.size(), DNDS::UnInitIndex);
+            for (I leaf = 0; leaf < I(result.active.size()); ++leaf)
+                if (!compact || result.active[size_t(leaf)])
+                {
+                    result.leafToCell[size_t(leaf)] = I(result.cellToLeaf.size());
+                    result.cellToLeaf.push_back(leaf);
+                }
+            if (compact)
+            {
+                P::Geometry numerical;
+                numerical.dim = g.dim;
+                numerical.axes = g.axes;
+                numerical.faces = g.faces;
+                for (const auto leaf : result.cellToLeaf)
+                {
+                    numerical.centers.push_back(g.centers[size_t(leaf)]);
+                    numerical.side.push_back(g.side[size_t(leaf)]);
+                    if (leaf < g.owned)
+                    {
+                        ++numerical.owned;
+                        numerical.cells.push_back(g.cells[size_t(leaf)]);
+                        for (auto &face : numerical.cells.back())
+                            if (face.other != DNDS::UnInitIndex)
+                                face.other = result.leafToCell[size_t(face.other)];
+                    }
+                }
+                result.physical = std::move(numerical);
+                result.active.assign(result.cellToLeaf.size(), 1);
+            }
             return result;
         }
     };
@@ -146,7 +181,30 @@ namespace CartesianSolidNumericsTest
     Matrix Poison(const Geometry &, Matrix);
     Matrix WithHoleValue(const Geometry &, Matrix, double value = Sentinel);
     void Check(const Geometry &, const R::Array<double> &, const Matrix &, double hole = Sentinel, I first = 0, double tolerance = 2e-9);
-    void CheckMask(const Geometry &, const F::FiniteVolumePlan &);
+    inline void CheckMask(const Geometry &g, const F::FiniteVolumePlan &metrics)
+    {
+        REQUIRE(metrics.NumCell() == g.physical.owned);
+        REQUIRE(metrics.NumCellProc() == I(g.cellToLeaf.size()));
+        const auto &numbering = metrics.CartesianNumbering();
+        for (I leaf = 0; leaf < I(g.leafToCell.size()); ++leaf)
+            CHECK(numbering.LeafToCell(leaf) == g.leafToCell[size_t(leaf)]);
+        for (I cell = 0; cell < metrics.NumCellProc(); ++cell)
+            CHECK(numbering.CellToLeaf(cell) == g.cellToLeaf[size_t(cell)]);
+        const auto field = metrics.BuildField(5);
+        CHECK(field.Owned().RowCount() == metrics.NumCell());
+        CHECK(field.Ghost().RowCount() == metrics.NumCellProc() - metrics.NumCell());
+        CHECK(field.Owned().Layout().Elements() == size_t(metrics.NumCell()) * 5);
+        CHECK(field.Ghost().Layout().Elements() == size_t(metrics.NumCellProc() - metrics.NumCell()) * 5);
+        CHECK(metrics.NumCell() <= g.leafPhysical.owned);
+        const auto read = metrics.AcquireRead();
+        read.VisitTyped([&](const auto &view)
+                        {
+            using View = std::decay_t<decltype(view)>;
+            if constexpr (std::is_same_v<View, F::CartesianFiniteVolumeView<2>> ||
+                          std::is_same_v<View, F::CartesianFiniteVolumeView<3>>)
+                for (I cell = 0; cell < metrics.NumCellProc(); ++cell)
+                    CHECK(view.IsActive(cell) == bool(g.active[size_t(cell)])); });
+    }
     struct FaceOperator
     {
         I other;
@@ -171,14 +229,17 @@ namespace CartesianSolidNumericsTest
                 const std::vector<int> &mirrorZones, const std::vector<I> &vectorStarts,
                 const Eigen::VectorXd &indicator, double threshold = .5);
     template <int dim>
-    std::pair<Matrix, Matrix> PolynomialValues(const Fixture<dim> &fixture, const Q::Polynomial &polynomial, bool perturb = true)
+    std::pair<Matrix, Matrix> PolynomialValues(const Fixture<dim> &fixture, const Q::Polynomial &polynomial, bool perturb = true,
+                                               const Geometry *selectedGeometry = nullptr)
     {
+        const auto &geometry = selectedGeometry ? *selectedGeometry : fixture.geometry;
         const auto read = fixture.space.Mesh().AcquireRead();
         const auto mesh = read.HostView();
-        Matrix means(mesh.localCells, Q::Components), coefficients(mesh.localCells, Q::Components * polynomial.Modes());
-        for (I cell = 0; cell < mesh.localCells; ++cell)
+        Matrix means(geometry.cellToLeaf.size(), Q::Components), coefficients(geometry.cellToLeaf.size(), Q::Components * polynomial.Modes());
+        for (I cell = 0; cell < I(geometry.cellToLeaf.size()); ++cell)
         {
-            const auto key = mesh.CellKey(cell);
+            const auto leaf = geometry.cellToLeaf[size_t(cell)];
+            const auto key = mesh.CellKey(leaf);
             const double half = std::ldexp(.5, -int(key.level));
             Point center = Point::Zero();
             for (int a = 0; a < dim; ++a)
@@ -189,7 +250,7 @@ namespace CartesianSolidNumericsTest
                 const auto modes = polynomial.CellCoefficients(center, half, c);
                 for (int k = 0; k < polynomial.Modes(); ++k)
                     coefficients(cell, c * polynomial.Modes() + k) = modes[k + 1] +
-                                                                     (perturb ? .01 * std::sin(double(fixture.space.Cells().LocalToGlobal(cell)) + 2 * c + k + 1) : 0);
+                                                                     (perturb ? .01 * std::sin(double(fixture.space.Cells().LocalToGlobal(leaf)) + 2 * c + k + 1) : 0);
             }
         }
         return {means, coefficients};

@@ -53,7 +53,7 @@ namespace DNDS::Cauchy
         bool CompleteAcceptedStep(
             real dt, index retries,
             const std::vector<PhysicalStepLimit> &limits,
-            bool useLimits, bool printConsole);
+            bool useLimits, bool printConsole, std::optional<real> unobservedSince = {});
         /// Collective check at a step boundary (also applies pending step-boundary
         /// live config updates and snapshots). A queued stop takes precedence
         /// over a simultaneous wall cap so it is guaranteed a checkpoint.

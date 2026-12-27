@@ -1,25 +1,23 @@
 #include "Cauchy/Core/DomainComponents.hpp"
+#include "Cauchy/Implicit/RankLinearGeometry.hpp"
 #include "Cauchy/IO/BoundaryName.hpp"
 #include "Cauchy/Core/DomainMesh.hpp"
 #include "Cauchy/Geometry/DomainGeometryAdmission.hpp"
-#include "Cauchy/Discretization/WallDistanceSamples.hpp"
-#include "DNDS/Runtime/Communication/CollectiveValidation.hpp"
 
 namespace DNDS::Cauchy
 {
     namespace R = Runtime;
+    DomainSettings DomainProblem::SpatialSettings(const DomainSettings &settings, const TimeSettings &time)
+    {
+        time.ValidateSourceIntegration();
+        auto result = settings;
+        if (time.sourceSplitting == "strang" && settings.equation.source == "chemical")
+            result.equation.source = "none";
+        return result;
+    }
+
     namespace
     {
-        DomainSettings SpatialSettings(const DomainSettings &settings,
-                                       const TimeSettings &time)
-        {
-            time.ValidateSourceIntegration();
-            auto result = settings;
-            if (time.sourceSplitting == "strang" &&
-                settings.equation.source == "chemical")
-                result.equation.source = "none";
-            return result;
-        }
         R::RowLayout FlowLayout(const DomainSettings &settings,
                                 index width = 5)
         {
@@ -29,94 +27,77 @@ namespace DNDS::Cauchy
                 return R::RowLayout::TiledColMajor(0, width, 32);
             return R::RowLayout::Dense(0, width);
         }
-        EquationDofs BuildState(
-            const FiniteVolume &discrete, const EquationSystem &equation,
-            const DomainSettings &settings,
-            const std::optional<Physics::Chemistry::ChemicalWorkerPool> &workers,
-            const std::vector<real> &initialConservative)
+    }
+    EquationDofs DomainState::BuildState(
+        const FiniteVolume &discrete, const EquationSystem &equation,
+        const DomainSettings &settings,
+        const std::optional<Physics::Chemistry::ChemicalWorkerPool> &workers,
+        const std::vector<real> &initialConservative)
+    {
+        const auto &fv = discrete.Metrics();
+        if (equation.IsACM() || equation.HasMixture() || equation.HasRANS())
         {
-            const auto &fv = discrete.Metrics();
-            if (equation.IsACM() || equation.HasMixture() || equation.HasRANS())
+            const auto allocate = [&]
             {
-                const auto allocate = [&]
+                if (settings.execution.fieldGrouping == "coupled")
                 {
-                    if (settings.execution.fieldGrouping == "coupled")
-                    {
-                        index components = 0;
-                        for (const auto &block : equation.Schema().blocks)
-                            components += index(block.components.size());
-                        return EquationDofs::Coupled(
-                            equation.Schema(),
-                            fv.BuildField(FlowLayout(settings, components)),
-                            "equations");
-                    }
-                    Algebra::DofBundle fields(fv.Space());
+                    index components = 0;
                     for (const auto &block : equation.Schema().blocks)
-                        fields.Add(block.name,
-                                   fv.BuildField(FlowLayout(
-                                       settings,
-                                       index(block.components.size()))));
-                    return EquationDofs::Separate(equation.Schema(),
-                                                  std::move(fields));
-                };
-                auto state = allocate();
-                if (!initialConservative.empty())
-                    discrete.InitializeConservative(state,
-                                                    initialConservative);
-                else
-                    discrete.InitializeConstant(
-                        state, settings.initialPrimitive,
-                        settings.initialMassFractions,
-                        settings.initialTemperature, workers,
-                        settings.initialRANS);
-                discrete.InitializeField(state, workers);
-                return state;
-            }
-            auto field = fv.BuildField(FlowLayout(settings));
+                        components += index(block.components.size());
+                    return EquationDofs::Coupled(
+                        equation.Schema(),
+                        fv.BuildField(FlowLayout(settings, components)),
+                        "equations");
+                }
+                Algebra::DofBundle fields(fv.Space());
+                for (const auto &block : equation.Schema().blocks)
+                    fields.Add(block.name,
+                               fv.BuildField(FlowLayout(
+                                   settings,
+                                   index(block.components.size()))));
+                return EquationDofs::Separate(equation.Schema(),
+                                              std::move(fields));
+            };
+            auto state = allocate();
             if (!initialConservative.empty())
-            {
-                auto state = EquationDofs::Coupled(equation.Schema(),
-                                                   std::move(field));
-                discrete.InitializeConservative(state, initialConservative);
-                discrete.InitializeField(state, workers);
-                return state;
-            }
-            auto primitive = settings.initialPrimitive;
-            if (settings.initialTemperature > 0)
-                primitive[4] = primitive[0] * equation.Gas().gasConstant *
-                               settings.initialTemperature;
-            auto state = EquationDofs::Coupled(equation.Schema(),
-                                               std::move(field));
-            discrete.Initialize(state, settings.initialProfile, primitive);
-            discrete.InitializeField(state, workers);
+                discrete.InitializeConservativeLocal(state,
+                                                     initialConservative);
+            else
+                discrete.InitializeConstantLocal(
+                    state, settings.initialPrimitive,
+                    settings.initialMassFractions,
+                    settings.initialTemperature, workers,
+                    settings.initialRANS);
+            discrete.InitializeFieldLocal(state, workers);
             return state;
         }
+        auto field = fv.BuildField(FlowLayout(settings));
+        if (!initialConservative.empty())
+        {
+            auto state = EquationDofs::Coupled(equation.Schema(),
+                                               std::move(field));
+            discrete.InitializeConservativeLocal(state, initialConservative);
+            discrete.InitializeFieldLocal(state, workers);
+            return state;
+        }
+        auto primitive = settings.initialPrimitive;
+        if (settings.initialTemperature > 0)
+            primitive[4] = primitive[0] * equation.Gas().gasConstant *
+                           settings.initialTemperature;
+        auto state = EquationDofs::Coupled(equation.Schema(),
+                                           std::move(field));
+        discrete.InitializeLocal(state, settings.initialProfile, primitive);
+        discrete.InitializeFieldLocal(state, workers);
+        return state;
+    }
+    namespace
+    {
         template <class Build>
         auto BuildObserved(Diagnostics::SetupProgress progress, std::string phase,
                            Build &&build) -> decltype(build())
         {
             auto setupStage = progress.Stage(std::move(phase));
             return build();
-        }
-        PreparedDomainGeometry WithWallDistance(PreparedDomainGeometry geometry,
-                                                const EquationSystem &equation, const DomainSettings &settings,
-                                                Diagnostics::SetupProgress progress)
-        {
-            if (!equation.HasRANS() || geometry.IsCartesian())
-                return geometry;
-            const auto comm = geometry.Communicator();
-            R::CommunicationDetail::AgreePolicy(comm, settings.implicit.collectiveChecks);
-            ssp<Geom::UnstructuredMesh> mesh;
-            R::CommunicationDetail::LocalStage(comm, settings.implicit.collectiveChecks, [&]
-                                               {
-                geometry.Validate();
-                mesh = geometry.UnstructuredOwner(); }, "invalid wall-distance source on another rank");
-            mesh = EnsureDomainWallDistance(std::move(mesh), settings, progress);
-            // Preserve the epoch's active projection when installing the
-            // nodal wall field on a migrated foreground.
-            if (geometry.Activity())
-                return PreparedDomainGeometry(std::move(mesh)).WithActivity(*geometry.Activity(), geometry.InterfaceZone());
-            return PrepareUnstructuredDomainGeometry(std::move(mesh), comm, settings.implicit.collectiveChecks);
         }
     }
 
@@ -129,14 +110,26 @@ namespace DNDS::Cauchy
         : DomainProblem(std::move(domainName), PrepareUnstructuredDomainGeometry(mesh, mesh ? mesh->getMPI().comm : MPI_COMM_NULL, settings.implicit.collectiveChecks), settings, time,
                         std::move(domainEquation), std::move(progress)) {}
 
+    namespace
+    {
+        PreparedDomainGeometry AdmitOne(PreparedDomainGeometry geometry, const EquationSystem &equation, const DomainSettings &settings,
+                                        const Diagnostics::SetupProgress &progress)
+        {
+            if (AdmitDomainActivity(MPIInfo(geometry.Communicator()), {{std::cref(geometry), equation.HasRANS(), settings.implicit.collectiveChecks}}))
+                EnsureDomainWallDistance(geometry.UnstructuredOwner(), settings, progress);
+            return geometry;
+        }
+    }
+
     DomainProblem::DomainProblem(std::string domainName, PreparedDomainGeometry geometry,
                                  const DomainSettings &settings, const TimeSettings &time,
-                                 EquationSystem domainEquation, Diagnostics::SetupProgress progress)
+                                 EquationSystem domainEquation, Diagnostics::SetupProgress progress,
+                                 std::shared_ptr<Runtime::CommunicationWorker> worker)
         : name(std::move(domainName)), equation(std::move(domainEquation)),
-          finiteVolume(WithWallDistance(std::move(geometry), equation, settings, progress),
-                       SpatialSettings(settings, time), equation, progress)
+          finiteVolume(AdmitOne(std::move(geometry), equation, settings, progress),
+                       SpatialSettings(settings, time), equation, progress, std::move(worker))
     {
-        ValidateDomainGeometry(finiteVolume, equation);
+        ValidateIndependentGeometry(finiteVolume, equation);
     }
 
     DomainState::DomainState(
@@ -152,9 +145,7 @@ namespace DNDS::Cauchy
           residual(BuildObserved(progress, "state/residual", [&]
                                  { return EquationDofOperations::NewVector(accepted); })),
           initial(BuildObserved(progress, "state/initial", [&]
-                                { return EquationDofOperations::NewVector(accepted); })),
-          reconstruction(BuildObserved(progress, "state/reconstruction", [&]
-                                       { return problem.finiteVolume.BuildReconstructionState(trial); }))
+                                { return EquationDofOperations::NewVector(accepted); }))
     {
         accepted.Fields().SetName(problem.name + "/accepted", DNDS_ALLOCATION_SITE());
         trial.Fields().SetName(problem.name + "/trial", DNDS_ALLOCATION_SITE());
@@ -166,8 +157,8 @@ namespace DNDS::Cauchy
         DomainProblem &problem, DomainState &state,
         const ExecutionSettings &settings,
         std::optional<Physics::Chemistry::ChemicalWorkerPool> workers,
-        Diagnostics::SetupProgress progress, bool alreadyPlaced)
-        : context(settings, std::move(workers))
+        Diagnostics::SetupProgress progress, bool alreadyPlaced, std::shared_ptr<RankExecution> rank)
+        : context(settings, std::move(workers), std::move(rank))
     {
         {
             auto placementStage = progress.Stage("device/place");
@@ -180,7 +171,9 @@ namespace DNDS::Cauchy
                 // This is an explicit setup transfer, never a loop fallback.
                 DNDS_check_throw_info(state.accepted.CoupledField().Owned().Layout().Kind() == R::RowLayoutKind::Table,
                                       "CUDA domain placement requires combined AoS state");
-                auto placed = problem.finiteVolume.Placed(where.device, where);
+                if (problem.finiteVolume.Settings().rankLocalLinear)
+                    problem.linearGeometry = std::make_shared<const RankLinearGeometry>(problem.finiteVolume);
+                auto placed = problem.finiteVolume.Placed(where.device, where, context.Rank());
                 auto field = placed.Metrics().BuildField(state.accepted.CoupledField().Owned().Layout(), where.device);
                 field.Owned().CopyFrom(state.accepted.CoupledField().Owned(), where).Wait();
                 auto accepted = EquationDofs::Coupled(problem.equation.Schema(), std::move(field), state.accepted.Fields().Name(0));
@@ -192,21 +185,19 @@ namespace DNDS::Cauchy
                 state.initial = EquationDofOperations::NewVector(state.accepted);
                 state.residual = EquationDofOperations::NewVector(state.accepted);
                 problem.finiteVolume = std::move(placed);
-                state.reconstruction = problem.finiteVolume.BuildReconstructionState(state.trial);
                 state.accepted.Fields().SetName(problem.name + "/accepted", DNDS_ALLOCATION_SITE());
                 state.trial.Fields().SetName(problem.name + "/trial", DNDS_ALLOCATION_SITE());
                 state.initial.Fields().SetName(problem.name + "/initial", DNDS_ALLOCATION_SITE());
                 state.residual.Fields().SetName(problem.name + "/residual", DNDS_ALLOCATION_SITE());
             }
         }
-        {
-            auto workspaceStage = progress.Stage("state/workspace");
-            const auto &statistics = problem.finiteVolume.Settings().statistics;
-            const bool captureBoundary = (statistics.enabled && statistics.boundary) ||
-                                         problem.finiteVolume.Settings().boundaryFacialFluxes ||
-                                         HasIntegratedBoundaries(problem.finiteVolume.Settings());
-            workspace = problem.finiteVolume.BuildWorkspace(state.trial, context.ChemicalWorkers(),
-                                                            FiniteVolume::WorkspaceOptions{FiniteVolume::RHSKernelPolicy::Auto, captureBoundary, true});
-        }
+    }
+
+    FiniteVolume::WorkspaceOptions DomainExecution::WorkspaceSettings(const DomainSettings &settings)
+    {
+        const auto &statistics = settings.statistics;
+        const bool captureBoundary = (statistics.enabled && statistics.boundary) ||
+                                     settings.boundaryFacialFluxes || HasIntegratedBoundaries(settings);
+        return FiniteVolume::WorkspaceOptions{FiniteVolume::RHSKernelPolicy::Auto, captureBoundary, true};
     }
 }

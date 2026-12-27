@@ -1,6 +1,8 @@
 #include "Cauchy/Discretization/FiniteVolume.hpp"
 #include "Cauchy/Discretization/FieldAllocationName.hpp"
+#include "Cauchy/Discretization/FiniteVolumeAuxiliaryInternal.hpp"
 #include "Cauchy/Discretization/FiniteVolumeWorkspaceInternal.hpp"
+#include "Cauchy/Discretization/SpatialPreparation.hpp"
 #include "Cauchy/Discretization/ViscousReconstruction.hpp"
 #include "Cauchy/Physics/CompactGradientCharacteristics.hpp"
 #include "Cauchy/State/EquationDofAlgebra.hpp"
@@ -10,6 +12,39 @@
 namespace DNDS::Cauchy
 {
     namespace R = Runtime;
+
+    bool SpatialPreparation::UsesMeanGradientHalo(const FiniteVolume &plan)
+    {
+        const auto &equation = plan.Equation();
+        return plan._data->fluxPolicy.UsesDESDissipation() ||
+               (equation.HasRANS() && equation.RANS().ComponentNumber() == 2);
+    }
+
+    namespace
+    {
+        /// Visit the same P1 roles in the same order for declaration and
+        /// attachment. Raw and limited arrays can alias, but their consumers
+        /// use different channels at distinct points in the spatial schedule.
+        template <class Visitor>
+        void VisitDirectGradientHalos(FiniteVolume::Workspace &work, Visitor &&visit)
+        {
+            if (!work.prepareP1)
+                return;
+            const auto &settings = work.owner->settings;
+            const auto &n = settings.numerics;
+            const bool limited = n.P1Limiter() != "none" || settings.PreparedP1Positivity();
+            const index flow = work.limitedVR ? work.boundary.LocateBlock("flow").physicalField : -1;
+            for (index i = 0; i < work.physicalFieldNumber; ++i)
+            {
+                if (limited && (n.P1UsesWBAP() || (i == flow && n.limitedVR.weakAlphaMax > 0)))
+                    visit(*work.fields[i].gradient, "cauchy-direct-gradient-input", work.directGradientInputHalo);
+                if (work.nativeDirectGradient || i == flow)
+                    visit(work.directGradients[i], "cauchy-direct-gradient", work.directGradientHalo);
+                if (work.nativeDirectGradient && !work.directViscousGradients.empty())
+                    visit(work.directViscousGradients[i], "cauchy-direct-unlimited-viscous-gradient", work.directViscousGradientHalo);
+            }
+        }
+    }
 
     std::vector<FiniteVolume::Workspace::Field> FiniteVolume::Workspace::BuildFields(const Data &data, const EquationDofs &state, bool meanOnly)
     {
@@ -150,6 +185,7 @@ namespace DNDS::Cauchy
                 state.ComponentNumber() == 5 && state.PhysicalFieldNumber() == 1)
             {
                 lowOrderResidual.emplace(EquationDofOperations::NewVector(state));
+                FiniteVolumeDetail::NameField(lowOrderResidual->PhysicalField(0), "Cauchy/workspace/lowOrderResidual/flow", DNDS_ALLOCATION_SITE());
                 lowOrderFaceFlux.emplace(R::RowLayout::Dense(owner->stencil.stencilFaces.RowCount(), state.ComponentNumber()), owner->metrics.Device());
             }
         }
@@ -208,7 +244,6 @@ namespace DNDS::Cauchy
         }
         if (numerics.reconstruction != "variational" || (meanOnly && owner->equation.HasRANS()) || prepareP1)
         {
-            const index lvrFlowField = limitedVR ? state.LocateBlock("flow").physicalField : -1;
             for (index iField = 0; iField < state.PhysicalFieldNumber(); ++iField)
             {
                 if (owner->settings.numerics.reconstruction == "constant" &&
@@ -228,21 +263,10 @@ namespace DNDS::Cauchy
                                                             state.PhysicalField(iField).Width() * owner->metrics.Dimension()),
                             owner->metrics.Device()));
                         FiniteVolumeDetail::NameField(directGradients.back(), "Cauchy/gradient/limited/" + state.Fields().Name(iField), DNDS_ALLOCATION_SITE());
-                        if (gradientWBAP || (iField == lvrFlowField && numerics.limitedVR.weakAlphaMax > 0))
-                            directGradientInputHalo.push_back(owner->BindHalo(
-                                *fields[iField].gradient, "cauchy-direct-gradient-input"));
                     }
-                    if (nativeDirectGradient || iField == lvrFlowField)
-                        directGradientHalo.push_back(owner->BindHalo(
-                            directGradients.back(), "cauchy-direct-gradient"));
                     if (nativeDirectGradient && owner->equation.Viscous() &&
                         FiniteVolumeDetail::UsesUnlimitedViscousReconstruction(owner->settings))
-                    {
                         directViscousGradients.push_back(*fields[iField].gradient);
-                        directViscousGradientHalo.push_back(owner->BindHalo(
-                            directViscousGradients.back(),
-                            "cauchy-direct-unlimited-viscous-gradient"));
-                    }
                 }
                 else if ((meanOnly || owner->settings.numerics.reconstruction == "constant") && fields[iField].gradient)
                     // P0/mean-only RANS sources use this same unlimited
@@ -280,8 +304,14 @@ namespace DNDS::Cauchy
             FiniteVolumeDetail::NameField(*primitiveGradient, "Cauchy/gradient/primitiveGradient", DNDS_ALLOCATION_SITE());
             primitiveBoundary->SetName("Cauchy/gradient/primitiveBoundary", DNDS_ALLOCATION_SITE());
             primitiveGradientExecution.emplace(owner->gradient.BuildWorkspace(5, {1}));
-            primitiveGradientHalo.emplace(owner->BindHalo(*primitiveGradient, "cauchy-primitive-gradient"));
         }
+        // SST and DES may need a gradient exchange even when no P1 field
+        // exists. Allocate it before the controller enumerates any routes.
+        const FiniteVolume plan(owner);
+        if (SpatialPreparation::UsesMeanGradientHalo(plan) ||
+            std::any_of(fields.begin(), fields.end(), [](const auto &field)
+                        { return bool(field.gradient); }))
+            plan.EnsureMeanGradientWorkspace(state, *this);
         BuildSourceSampling();
         BuildPreparationStatus();
         BuildCharacteristicStorage();
@@ -293,8 +323,42 @@ namespace DNDS::Cauchy
         if (nativeDirectGradient || ransFirst >= 0)
             directGradientPublications.resize(directGradients.size());
     }
-    void FiniteVolume::Workspace::BindHalos(EquationDofs &state)
+    void SpatialPreparation::CollectWorkspaceHalos(const FiniteVolume &plan, FiniteVolume::Workspace &work,
+                                                   std::vector<Halo> &slots)
     {
-        (void)state;
+        if (work.limitedVR)
+        {
+            slots.push_back({plan, work.limitedVR->branches});
+            slots.push_back({plan, work.limitedVR->seeds});
+            slots.push_back({plan, work.limitedVR->temporary});
+        }
+        VisitDirectGradientHalos(work, [&](CFV::FVField &field, const char *channel, auto &)
+                                 { slots.push_back({plan, field, channel}); });
+        if (work.primitiveGradient)
+            slots.push_back({plan, *work.primitiveGradient, "cauchy-primitive-gradient"});
+        if (UsesMeanGradientHalo(plan))
+            for (auto &field : work.meanGradients->fields)
+                slots.push_back({plan, field});
+    }
+
+    void SpatialPreparation::InstallWorkspaceHalos(FiniteVolume::Workspace &work,
+                                                   std::vector<R::TransferBinding> bindings)
+    {
+        size_t cursor = 0;
+        const auto take = [&]
+        {
+            DNDS_check_throw_info(cursor < bindings.size(), "missing spatial workspace binding");
+            return std::move(bindings[cursor++]);
+        };
+        if (work.limitedVR)
+            work.limiterRoutes.emplace(FiniteVolume::Workspace::LimiterRoutes{take(), take(), take()});
+        VisitDirectGradientHalos(work, [&](CFV::FVField &, const char *, auto &destination)
+                                 { destination.push_back(take()); });
+        if (work.primitiveGradient)
+            work.primitiveGradientHalo.emplace(take());
+        if (UsesMeanGradientHalo(FiniteVolume(work.owner)))
+            for (size_t i = 0; i < work.meanGradients->fields.size(); ++i)
+                work.meanGradients->_data->gradientHalo.push_back(take());
+        DNDS_check_throw_info(cursor == bindings.size(), "unexpected spatial workspace binding");
     }
 }

@@ -1,35 +1,51 @@
 #include "Geom/IO/NativeMeshOutput.hpp"
-#include "Geom/Transition/FieldTransfer.hpp"
+#include "Geom/Refinement/NativeMeshExtraction.hpp"
+#include "Geom/Setup/MeshCounts.hpp"
+#include "Geom/Setup/MeshRecords.hpp"
+#include "DNDS/Core/CommunicationAnnotations.hpp"
 #include "DNDS/Core/OMP.hpp"
 #include <iomanip>
+#include <map>
+#include <numeric>
 #include <sstream>
 
 namespace DNDS::Geom
 {
-    NativeMeshOutput NativeMeshOutput::Build(const UnstructuredMeshState &source, const MPIInfo &mpi)
+    /// One detached layout. Only remote point occurrences require a reply.
+    /// Nonperiodic volume connectivity already uses the source numbering.
+    struct NativeMeshOutput::Member : Setup::MeshMember
     {
-        // Output may use an isolated congruent communicator. Retain the
-        // source policy while constructing the context on the caller's comm.
-        auto context = std::make_shared<Runtime::CommunicationContext>(mpi.comm,
-                                                                       !source.PreparationCommunication() || source.PreparationCommunication()->ChecksCollectivePreflight());
-        NativeMeshOutput output;
-        std::optional<MeshReadAccess> retained;
-        std::optional<EntitySpace> nodes, cells;
-        Runtime::Array<uint8_t> ownedMask, ghostMask;
-        std::string signature;
-        FieldTransferDetail::LocalStage(mpi, context, [&]
-                                        {
+        const UnstructuredMeshState &source;
+        bool boundary;
+        MeshReadAccess read;
+        EntitySpace nodes;
+        NativeMeshOutput result;
+        std::vector<Setup::MeshRecord> outgoing, received;
+        // Each used point has its reference occurrence followed (after the
+        // reference block) by transformed occurrences in ascending image order.
+        std::vector<uint8_t> masks, images;
+        std::vector<index> reference, extra;
+        std::map<std::pair<index, uint8_t>, index> remote;
+
+        explicit Member(const Input &input)
+            : MeshMember(input.mpi), source(input.source), boundary(input.boundary),
+              read(source.Snapshot(Runtime::Device::Host()).AcquireRead()), nodes(source.Entities(EntityKind::Node))
+        {
             source.Validate();
-            retained.emplace(source.Snapshot(Runtime::Device::Host()).AcquireRead());
-            nodes.emplace(source.Entities(EntityKind::Node));
-            cells.emplace(source.Entities(EntityKind::Cell));
+        }
+
+        std::string Describe() const
+        {
+            const auto view = read.HostView();
             std::ostringstream inventory;
-            const auto view = retained->HostView();
-            inventory << source.MeshNamespace() << ':' << view.Dimension() << ':' << view.IsPeriodic();
-            for (const auto *space : {&*nodes, &*cells})
+            inventory << source.MeshNamespace() << ':' << view.Dimension() << ':' << view.IsPeriodic() << ':' << boundary;
+            for (auto kind : {EntityKind::Node, EntityKind::Cell, EntityKind::Bnd})
             {
-                EntitySpace::CheckCommunicator(space->_mpi.comm, mpi.comm);
-                for (auto count : space->_global->RLengths()) inventory << ':' << count;
+                const auto space = source.Entities(kind);
+                EntitySpace::CheckCommunicator(space._mpi.comm, mpi.comm);
+                for (auto count : space._global->RLengths())
+                    inventory << ':' << count;
+                inventory << '/';
             }
             if (view.IsPeriodic())
             {
@@ -37,174 +53,207 @@ namespace DNDS::Geom
                 const auto &periodic = view.Periodic();
                 for (int frame = 0; frame < 4; ++frame)
                 {
-                    for (int j = 0; j < 9; ++j) inventory << ':' << periodic.rotation[frame].map().data()[j];
-                    for (int j = 0; j < 3; ++j) inventory << ':' << periodic.translation[frame].map()[j] << ':' << periodic.rotationCenter[frame].map()[j];
+                    for (int j = 0; j < 9; ++j)
+                        inventory << ':' << periodic.rotation[frame].map().data()[j];
+                    for (int j = 0; j < 3; ++j)
+                        inventory << ':' << periodic.translation[frame].map()[j] << ':' << periodic.rotationCenter[frame].map()[j];
                 }
             }
-            signature = inventory.str();
-            DNDS_check_throw_info(signature.size() <= size_t(INT_MAX), "native output inventory exceeds MPI range"); });
-        int length = int(signature.size());
-        MPI_Bcast(&length, 1, MPI_INT, 0, mpi.comm);
-        std::string expected;
-        FieldTransferDetail::LocalStage(mpi, context, [&]
-                                        { expected = mpi.rank == 0 ? signature : std::string(size_t(length), '\0'); });
-        MPI_Bcast(expected.data(), length, MPI_CHAR, 0, mpi.comm);
-        FieldTransferDetail::LocalStage(mpi, context, [&]
-                                        {
-            DNDS_check_throw_info(signature == expected, "native output mesh identity, distribution or periodic frames differ between ranks");
-            const auto view = retained->HostView();
-            if (!view.IsPeriodic()) return;
-            ownedMask = Runtime::Array<uint8_t>(Runtime::RowLayout::Dense(size_t(nodes->NumOwned()), 1));
-            ghostMask = Runtime::Array<uint8_t>(Runtime::RowLayout::Dense(size_t(nodes->NumGhost()), 1));
-            auto owned = ownedMask.Write(), ghost = ghostMask.Write();
-            for (size_t row = 0; row < ownedMask.RowCount(); ++row) owned.View()(row, 0) = 1;
-            for (size_t row = 0; row < ghostMask.RowCount(); ++row) ghost.View()(row, 0) = 0;
-            for (index cell = 0; cell < cells->NumOwned(); ++cell)
-            {
-                    const auto cone = view.CellNodes(cell);
-                    const auto bits = view.CellNodePeriodicBits(cell);
-                    for (size_t slot = 0; slot < cone.size(); ++slot)
-                    {
-                        const auto node = cone[slot];
-                        DNDS_check_throw_info(node >= 0 && node < nodes->NumLocal() && uint8_t(bits[slot]) < 8,
-                                              "native output has unavailable node or invalid periodic image");
-                        auto &mask = node < nodes->NumOwned() ? owned.BorrowElement(size_t(node), 0) : ghost.BorrowElement(size_t(node - nodes->NumOwned()), 0);
-                        mask |= uint8_t(1u << uint8_t(bits[slot]));
-                    }
-                } });
-        const auto view = retained->HostView();
-        std::optional<Runtime::RowTransferPlan> route;
-        if (view.IsPeriodic())
-        {
-            std::vector<Runtime::RowRequest> requests;
-            FieldTransferDetail::LocalStage(mpi, context, [&]
-                                            {
-                for (index row = nodes->NumOwned(); row < nodes->NumLocal(); ++row)
-                {
-                    const auto global = nodes->LocalToGlobal(row);
-                    requests.push_back({nodes->Owner(global), nodes->OwnerLocalRow(global), row - nodes->NumOwned()});
-                } });
-            // Output may run on an isolated congruent communicator. The
-            // immutable maps describe rank/row addresses, not the MPI context.
-            route.emplace(context, size_t(nodes->NumOwned()), size_t(nodes->NumGhost()), requests);
-            Runtime::PayloadPlan reverse(route->Reverse(), ghostMask.Layout(), ownedMask.Layout(), Runtime::ElementSchema::Arithmetic<uint8_t>());
-            reverse.Bind(ghostMask, ownedMask, Runtime::Reducer::Builtin<uint8_t>(Runtime::Reduction::BitOr),
-                         Runtime::TransferTransport::Direct, {Runtime::TransferMode::Transient})
-                .Begin()
-                .Wait();
+            return inventory.str();
         }
-        index localNodes = nodes->NumOwned();
-        FieldTransferDetail::LocalStage(mpi, context, [&]
-                                        {
-            if (!view.IsPeriodic()) return;
-            auto mask = ownedMask.Read();
-            for (size_t row = 0; row < ownedMask.RowCount(); ++row)
-                for (uint8_t image = 1; image < 8; ++image)
-                    if (mask.View()(row, 0) & (1u << image)) localNodes = CheckedSize::Add(localNodes, index(1)); });
-        auto points = EntitySpace::CreateOwned(EntityKind::Node, mpi, localNodes);
-        index pointOffset = 0;
-        MPI_Exscan(&localNodes, &pointOffset, 1, DNDS_MPI_INDEX, MPI_SUM, mpi.comm);
-        if (mpi.rank == 0)
-            pointOffset = 0;
-        output.nodeOffset = pointOffset;
-        output.globalNodes = points.NumGlobal();
-        output.globalCells = cells->NumGlobal();
-        index localCells = cells->NumOwned();
-        MPI_Exscan(&localCells, &output.cellOffset, 1, DNDS_MPI_INDEX, MPI_SUM, mpi.comm);
-        if (mpi.rank == 0)
-            output.cellOffset = 0;
-        Runtime::Array<index> labels, ghostLabels;
-        FieldTransferDetail::LocalStage(mpi, context, [&]
-                                        {
-            output.coordinates = Runtime::Array<real>(Runtime::RowLayout::Dense(size_t(localNodes), 3));
-            output.pointSourceRows.resize(size_t(localNodes));
-            if (!view.IsPeriodic())
-            {
-                auto coordinates = output.coordinates.Write();
-                const auto values = coordinates.View();
-                OMP::ForSetupRows(0, nodes->NumOwned(), [&](index row)
+
+        DNDS_LOCAL_OPERATOR void Select()
+        {
+            const auto view = read.HostView();
+            const bool periodic = view.IsPeriodic();
+            const bool compact = boundary || periodic;
+            const auto numbering = nodes.ReadNumbering();
+            NativeMeshExtraction::BoundaryCones surface;
+            if (boundary)
+                surface = NativeMeshExtraction::PhysicalBoundary(source, view);
+            const auto count = boundary ? surface.boundaries.size() : size_t(source.NumOwned(EntityKind::Cell));
+            result.types.resize(count);
+            result.offsets.resize(count + 1);
+            const auto element = [&](size_t row)
+            { return boundary ? view.GetBndElement(index(surface.boundaries[row])) : view.GetCellElement(index(row)); };
+            for (size_t row = 0; row < count; ++row)
+                Elem::DispatchElementType(element(row).type, [&](auto traits)
+                                          {
+                    using T = decltype(traits);
+                    result.types[row] = T::vtkCellType;
+                    result.offsets[row + 1] = CheckedSize::Add(result.offsets[row], index(T::vtkNodeOrder.size())); });
+            result.connectivity.resize(result.offsets.back());
+            if (compact)
+                images.resize(result.connectivity.size());
+            OMP::ForSetupRows(0, index(count), [&](index i)
+                              {
+                const auto row = size_t(i);
+                Elem::DispatchElementType(element(row).type, [&](auto traits)
                 {
-                    output.pointSourceRows[size_t(row)] = row;
-                    for (size_t component = 0; component < 3; ++component)
-                        values(size_t(row), component) = view.Coord(row)[component];
-                });
+                    using T = decltype(traits);
+                    for (size_t j = 0; j < T::vtkNodeOrder.size(); ++j)
+                    {
+                        const auto a = T::vtkNodeOrder[j];
+                        const auto k = size_t(result.offsets[row]) + j;
+                        result.connectivity[k] = boundary ? surface.nodes[row].at(a) : numbering.LocalToGlobal(view.CellNodes(i)[a]);
+                        if (periodic)
+                            images[k] = uint8_t(boundary ? surface.images[row].at(a) : view.CellNodePeriodicBits(i)[a]);
+                    }
+                }); });
+            if (!compact)
+                return;
+            masks.assign(size_t(nodes.NumOwned()), boundary ? 0 : 1);
+            for (size_t k = 0; k < images.size(); ++k)
+            {
+                const auto global = result.connectivity[k];
+                const auto image = images[k];
+                DNDS_check_throw_info(image < 8, "invalid periodic image in output");
+                const auto [peer, row] = numbering.OwnerRow(global);
+                if (peer == mpi.rank)
+                    masks.at(row) |= uint8_t(1u | (1u << image));
+                else if (remote.emplace(std::make_pair(global, image), UnInitIndex).second)
+                    outgoing.push_back({peer, global, image});
+            }
+        }
+
+        DNDS_LOCAL_OPERATOR void Count()
+        {
+            if (!boundary && !read.HostView().IsPeriodic())
+            {
+                result.pointSourceRows.resize(nodes.NumOwned());
+                std::iota(result.pointSourceRows.begin(), result.pointSourceRows.end(), index(0));
                 return;
             }
-            labels = Runtime::Array<index>(Runtime::RowLayout::Dense(size_t(nodes->NumOwned()), 8));
-            ghostLabels = Runtime::Array<index>(Runtime::RowLayout::Dense(size_t(nodes->NumGhost()), 8));
-            auto mask = ownedMask.Read();
-            auto write = labels.Write();
-            auto coordinates = output.coordinates.Write();
-            index nextImage = nodes->NumOwned();
-            for (index row = 0; row < nodes->NumOwned(); ++row)
-                for (uint8_t image = 0; image < 8; ++image)
-                {
-                    auto &label = write.BorrowElement(size_t(row), image);
-                    label = UnInitIndex;
-                    if (!(mask.View()(size_t(row), 0) & (1u << image))) continue;
-                    const auto destination = image == 0 ? row : nextImage++;
-                    label = pointOffset + destination;
-                    output.pointSourceRows[size_t(destination)] = row;
-                    const tPoint point = image == 0 ? tPoint(view.Coord(row)) : view.Periodic().GetCoordByBits(view.Coord(row), NodePeriodicBits{image});
-                    for (size_t component = 0; component < 3; ++component) coordinates.View()(size_t(destination), component) = point[component];
-                }
-            DNDS_check_throw_info(nextImage == localNodes, "native output periodic point count mismatch"); });
-        if (view.IsPeriodic())
-        {
-            Runtime::PayloadPlan(*route, labels.Layout(), ghostLabels.Layout(), Runtime::ElementSchema::Arithmetic<index>())
-                .Bind(labels, ghostLabels, Runtime::TransferTransport::Direct, {Runtime::TransferMode::Transient})
-                .Begin()
-                .Wait();
-        }
-        FieldTransferDetail::LocalStage(mpi, context, [&]
-                                        {
-            auto owned = labels.Read(), ghost = ghostLabels.Read();
-            const auto ownedLabels = owned.View(), ghostImageLabels = ghost.View();
-            const auto numbering = nodes->ReadNumbering();
-            // Freeze each cell's output extent before filling disjoint spans.
-            // This avoids two temporary vectors and a growing insert per cell.
-            output.offsets.resize(size_t(localCells) + 1);
-            output.types.resize(size_t(localCells));
-            output.offsets[0] = 0;
-            for (index cell = 0; cell < localCells; ++cell)
+            const auto numbering = nodes.ReadNumbering();
+            for (const auto &request : received)
             {
-                Elem::DispatchElementType(view.GetCellElement(cell).type, [&](auto traits)
-                {
-                    using T = decltype(traits);
-                    output.types[size_t(cell)] = T::vtkCellType;
-                    output.offsets[size_t(cell) + 1] = CheckedSize::Add(output.offsets[size_t(cell)], index(T::vtkNodeOrder.size()));
-                });
+                const auto [owner, row] = numbering.OwnerRow(request.key);
+                DNDS_check_throw_info(owner == mpi.rank && request.value >= 0 && request.value < 8, "invalid point request");
+                masks.at(row) |= uint8_t(1u | (1u << request.value));
             }
-            output.connectivity.resize(size_t(output.offsets.back()));
-            OMP::ForSetupRows(0, localCells, [&](index cell)
-            {
-                const auto cone = view.CellNodes(cell);
-                Elem::DispatchElementType(view.GetCellElement(cell).type, [&](auto traits)
+            reference.assign(masks.size(), UnInitIndex);
+            extra.resize(masks.size());
+            for (size_t node = 0; node < masks.size(); ++node)
+                if (masks[node])
                 {
-                    using T = decltype(traits);
-                    for (size_t i = 0; i < T::vtkNodeOrder.size(); ++i)
+                    reference[node] = index(result.pointSourceRows.size());
+                    result.pointSourceRows.push_back(index(node));
+                }
+            for (size_t node = 0; node < masks.size(); ++node)
+            {
+                extra[node] = index(result.pointSourceRows.size());
+                for (unsigned image = 1; image < 8; ++image)
+                    if (masks[node] & (1u << image))
+                        result.pointSourceRows.push_back(index(node));
+            }
+        }
+
+        index Label(index global, uint8_t image) const
+        {
+            const auto row = nodes.OwnerLocalRow(global);
+            DNDS_check_throw_info(masks.at(row) & (1u << image), "unrequested output point");
+            index label = image ? extra[row] : reference[row];
+            for (unsigned bit = 1; bit < image; ++bit)
+                label += (masks[row] >> bit) & 1;
+            return result.nodeOffset + label;
+        }
+
+        DNDS_LOCAL_OPERATOR void Publish(const Setup::MeshCounts<3> &counts)
+        {
+            const auto [base, total] = counts.Prefix(*this);
+            result.nodeOffset = base[0];
+            result.cellOffset = base[1];
+            result.globalNodes = total[0];
+            result.globalCells = total[1];
+            result.globalConnectivity = total[2];
+            for (auto &offset : result.offsets)
+                offset += base[2];
+            const auto view = read.HostView();
+            result.coordinates = Runtime::Array<real>(Runtime::RowLayout::Dense(index(result.pointSourceRows.size()), 3));
+            auto write = result.coordinates.Write();
+            const auto values = write.View<Runtime::FixedRows<3>>();
+            OMP::ForSetupRows(0, nodes.NumOwned(), [&](index node)
+                              {
+                if (!masks.empty() && !masks[node]) return;
+                const auto row = masks.empty() ? node : reference[node];
+                const auto &coord = view.Coord(node);
+                for (int j = 0; j < 3; ++j)
+                    values(row,j) = coord[j];
+                if (!view.IsPeriodic()) return;
+                auto destination = extra[node];
+                for (uint8_t image = 1; image < 8; ++image)
+                    if (masks[node] & (1u << image))
                     {
-                        const auto slot = T::vtkNodeOrder[i];
-                        const auto node = cone[slot];
-                        index global;
-                        if (!view.IsPeriodic()) global = numbering.LocalToGlobal(node);
-                        else
-                        {
-                            const auto image = uint8_t(view.CellNodePeriodicBits(cell)[slot]);
-                            global = node < nodes->NumOwned() ? ownedLabels(size_t(node), image) : ghostImageLabels(size_t(node - nodes->NumOwned()), image);
-                            DNDS_check_throw_info(global >= 0 && global < output.globalNodes, "native output image label unavailable");
-                        }
-                        output.connectivity[size_t(output.offsets[size_t(cell)]) + i] = global;
+                        const auto p = view.Periodic().GetCoordByBits(coord, NodePeriodicBits{image});
+                        for (int j = 0; j < 3; ++j) values(destination,j) = p[j];
+                        ++destination;
+                    } });
+            for (const auto &request : received)
+                outgoing.push_back({request.peer, request.key, Label(request.key, uint8_t(request.value))});
+            // Replies are returned in request order within each peer.
+            received.clear();
+        }
+
+        DNDS_LOCAL_OPERATOR void Finish(const Setup::MeshCounts<3> &)
+        {
+            if (!boundary && !read.HostView().IsPeriodic())
+                return;
+            // A global node can have several remote images. Reconstruct
+            // the unique request order from first occurrences.
+            std::vector<size_t> next(mpi.size);
+            std::vector<std::vector<Setup::MeshRecord>> replies(mpi.size);
+            for (const auto &row : received)
+                replies.at(row.peer).push_back(row);
+            const auto numbering = nodes.ReadNumbering();
+            for (size_t k = 0; k < images.size(); ++k)
+            {
+                auto &global = result.connectivity[k];
+                const auto [owner, row] = numbering.OwnerRow(global);
+                const auto image = images[k];
+                if (owner == mpi.rank)
+                    global = Label(global, image);
+                else
+                {
+                    auto &label = remote.at({global, image});
+                    if (label == UnInitIndex)
+                    {
+                        const auto &reply = replies[owner].at(next[owner]++);
+                        DNDS_check_throw_info(reply.key == global && reply.value >= 0 && reply.value < result.globalNodes, "invalid output label");
+                        label = reply.value;
                     }
-                });
-            }); });
-        index count = index(output.connectivity.size()), prefix = 0;
-        MPI_Exscan(&count, &prefix, 1, DNDS_MPI_INDEX, MPI_SUM, mpi.comm);
-        if (mpi.rank == 0)
-            prefix = 0;
-        MPI_Allreduce(&count, &output.globalConnectivity, 1, DNDS_MPI_INDEX, MPI_SUM, mpi.comm);
-        for (auto &offset : output.offsets)
-            offset += prefix;
-        return output;
+                    global = label;
+                }
+            }
+            for (int peer = 0; peer < mpi.size; ++peer)
+                DNDS_check_throw_info(next[peer] == replies[peer].size(), "unused output label");
+        }
+    };
+
+    std::vector<std::optional<NativeMeshOutput>> NativeMeshOutput::BuildBatch(
+        const MPIInfo &control, const std::shared_ptr<Runtime::CommunicationContext> &context,
+        const std::vector<std::optional<Input>> &inputs)
+    {
+        Setup::MeshGroup<Member> batch(control, context, inputs);
+        using Records = Setup::MeshRecords<Member>;
+        using Requests = Setup::MeshPhase<&Member::Select, Records, &Member::Count>;
+        Setup::RunMeshPhases<Requests>(batch);
+        Setup::MeshCounts<3> counts(batch, [](const Member &m)
+                                    { return std::array<index, 3>{index(m.result.pointSourceRows.size()), index(m.result.types.size()), index(m.result.connectivity.size())}; });
+        using Replies = Setup::MeshPhase<&Member::Publish, Records, &Member::Finish>;
+        Setup::RunMeshPhases<Replies>(batch, counts);
+        std::vector<std::optional<NativeMeshOutput>> results;
+        MPI::LocalStage(control, [&]
+                        {
+            results.resize(inputs.size());
+            for (Member &member : batch.members)
+                results[member.slot].emplace(std::move(member.result)); });
+        return results;
+    }
+
+    NativeMeshOutput NativeMeshOutput::Build(const UnstructuredMeshState &source, const MPIInfo &mpi)
+    {
+        auto context = Runtime::CommunicationContext::Duplicate(mpi.comm, !source.PreparationCommunication() ||
+                                                                              source.PreparationCommunication()->ChecksCollectivePreflight());
+        return std::move(*BuildBatch(mpi, context, {Input{source, mpi}}).front());
     }
 }

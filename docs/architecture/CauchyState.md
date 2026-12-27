@@ -1023,7 +1023,9 @@ the corresponding outward normal. No per-cell Cartesian metric arrays are
 introduced by boundary or derived-property preparation. The selected
 equation and mesh mode determine which source and wall-distance operators
 are available. For [fitted RANS](../guides/cauchy_multidomain.md#equation-fields-and-interface-reconstruction)
-the Cartesian wall search includes posed FG no-slip facets at assembly.
+the Cartesian mesh samples posed FG no-slip fields on the material
+overlay. Uncovered sites use the finite no-wall limit. No second wall
+geometry search runs during interval updates.
 
 Focused MPI tests cover all three layouts, tile crossings, empty owners,
 direct halo overlap, exact field/segment oracles, rejected bindings and failed

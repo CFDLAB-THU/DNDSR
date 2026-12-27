@@ -52,6 +52,12 @@ cross-rank continuity, complete root coverage and matching codec/generation.
 The retained publication pins storage; shallow Array aliases cannot mutate it.
 `Uniform` constructs only the caller's share of a uniform level.
 
+Native leaf keys use `FixedRows<d+1,d+1>`. The host-only
+`FromOwnedArray` entry also accepts an external table with extra physical
+pitch. It pins that table in place and retains its original stride.
+[Cartesian numerical views](CartesianTreeMesh.md#storage-of-geometry-and-topology)
+always publish compact keys for their own material and projected row spaces.
+
 The replicated directory contains P+1 cut codes and O(P) rank extents/counts.
 `LocateLeaves` uses half-open integer point ownership. `IntersectBoxes` uses
 closed lattice boxes, including edge/corner contacts and the root boundary.

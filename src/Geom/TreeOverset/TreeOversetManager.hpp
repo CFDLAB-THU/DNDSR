@@ -1,7 +1,6 @@
 #pragma once
 
-#include "UnifiedPartition.hpp"
-#include "NativeMigration.hpp"
+#include "UnifiedMigration.hpp"
 #include "MotionInterval.hpp"
 #include "Geom/Cartesian/CartesianCellSpace.hpp"
 #include "Geom/Cartesian/DistributedSizeField.hpp"
@@ -37,10 +36,18 @@ namespace DNDS::Geom::TreeOverset
         bool eagerPartition = false;
         /// Request weighted cuts at initial setup even when current loads meet the targets.
         bool forceInitialPartition = false;
+        /// Independently request weighted cuts at every accepted successor.
+        bool forceIntervalPartition = false;
     };
 
-    /// Supplied world-space size support at a stationary update. The caller
-    /// includes every relevant FG/primitive contribution, with its error/padding.
+    struct ForegroundSizing
+    {
+        real multiplier = 1, extraPadding = 0;
+        /// Optional scalar companion registered on the native FG cell space.
+        std::string cellField;
+    };
+
+    /// Simultaneous upper bounds at a stationary update.
     struct BackgroundSizeUpdate
     {
         std::vector<Cartesian::SizeContribution> owned;
@@ -49,14 +56,17 @@ namespace DNDS::Geom::TreeOverset
         Cartesian::SizeUpdateSettings settings;
         /// Bind to the current epoch's Publication() and BackgroundCells().
         std::optional<Cartesian::AdaptationRequests> requests;
-        /// An analytic field available on every rank replaces distributed
-        /// support boxes and explicit cell requests.
+        /// Analytical sizing exclusions affect only this channel.
         std::variant<std::monostate, Cartesian::SizeField<2>, Cartesian::SizeField<3>> field;
+        /// Empty disables native sizing. Otherwise one policy per FG, even
+        /// on ranks which own none of its cells.
+        std::vector<ForegroundSizing> foreground;
     };
 
     struct OversetUpdateCounters
     {
         uint64_t assemblies = 0, migratedForegroundCells = 0;
+        bool forced = false, changedCuts = false, adapted = false;
         std::vector<OverlayCounters> overlays;
         std::vector<AssemblyCounters> assemblyPasses;
         std::vector<PartitionCounters> partitionPasses;
@@ -105,6 +115,7 @@ namespace DNDS::Geom::TreeOverset
             OversetSettings settings;
             std::vector<NativeForeground> foreground;
             std::vector<std::optional<ForegroundSnapshot>> snapshots;
+            bool foregroundIdsVerified = false;
             Assembly<dim> assembly;
             MotionInterval<dim> interval;
             Cartesian::CartesianTreeMesh<dim> cartesian;
@@ -202,6 +213,7 @@ namespace DNDS::Geom::TreeOverset
             std::shared_ptr<const EpochState> _source;
             std::shared_ptr<const void> _sourceConsumer, _consumer;
             std::shared_ptr<EpochState> _candidate;
+            std::vector<Runtime::RowTransferPlan> _foregroundMigration;
             std::vector<std::function<void()>> _sourceGuards, _candidateGuards;
             std::function<void()> _consumerValidation;
             bool _terminal = false;
@@ -216,6 +228,13 @@ namespace DNDS::Geom::TreeOverset
             /// Only destruction is supported on the moved-from handle.
             PreparedOversetUpdate(PreparedOversetUpdate &&) noexcept = default;
             PreparedOversetUpdate &operator=(PreparedOversetUpdate &&) = delete;
+            /// Empty for retained ownership. The candidate's recut routes
+            /// are needed only until the consumer finishes preparing remap.
+            const std::vector<Runtime::RowTransferPlan> &ForegroundMigration() const
+            {
+                DNDS_check_throw_info(!_terminal && _candidate, "overset update is not pending");
+                return _foregroundMigration;
+            }
             AssemblyEpoch Candidate() const
             {
                 DNDS_check_throw_info(!_terminal && _candidate, "overset update is not pending");
@@ -274,6 +293,7 @@ namespace DNDS::Geom::TreeOverset
                 // schema/field checks and cross-rank readiness precede it.
                 destination->current = std::move(publication);
                 _terminal = true;
+                _foregroundMigration.clear();
                 return AssemblyEpoch(_candidate, _consumer);
             }
             void Discard()
@@ -283,6 +303,7 @@ namespace DNDS::Geom::TreeOverset
                                      { DNDS_check_throw_info(!_terminal, "overset update is already terminal"); });
                 _terminal = true;
                 _candidate.reset();
+                _foregroundMigration.clear();
                 _consumer.reset();
                 _consumerValidation = {};
                 _sourceGuards.clear();
@@ -414,7 +435,8 @@ namespace DNDS::Geom::TreeOverset
                     DNDS_check_throw_info(settings.backgroundZones.size() == zones.size(), "expected one zone per BG root side");
                     std::copy(settings.backgroundZones.begin(), settings.backgroundZones.end(), zones.begin());
                 } });
-            Setup::AgreeControl(context, std::array<uint64_t, 11>{id, periodic.Mask(), beginTime, endTime, foreground.size(), size.has_value(),
+            Setup::AgreeControl(context, std::array<uint64_t, 13>{id, periodic.Mask(), beginTime, endTime, foreground.size(), size.has_value(),
+                                                                  size ? size->foreground.size() : 0, size && size->requests.has_value(),
                                                                   size ? size->field.index() : 0,
                                                                   uint64_t(settings.ghostLayers), bool(checkpoint), uint64_t(settings.margins.foregroundPolicy),
                                                                   size ? uint64_t(size->settings.balanceMode) : 0});
@@ -426,10 +448,11 @@ namespace DNDS::Geom::TreeOverset
                                       "overset domain/margin/ghost contract mismatch");
                 if (source) source->Validate();
                 if (size && size->field.index())
-                    DNDS_check_throw_info(size->owned.empty() && !size->requests &&
-                                              std::holds_alternative<Cartesian::SizeField<dim>>(size->field) &&
+                    DNDS_check_throw_info(std::holds_alternative<Cartesian::SizeField<dim>>(size->field) &&
                                               bool(std::get<Cartesian::SizeField<dim>>(size->field)),
-                                          "analytic sizing requires matching dimension and no distributed requests");
+                                          "analytic sizing requires matching dimension");
+                if (size && !size->foreground.empty())
+                    DNDS_check_throw_info(size->foreground.size() == foreground.size(), "expected one size policy per foreground");
                 if (size && size->requests)
                 {
                     DNDS_check_throw_info(source, "owned BG requests require a committed source epoch");
@@ -438,7 +461,8 @@ namespace DNDS::Geom::TreeOverset
                 settings.margins.Validate();
                 prepared._sourceGuards = Guards(foreground);
                 for (const auto &cell : solid) DNDS_check_throw_info(cell.role == MaterialRole::Solid, "solid input contains FG records");
-                if (poses.empty()) poses.resize(foreground.size()); });
+                if (poses.empty()) poses.resize(foreground.size());
+                DNDS_check_throw_info(poses.size() == foreground.size(), "expected one initial pose per foreground"); });
             auto check = [&](const char *phase)
             {
                 context->LocalStage([&]
@@ -446,44 +470,105 @@ namespace DNDS::Geom::TreeOverset
             };
             auto capture = [&]
             {
-                std::vector<std::optional<ForegroundSnapshot>> result(foreground.size());
-                for (size_t body = 0; body < foreground.size(); ++body)
-                {
-                    auto &fg = foreground[body];
-                    (void)NativeDomainRanks(context, body, fg.mesh);
-                    Setup::AgreeControl(context, std::array<uint64_t, 1>{fg.fieldVersion});
-                    Setup::AgreeControl(context, fg.distanceField);
-                    Setup::AgreeControl(context, fg.interpolationErrorField);
-                    std::shared_ptr<EntityField<real>> distance, error;
-                    context->LocalStage([&]
-                                        {
-                        if (fg.mesh)
+                std::vector<ForegroundSnapshot::Input> slots;
+                context->LocalStage([&]
+                                    {
+                    slots.reserve(foreground.size());
+                    for(size_t body=0;body<foreground.size();++body)
+                    {
+                        const auto &fg = foreground[body];
+                        ForegroundSnapshot::Input slot{fg.mesh.get(), uint32_t(body), nullptr, nullptr, fg.fieldVersion,
+                                                        fg.distanceField, fg.interpolationErrorField};
+                        if(fg.mesh)
                         {
-                            distance = fg.fields.Get<real>(*fg.mesh, fg.distanceField);
-                            error = fg.fields.Get<real>(*fg.mesh, fg.interpolationErrorField);
+                            // The registered bundle retains both fields through the batch.
+                            slot.distance = fg.fields.Get<real>(*fg.mesh,fg.distanceField).get();
+                            slot.error = fg.fields.Get<real>(*fg.mesh,fg.interpolationErrorField).get();
                         }
-                        else DNDS_check_throw_info(fg.fields.Size() == 0, "absent FG domain supplied fields"); });
-                    RunForegroundDomain(context, bool(fg.mesh), [&]
-                                        { result[body] = ForegroundSnapshot::Capture(*fg.mesh, uint32_t(body), *distance, *error, fg.fieldVersion); }, "another FG domain failed capture");
-                }
-                return result;
+                        else DNDS_check_throw_info(fg.fields.Size() == 0, "absent FG domain supplied fields");
+                        slots.push_back(std::move(slot));
+                    } });
+                return ForegroundSnapshot::CaptureBatch(context, slots);
             };
             auto snapshots = capture();
             check("captured");
+            // Native publication may only have checked ghost IDs. Do the
+            // global check once for an advancing group, including on resume.
+            if (source && !source->foregroundIdsVerified && !foreground.empty())
+                HandoffDetail::ValidateIdentities(context, source->assembly.Overlay().Owned());
             OversetUpdateCounters counters;
             const bool needsEdgeBalance = dim == 3 && settings.margins.foregroundPolicy != ForegroundPolicy::Staircase;
             if (size)
             {
+                const auto generation = tree.Generation();
+                const auto start = std::chrono::steady_clock::now();
                 auto sizing = size->settings;
                 if (needsEdgeBalance && sizing.balanceMode == DyadicTree::BalanceMode::Face)
                     sizing.balanceMode = DyadicTree::BalanceMode::FaceEdge;
-                if (auto *field = std::get_if<Cartesian::SizeField<dim>>(&size->field))
+                const auto *field = std::get_if<Cartesian::SizeField<dim>>(&size->field);
+                const bool onlyAnalytic = field && size->foreground.empty() && !size->requests &&
+                                          !MPI::AllreduceValue<MPI::Reduction::Max>(int(!size->owned.empty()), context->Communicator());
+                if (onlyAnalytic)
+                {
                     tree = Cartesian::PrepareSizeUpdate<dim>(tree, root, *field, size->version, sizing, {}, &counters.size.tree,
                                                              {}, {}, nullptr, periodic);
+                }
                 else
-                    tree = Cartesian::PrepareDistributedSizeUpdate(tree, root, size->owned, size->backgroundCap,
-                                                                   size->version, sizing, &counters.size, {},
-                                                                   size->requests ? &*size->requests : nullptr, source, periodic);
+                {
+                    std::vector<Cartesian::SizeContribution> owned;
+                    std::string descriptor;
+                    context->LocalStage([&]
+                                        {
+                        owned = size->owned;
+                        for (size_t body = 0; body < size->foreground.size(); ++body)
+                        {
+                            const auto &policy = size->foreground[body];
+                            descriptor += std::to_string(policy.cellField.size()) + "/" + policy.cellField;
+                            for (auto bits : {Cartesian::SizeDetail::Bits(policy.multiplier),
+                                              Cartesian::SizeDetail::Bits(policy.extraPadding),
+                                              Cartesian::SizeDetail::Bits(settings.margins.displacement[body])})
+                                descriptor += "/" + std::to_string(bits);
+                            descriptor += ";";
+                        } });
+                    Setup::AgreeControl(context, descriptor);
+                    context->LocalStage([&]
+                                        {
+                        for (size_t body = 0; body < size->foreground.size(); ++body)
+                        {
+                            const auto &policy = size->foreground[body];
+                            DNDS_check_throw_info(std::isfinite(policy.multiplier) && policy.multiplier > 0 &&
+                                                  std::isfinite(policy.extraPadding) && policy.extraPadding >= 0, "invalid FG sizing policy");
+                            if (!snapshots[body]) continue;
+                            const auto &snapshot = *snapshots[body];
+                            const auto &fg = foreground[body];
+                            const auto field = policy.cellField.empty() ? nullptr : fg.fields.Get<real>(*fg.mesh, policy.cellField);
+                            const auto values = field ? std::make_optional(field->Read(snapshot.cellSpace)) : std::nullopt;
+                            const auto padding = ElementsGeometry::NonnegativeSumUpper(policy.extraPadding, settings.margins.displacement[body]);
+                            const Cartesian::MeshSizeSource spec{poses[body], policy.multiplier, padding};
+                            owned.reserve(owned.size() + snapshot.cells.size());
+                            for (size_t row = 0; row < snapshot.cells.size(); ++row)
+                            {
+                                std::optional<real> cap;
+                                if (values)
+                                {
+                                    const auto entry = values->BorrowRow(row);
+                                    DNDS_check_throw_info(entry.size() == 1, "expected one scalar FG cell size");
+                                    cap = entry[0];
+                                }
+                                auto sourceCap=Cartesian::P1SizeContribution(snapshot.cells[row].Geometry(), spec, cap);
+                                sourceCap.requireContained=true;
+                                sourceCap.persistentCell=snapshot.cells[row].persistentId;
+                                sourceCap.source=int(body);
+                                owned.push_back(std::move(sourceCap));
+                            }
+                        } });
+                    tree = Cartesian::PrepareDistributedSizeUpdate<dim>(tree, root, owned, size->backgroundCap,
+                                                                        size->version, sizing, &counters.size, {},
+                                                                        size->requests ? &*size->requests : nullptr, source, periodic,
+                                                                        field ? *field : Cartesian::SizeField<dim>{}, false);
+                }
+                counters.adapted = tree.Generation() != generation;
+                counters.size.elapsedSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
             }
             // A retained publication already passed admission. Check initial
             // and adapted octrees before building material support or traces.
@@ -507,7 +592,8 @@ namespace DNDS::Geom::TreeOverset
                 auto overlay = SpatialOverlay<dim>::Build(tree, root, std::move(material), padding, id + 1, poses, settings.geometry);
                 check("overlay");
                 auto result = Assembly<dim>::Prepare(std::move(overlay), settings.margins, checkpoint, source ? &source->assembly : nullptr, true,
-                                                     resume ? resume->masks : typename Assembly<dim>::RestoreMask{});
+                                                     resume ? resume->masks : typename Assembly<dim>::RestoreMask{},
+                                                     prepared._foregroundMigration);
                 counters.overlays.push_back(result.Overlay().Counters());
                 counters.assemblyPasses.push_back(result.Counters());
                 return result;
@@ -516,16 +602,17 @@ namespace DNDS::Geom::TreeOverset
             auto interval = MotionInterval<dim>::Admit(assembly, motion, beginTime, endTime);
             check("motion-admitted");
             settings.partition.Agree(context);
-            const bool force = !source && settings.forceInitialPartition;
+            const bool force = !resume && (source ? settings.forceIntervalPartition : settings.forceInitialPartition);
+            counters.forced = force;
             Setup::AgreeControl(context, std::array<uint64_t, 3>{uint64_t(settings.cutRule), settings.eagerPartition, force});
             const auto proposal = UnifiedPartition<dim>::Prepare(assembly, settings.weights, true, settings.cutRule,
                                                                  [&](const PlacementMetrics &current)
                                                                  {
-                                                                     return force || settings.eagerPartition ||
-                                                                            settings.partition.AssessCurrent(current, id, last).reason == PartitionReason::Requested;
+                                                                     return !resume && (force || settings.eagerPartition ||
+                                                                                        settings.partition.AssessCurrent(current, id, last).reason == PartitionReason::Requested);
                                                                  });
             counters.partitionPasses.push_back(proposal.Counters());
-            const auto decision = proposal.Decide(settings.partition, id, last, force);
+            const auto decision = resume ? PartitionDecision{} : proposal.Decide(settings.partition, id, last, force);
             check("placement-evaluated");
             context->Preflight(decision.action != PartitionAction::Reject, "overset proposal rejected by the configured placement policy");
             check("selected");
@@ -534,19 +621,30 @@ namespace DNDS::Geom::TreeOverset
             const auto beforeRepartition = tree;
             if (decision.action == PartitionAction::Repartition)
             {
+                counters.changedCuts = tree.Directory().Cuts() != proposal.Cuts();
+                std::vector<std::vector<int>> targets(foreground.size());
+                std::vector<NativeMigrationInput> requests;
+                context->LocalStage([&]
+                                    {
+                    for(size_t body=0;body<foreground.size();++body)
+                    {
+                        if(snapshots[body]) targets[body]=NativeForegroundTargets(proposal,*snapshots[body]);
+                        requests.push_back({body,foreground[body].mesh,foreground[body].fields,targets[body]});
+                    } });
+                auto migrated = UnifiedMigration<dim>::Prepare(context, proposal, requests, settings.ghostLayers, bool(source));
                 for (size_t body = 0; body < foreground.size(); ++body)
                 {
-                    std::vector<int> targets;
-                    context->LocalStage([&]
-                                        { if (snapshots[body]) targets = NativeForegroundTargets(proposal, *snapshots[body]); });
-                    auto next = PrepareNativeMigration(context, body, foreground[body].mesh, foreground[body].fields,
-                                                       targets, {}, settings.ghostLayers);
-                    foreground[body].mesh = std::move(next.mesh);
-                    foreground[body].fields = std::move(next.fields);
-                    counters.migratedForegroundCells += next.movedCells;
+                    auto &moved = migrated.foreground[body];
+                    foreground[body].mesh = std::move(moved.mesh);
+                    foreground[body].fields = std::move(moved.fields);
+                    counters.migratedForegroundCells += moved.movedCells;
                 }
-                solid = proposal.MigrateSolid(&counters.solidMigration);
-                tree = tree.Repartition(proposal.Cuts(), &backgroundRoute, &counters.backgroundMigration);
+                prepared._foregroundMigration = std::move(migrated.cells);
+                solid = std::move(migrated.solid);
+                tree = std::move(migrated.tree);
+                backgroundRoute = std::move(migrated.leaves);
+                counters.solidMigration += migrated.solidMigration;
+                counters.backgroundMigration += migrated.backgroundMigration;
                 snapshots = capture();
                 assembly = assemble();
                 interval = MotionInterval<dim>::Admit(assembly, motion, beginTime, endTime);
@@ -575,6 +673,7 @@ namespace DNDS::Geom::TreeOverset
                 prepared._candidate = std::make_shared<EpochState>(prepared._identity, id, std::move(settings), std::move(foreground),
                                                                  std::move(snapshots), std::move(assembly), std::move(interval), background);
                 auto &next = *prepared._candidate;
+                next.foregroundIdsVerified = bool(source);
                 next.before = proposal.Current(); next.accepted = std::move(metrics); next.decision = decision;
                 next.migration = decision.action == PartitionAction::Repartition ? proposal.Migration() : MigrationEstimate{};
                 next.lastMigration = !resume && decision.action == PartitionAction::Repartition ? std::optional<uint64_t>(id) : last;

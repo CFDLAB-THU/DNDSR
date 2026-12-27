@@ -116,6 +116,64 @@ namespace
     }
 }
 
+TEST_CASE("Cartesian cubic VR reuses the width-19 AmgX pattern on a rescaled system")
+{
+    const auto device = T::S::TestDevice();
+    const auto context = R::ExecutionContext::CUDA(device.ordinal);
+    auto problem = T::Periodic<3>(3, 3, false, false, false, T::P::D::SfcOrdering::Hilbert);
+    auto op = F::ReconstructionAMGPlan::ExportCartesianOperator(problem.plan);
+    REQUIRE(op.modes == 19);
+    DNDS::Algebra::AmgXSettings settings;
+    settings.blockFormat = DNDS::Algebra::AmgXBlockFormat::RowMajor;
+    DNDS::Algebra::AmgXPreconditioner provider(device, settings);
+    provider.SetPattern(op.rowOffsets, op.columns, op.modes, false);
+    const I count = provider.RowNumber();
+    REQUIRE(count == 19 * problem.metrics.NumCell());
+    R::Array<double> rhs(R::RowLayout::Dense(count, 1));
+    R::Array<double> output(R::RowLayout::Dense(count, 1), device);
+    std::vector<double> reference(count);
+    for (int pass = 0; pass < 2; ++pass)
+    {
+        // Both the matrix and the RHS double on resetup. This catches a
+        // stale inverse even if both corrections remain finite.
+        if (pass)
+        {
+            auto a = op.values.Write();
+            for (I i = 0; i < op.columns.RowCount() * 19 * 19; ++i)
+                a.View()(i, 0) *= 2.;
+        }
+        {
+            auto b = rhs.Write();
+            for (I i = 0; i < count; ++i)
+                b.View()(i, 0) = (pass + 1) * std::sin(.01 * (i + 1));
+        }
+        const auto a = op.values.To(device);
+        const auto b = rhs.To(device);
+        {
+            auto x = output.Write(context);
+            const auto ar = a.Read(context), br = b.Read(context);
+            auto values = ar.View();
+            values.rows = op.columns.RowCount() * 19 * 19;
+            provider.UpdateValuesBorrowed(context, values);
+            provider.ApplyBorrowed(context, br.View(), x.View());
+        }
+        const auto host = output.To(R::Device::Host());
+        const auto read = host.Read();
+        double norm = 0, error = 0;
+        for (I i = 0; i < count; ++i)
+        {
+            const auto value = read.View()(i, 0);
+            REQUIRE(std::isfinite(value));
+            if (!pass)
+                reference[i] = value;
+            norm = std::max(norm, std::abs(reference[i]));
+            error = std::max(error, std::abs(value - reference[i]));
+        }
+        REQUIRE(norm > 0);
+        CHECK(error <= 1e-10 * std::max(1., norm));
+    }
+}
+
 TEST_CASE("Cartesian real AMG providers preserve self and repeated-neighbor projected operators in 2D and 3D")
 {
     Wrapped<2>();
@@ -128,9 +186,14 @@ TEST_CASE("Cartesian real AMG providers skip poisoned solid physics and preserve
     REQUIRE(planar.geometry.parentOneWalls > 0);
     REQUIRE(planar.geometry.splitWalls > 0);
     Provider(planar, false);
+    auto planarUnion = T::Solid<2>(3, T::W::Profile::Power, true, false, T::S::SolidCase::Low,
+                                   T::P::D::SfcOrdering::Morton, true, MPI_COMM_SELF, true);
+    REQUIRE(std::count(planarUnion.geometry.active.begin(), planarUnion.geometry.active.end(), uint8_t(0)) > 0);
+    Provider(planarUnion, false);
     auto volume = T::Solid<3>(3, T::W::Profile::Manual, true, true, T::S::SolidCase::Low, T::P::D::SfcOrdering::Hilbert);
     Provider(volume, false);
-    auto allHole = T::Solid<3>(1, T::W::Profile::Manual, false, false, T::S::SolidCase::All, T::P::D::SfcOrdering::Morton);
+    auto allHole = T::Solid<3>(1, T::W::Profile::Manual, false, false, T::S::SolidCase::All,
+                               T::P::D::SfcOrdering::Morton, true, MPI_COMM_SELF, true);
     REQUIRE(std::count(allHole.geometry.active.begin(), allHole.geometry.active.end(), uint8_t(1)) == 0);
     Provider(allHole, false);
     auto constrained = T::Solid<2>(1, T::W::Profile::Manual, false, false, T::S::SolidCase::Low, T::P::D::SfcOrdering::Morton, false);

@@ -177,7 +177,7 @@ namespace DNDS::Cauchy
                 for (int j = 0; j < ransComponents; ++j)
                     meanPoint.state[5 + j] = (*mean)[size_t(_ransFirst + j)];
                 meanPoint.molecularViscosity = properties.transport.viscosity;
-                meanPoint.wallDistance = meanWallDistance;
+                meanPoint.wallDistance = DNDS::Physics::RANS::NumericalWallDistance(meanWallDistance);
                 target = CPU::RANSWallTarget(_equation.RANS(), meanPoint, inside[0]);
             }
             for (int j = 0; j < ransComponents; ++j)

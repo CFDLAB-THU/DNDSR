@@ -75,6 +75,40 @@ for example reduced dissipation requires the Roe family, double buffering
 requires FP64 CTA segments, and row hoisting requires FP64 thread mapping.
 An unavailable or incompatible selector remains an error.
 
+Stationary 3D Cartesian modal fluxes can address cached bases and derivatives
+by point index. Ordinary interior samples then omit the physical point and
+opposite centroid unless primitive diffusion needs them. Boundaries, internal
+interfaces and moving frames retain physical coordinates. The compact
+WBAP/Barth gradient kernel reads a Cartesian face incidence once and rebuilds
+the reflection on mirrored walls. Cartesian periodic images are translations,
+including for a rotated root. Eligibility for the compact CUDA gradient
+requires at most eight samples on any row of that rank. The general gradient
+handles larger stencils, including 3D split sides. All paths read the same
+[active topology](CartesianFiniteVolume.md) and fixed-width
+[geometry tables](CartesianTreeMesh.md#storage-of-geometry-and-topology).
+
+On either mesh the FP64 128-thread 3D gas CTA retains the face and ordered
+numerical parents from coefficient staging. The same stencil selects the
+evaluation side and applies interface, boundary and periodic rules at each
+point. Cartesian P2 and P3 consume modes in their original order with at
+most one additional mode and its first derivatives loaded ahead. The
+Cartesian kernel uses the known face and local quadrature ordinal to find the
+parent patch, including on split sides and both occurrences of a periodic
+self-neighbor. A single tile of four aligned lanes on a stationary interior
+face shares the normal, penalty distance, Jacobian and parent basis origins.
+The leader reads the stencil's routing, normal and penalty distance
+directly. Every lane keeps its own quadrature
+weight and point values. The four-lane shuffle finishes before any numerical
+failure can exit a lane. Boundary and routed interface faces, primitive
+diffusion, moving frames and other segment shapes evaluate their own records.
+The stored-metric path and the larger block catalog retain their own operand
+types and the same numerical face evaluator.
+
+Each limited Cartesian Jacobi transaction checks all active weights and
+target coefficients before commit, even for zero weights. Fully active,
+tightly packed targets use a linear scan. Other layouts use one warp per
+row and skip inactive entries. Any invalid active row blocks the commit.
+
 Volume sources use the same generated model/component/dimension/order kernels.
 The Cartesian launch projection carries only the fields and arithmetic geometry
 needed by those kernels; it does not upload a fresh descriptor or expand metrics

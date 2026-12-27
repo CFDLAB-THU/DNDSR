@@ -6,7 +6,11 @@ KWAY uses ParMETIS when several ranks own cells and METIS when one rank owns all
 cells. RB requires that single active rank; requesting RB on distributed cell
 ownership fails collectively. Serial CGNS/OpenFOAM ingress selects
 `NativeSerialDistribution::ReaderOwned` for RB before partitioning. The public
-reader default remains `Even`.
+volume reader default remains `Even`. [Bare walls](../architecture/BoundaryGeometry.md)
+use METIS by default. For Line2 and Line3 input, shared endpoints determine
+unit-weight graph edges. A quadratic midpoint alone cannot create an
+edge. Face-diameter weighting is rejected on lines. The reader requests
+contiguity for a wall or line graph only when the graph is connected.
 
 Edge weight method 0 is unweighted. Method 1 takes the largest pairwise physical
 face-node distance, including periodic image transforms. Several faces joining

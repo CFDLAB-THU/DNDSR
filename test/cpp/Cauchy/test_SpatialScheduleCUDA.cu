@@ -188,9 +188,9 @@ TEST_CASE("Masked mean validation skips unused interface rows without downloadin
         const auto &n = settings.numerics;
         C::AdmissibilityPolicy policy(equation, n.densityFloor, n.temperatureFloor, n.sensibleEnergyFloor, n.pressureFloor);
         C::MeanStateCheck check(space, policy, placement, active);
-        CHECK(bool(check.Evaluate(engine, lane, state)));
+        CHECK(bool(check.Evaluate({engine, lane}, state)));
         C::MeanStateCheck allRows(space, policy, placement);
-        CHECK_FALSE(bool(allRows.Evaluate(engine, lane, state)));
+        CHECK_FALSE(bool(allRows.Evaluate({engine, lane}, state)));
     }
 }
 
@@ -632,18 +632,18 @@ TEST_CASE("Managed nonlinear arithmetic retains CPU worker and CUDA state semant
             auto spectrum = spectral.To(device, copy);
             R::Array<real> inverse(spectral.Layout(), device), alpha(spectral.Layout(), device);
             C::NonlinearOperators operators(plan.Metrics(), plan.PrepareAdmissibility(), lane.Context());
-            operators.ValidateMeans(engine, lane, u);
-            const auto norm = operators.AssembleDefect(engine, lane, u, r, b, defect, .2, .75, {}, 2, true);
-            const auto scale = operators.MeasureMeanState(engine, lane, u);
-            const auto prepared = operators.PreparePseudoTime(engine, lane, u, defect, spectrum, inverse, std::ref(alpha),
+            operators.ValidateMeans({engine, lane}, u);
+            const auto norm = operators.AssembleDefect({engine, lane}, u, r, b, defect, .2, .75, {}, 2, true);
+            const auto scale = operators.MeasureMeanState({engine, lane}, u);
+            const auto prepared = operators.PreparePseudoTime({engine, lane}, u, defect, spectrum, inverse, std::ref(alpha),
                                                               {2, 1, .9, 2, true, false});
             // The agreement is explicit controller work, shared by backends.
             const auto agreed = C::AgreeAlphaStatistics(prepared.limited, prepared.minimum, C::AlphaReduction::MinimumAll, mpi.comm);
-            operators.SubmitAgreedRHSAlpha(engine, lane, alpha, inverse, defect, agreed.minimum, C::AlphaReduction::MinimumAll, false);
-            const auto correction = operators.ApplyCorrection(engine, lane, u, d, candidate, {}, {1, .9, 2, true});
-            operators.ValidateMeans(engine, lane, candidate);
-            operators.SubmitScaleRate(engine, lane, r, rate, false);
-            operators.SubmitScaleRate(engine, lane, rate, recovered, true);
+            operators.SubmitAgreedRHSAlpha({engine, lane}, alpha, inverse, defect, agreed.minimum, C::AlphaReduction::MinimumAll, false);
+            const auto correction = operators.ApplyCorrection({engine, lane}, u, d, candidate, {}, {1, .9, 2, true});
+            operators.ValidateMeans({engine, lane}, candidate);
+            operators.SubmitScaleRate({engine, lane}, r, rate, false);
+            operators.SubmitScaleRate({engine, lane}, rate, recovered, true);
             engine.Synchronize();
             Compare(residual, recovered.CoupledField().Owned().To(R::Device::Host()));
             const auto fields = std::vector<R::Array<real>>{
@@ -685,14 +685,14 @@ TEST_CASE("Managed nonlinear arithmetic retains CPU worker and CUDA state semant
             }
             if (n == 7)
             {
-                operators.ApplyCorrection(engine, lane, u, d, candidate, {}, {1, .9, 2, true, .1});
+                operators.ApplyCorrection({engine, lane}, u, d, candidate, {}, {1, .9, 2, true, .1});
                 engine.Synchronize();
                 const auto host = candidate.CoupledField().Owned().To(R::Device::Host());
                 const auto relaxed = host.Read(), base = initial.Read();
                 CHECK(relaxed.View()(0, 6) == doctest::Approx(10.0)); // 20 + 0.1 * (-100)
                 CHECK(relaxed.View()(0, 4) == doctest::Approx(base.View()(0, 4) + .1));
             }
-            CHECK_THROWS(operators.AssembleDefect(engine, lane, u, r, b, u, .2, 1, {}, 1, true));
+            CHECK_THROWS(operators.AssembleDefect({engine, lane}, u, r, b, u, .2, 1, {}, 1, true));
         }
     }
 }
@@ -764,7 +764,7 @@ TEST_CASE("Explicit stage algebra preserves conservative flow and independent RA
             const auto lane = backend == 2 ? engine.CreateStream(std::make_shared<R::CUDALauncher>(0)) : engine.CreateCPUStream();
             C::TimeStageOperators operators(plan.Metrics(), lane.Context());
             C::MeanStateCheck check(plan.Metrics().Space(), plan.PrepareAdmissibility(), lane.Context());
-            CHECK(bool(check.Evaluate(engine, lane, stage)));
+            CHECK(bool(check.Evaluate({engine, lane}, stage)));
             C::StateDiagnostics diagnostics(plan.Metrics(), equation, lane.Context());
             const auto observed = diagnostics.Evaluate(engine, lane, initial, rhs);
             if (backend == 0)
@@ -776,8 +776,8 @@ TEST_CASE("Explicit stage algebra preserves conservative flow and independent RA
             const auto repeatedDiagnostics = diagnostics.Evaluate(engine, lane, initial, rhs);
             CHECK(repeatedDiagnostics == observed);
             const auto residentSpectral = spectral.To(device, copy);
-            CHECK(operators.MinimumStableStep(engine, lane, residentSpectral, 2) == doctest::Approx(2. / 27).epsilon(1e-12));
-            const auto localLimit = operators.LimitPhysicalStep(engine, lane, initial, rhs, plan.PrepareAdmissibility(), .1, .9, 1, 2);
+            CHECK(operators.MinimumStableStep({engine, lane}, residentSpectral, 2) == doctest::Approx(2. / 27).epsilon(1e-12));
+            const auto localLimit = operators.LimitPhysicalStep({engine, lane}, initial, rhs, plan.PrepareAdmissibility(), .1, .9, 1, 2);
             const auto limited = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(localLimit.limitedCells, mpi.comm);
             const real minimum = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Min>(localLimit.minimumAlpha, mpi.comm);
             CHECK(limited == referenceLimit.limitedCells);
@@ -787,7 +787,7 @@ TEST_CASE("Explicit stage algebra preserves conservative flow and independent RA
                 CHECK(minimum == 1); // RANS's wild trial is not a thermal restriction.
             if (n == 5)
             {
-                auto blend = operators.MeasureBlend(engine, lane, initial, stage, rhs, lowRHS, plan.ThermalConstraints(), coefficients);
+                auto blend = operators.MeasureBlend({engine, lane}, initial, stage, rhs, lowRHS, plan.ThermalConstraints(), coefficients);
                 CHECK(blend.safe[0] == 0);
                 CHECK(blend.safe[1] == 1);
                 CHECK(blend.alpha > 0);
@@ -796,20 +796,20 @@ TEST_CASE("Explicit stage algebra preserves conservative flow and independent RA
                 // A physically rejected candidate is a status, not an
                 // exception used for distributed recovery. Reset explicitly
                 // before testing the conservative low/high blend.
-                operators.UpdateFlow(engine, lane, initial, rhs, stage, {}, 1, coefficients);
-                CHECK(check.Evaluate(engine, lane, stage).code == DNDS::NumericalError::InvalidState);
+                operators.UpdateFlow({engine, lane}, initial, rhs, stage, {}, 1, coefficients);
+                CHECK(check.Evaluate({engine, lane}, stage).code == DNDS::NumericalError::InvalidState);
                 C::EquationDofOperations::Copy(engine, lane, stage, initial);
                 if (backend == 0)
                     expectedBlend = blend;
                 else
                     CHECK(blend.alpha == doctest::Approx(expectedBlend.alpha).epsilon(1e-12));
                 const real alpha = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Min>(blend.alpha, mpi.comm);
-                operators.UpdateFlow(engine, lane, initial, rhs, stage, std::cref(lowRHS), alpha, coefficients);
+                operators.UpdateFlow({engine, lane}, initial, rhs, stage, std::cref(lowRHS), alpha, coefficients);
             }
             else
             {
                 const auto policy = plan.PrepareAdmissibility();
-                operators.UpdateExtended(engine, lane, initial, rhs, stage, policy.RANS(), coefficients);
+                operators.UpdateExtended({engine, lane}, initial, rhs, stage, policy.RANS(), coefficients);
                 const auto host = stage.CoupledField().Owned().To(R::Device::Host());
                 const auto read = host.Read();
                 for (I iCell = 0; iCell < host.RowCount(); ++iCell)
@@ -821,7 +821,7 @@ TEST_CASE("Explicit stage algebra preserves conservative flow and independent RA
                 }
             }
             const auto result = stage.CoupledField().Owned().To(R::Device::Host());
-            CHECK(bool(check.Evaluate(engine, lane, stage)));
+            CHECK(bool(check.Evaluate({engine, lane}, stage)));
             if (backend == 0)
                 expected = result.Clone();
             else

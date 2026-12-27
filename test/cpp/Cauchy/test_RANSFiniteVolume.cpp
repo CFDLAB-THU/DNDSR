@@ -1,10 +1,13 @@
 #define DOCTEST_CONFIG_IMPLEMENT
 #include "doctest.h"
+#include "FittedWallFixture.hpp"
 #include "Cauchy/Boundary/BoundaryPointOperator.hpp"
 #include "Cauchy/Boundary/WallRaySearch.hpp"
 #include "Cauchy/Boundary/RANSWallFunction.hpp"
 #include "Cauchy/Discretization/RANSWallProjection.hpp"
 #include "Cauchy/Discretization/FiniteVolume.hpp"
+#include "Cauchy/Discretization/FiniteVolumePreparation.hpp"
+#include "Cauchy/Discretization/SpatialPreparation.hpp"
 #include "Cauchy/Discretization/FiniteVolumeWorkspaceInternal.hpp"
 #include "Cauchy/Discretization/CPU/FiniteVolumePointKernels.hpp"
 #include "Cauchy/Discretization/PressureFluxBlend.hpp"
@@ -576,7 +579,30 @@ TEST_CASE("ACM wall-bounded first implicit correction transports the velocity an
         C::TimeSettings time;
         time.method = "bdf1";
         auto mesh = CFVTest::CartesianHexes(mpi, 3);
-        C::Domain domain("wall", mesh, settings, time);
+        std::string center, layer;
+        DNDS::Diagnostics::SetupProgress progress;
+        if (mpi.rank == 0)
+            progress = DNDS::Diagnostics::SetupProgress([&](const auto &event)
+                                                        {
+                if(event.state!=DNDS::Diagnostics::SetupProgressState::Starting) return;
+                if(event.phase=="FV/wall-center-distance") center=event.detail;
+                if(event.phase=="FV/first-layer-distance") layer=event.detail; });
+        C::Domain domain("wall", mesh, settings, time, progress);
+        const auto &wall = domain.Discretization().Metrics().WallDistance().value();
+        double minimum[]{wall.LocalMinimumCellCenterDistance(), wall.LocalMinimumFirstLayerDistance()};
+        MPI_Allreduce(MPI_IN_PLACE, minimum, 2, MPI_DOUBLE, MPI_MIN, mpi.comm);
+        if (mpi.rank == 0)
+        {
+            CHECK(center.find(fmt::format("global min {:.9e}", minimum[0])) != std::string::npos);
+            // A first-layer mask is retained only for resolved omega or
+            // explicitly replaced quadrature samples.
+            const bool sampled = resolved || settings.numerics.firstLayerCenterWallDistance;
+            CHECK(std::isfinite(minimum[1]) == sampled);
+            if (sampled)
+                CHECK(layer.find(fmt::format("global min {:.9e}", minimum[1])) != std::string::npos);
+            else
+                CHECK(layer.empty());
+        }
         REQUIRE(domain.Advance(1e-4).accepted);
         auto read = domain.Dofs().ReadOwned();
         const auto flow = read.Block("flow"), rans = read.Block("rans");
@@ -1125,30 +1151,43 @@ TEST_CASE("CPU Fu wall RHS preserves native-ray donor exchange and area-scaled f
     auto mesh = CFVTest::CartesianHexes(mpi, 4);
     mesh->BuildNodeWallDist([](auto zone)
                             { return zone == 7; });
-    auto base = Settings();
-    base.mesh.dimension = 3;
-    base.equation.gamma = 1.4;
-    base.equation.gasConstant = 2.3610278222016489e-4;
-    base.equation.viscosityModel = "sutherland";
-    base.equation.viscosity = 3.183248494125077e-6;
-    base.equation.viscosityReferenceTemperature = 273.15;
-    base.equation.sutherlandConstant = 110.4;
-    base.equation.prandtl = .72;
-    auto &wall = base.boundaries["7"];
-    wall.kind = "noSlipWall";
-    wall.thermal = "isothermal";
-    wall.temperature = 295.56;
-    base.numerics.reconstruction = "gradient";
-    base.numerics.isothermalWallInviscidMirror = true;
-    base.numerics.noRsOnWall = false;
-    base.execution.overlap = false;
-    base.numerics.wallModel.referenceLength = 1;
-    base.numerics.wallModel.search.enabled = true;
-    base.numerics.wallModel.search.zones = {7};
-    base.numerics.wallModel.search.maxHeight = .75;
-    base.numerics.wallModel.search.maxCenterOffset = .1;
-
+    const auto base = FittedWallTest::Settings();
+    const auto &wall = base.boundaries.at("7");
     const auto equation = C::EquationSystem::Resolve(base.equation);
+    // Exercise the canonical grouped path with both station widths.
+    // A serial rank needs the tables but no remote response binding.
+    {
+        using Plans = C::FiniteVolumePreparation;
+        using Fields = C::SpatialPreparation;
+        std::vector<std::optional<Plans::Input>> inputs(3);
+        for (size_t slot : {0u, 2u})
+        {
+            auto settings = base;
+            if (slot == 0)
+                settings.numerics.wallModel.eta = settings.numerics.wallModel.lambda = 0;
+            else
+            {
+                settings.numerics.wallModel.eta.reset();
+                settings.numerics.wallModel.lambda.reset();
+            }
+            inputs[slot].emplace(Plans::Input{C::PreparedDomainGeometry(mesh), std::move(settings), equation, {}, {}});
+        }
+        auto plans = Plans::Build(mpi, std::move(inputs));
+        std::vector<std::optional<C::EquationDofs>> states(3);
+        std::vector<std::optional<Fields::Input>> fields(3);
+        for (size_t slot : {0u, 2u})
+        {
+            auto &state = states[slot].emplace(C::EquationDofs::Coupled(equation.Schema(), plans[slot]->Metrics().BuildField(5)));
+            fields[slot].emplace(Fields::Input{*plans[slot], state});
+        }
+        const auto work = Fields::Build(mpi, fields);
+        CHECK_FALSE(work[1].workspace);
+        for (size_t slot : {0u, 2u})
+        {
+            REQUIRE(work[slot].workspace);
+            CHECK(bool(work[slot].workspace->WallBinding()) == (mpi.size > 1));
+        }
+    }
     const auto conservative = equation.Gas().Conservative({1., 0., .4, 0., .084});
     using CellState = C::WallModel::CellState;
     const CellState uniform{conservative[0], conservative[1], conservative[2], conservative[3], conservative[4]};

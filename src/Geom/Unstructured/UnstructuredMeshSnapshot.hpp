@@ -45,6 +45,16 @@ namespace DNDS::Geom
         std::optional<GhostSpec> ghostSpec;
     };
 
+    /// Cell-to-node-only publications and endpoint-only rings retain
+    /// encoded global IDs in the all-node CellCells relation. The chosen
+    /// closure, not a blanket waiver for a mesh dimension, governs validity.
+    inline bool HasPartialCellStar(const std::optional<GhostSpec> &spec, const MeshReadRequirements &requirements)
+    {
+        return !requirements.faces && spec && std::none_of(spec->chains.begin(), spec->chains.end(), [](const auto &chain)
+                                                           { return chain.anchor == EntityKind::Cell && chain.target == EntityKind::Cell &&
+                                                                    chain.hops.size() == 1 && chain.hops.front() == Adj::Cell2Cell; });
+    }
+
     /// Immutable native backing used by authoritative placements or detached
     /// snapshots. Explicit Capture copies current native rows once. Repeated
     /// AcquireRead retains values, shape and controllers. Source replacement

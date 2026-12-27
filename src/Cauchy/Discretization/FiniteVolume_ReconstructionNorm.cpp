@@ -1,4 +1,5 @@
 #include "Cauchy/Discretization/FiniteVolumeWorkspaceInternal.hpp"
+#include "Cauchy/Discretization/SpatialPreparation.hpp"
 #include "Cauchy/Discretization/CUDA/FiniteVolumeReconstructionKernels.hpp"
 #include "Cauchy/State/CPU/FieldKernels.hpp"
 #include "DNDS/Runtime/Execution/EagerArrayBatch.hpp"
@@ -14,10 +15,15 @@ namespace DNDS::Cauchy
             reconstructionNorm.emplace(ReconstructionNormStorage{
                 R::Array<real>(R::RowLayout::Dense(partials, 2), owner->metrics.Device()),
                 R::Array<real>(R::RowLayout::Dense(1, 2), owner->metrics.Device())});
-            reconstructionNorm->global = owner->reductions.Bind(reconstructionNorm->result, reconstructionNorm->result, R::Reduction::Sum);
             reconstructionNorm->partial.SetName("Cauchy/reconstructionNormPartials", DNDS_ALLOCATION_SITE());
             reconstructionNorm->result.SetName("Cauchy/reconstructionNorm", DNDS_ALLOCATION_SITE());
         }
+    }
+    void SpatialPreparation::BindStandaloneNorm(FiniteVolume::Workspace &workspace)
+    {
+        auto &norm = workspace.reconstructionNorm;
+        if (norm && !norm->global)
+            norm->global = workspace.owner->reductions.Bind(norm->result, norm->result, R::Reduction::Sum);
     }
     void FiniteVolume::Workspace::SubmitReconstructionNorm(
         R::EagerEngine &engine, const R::ExecutionStream &stream, const EquationDofs &current)
@@ -60,7 +66,6 @@ namespace DNDS::Cauchy
                 DNDS_check_throw_info(false, "CUDA reconstruction norms are not built");
 #endif
             } }, std::move(reads), std::move(writes));
-        reconstructionNorm->global->Submit(engine, stream);
     }
     std::array<real, 2> FiniteVolume::Workspace::ReadReconstructionNorm() const
     {

@@ -150,7 +150,7 @@ TEST_CASE("CUDA boundary producers match generic CPU face exterior and interface
                 request.output = out; request.status = status; request.components = components; request.modes = 2;
                 request.polynomial = !primitive; request.centers = primitive; request.hasIncoming = true; request.exterior = exterior;
                 if (primitive) K::FillPrimitiveBoundary(execution, request);
-                else K::FillBoundaryTraces(execution, request); }, R::ReadAs<R::FixedRows<1>>(params), R::ReadAs<R::FixedRows<1>>(conditionRows), R::ReadAs<R::FixedRows<1>>(faceRanges), R::ReadAs<R::FixedRows<1>>(walls), R::ReadAs<R::TableRows>(u), R::ReadAs<R::TableRows>(rec), R::ReadAs<R::TableRows>(packet), R::ReadAs<R::TableRows>(cache), R::WriteAs<R::TableRows>(target), R::WriteAs<R::FixedRows<1>>(errors));
+                else K::FillBoundaryTraces(execution, request); }, R::ReadAs<R::FixedRows<1>>(params), R::ReadAs<R::FixedRows<1>>(conditionRows), R::ReadAs<R::FixedRows<1, 1>>(faceRanges), R::ReadAs<R::FixedRows<1>>(walls), R::ReadAs<R::TableRows>(u), R::ReadAs<R::TableRows>(rec), R::ReadAs<R::TableRows>(packet), R::ReadAs<R::TableRows>(cache), R::WriteAs<R::TableRows>(target), R::WriteAs<R::FixedRows<1>>(errors));
             engine.Close();
             const auto downloaded = target.To(host);
             const auto downloadedErrors = errors.To(host);

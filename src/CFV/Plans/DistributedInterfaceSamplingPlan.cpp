@@ -12,7 +12,7 @@ namespace DNDS::CFV
     DistributedInterfaceSamplingPlan DistributedInterfaceSamplingPlan::Placed(R::Device device, R::ExecutionContext context) const
     {
         Validate();
-        DNDS_check_throw_info(!_data->map.HostOnly() || device == R::Device::Host(), "volume overset sampling is CPU-only");
+        DNDS_check_throw_info(!_data->map.HostOnly() || device == R::Device::Host(), "donor route explicitly requires CPU evaluation");
         DNDS_check_throw_info(context.device == (device == R::Device::Host() ? Device() : device), "sampling placement context differs");
         if (device == Device())
             return *this;
@@ -21,7 +21,12 @@ namespace DNDS::CFV
             data->metrics = data->metrics->Placed(device, context);
         if (data->sampling)
             data->sampling = data->sampling->Placed(device, context);
+        data->donorCells = data->donorCells.To(device, context);
+#if DNDS_CFV_LOCAL_IDX_WIDTH == 64
+        data->cells = data->donorCells;
+#else
         data->cells = data->cells.To(device, context);
+#endif
         data->points = data->points.To(device, context);
         return DistributedInterfaceSamplingPlan(std::move(data));
     }
@@ -117,10 +122,17 @@ namespace DNDS::CFV
                     }
                     else
                     {
-                        DNDS_check_throw_info(context.device == R::Device::Host(), "Cartesian interface sampling requires CPU execution");
-                        CPU::EvaluateDirectDonors(request, metric);
+                        if (context.device == R::Device::Host())
+                            CPU::EvaluateDirectDonors(request, metric);
+#ifdef DNDS_USE_CUDA
+                        else
+                            CUDA::EvaluateDirectDonors(context, request, metric);
+#else
+                        else
+                            DNDS_check_throw_info(false, "CUDA donor sampling is not built");
+#endif
                     }
-                }); }, R::ReadAs<R::FixedRows<1>>(_data->cells), R::ReadAs<R::UniformTableRows>(input->mean.Owned()), R::ReadAs<R::UniformTableRows>(_data->points), R::ReadAs<R::UniformTableRows>(input->reconstructed->Owned()), R::WriteAs<R::UniformTableRows>(workspace.donorValues));
+                }); }, R::ReadAs<R::FixedRows<1, 1>>(_data->cells), R::ReadAs<R::UniformTableRows>(input->mean.Owned()), R::ReadAs<R::FixedRows<3, 3>>(_data->points), R::ReadAs<R::UniformTableRows>(input->reconstructed->Owned()), R::WriteAs<R::UniformTableRows>(workspace.donorValues));
         }
         else
         {
@@ -129,7 +141,7 @@ namespace DNDS::CFV
                             {
                 Detail::DirectDonorSamplingView request;
                 request.cells = cells; request.means = mean; request.output = output;
-                launch(context, request); }, R::ReadAs<R::FixedRows<1>>(_data->cells), R::ReadAs<R::UniformTableRows>(input->mean.Owned()), R::WriteAs<R::UniformTableRows>(workspace.donorValues));
+                launch(context, request); }, R::ReadAs<R::FixedRows<1, 1>>(_data->cells), R::ReadAs<R::UniformTableRows>(input->mean.Owned()), R::WriteAs<R::UniformTableRows>(workspace.donorValues));
         }
     }
 }

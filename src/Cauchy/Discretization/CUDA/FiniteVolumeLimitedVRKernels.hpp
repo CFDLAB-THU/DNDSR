@@ -15,7 +15,7 @@ namespace DNDS::Cauchy::CUDA
     using LVRMeans = Runtime::PairReadView<real, Runtime::AccessBoundsChecks, Runtime::TableRows>;
     using LVRIndices = Runtime::ArrayView<const index, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>;
     template <class Stencil>
-    using LVRStencilT = Runtime::ArrayView<const Stencil, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>;
+    using LVRStencilT = Geom::GeometryRows<Stencil, 1>;
     using LVRStencil = LVRStencilT<FiniteVolumeStencilView>;
     using LVRStatus = Runtime::ArrayView<NumericalStatus, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>;
     template <class Cells>

@@ -23,16 +23,18 @@ namespace DNDS::Cauchy::CUDA::Detail
         Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::FixedRows<C, C>> incoming;
         Pair<C *(M ? M : D)> reconstruction, viscousData;
         CellCenterViscosityView centerViscosity;
+        RHSInput boundaryData;
     };
 
     template <int C, class Fields, class Output, class Geometry>
-    __device__ NumericalStatus ACMFacePoint(const Geometry &geometry, const RHSKernelControls &controls,
-                                            const Fields &fields, const Output &output,
-                                            index iFace, index first, index entry, std::array<real, C> &value)
+    __device__ __forceinline__ NumericalStatus ACMFacePoint(const Geometry &geometry, const RHSKernelControls &controls,
+                                                            const Fields &fields, const Output &output,
+                                                            index iFace, index first, index entry, std::array<real, C> &value)
     {
         const auto &physics = geometry.acm(0, 0);
         index unusedFallbacks = 0;
         const auto sample = geometry.FaceSample(iFace, entry);
+        const bool shifted = IsShifted(fields, sample);
         ACM::KernelPoint<C> left, right;
         std::array<real, C> leftViscous{}, rightViscous{};
         const bool separateViscous = controls.viscous && controls.distinctViscous && !controls.primitiveGradient;
@@ -98,7 +100,17 @@ namespace DNDS::Cauchy::CUDA::Detail
                         return NumericalStatus{NumericalError::InvalidInput}.At(sample.cell, entry);
                     omega = physics.flow.kinematicViscosity * Physics::RANS::kWallOmegaCoeff / sqr(distance);
                 }
-            if (kind == BoundaryKind::Interface)
+            if (shifted)
+            {
+                std::array<real, C> atWall{};
+                const auto status = ShiftTrace(controls, fields, sample, right.values, true, nullptr, &atWall);
+                if (!status)
+                    return status.At(sample.cell, entry);
+                if (kind == BoundaryKind::NoSlipWall)
+                    for (int j = 4; j < C; ++j)
+                        right.values[j] += 2 * ((j == 5 ? omega : 0) - atWall[j]);
+            }
+            else if (kind == BoundaryKind::Interface)
             {
                 if (sample.boundaryPoint < 0 || sample.boundaryPoint >= fields.incoming.RowCount())
                     return NumericalStatus{NumericalError::InvalidInput}.At(sample.cell, entry);
@@ -110,15 +122,27 @@ namespace DNDS::Cauchy::CUDA::Detail
             if (controls.viscous && kind != BoundaryKind::SlipWall)
             {
                 const auto &vLeft = separateViscous ? leftViscous : left.values;
-                if (separateViscous && kind != BoundaryKind::Interface)
+                if (shifted)
+                {
+                    rightViscous = vLeft;
+                    std::array<real, C> atWall{};
+                    const auto status = ShiftTrace(controls, fields, sample, rightViscous, false, nullptr, &atWall);
+                    if (!status)
+                        return status.At(sample.cell, entry);
+                    if (kind == BoundaryKind::NoSlipWall)
+                        for (int j = 4; j < C; ++j)
+                            rightViscous[j] += (j == 5 ? omega : 0) - atWall[j];
+                }
+                else if (separateViscous && kind != BoundaryKind::Interface)
                 {
                     if (!ACM::ExteriorAt(physics.flow, kind, vLeft, bc, sample.normal, sample.ownPoint, controls.frame, rightViscous, C, omega))
                         return NumericalStatus{NumericalError::UnsupportedRequest}.At(sample.cell, entry);
                 }
                 else
                     rightViscous = right.values;
-                for (int j = 0; j < C; ++j)
-                    rightViscous[j] = ACM::PenaltyFaceValue(kind, vLeft[j], rightViscous[j]);
+                if (!shifted)
+                    for (int j = 0; j < C; ++j)
+                        rightViscous[j] = ACM::PenaltyFaceValue(kind, vLeft[j], rightViscous[j]);
             }
         }
         std::array<real, C> flux{};
@@ -142,7 +166,7 @@ namespace DNDS::Cauchy::CUDA::Detail
             const real inverseDistance = 1 / sample.viscousDistance;
             for (int j = 0; j < C; ++j)
             {
-                face.values[j] = .5 * (left.values[j] + right.values[j]);
+                face.values[j] = shifted ? vRight[j] : .5 * (left.values[j] + right.values[j]);
                 for (int d = 0; d < 3; ++d)
                     face.gradients[j][d] = .5 * (left.gradients[j][d] + right.gradients[j][d]) +
                                            sample.normal[d] * (vRight[j] - vLeft[j]) * inverseDistance;
@@ -172,7 +196,7 @@ namespace DNDS::Cauchy::CUDA::Detail
                 ApplyRANSWallFunctionTraction(flux, 0, Vector3{sample.normal[0], sample.normal[1], sample.normal[2]},
                                               Vector3{traction[0], traction[1], traction[2]}, wallKinematics, wallLaw);
         }
-        const real weight = geometry.FaceWeight(entry);
+        const real weight = geometry.FaceWeight(sample.face, entry);
         if (output.wallForce.RowCount() && sample.boundaryPoint != UnInitIndex)
             for (int d = 0; d < 3; ++d)
                 output.wallForce(sample.boundaryPoint, d) =
@@ -186,55 +210,89 @@ namespace DNDS::Cauchy::CUDA::Detail
         return {};
     }
 
-    template <int C, class Fields, class Output, class Geometry>
-    __device__ NumericalStatus ACMFace(const Geometry &geometry, const RHSKernelControls &controls,
-                                       const Fields &fields, const Output &output, index iFace)
+    template <int C, ReconstructionForm Form, class Fields, class Output, class Geometry>
+    __device__ __forceinline__ NumericalStatus ACMThreadFacePoint(const Geometry &geometry, const RHSKernelControls &published,
+                                                                  const Fields &fields, const Output &output,
+                                                                  index iFace, index first, index entry, std::array<real, C> &value)
     {
-        const auto anchor = geometry.FaceAnchor(iFace);
-        const index first = geometry.FaceBegin(anchor.face), end = geometry.FaceEnd(anchor.face);
-        std::array<real, C> integrated{};
-        for (index entry = first; entry < end; ++entry)
-        {
-            std::array<real, C> value{};
-            const auto status = ACMFacePoint<C>(geometry, controls, fields, output, iFace, first, entry, value);
-            if (!status)
-                return status;
-            for (int j = 0; j < C; ++j)
-                integrated[j] += value[j];
-        }
-        for (int j = 0; j < C; ++j)
-            output.high(iFace, j) = integrated[j];
-        return {};
-    }
-
-    template <int C, ReconstructionForm Form, class Fields, class Output, class GeometryView>
-    __global__ void ACMFluxFaceThreads(GeometryView geometry, RHSKernelControls controls, Fields fields,
-                                       Output output, RHSIndices selected)
-    {
+        // Keep the parameter shared and the reconstruction switches
+        // constant inside the point calculation.
+        auto controls = published;
         if constexpr (Form != ReconstructionForm::Generic)
         {
             controls.direct = Form != ReconstructionForm::Modal;
             controls.linear = Form == ReconstructionForm::DirectGradient;
             controls.firstOrder = Form == ReconstructionForm::MeanOnly;
         }
+        return ACMFacePoint<C>(geometry, controls, fields, output, iFace, first, entry, value);
+    }
 
-        selected.Visit([&](auto rowAt)
-                       {
-            for (index iRow = index(blockIdx.x) * blockDim.x + threadIdx.x; iRow < selected.RowCount(); iRow += index(gridDim.x) * blockDim.x)
+    // Preserve a separate point evaluation for modal reconstruction.
+    // Even a rounded outer sum did not preserve the modal arithmetic when
+    // CUDA 13.2 inlined the entire evaluation into the quadrature loop.
+    template <int C, class Fields, class Output, class Geometry>
+    __device__ __noinline__ NumericalStatus ACMModalFacePoint(const Geometry &geometry, const RHSKernelControls &controls,
+                                                              const Fields &fields, const Output &output,
+                                                              index iFace, index first, index entry, std::array<real, C> &value)
+    {
+        return ACMThreadFacePoint<C, ReconstructionForm::Modal>(geometry, controls, fields, output, iFace, first, entry, value);
+    }
+
+    template <int C, ReconstructionForm Form, class Fields, class Output, class Geometry>
+    __device__ __forceinline__ NumericalStatus ACMFace(const Geometry &geometry, const RHSKernelControls &controls,
+                                                       const Fields &fields, const Output &output, index iFace)
+    {
+        const index face = geometry.FaceIndex(iFace);
+        const index first = geometry.FaceBegin(face), end = geometry.FaceEnd(face);
+        std::array<real, C> integrated{};
+        for (index entry = first; entry < end; ++entry)
         {
-            const index iFace = rowAt(iRow);
-            output.status(iFace, 0) = ACMFace<C>(geometry(0, 0), controls, fields, output, iFace);
+            std::array<real, C> value{};
+            NumericalStatus status;
+            if constexpr (Form == ReconstructionForm::Modal)
+                status = ACMModalFacePoint<C>(geometry, controls, fields, output, iFace, first, entry, value);
+            else
+                status = ACMThreadFacePoint<C, Form>(geometry, controls, fields, output, iFace, first, entry, value);
+            if (!status)
+                return status;
+            // Match the separately rounded weighted point flux used by
+            // the segmented mapping even when the point routine is inlined.
+            for (int j = 0; j < C; ++j)
+                integrated[j] = __dadd_rn(integrated[j], value[j]);
+        }
+        for (int j = 0; j < C; ++j)
+            output.high(iFace, j) = integrated[j];
+        return {};
+    }
+
+    // Retain the compile-time reconstruction form. The direct and mean
+    // variants share the same types but have different coefficient inputs.
+    template <int C, ReconstructionForm Form, class Fields, class Output, class GeometryView>
+    __global__ void ACMFluxFaceThreads(const __grid_constant__ GeometryView geometry,
+                                       const __grid_constant__ RHSKernelControls controls,
+                                       const __grid_constant__ Fields fields,
+                                       const __grid_constant__ Output output,
+                                       const __grid_constant__ RHSIndices selected)
+    {
+        const auto count = selected.RowCount();
+        for (index iRow = index(blockIdx.x) * blockDim.x + threadIdx.x; iRow < count; iRow += index(gridDim.x) * blockDim.x)
+        {
+            const index iFace = selected.RowAt(iRow);
+            output.status(iFace, 0) = ACMFace<C, Form>(geometry(0, 0), controls, fields, output, iFace);
             if (output.fallbackCounts.RowCount())
                 output.fallbackCounts(iFace, 0) = 0;
-        } });
+        }
     }
 
     // This mapping uses the same complete-face packages as the compressible
     // mapping. Each lane evaluates one quadrature point; its segment leader
     // integrates in rule order, preserving the thread-per-face sum.
     template <int C, class Fields, class Output, class GeometryView>
-    __global__ void ACMFluxCTASegments(GeometryView publication, RHSKernelControls controls, Fields fields,
-                                       Output output, RHSFacePackageView prepared)
+    __global__ void ACMFluxCTASegments(const __grid_constant__ GeometryView publication,
+                                       const __grid_constant__ RHSKernelControls controls,
+                                       const __grid_constant__ Fields fields,
+                                       const __grid_constant__ Output output,
+                                       const __grid_constant__ RHSFacePackageView prepared)
     {
         extern __shared__ real shared[];
         real *values = shared;
@@ -264,7 +322,7 @@ namespace DNDS::Cauchy::CUDA::Detail
             }
             index first = 0;
             if (lane >= 0)
-                first = geometry.FaceBegin(geometry.FaceAnchor(segment.auxiliaryFace).face);
+                first = geometry.FaceBegin(geometry.FaceIndex(segment.auxiliaryFace));
             std::array<real, C> total{};
             NumericalStatus faceStatus;
             for (int tile = 0; tile < package.tiles; ++tile)
@@ -362,6 +420,7 @@ namespace DNDS::Cauchy::CUDA::Detail
         if (launch.fields.hasIncoming)
             fields.incoming = Runtime::ProjectKernelView<State>(launch.fields.incoming.DynamicView());
         fields.centerViscosity = launch.fields.centerViscosity;
+        fields.boundaryData = launch.fields.boundaryData;
         if (modal || (!controls.firstOrder && controls.linear))
         {
             fields.reconstruction = ProjectRHSField<Coefficients>(launch.fields.reconstruction);

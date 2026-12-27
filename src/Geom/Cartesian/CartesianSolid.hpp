@@ -1,5 +1,6 @@
 #pragma once
 
+#include "DNDS/Core/OptionalRef.hpp"
 #include "CartesianSolidTypes.hpp"
 #include "CartesianCellSpace.hpp"
 #include "RootQueryGeometry.hpp"
@@ -12,13 +13,12 @@ namespace DNDS::Geom::Cartesian
 {
     template <int dim>
     class CartesianSolidSnapshot;
-
     /// Plain borrowed static-solid metadata; material cell order is unchanged.
     /// records/faces.active include ghosts, activity.flags contains owned rows.
     /// No geometry, classifiers, callbacks or implicit host transfers occur here.
     struct CartesianSolidMaskView
     {
-        Runtime::ArrayView<const SolidCellRecord> records;
+        GeometryRows<SolidCellRecord, 1> records;
         CellActivityView activity;
         TreeOverset::ActiveCellFacesView faces;
         uint64_t generation = 0;
@@ -87,7 +87,8 @@ namespace DNDS::Geom::Cartesian
     template <int dim>
     class CartesianSolidMask
     {
-        friend class CartesianSolidSnapshot<dim>;
+        friend class CartesianSolidSnapshotBatch;
+        friend class CartesianSolidBatch;
         struct Masks
         {
             std::shared_ptr<const uint8_t> identity = std::make_shared<const uint8_t>(0);
@@ -123,49 +124,22 @@ namespace DNDS::Geom::Cartesian
         std::shared_ptr<const State> _state;
         explicit CartesianSolidMask(std::shared_ptr<const State> state) : _state(std::move(state)) {}
 
-        static CartesianSolidMask PublishRecords(CartesianCellSpace<dim> space,
-                                                 std::vector<SolidCellRecord> records, std::vector<uint8_t> active,
-                                                 std::vector<SolidBodyCertificate> bodies, SolidMaskSummary summary, uint64_t generation,
-                                                 std::function<int32_t(index, index, index)> replayZone = {})
+        static TreeOverset::ActiveCellFaces ClassifyRecords(const CartesianCellSpace<dim> &space,
+                                                            std::shared_ptr<const Masks> masks,
+                                                            const std::vector<uint8_t> &active)
         {
             const auto &mesh = space.Mesh();
             const auto &tree = mesh.Topology();
-            const auto context = tree.Context();
-            // All guards passed. Exchange typed body/zone metadata through the
-            // existing EntityField halo, retaining only local and ghost rows.
-            Runtime::Array<SolidCellRecord> localRecords;
-            context->LocalStage([&]
-                                { localRecords = Runtime::BuildArrayRows<SolidCellRecord>(records.size(), [](size_t)
-                                                                                          { return size_t(1); }, [&](size_t row, auto out)
-                                                                                          { out[0] = records[row]; }, 1); });
-            Runtime::Array<SolidCellRecord> allRecords;
-            {
-                auto cells = space.Cells().WithCommunication(context);
-                EntityField<SolidCellRecord> field(cells, localRecords, Runtime::ElementSchema::For<SolidCellRecord>());
-                const auto halo = field.BuildHaloRoute(cells);
-                auto binding = halo.Bind(field, cells);
-                binding.Begin().Wait();
-                context->LocalStage([&]
-                                    {
-                    const auto ghosts = binding.GhostValues().Read();
-                    allRecords = Runtime::BuildArrayRows<SolidCellRecord>(size_t(cells.NumLocal()), [](size_t) { return size_t(1); },
-                        [&](size_t row, auto out) { out[0] = row < records.size() ? records[row] : ghosts.View()(index(row-records.size()),0); }, 1); });
-            }
-            std::shared_ptr<const Masks> masks;
-            context->LocalStage([&]
-                                { masks = std::make_shared<const Masks>(space, active, std::move(allRecords), std::move(bodies), summary, generation); });
             const auto recordRead = masks->records.Read();
-            const auto recordView = recordRead.View();
+            const auto recordView = ReadGeometryRows<1>(recordRead);
             const auto meshRead = mesh.AcquireRead();
             const auto meshView = meshRead.HostView();
             const RootQueryGeometry<dim> geometry(mesh.Root(), tree.Topology().Height());
             TreeOverset::InactiveBoundaryPolicy policy;
             policy.kind = TreeOverset::InactiveBoundaryPolicy::Kind::PhysicalSolid;
-            policy.identity = generation;
-            policy.physicalZone = [recordView, masks, meshView, geometry, replayZone](index cell, index face, index other)
+            policy.identity = masks->generation;
+            policy.physicalZone = [recordView, masks, meshView, geometry](index cell, index face, index other)
             {
-                if (replayZone)
-                    return replayZone(cell, face, other);
                 const auto &record = recordView(other, 0);
                 DNDS_check_throw_info(record.kind == SolidCellKind::Hole && record.body >= 0 && record.zone > 0,
                                       "physical-solid neighbor lacks its body/BC identity");
@@ -199,12 +173,11 @@ namespace DNDS::Geom::Cartesian
                 }
                 return body->faceZone(record.body, bounds, center);
             };
-            auto faces = TreeOverset::ActiveCellFaces::Prepare(context, space.Cells(), meshView.Incidence(), std::move(active), {}, mesh.Publication(), masks->identity, [masks]
-                                                               { masks->Validate(); }, std::move(policy));
-            std::shared_ptr<const State> result;
-            context->LocalStage([&]
-                                { result = std::make_shared<const State>(std::move(masks), std::move(faces)); });
-            return CartesianSolidMask(std::move(result));
+            // This is local classification with an already completed record halo.
+            // The retained cell space owns its domain. No new route is built.
+            TreeOverset::ActiveCellFaces::Input input{MPI_COMM_NULL, space.Cells(), meshView.Incidence(), {}, mesh.Publication(), masks->identity, [masks]
+                                                      { masks->Validate(); }};
+            return TreeOverset::ActiveCellFaces::Classify(input, {}, active, policy);
         }
 
     public:
@@ -243,7 +216,7 @@ namespace DNDS::Geom::Cartesian
             CartesianSolidMaskView View() const DNDS_LIFETIME_BOUND
             {
                 DNDS_check_throw_info(_state && !_completed, "solid read was moved or sealed");
-                return {_records.View(), _activity.View(), _faces.View(), _state->masks->generation, _state->masks->identity.get()};
+                return {ReadGeometryRows<1>(_records), _activity.View(), _faces.View(), _state->masks->generation, _state->masks->identity.get()};
             }
             CartesianSolidMaskView HostView() const DNDS_LIFETIME_BOUND
             {
@@ -269,10 +242,46 @@ namespace DNDS::Geom::Cartesian
             }
         };
 
+        /// No represented solid. All owned and ghost records are known,
+        /// and the validated space supplies the exact global leaf count.
+        /// This local path supplies the material mask beneath an overset
+        /// activity projection. Configured bodies and guards use Prepare.
+        static CartesianSolidMask AllFluidLocal(const CartesianCellSpace<dim> &space)
+        {
+            const auto &mesh = space.Mesh();
+            space.ValidateFor(mesh);
+            const auto &tree = mesh.Topology();
+            const auto &cells = space.Cells();
+            SolidMaskSummary summary;
+            summary.cells[0] = uint64_t(cells.NumGlobal());
+            summary.volumeUnits[0] = summary.rootVolumeUnits = uint64_t(1) << (dim * tree.Topology().Height());
+            const RootQueryGeometry<dim> geometry(mesh.Root(), tree.Topology().Height());
+            (void)geometry.CellBounds(tree.Topology().Root());
+            summary.rootVolume = 1;
+            for (int axis = 0; axis < dim; ++axis)
+                summary.rootVolume *= mesh.Root().side;
+            (void)ElementsGeometry::NonnegativeSumUpper(summary.rootVolume, 0);
+            DNDS_check_throw_info(summary.rootVolume > 0, "Cartesian root measure is unrepresentable");
+
+            auto records = Runtime::BuildArrayRows<SolidCellRecord>(size_t(cells.NumLocal()), [](size_t)
+                                                                    { return size_t(1); }, [](size_t, auto out)
+                                                                    { out[0] = SolidCellRecord{}; }, 1);
+            records.SetName("Geom/Cartesian/SolidMask/localCellRecords", DNDS_ALLOCATION_SITE());
+            std::vector<uint8_t> active(size_t(cells.NumOwned()), 1);
+            auto masks = std::make_shared<const Masks>(space, active, std::move(records), std::vector<SolidBodyCertificate>{},
+                                                       summary, SolidGuardSettings{}.generation);
+            active.resize(size_t(cells.NumLocal()), 1);
+            const auto read = mesh.AcquireRead();
+            TreeOverset::ActiveCellFaces::Input input{tree.Context()->Communicator(), cells, read.HostView().Incidence(), {}, mesh.Publication(), masks->identity, [masks]
+                                                      { masks->Validate(); }};
+            auto faces = TreeOverset::ActiveCellFaces::Classify(input, {}, active, {});
+            return CartesianSolidMask(std::make_shared<const State>(std::move(masks), std::move(faces)));
+        }
+
         static CartesianSolidMask Prepare(CartesianCellSpace<dim> space, std::vector<SolidBodyCertificate> bodies,
                                           SolidGuardSettings settings = {})
         {
-            return PrepareImpl(std::move(space), std::move(bodies), std::move(settings), nullptr);
+            return PrepareImpl(std::move(space), std::move(bodies), std::move(settings), {});
         }
 
         /// Center-based numerical holes for one immersed body. These flags
@@ -302,149 +311,154 @@ namespace DNDS::Geom::Cartesian
                                                   const std::vector<SolidCellRecord> &centers,
                                                   SolidGuardSettings settings = {})
         {
-            return PrepareImpl(std::move(space), {}, std::move(settings), &centers);
+            return PrepareImpl(std::move(space), {}, std::move(settings), std::cref(centers));
+        }
+
+        /// Publish existing whole-box certificates, including uncertain wall
+        /// bands. Inactive records supply the boundary zone on their faces.
+        static CartesianSolidMask PrepareCertified(CartesianCellSpace<dim> space,
+                                                   const std::vector<SolidCellRecord> &records,
+                                                   SolidGuardSettings settings = {})
+        {
+            return PrepareImpl(std::move(space), {}, std::move(settings), std::cref(records), true);
         }
 
     private:
-        static CartesianSolidMask PrepareImpl(CartesianCellSpace<dim> space, std::vector<SolidBodyCertificate> bodies,
-                                              SolidGuardSettings settings, const std::vector<SolidCellRecord> *centers)
+        struct LocalPreparation
         {
-            const auto &mesh = space.Mesh();
-            const auto &tree = mesh.Topology();
-            const auto context = tree.Context();
-            const unsigned volumeExponent = dim * tree.Topology().Height();
-            const uint64_t rootUnits = uint64_t(1) << volumeExponent;
-            std::vector<ElementsGeometry::GeometryPoint> probes;
-            context->LocalStage([&]
-                                {
-                space.ValidateFor(mesh);
-                if (centers)
-                    DNDS_check_throw_info(centers->size() == size_t(space.Cells().NumOwned()), "invalid immersed center count");
-                DNDS_check_throw_info(mesh.GetDevice() == Runtime::Device::Host(), "solid setup requires host Cartesian geometry");
-                // Validation is in the strict arithmetic kernel even when a
-                // numerical caller includes this template with fast-math.
-                (void)ElementsGeometry::NonnegativeSumUpper(settings.maximumHoleVolumeFraction, 0);
-                (void)ElementsGeometry::NonnegativeSumUpper(settings.minimumActiveVolumeFraction, 0);
-                DNDS_check_throw_info(settings.maximumHoleVolumeFraction <= 1 && settings.minimumActiveVolumeFraction <= 1,
-                                      "solid volume guards must be fractions in [0,1]");
-                std::sort(bodies.begin(), bodies.end(), [](const auto &a, const auto &b) { return a.id < b.id; });
-                for (size_t i = 0; i < bodies.size(); ++i)
-                {
-                    const auto &body = bodies[i];
-                    DNDS_check_throw_info(body.id >= 0 && body.zone > 0 && body.classify && body.validate && !body.definition.empty(),
-                                          "solid body needs identity, positive BC zone and a complete local certificate source");
-                    DNDS_check_throw_info(i == 0 || bodies[i-1].id != body.id, "duplicate solid body identity");
-                    DNDS_check_throw_info(bool(body.faceZone) == !body.faceZoneDefinition.empty(),
-                                          "solid face-zone resolver needs an explicit control definition");
-                    DNDS_check_throw_info(!body.preparedGeometry || body.preparedGeometry == mesh.Publication(),
-                                          "solid certificate support belongs to another geometry publication");
-                    body.support.Validate();
-                    if constexpr (dim == 2)
-                        DNDS_check_throw_info(body.support.lower[2] == 0 && body.support.upper[2] == 0, "2D solid support must stay in XY");
-                    body.validate();
-                }
-                const RootQueryGeometry<dim> geometry(mesh.Root(), tree.Topology().Height());
-                ElementsGeometry::QueryBox rootBox;
-                for (int axis = 0; axis < dim; ++axis) rootBox.upper[axis] = 1;
-                for (const auto &point : settings.requiredFluidProbes)
-                {
-                    ElementsGeometry::QueryBox{point, point}.Validate();
-                    if constexpr (dim == 2)
-                        DNDS_check_throw_info(point[2] == 0, "2D fluid probe must stay in XY");
-                    probes.push_back(geometry.NormalizedPoint(ElementsGeometry::GeometryPoint::FromCoordinates(point)));
-                    DNDS_check_throw_info(probes.back().InBox(rootBox), "required fluid probe is outside the tree root");
-                } });
-            (void)AgreeRoot(context, mesh.Root());
-            Setup::AgreeControl(context, std::array<uint64_t, 8>{dim, tree.Generation(), settings.generation, bodies.size(), bool(centers),
-                                                                 settings.requiredFluidProbes.size(), SolidDetail::Bits(settings.maximumHoleVolumeFraction), SolidDetail::Bits(settings.minimumActiveVolumeFraction)});
-            for (const auto &body : bodies)
-            {
-                Setup::AgreeControl(context, std::array<uint64_t, 4>{uint64_t(body.id), uint64_t(body.zone), body.version, uint64_t(bool(body.faceZone))});
-                Setup::AgreeControl(context, SolidDetail::BoxControl(body.support));
-                Setup::AgreeControl(context, body.definition);
-                if (body.faceZone)
-                    Setup::AgreeControl(context, body.faceZoneDefinition);
-            }
-            for (const auto &point : settings.requiredFluidProbes)
-                Setup::AgreeControl(context, std::array<uint64_t, 3>{SolidDetail::Bits(point[0]), SolidDetail::Bits(point[1]), SolidDetail::Bits(point[2])});
-
             std::vector<SolidCellRecord> records;
             std::vector<uint8_t> active;
             SolidMaskSummary summary;
-            summary.rootVolumeUnits = rootUnits;
-            context->LocalStage([&]
-                                {
-                const RootQueryGeometry<dim> geometry(mesh.Root(), tree.Topology().Height());
-                summary.rootVolume = 1;
-                if (bodies.empty())
-                    (void)geometry.CellBounds(tree.Topology().Root());
-                for (int axis = 0; axis < dim; ++axis) summary.rootVolume *= mesh.Root().side;
-                (void)ElementsGeometry::NonnegativeSumUpper(summary.rootVolume, 0);
-                DNDS_check_throw_info(summary.rootVolume > 0, "Cartesian root measure is unrepresentable");
-                for (const auto &point : settings.requiredFluidProbes)
-                    for (const auto &body : bodies)
-                        DNDS_check_throw_info(SolidDetail::Query(body, {point, point}) == RegionBoxRelation::Outside,
-                                              "required fluid probe is not certified outside body " + std::to_string(body.id));
-                records.resize(size_t(space.Cells().NumOwned()));
-                active.resize(records.size(), 1);
-                for (index row = 0; row < space.Cells().NumOwned(); ++row)
+        };
+        static LocalPreparation PrepareLocal(const CartesianCellSpace<dim> &space, std::vector<SolidBodyCertificate> &bodies,
+                                             const SolidGuardSettings &settings,
+                                             OptionalRef<const std::vector<SolidCellRecord>> centers, bool certifiedRows)
+        {
+            const auto &mesh = space.Mesh();
+            const auto &tree = mesh.Topology();
+            LocalPreparation result;
+            std::vector<ElementsGeometry::GeometryPoint> probes;
+            auto &records = result.records;
+            auto &active = result.active;
+            auto &summary = result.summary;
+            summary.rootVolumeUnits = uint64_t(1) << (dim * tree.Topology().Height());
+            space.ValidateFor(mesh);
+            if (centers)
+                DNDS_check_throw_info(centers->size() == size_t(space.Cells().NumOwned()), "invalid immersed center count");
+            DNDS_check_throw_info(mesh.GetDevice() == Runtime::Device::Host(), "solid setup requires host Cartesian geometry");
+            // Validation is in the strict arithmetic kernel even when a
+            // numerical caller includes this template with fast-math.
+            (void)ElementsGeometry::NonnegativeSumUpper(settings.maximumHoleVolumeFraction, 0);
+            (void)ElementsGeometry::NonnegativeSumUpper(settings.minimumActiveVolumeFraction, 0);
+            DNDS_check_throw_info(settings.maximumHoleVolumeFraction <= 1 && settings.minimumActiveVolumeFraction <= 1,
+                                  "solid volume guards must be fractions in [0,1]");
+            std::sort(bodies.begin(), bodies.end(), [](const auto &a, const auto &b)
+                      { return a.id < b.id; });
+            for (size_t i = 0; i < bodies.size(); ++i)
+            {
+                const auto &body = bodies[i];
+                DNDS_check_throw_info(body.id >= 0 && body.zone > 0 && body.classify && body.validate && !body.definition.empty(),
+                                      "solid body needs identity, positive BC zone and a complete local certificate source");
+                DNDS_check_throw_info(i == 0 || bodies[i - 1].id != body.id, "duplicate solid body identity");
+                DNDS_check_throw_info(bool(body.faceZone) == !body.faceZoneDefinition.empty(),
+                                      "solid face-zone resolver needs an explicit control definition");
+                DNDS_check_throw_info(!body.preparedGeometry || body.preparedGeometry == mesh.Publication(),
+                                      "solid certificate support belongs to another geometry publication");
+                body.support.Validate();
+                if constexpr (dim == 2)
+                    DNDS_check_throw_info(body.support.lower[2] == 0 && body.support.upper[2] == 0, "2D solid support must stay in XY");
+                body.validate();
+            }
+            const RootQueryGeometry<dim> geometry(mesh.Root(), tree.Topology().Height());
+            ElementsGeometry::QueryBox rootBox;
+            for (int axis = 0; axis < dim; ++axis)
+                rootBox.upper[axis] = 1;
+            for (const auto &point : settings.requiredFluidProbes)
+            {
+                ElementsGeometry::QueryBox{point, point}.Validate();
+                if constexpr (dim == 2)
+                    DNDS_check_throw_info(point[2] == 0, "2D fluid probe must stay in XY");
+                probes.push_back(geometry.NormalizedPoint(ElementsGeometry::GeometryPoint::FromCoordinates(point)));
+                DNDS_check_throw_info(probes.back().InBox(rootBox), "required fluid probe is outside the tree root");
+            }
+            summary.rootVolume = 1;
+            if (bodies.empty())
+                (void)geometry.CellBounds(tree.Topology().Root());
+            for (int axis = 0; axis < dim; ++axis)
+                summary.rootVolume *= mesh.Root().side;
+            (void)ElementsGeometry::NonnegativeSumUpper(summary.rootVolume, 0);
+            DNDS_check_throw_info(summary.rootVolume > 0, "Cartesian root measure is unrepresentable");
+            for (const auto &point : settings.requiredFluidProbes)
+                for (const auto &body : bodies)
+                    DNDS_check_throw_info(SolidDetail::Query(body, {point, point}) == RegionBoxRelation::Outside,
+                                          "required fluid probe is not certified outside body " + std::to_string(body.id));
+            records.resize(size_t(space.Cells().NumOwned()));
+            active.resize(records.size(), 1);
+            for (index row = 0; row < space.Cells().NumOwned(); ++row)
+            {
+                const auto key = tree.OwnedNode(row);
+                auto &record = records[size_t(row)];
+                // Lowest ID wins within each certificate class; any whole
+                // Inside certificate wins over a lower-ID Uncertain one.
+                if (centers)
                 {
-                    const auto key = tree.OwnedNode(row);
-                    auto &record = records[size_t(row)];
-                    // Lowest ID wins within each certificate class; any whole
-                    // Inside certificate wins over a lower-ID Uncertain one.
-                    if (centers)
+                    record = (*centers)[size_t(row)];
+                    const bool assigned = record.kind == SolidCellKind::Hole ||
+                                          (certifiedRows && record.kind == SolidCellKind::ForcingBand);
+                    DNDS_check_throw_info((record.kind == SolidCellKind::Fluid && record.zone == 0 && record.body == UnInitIndex) ||
+                                              (assigned && record.body >= 0 && record.zone > 0),
+                                          "invalid prescribed solid record");
+                }
+                else if (!bodies.empty())
+                {
+                    const auto box = geometry.CellBounds(key);
+                    for (const auto &body : bodies)
                     {
-                        record = (*centers)[size_t(row)];
-                        DNDS_check_throw_info((record.kind == SolidCellKind::Fluid && record.zone == 0 && record.body == UnInitIndex) ||
-                                                  (record.kind == SolidCellKind::Hole && record.body >= 0 && record.zone > 0),
-                                              "invalid immersed center record");
-                    }
-                    else if (!bodies.empty())
-                    {
-                        const auto box = geometry.CellBounds(key);
-                        for (const auto &body : bodies)
+                        const auto relation = SolidDetail::Query(body, box);
+                        if (relation == RegionBoxRelation::Inside)
                         {
-                            const auto relation = SolidDetail::Query(body, box);
-                            if (relation == RegionBoxRelation::Inside)
-                            {
-                                record = {body.id, body.zone, SolidCellKind::Hole};
-                                break;
-                            }
-                            if (relation == RegionBoxRelation::Uncertain && record.kind == SolidCellKind::Fluid)
-                                record = {body.id, body.zone, SolidCellKind::ForcingBand};
+                            record = {body.id, body.zone, SolidCellKind::Hole};
+                            break;
                         }
+                        if (relation == RegionBoxRelation::Uncertain && record.kind == SolidCellKind::Fluid)
+                            record = {body.id, body.zone, SolidCellKind::ForcingBand};
                     }
-                    active[size_t(row)] = record.IsActive();
-                    if (!record.IsActive())
-                        for (const auto &probe : probes)
-                            DNDS_check_throw_info(!probe.InBox(geometry.NormalizedCellBounds(key)), "solid hole contains a required fluid probe");
-                    const auto slot = size_t(record.kind);
-                    ++summary.cells[slot];
-                    summary.volumeUnits[slot] += uint64_t(1) << (dim * (tree.Topology().Height() - key.level));
-                } });
-            MPI::AllreduceInPlace<MPI::Reduction::Sum>(summary.cells, context->Communicator());
-            MPI::AllreduceInPlace<MPI::Reduction::Sum>(summary.volumeUnits, context->Communicator());
-            context->LocalStage([&]
-                                {
-                DNDS_check_throw_info(summary.volumeUnits[0] + summary.volumeUnits[1] + summary.volumeUnits[2] == rootUnits,
-                                      "solid classification did not account for the complete tree");
-                // Multiplication by 2^volumeExponent is exact for admitted
-                // binary fractions. Integer comparisons avoid partition/order
-                // dependent rounding of a summed volume fraction at the guard.
-                const auto maximumHole = uint64_t(std::floor(std::ldexp(settings.maximumHoleVolumeFraction, int(volumeExponent))));
-                const auto minimumActive = uint64_t(std::ceil(std::ldexp(settings.minimumActiveVolumeFraction, int(volumeExponent))));
-                DNDS_check_throw_info(summary.volumeUnits[2] <= maximumHole,
-                                      "solid hole units " + std::to_string(summary.volumeUnits[2]) + "/" + std::to_string(rootUnits) +
-                                      " exceed configured maximum " + std::to_string(maximumHole) + SolidDetail::DescribeBodies(bodies));
-                DNDS_check_throw_info(rootUnits - summary.volumeUnits[2] >= minimumActive,
-                                      "active units " + std::to_string(rootUnits-summary.volumeUnits[2]) + "/" + std::to_string(rootUnits) +
-                                      " are below configured minimum " + std::to_string(minimumActive) + SolidDetail::DescribeBodies(bodies));
-                for (const auto &body : bodies) body.validate(); });
-
-            return PublishRecords(std::move(space), std::move(records), std::move(active),
-                                  std::move(bodies), summary, settings.generation);
+                }
+                active[size_t(row)] = record.IsActive();
+                if (!record.IsActive())
+                    for (const auto &probe : probes)
+                        DNDS_check_throw_info(!probe.InBox(geometry.NormalizedCellBounds(key)), "solid hole contains a required fluid probe");
+                const auto slot = size_t(record.kind);
+                ++summary.cells[slot];
+                summary.volumeUnits[slot] += uint64_t(1) << (dim * (tree.Topology().Height() - key.level));
+            }
+            return result;
         }
+        static void CheckSummary(const CartesianCellSpace<dim> &space, const std::vector<SolidBodyCertificate> &bodies,
+                                 const SolidGuardSettings &settings, const SolidMaskSummary &summary)
+        {
+            const auto volumeExponent = dim * space.Mesh().Topology().Topology().Height();
+            const uint64_t rootUnits = uint64_t(1) << volumeExponent;
+            DNDS_check_throw_info(summary.volumeUnits[0] + summary.volumeUnits[1] + summary.volumeUnits[2] == rootUnits,
+                                  "solid classification did not account for the complete tree");
+            // Multiplication by 2^volumeExponent is exact for admitted
+            // binary fractions. Integer comparisons avoid partition/order
+            // dependent rounding of a summed volume fraction at the guard.
+            const auto maximumHole = uint64_t(std::floor(std::ldexp(settings.maximumHoleVolumeFraction, int(volumeExponent))));
+            const auto minimumActive = uint64_t(std::ceil(std::ldexp(settings.minimumActiveVolumeFraction, int(volumeExponent))));
+            DNDS_check_throw_info(summary.volumeUnits[2] <= maximumHole,
+                                  "solid hole units " + std::to_string(summary.volumeUnits[2]) + "/" + std::to_string(rootUnits) +
+                                      " exceed configured maximum " + std::to_string(maximumHole) + SolidDetail::DescribeBodies(bodies));
+            DNDS_check_throw_info(rootUnits - summary.volumeUnits[2] >= minimumActive,
+                                  "active units " + std::to_string(rootUnits - summary.volumeUnits[2]) + "/" + std::to_string(rootUnits) +
+                                      " are below configured minimum " + std::to_string(minimumActive) + SolidDetail::DescribeBodies(bodies));
+            for (const auto &body : bodies)
+                body.validate();
+        }
+
+        static CartesianSolidMask PrepareImpl(CartesianCellSpace<dim> space, std::vector<SolidBodyCertificate> bodies,
+                                              SolidGuardSettings settings, OptionalRef<const std::vector<SolidCellRecord>> centers,
+                                              bool certifiedRows = false);
 
     public:
         void Validate() const

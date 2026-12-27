@@ -7,6 +7,8 @@ namespace DNDS::Cauchy
         const auto inputDomainSchema = [](const char *description)
         {
             auto schema = DomainSettings::schema(description);
+            // The standalone C++ API keeps its checked library default.
+            schema.at("properties").at("implicit").at("properties").at("collectiveChecks").at("default") = false;
             auto &numerics = schema.at("properties").at("numerics").at("properties");
             numerics.at("cfv").at("properties").at("boundaryDerivativeWeights").at("default") = NumericsSettings{}.cfv.boundaryDerivativeWeights;
             auto &fields = numerics.at("riemann").at("properties");
@@ -36,7 +38,7 @@ namespace DNDS::Cauchy
                      {{"$schema", {{"type", "string"}, {"description", "JSON Schema reference for editors"}}},
                       {"schemaVersion", {{"type", "integer"}, {"enum", {1}}, {"default", 1}}},
                       {"treeOverset", TreeOversetSettings::schema("Static CPU volume coupling")},
-                      {"linearCoupling", {{"type", "string"}, {"enum", {"auto", "perDomain", "rankLocal"}}, {"default", "auto"}, {"description", "Auto selects rankLocal for compatible implicit CPU interface systems, including DITR, and perDomain otherwise"}}},
+                      {"linearCoupling", {{"type", "string"}, {"enum", {"auto", "perDomain", "rankLocal"}}, {"default", "auto"}, {"description", "Implicit domains share the linear solver and polynomial cycle schedule. Auto selects rankLocal for supported connected systems and perDomain for separate matrices."}}},
                       {"profiles", {{"type", "object"}, {"additionalProperties", inputDomainSchema("Named settings patch")}}},
                       {"defaults", inputDomainSchema("Root domain-settings patch")},
                       {"domains", {{"type", "array"}, {"items", domain}, {"minItems", 1}}},

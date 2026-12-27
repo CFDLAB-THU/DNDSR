@@ -8,12 +8,6 @@
 // out-of-line Cartesian resampling specialization can otherwise exceed the
 // register allowance of the supported 512-thread launch. Host code needs no
 // force-inline attribute, and the numerical policy is identical on both paths.
-#if defined(__CUDACC__)
-#    define DNDS_CAUCHY_MODAL_DEVICE_INLINE __forceinline__
-#else
-#    define DNDS_CAUCHY_MODAL_DEVICE_INLINE inline
-#endif
-
 namespace DNDS::Cauchy
 {
     /** @brief Borrowed point-local modal PP geometry.
@@ -108,7 +102,7 @@ namespace DNDS::Cauchy
     template <class Stencil>
     struct ModalPositivityGeometryT
     {
-        Runtime::ArrayView<const Stencil, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> stencil;
+        Geom::GeometryRows<Stencil, 1> stencil;
         typename StencilBasisTraits<Stencil>::PointBasis basis;
         typename StencilBasisTraits<Stencil>::VolumeSampling volume;
         index maximumCellPoints = 0;
@@ -187,7 +181,7 @@ namespace DNDS::Cauchy
     template <class Geometry>
     struct ModalPositivityGeometryReference
     {
-        Runtime::ArrayView<const Geometry, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> descriptor;
+        Geom::GeometryRows<Geometry, 1> descriptor;
         int modes = 0;
         index parents = 0, maximumCellPoints = 0;
         void ValidateDevice(Runtime::Device device) const
@@ -274,8 +268,8 @@ namespace DNDS::Cauchy
         /// A point is evaluated once into cell-local scratch. Reuse that basis
         /// across all components; no per-component polynomial power rebuilding.
         template <class Geometry, class Output>
-        DNDS_DEVICE_CALLABLE DNDS_CAUCHY_MODAL_DEVICE_INLINE void SamplePoint(const Geometry &geometry, index iCell, index q,
-                                                                              SpanView<const real> mean, SpanView<const real> coefficients, int modes, Output &&output) noexcept
+        DNDS_HD_INLINE void SamplePoint(const Geometry &geometry, index iCell, index q,
+                                        SpanView<const real> mean, SpanView<const real> coefficients, int modes, Output &&output) noexcept
         {
 #ifdef __CUDA_ARCH__
             // The supported device profiles have 5/6/7 components. Constant
@@ -319,7 +313,7 @@ namespace DNDS::Cauchy
             index cell, points;
             SpanView<const real> mean;
             int modes;
-            DNDS_DEVICE_CALLABLE DNDS_CAUCHY_MODAL_DEVICE_INLINE void operator()(SpanView<const real> coefficients, PointRows output) const noexcept
+            DNDS_HD_INLINE void operator()(SpanView<const real> coefficients, PointRows output) const noexcept
             {
                 for (index q = 0; q < points; ++q)
                     SamplePoint(geometry, cell, q, mean, coefficients, modes, output);
@@ -339,7 +333,7 @@ namespace DNDS::Cauchy
          * It is not always a blend from the original highest-order polynomial.
          */
         template <class Sample>
-        DNDS_DEVICE_CALLABLE DNDS_CAUCHY_MODAL_DEVICE_INLINE ModalPositivityCellResult SelectAndCompress(
+        DNDS_HD_INLINE ModalPositivityCellResult SelectAndCompress(
             const ModalPositivityPolicy &p, SpanView<const real> mean,
             SpanView<real> coefficients, SpanView<real> reference,
             PointRows higher, PointRows lower, index points, const Sample &sample) noexcept
@@ -470,5 +464,3 @@ namespace DNDS::Cauchy
         }
     }
 }
-
-#undef DNDS_CAUCHY_MODAL_DEVICE_INLINE

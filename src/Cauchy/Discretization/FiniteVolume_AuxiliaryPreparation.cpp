@@ -315,7 +315,7 @@ namespace DNDS::Cauchy
             else
                 owner.ValidateBoundaryLayout(input);
             const auto arrays = EquationAuxiliaryArrays(buffers);
-            for (const auto *array : arrays)
+            for (auto array : arrays)
                 if (array)
                     FiniteVolumeDetail::RequireDistinctBoundaryOutput(*array, input);
             boundary = input;
@@ -495,7 +495,7 @@ namespace DNDS::Cauchy
             // Replace output stamps after each accepted write reservation; the
             // latest region legitimately advances the same allocation's epoch.
             outputStamps.clear();
-            for (const auto *array : EquationAuxiliaryArrays(buffers))
+            for (auto array : EquationAuxiliaryArrays(buffers))
                 if (array)
                     outputStamps.emplace_back(*array);
             if (useScratch)

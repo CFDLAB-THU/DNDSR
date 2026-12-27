@@ -1,6 +1,7 @@
 #pragma once
 
 #include "DNDS/Algebra/DofComponentView.hpp"
+#include "DNDS/Core/CommunicationAnnotations.hpp"
 #include "DNDS/Core/Span.hpp"
 #include "Cauchy/Interface/InterfacePacketView.hpp"
 #include <array>
@@ -31,5 +32,5 @@ namespace DNDS::Cauchy::CPU
         InterfacePacketRotation rotation;
     };
 
-    void FillInterfacePacket(const InterfacePacketRequest &request);
+    DNDS_LOCAL_OPERATOR void FillInterfacePacket(const InterfacePacketRequest &request);
 }

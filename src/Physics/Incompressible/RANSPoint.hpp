@@ -23,7 +23,7 @@ namespace DNDS::Physics::Incompressible
                     result.gradient(d, j + 1) = gradient(j, d);
             }
         result.molecularViscosity = viscosity;
-        result.wallDistance = wallDistance;
+        result.wallDistance = DNDS::Physics::RANS::NumericalWallDistance(wallDistance);
         result.cellLength = cellLength;
         return result;
     }

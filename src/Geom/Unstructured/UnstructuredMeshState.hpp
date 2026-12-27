@@ -15,9 +15,11 @@ namespace DNDS::Geom
     class UnstructuredMeshState
     {
         friend struct UnstructuredMesh;
+        friend struct BoundaryExtractionBatch;
         friend class MeshEdit;
         friend class NativeMeshTransition;
         friend class NativeMeshAssembler;
+        struct Publication;
         struct Space
         {
             EntitySpace identity;
@@ -59,14 +61,29 @@ namespace DNDS::Geom
     public:
         /// Collective native-only publication assembly; all inputs use the same entity
         /// domain/order. ids contains one owned/appended persistent-ID column
-        /// for each published family. The default full audit validates owned-ID
-        /// uniqueness across ranks and ghost IDs against owners using sparse
-        /// routes; data.audit selects explicit producer-trust diagnostics. Each rank must pass
+        /// for each published family. By default validate locally owned IDs
+        /// and check ghost IDs against their owners. Cross-rank uniqueness
+        /// is opt-in here and mandatory during an explicit identity audit.
+        /// Each rank must pass
         /// the same communicator, requirements and entity families. No legacy
         /// allocation or global-entity-sized local storage is constructed.
         static std::shared_ptr<const UnstructuredMeshState> FromNative(
             const MPIInfo &mpi, NativeMeshData data, std::map<EntityKind, EntitySpace> spaces,
             std::map<EntityKind, Runtime::Array<index>> ids, MeshReadRequirements requirements);
+        struct PublicationInput
+        {
+            MPIInfo mpi;
+            NativeMeshData data;
+            std::map<EntityKind, EntitySpace> spaces;
+            std::map<EntityKind, Runtime::Array<index>> ids;
+            MeshReadRequirements requirements;
+        };
+        /// Validate all detached states together. Owner-ID verification,
+        /// optional global uniqueness and namespace allocation have a
+        /// common failure boundary before binding any publication epochs.
+        static std::vector<std::shared_ptr<const UnstructuredMeshState>> FromNativeBatch(
+            const MPIInfo &control, const std::shared_ptr<Runtime::CommunicationContext> &context,
+            std::vector<std::optional<PublicationInput>> inputs);
         /// Bind only after a successful publication transaction has committed.
         std::shared_ptr<const UnstructuredMeshState> BindEpoch(Runtime::VersionTracker versions) const;
         /// Bind the exact post-commit epoch while an exclusive mutation token is still held.

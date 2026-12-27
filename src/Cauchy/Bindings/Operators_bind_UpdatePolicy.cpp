@@ -1,5 +1,7 @@
 #include "Cauchy/Bindings/Operators_bind.hpp"
 #include "Cauchy/Implicit/NonlinearSolve.hpp"
+#include "Cauchy/Core/StageCoordinator.hpp"
+#include "Cauchy/Geometry/PreparedDomainGeometry.hpp"
 #include "DNDS/MPI/Failure.hpp"
 
 #include <thread>
@@ -28,7 +30,6 @@ namespace DNDS::Cauchy::Bindings
                 DNDS_check_throw_info(group, "Python nonlinear group has expired");
                 return group->get();
             }
-            NonlinearSession &Domain(size_t i) const { return Get().domains.at(i).get(); }
         };
 
         class PythonUpdatePolicy final : public UpdatePolicy
@@ -60,6 +61,29 @@ namespace DNDS::Cauchy::Bindings
     void BindUpdatePolicies(py::module_ &m)
     {
         using Released = py::call_guard<py::gil_scoped_release>;
+        m.def("_prepare_python_step", [](Domain &domain, real dt)
+        {
+            // Reject an invalid borrowed domain before the fatal MPI boundary.
+            StageCoordinator::RequireStandaloneStep(domain);
+            const auto comm = domain.Communicator();
+            MPI::SolverFailureScope failure(comm);
+            try
+            {
+                return StageCoordinator(domain).PrepareStandalone(dt, [](const UpdatePolicyDescriptor &descriptor)
+                {
+                    DNDS_check_throw_info(descriptor.name == "singleStageImplicit" ||
+                                              descriptor.name == "ditrSequential2Stage" ||
+                                              descriptor.name == "pythonSingleStageImplicit" ||
+                                              descriptor.name == "pythonDITRSequential2Stage",
+                                          "unsupported Python stage policy");
+                    return std::make_shared<PythonUpdatePolicy>(descriptor);
+                });
+            }
+            catch (...)
+            {
+                MPI::AbortCaught(comm, "Python Cauchy stage policy failed");
+            }
+        }, Released{});
         py::class_<PythonGroup>(m, "_NonlinearDomainGroup")
             .def_property_readonly("local_domains",
                                    [](const PythonGroup &g)
@@ -86,20 +110,15 @@ namespace DNDS::Cauchy::Bindings
         {
             g.Get().ObserveAll();
         }, Released{})
-            .def("observe",
-                 [](const PythonGroup &g, size_t domain)
+            .def("correct",
+                 [](const PythonGroup &g)
         {
-            g.Domain(domain).Observe();
+            g.Get().Correct();
         }, Released{})
-            .def("local_terminal",
-                 [](const PythonGroup &g, size_t domain)
+            .def("advance_coupled_stage",
+                 [](const PythonGroup &g, int stage)
         {
-            return g.Domain(domain).LocalTerminal();
-        })
-            .def("advance_stage",
-                 [](const PythonGroup &g, size_t domain, int stage)
-        {
-            g.Domain(domain).AdvanceStage(stage);
+            g.Get().AdvanceCoupledStage(stage);
         }, Released{})
             .def("agree_terminal",
                  [](const PythonGroup &g)
@@ -109,17 +128,17 @@ namespace DNDS::Cauchy::Bindings
             .def("publish_iteration",
                  [](const PythonGroup &g, bool terminal)
         {
-            g.Get().PublishIteration(terminal);
+            return g.Get().PublishIteration(terminal);
         }, Released{})
-            .def("finish_iteration", [](const PythonGroup &g)
+            .def("finish_ditr_iteration", [](const PythonGroup &g)
         {
-            return g.Get().FinishIteration();
+            return g.Get().FinishDITRIteration();
         }, Released{});
 
         using Observation = NonlinearDetail::ResidualObservation;
         for (auto descriptor :
-             {UpdatePolicyDescriptor{"pythonSingleStageImplicit", 1, Observation::BeforeUpdate, false},
-              UpdatePolicyDescriptor{"pythonDITRSequential2Stage", 2, Observation::AfterUpdate, true}})
+             {UpdatePolicyDescriptor{"pythonSingleStageImplicit", 1, Observation::BeforeUpdate, false, 1, true},
+              UpdatePolicyDescriptor{"pythonDITRSequential2Stage", 2, Observation::AfterUpdate, true, 1, true}})
             UpdatePolicyRegistry::Register(descriptor, [descriptor]
             {
                 return std::make_unique<PythonUpdatePolicy>(descriptor);

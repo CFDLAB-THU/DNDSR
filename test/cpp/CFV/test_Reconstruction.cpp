@@ -1623,7 +1623,7 @@ TEST_CASE("Static reconstruction mask passed as a call argument constrains updat
             if (expected[i](0))
                 selectedCells.push_back(i);
         }
-        const CFV::ReconstructionMaskView reconstructionMask{&expected, &selectedCells};
+        const CFV::ReconstructionMaskView reconstructionMask{std::cref(expected), std::cref(selectedCells)};
 
         CFV::tURec<1> rec, scratch, target;
         vr->BuildURec(rec, 1);

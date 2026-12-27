@@ -4,6 +4,11 @@
 #include "CFV/Plans/FiniteVolumePlan.hpp"
 #include "CFV/Math/LimitedVR.hpp"
 
+namespace DNDS::Runtime
+{
+    class LocalCompute;
+}
+
 namespace DNDS::CFV
 {
     /// Immutable face-incidence stencil for scalar LVR gates. No EOS, target
@@ -28,8 +33,8 @@ namespace DNDS::CFV
         void ValidateMaximumInput(const FVField &, std::array<real, 4>, ReconstructionRegion) const;
         void ValidateMaximumOutput(const FVField &input, const FVField &output) const;
         template <class Kernel, class... Writes>
-        void QueueMaximum(Runtime::EagerEngine &, const Runtime::ExecutionStream &, const FVField &,
-                          ReconstructionRegion, const Runtime::Array<real> *, unsigned, Kernel, Writes &&...) const;
+        void QueueMaximum(const Runtime::LocalCompute &, const FVField &,
+                          ReconstructionRegion, OptionalRef<const Runtime::Array<real>>, unsigned, Kernel, Writes &&...) const;
 
     public:
         static LimitedVRPlan Prepare(FiniteVolumePlan metrics);
@@ -51,6 +56,10 @@ namespace DNDS::CFV
                                 const FVField &meanScalars, const FVField &baseGates,
                                 const Runtime::Array<real> &previous, FVField &output,
                                 const LimitedVRSettings &, ReconstructionRegion region = ReconstructionRegion::All) const;
+        void BuildExtremumSeeds(const Runtime::LocalCompute &,
+                                const FVField &meanScalars, const FVField &baseGates,
+                                const Runtime::Array<real> &previous, FVField &output,
+                                const LimitedVRSettings &, ReconstructionRegion region = ReconstructionRegion::All) const;
         /// One synchronous, out-of-place interior-face maximum round on three
         /// scalar gate columns. Inactive columns copy unchanged. Correction
         /// seeds exclude boundary-adjacent receivers; extra shock layers do not.
@@ -65,13 +74,24 @@ namespace DNDS::CFV
                              const FVField &input, FVField &output, std::array<bool, 4> active,
                              bool excludeBoundary, bool saturatedOnly = false, std::array<real, 4> caps = {1, 1, 1, 1},
                              ReconstructionRegion region = ReconstructionRegion::All,
-                             const Runtime::Array<real> *base = nullptr, unsigned mergeMask = 0) const;
+                             OptionalRef<const Runtime::Array<real>> base = {}, unsigned mergeMask = 0) const;
+        void NeighborMaximum(const Runtime::LocalCompute &,
+                             const FVField &input, FVField &output, std::array<bool, 4> active,
+                             bool excludeBoundary, bool saturatedOnly = false, std::array<real, 4> caps = {1, 1, 1, 1},
+                             ReconstructionRegion region = ReconstructionRegion::All,
+                             OptionalRef<const Runtime::Array<real>> base = {}, unsigned mergeMask = 0) const;
         /// Finish the last maximum directly into owned history and penalty.
         /// Input halo and work regions have the same contract as NeighborMaximum.
         void PublishNeighborMaximum(Runtime::EagerEngine &, const Runtime::ExecutionStream &,
                                     const FVField &input, std::array<bool, 4> active,
                                     bool excludeBoundary, bool saturatedOnly, std::array<real, 4> caps,
-                                    ReconstructionRegion region, const Runtime::Array<real> *base,
+                                    ReconstructionRegion region, OptionalRef<const Runtime::Array<real>> base,
+                                    unsigned mergeMask, Runtime::Array<real> &history,
+                                    Runtime::Array<real> &penalty, LimitedVRTemporalUpdate update) const;
+        void PublishNeighborMaximum(const Runtime::LocalCompute &,
+                                    const FVField &input, std::array<bool, 4> active,
+                                    bool excludeBoundary, bool saturatedOnly, std::array<real, 4> caps,
+                                    ReconstructionRegion region, OptionalRef<const Runtime::Array<real>> base,
                                     unsigned mergeMask, Runtime::Array<real> &history,
                                     Runtime::Array<real> &penalty, LimitedVRTemporalUpdate update) const;
     };

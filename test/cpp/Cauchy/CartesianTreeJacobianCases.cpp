@@ -11,15 +11,6 @@ namespace
                 result.push_back(g.physical.centers[size_t(row)]);
         return result;
     }
-    T::Matrix ActiveRows(const T::Matrix &values, const T::Geometry &g)
-    {
-        T::Matrix result(T::ActiveCount(g), values.cols());
-        T::I next = 0;
-        for (T::I row = 0; row < values.rows(); ++row)
-            if (g.active[size_t(row)])
-                result.row(next++) = values.row(row);
-        return result;
-    }
     template <int dim>
     void Adaptive()
     {
@@ -40,8 +31,9 @@ namespace
             }
             if (!adaptive && mpi.size > 1)
                 CHECK(T::Global(g.physical.owned == 0) > 0);
-            const auto centers = OwnedCenters(g, false);
-            const std::vector<uint8_t> active(g.active.begin(), g.active.begin() + g.physical.owned);
+            const auto compact = T::CompactGeometry(g);
+            const auto centers = OwnedCenters(compact, false);
+            const std::vector<uint8_t> active(compact.active.begin(), compact.active.begin() + compact.physical.owned);
             const T::C::PreparedDomainGeometry source(fixture.space, fixture.mask);
             for (bool acm : {false, true})
             {
@@ -52,7 +44,7 @@ namespace
                     std::optional<T::Record> reference;
                     for (int backend = 0; backend < 3; ++backend)
                     {
-                        const auto result = T::Run(source, centers, active, &g, settings, acm, mode, backend);
+                        const auto result = T::Run(source, centers, active, &compact, settings, acm, mode, backend);
                         if (mode.full && !mode.rowMajor && mode.physicalBoundary)
                         {
                             const auto key = std::make_pair(backend, 2 * int(mode.roe) + int(mode.selected));
@@ -95,8 +87,9 @@ namespace
                 CHECK(T::Global(g.ownedHoleGhostActive) > 0);
                 CHECK(T::Global(g.physical.owned > 0 && T::ActiveCount(g) == 0) > 0);
             }
-            const auto treeCenters = OwnedCenters(g, false), uCenters = OwnedCenters(g, true);
-            const std::vector<uint8_t> active(g.active.begin(), g.active.begin() + g.physical.owned), uActive(uCenters.size(), 1);
+            const auto compact = T::CompactGeometry(g);
+            const auto treeCenters = OwnedCenters(compact, false), uCenters = OwnedCenters(g, true);
+            const std::vector<uint8_t> active(compact.active.begin(), compact.active.begin() + compact.physical.owned), uActive(uCenters.size(), 1);
             const T::C::PreparedDomainGeometry tree(fixture.space, fixture.mask), unstructured(T::ActiveBoxes(fixture));
             for (bool acm : {false, true})
             {
@@ -104,12 +97,12 @@ namespace
                 for (const auto mode : T::Modes(acm))
                     for (int backend = 0; backend < 3; ++backend)
                     {
-                        const auto actual = T::Run(tree, treeCenters, active, &g, settings, acm, mode, backend);
+                        const auto actual = T::Run(tree, treeCenters, active, &compact, settings, acm, mode, backend);
                         const auto expected = T::Run(unstructured, uCenters, uActive, nullptr, settings, acm, mode, backend);
                         const double tolerance = acm ? 2e-7 : 4e-11;
-                        T::Check(ActiveRows(actual.diagonal, g), expected.diagonal, tolerance);
-                        T::Check(ActiveRows(actual.action, g), expected.action, tolerance);
-                        T::Check(ActiveRows(actual.jacobi, g), expected.jacobi, tolerance);
+                        T::Check(actual.diagonal, expected.diagonal, tolerance);
+                        T::Check(actual.action, expected.action, tolerance);
+                        T::Check(actual.jacobi, expected.jacobi, tolerance);
                     }
             }
         }

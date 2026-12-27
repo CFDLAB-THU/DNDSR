@@ -64,9 +64,9 @@ namespace DNDS::CFV
             _data->identity};
         result.forward.SetName("CFV/gradient/characteristics/forward", DNDS_ALLOCATION_SITE());
         result.inverse.SetName("CFV/gradient/characteristics/inverse", DNDS_ALLOCATION_SITE());
-        for (auto *array : {&result.forward, &result.inverse})
+        for (R::Array<real> &array : {std::ref(result.forward), std::ref(result.inverse)})
         {
-            auto write = array->Write();
+            auto write = array.Write();
             const auto view = write.View<R::TableRows>();
             OMP::ForRows(0, view.RowCount(), [&](index iFace)
                          { Eigen::Map<Eigen::Matrix<real, Eigen::Dynamic, Eigen::Dynamic>>(view[iFace].data(), count, count).setIdentity(); });
@@ -107,7 +107,7 @@ namespace DNDS::CFV
                                     {
                     if constexpr (!std::is_same_v<std::decay_t<decltype(metric)>, FiniteVolumeHostView>)
                     {
-                        const Detail::CartesianCharacteristicFacesView selection{metric.activeFaces.faces, policies.View(), 1, 2};
+                        const Detail::CartesianCharacteristicFacesView<2> selection{metric.activeFaces.faces, Geom::ReadGeometryRows<2>(policies)};
                         selection.ValidateDevice(R::Device::Host());
                         const Detail::DeviceCharacteristicView matrices{forward.View(), inverse.View(), transform.first, count};
                         OMP::ForSetupRows(0, metric.mesh.ownedCells, [&](index cell)

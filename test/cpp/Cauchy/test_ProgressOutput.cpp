@@ -11,6 +11,7 @@
 #include <fstream>
 #include <sstream>
 #include <future>
+#include <limits>
 #include <thread>
 #include <atomic>
 
@@ -175,6 +176,8 @@ TEST_CASE("One progress controller constructs iteration stage and step CSV rows"
         C::AcceptedStepProgress step;
         step.diagnostics[0] = 11;
         step.diagnostics[4] = .125;
+        step.diagnostics[8] = 4;
+        step.diagnostics[9] = std::numeric_limits<DNDS::real>::infinity();
         auto &motion = step.motion.emplace();
         motion.oversetEpoch = 2;
         motion.repartitioned = true;
@@ -189,6 +192,7 @@ TEST_CASE("One progress controller constructs iteration stage and step CSV rows"
         C::ProgressOutputController output(schema, settings, "fluid", bare, true, logger, resume);
         C::AcceptedStepProgress step;
         step.diagnostics[0] = 12;
+        step.diagnostics[9] = 2.5e-4;
         output.StepEnd({4, -1, -1, -1, 0, .4, .01, 3}, step, true, false);
         output.Flush();
         CHECK(output.HistoryPosition().block == 2);
@@ -230,7 +234,10 @@ TEST_CASE("One progress controller constructs iteration stage and step CSV rows"
     CHECK(accepted.at("overset_repartitioned") == "1");
     CHECK(accepted.at("overset_migrated_fg_cells") == "17");
     CHECK(std::stod(accepted.at("mass")) == doctest::Approx(11.0));
+    CHECK(accepted.at("vr_sweeps") == "4");
+    CHECK(accepted.at("vr_relative_update").empty());
     const auto resumed = ReadRow(second, header);
+    CHECK(std::stod(resumed.at("vr_relative_update")) == doctest::Approx(2.5e-4));
     CHECK(resumed.at("overset_repartitioned").empty());
     CHECK(resumed.at("overset_migrated_fg_cells").empty());
     CHECK(resumed.at("step") == "4");

@@ -1,4 +1,5 @@
 #include "Cauchy/Implicit/CPU/FiniteVolumeJacobianKernels.hpp"
+#include "Cauchy/Boundary/ShiftedWall.hpp"
 #include "DNDS/Algebra/EigenView.hpp"
 #include "DNDS/Core/OMP.hpp"
 namespace DNDS::Cauchy::CPU
@@ -180,10 +181,11 @@ namespace DNDS::Cauchy::CPU
                 continue;
             EquationFVDetail::Gather(blocks, sample.cell, point, false);
             cellMean.values = point.values;
+            const auto wallNormal = ShiftedWall::PhysicalNormal(request.shiftedWallCenters, sample.boundaryPoint, sample.normal);
             {
                 if (const auto status = boundaryOperator.TryEvaluate(
                         point.values, sample.boundary, sample.boundaryPoint,
-                        {sample.normal[0], sample.normal[1], sample.normal[2]},
+                        wallNormal,
                         {sample.ownPoint[0], sample.ownPoint[1],
                          sample.ownPoint[2]},
                         evaluator, snapshot.frame, time,
@@ -308,11 +310,11 @@ namespace DNDS::Cauchy::CPU
                         cellMean.values[size_t(j)] =
                             inputValues(sample.cell, j);
                     {
+                        const auto wallNormal = ShiftedWall::PhysicalNormal(request.shiftedWallCenters, sample.boundaryPoint, sample.normal);
                         if (const auto status = boundaryOperator.TryApproximateExteriorJacobian(
                                 boundaryDerivative, sample.boundary,
                                 cellMean.values,
-                                {sample.normal[0], sample.normal[1],
-                                 sample.normal[2]},
+                                wallNormal,
                                 {sample.ownPoint[0], sample.ownPoint[1],
                                  sample.ownPoint[2]},
                                 snapshot.frame, time);

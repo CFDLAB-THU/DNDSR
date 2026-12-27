@@ -9,6 +9,7 @@
 #include "DNDS/Runtime/Communication/CommunicationContext.hpp"
 #include "DNDS/Runtime/Communication/TransferProvider.hpp"
 #include <functional>
+#include <exception>
 #include <string>
 #include <cstring>
 #include <cmath>
@@ -35,6 +36,8 @@ namespace DNDS::Runtime
     /// a stamp is invalidation detection, not a lock held through execution.
     class RowTransferPlan
     {
+        friend class TransferBinding;
+        friend class FixedBindingBatch;
         struct State;
         std::shared_ptr<const State> _state;
         bool _reverse = false;
@@ -52,6 +55,43 @@ namespace DNDS::Runtime
         static RowTransferPlan Known(std::shared_ptr<CommunicationContext> context, index sourceRows, index destinationRows,
                                      std::vector<std::vector<index>> send, std::vector<std::vector<index>> receive,
                                      std::vector<VersionStamp> dependencies = {});
+        /// Independent peer relations sharing a matching namespace. Peer
+        /// indices and source/destination row numbers are local to each slot.
+        struct KnownRows
+        {
+            index sourceRows = 0, destinationRows = 0;
+            std::vector<std::vector<index>> send, receive;
+            std::vector<VersionStamp> dependencies;
+        };
+        /// Construct a common ordered set of routes, including empty slots.
+        /// Exchange one vector of counts per peer, preserving the checks and
+        /// collision semantics of Known. Concurrent payloads need unique tags.
+        static std::vector<RowTransferPlan> KnownBatch(std::shared_ptr<CommunicationContext> context,
+                                                       std::vector<KnownRows> rows);
+
+        /// Ordered routes on one member communicator. Slots may share a
+        /// context. A member with no data still supplies all the lanes.
+        struct KnownGroup
+        {
+            std::shared_ptr<CommunicationContext> context;
+            std::vector<KnownRows> rows;
+        };
+        /// Adopt matched peer tables for several independent groups. All
+        /// control ranks supply the same ordered slots. A null context and
+        /// empty rows mark a nonmember and yield an empty result slot.
+        /// Members must use the same existing MPI namespace and semantic
+        /// peer order. Ranks in KnownRows remain group-local. Admission
+        /// checks ordered membership, sharing, policy, lane count and live
+        /// dependencies on control. All peer counts are checked before
+        /// return, even for contexts with launch preflight disabled.
+        static std::vector<std::vector<RowTransferPlan>> KnownGroups(const MPIInfo &control, std::vector<KnownGroup> groups);
+
+    private:
+        struct KnownExchange;
+        static std::vector<RowTransferPlan> BuildKnown(std::shared_ptr<CommunicationContext>,
+                                                       std::vector<KnownRows>, bool single);
+
+    public:
         RowTransferPlan Reverse() const;
         /// Collective schedule derivation for a complete source permutation.
         /// Every source row must occur exactly once across the send lists.
@@ -218,6 +258,7 @@ namespace DNDS::Runtime
 
     class PayloadPlan
     {
+        friend class FixedBindingBatch;
         struct State;
         std::shared_ptr<const State> _state;
         friend class TransferBinding;
@@ -274,24 +315,44 @@ namespace DNDS::Runtime
         friend class PayloadPlan;
         friend class TransferOperation;
         friend class TransferGroup;
+        friend class TransferBatch;
+        friend class FixedBindingBatch;
+        bool MatchesStorage(const RowTransferPlan &, const ArrayStorage::Shared &, const ArrayStorage::Shared &, const ElementSchema &) const;
+        enum class Posting
+        {
+            Immediate,
+            Reserve
+        };
+        explicit TransferBinding(std::shared_ptr<State> state) : _state(std::move(state)) {}
         TransferBinding(std::shared_ptr<const PayloadPlan::State> plan, Buffer source, Buffer destination,
                         std::shared_ptr<const Reducer> reducer, TransferTransport transport, TransferOptions options,
                         bool layoutsValid = true);
         TransferOperation StartChecked(const ExecutionStream &stream, bool callerValid,
-                                       bool observeProducer) const;
+                                       bool observeProducer, Posting posting = Posting::Immediate) const;
         TransferOperation StartManaged(const ExecutionStream &stream, bool checked,
                                        bool callerValid, bool observeProducer,
-                                       EagerEngine *emptyEngine = nullptr) const;
+                                       EagerEngine *emptyEngine = nullptr, Posting posting = Posting::Immediate) const;
         bool HasEmptyDirectPayload() const;
-        TransferOperation Start(ExecutionContext context, bool scheduled, std::shared_ptr<AccessTrackingContext> tracking = {}, uint64_t lane = 0, bool callerValid = true) const;
+        TransferOperation Start(ExecutionContext context, bool scheduled, std::shared_ptr<AccessTrackingContext> tracking = {}, uint64_t lane = 0, bool callerValid = true, Posting posting = Posting::Immediate) const;
 
     public:
+        /// Local identity check for adopting a prepared non-reducing binding.
+        /// Check the exact live route and direction, both layouts, element
+        /// schema and both retained buffer ranges. Providers without a retained
+        /// description cannot be adopted.
+        template <class T>
+        bool Matches(const RowTransferPlan &route, const Array<T> &source, const Array<T> &destination) const
+        {
+            return source.IsValid() && destination.IsValid() &&
+                   MatchesStorage(route, source.SharedStorage(), destination.SharedStorage(), ElementSchema::Arithmetic<T>());
+        }
         /// Whether this binding supplies a native stream enqueue operation.
         /// False selects portable MPI's controller-side producer-readiness
         /// bridge. This is a provider capability, not a device-location test.
         bool SupportsStreamEnqueue() const { return bool(_provider); }
-        /// Common managed launch for CPU-visible input (MPI), or input already
-        /// ordered on the communication lane (native providers). Native launch
+        /// Common managed launch for CPU-visible input (ordinary MPI), or input
+        /// ordered on the communication lane (device packing or a native provider).
+        /// Native launch
         /// retains payload/provider owners through actual stream retirement.
         TransferOperation SubmitReady(EagerEngine &engine, const ExecutionStream &communication,
                                       bool callerValid = true) const;
@@ -375,6 +436,7 @@ namespace DNDS::Runtime
         friend class TransferBinding;
         friend class MPIProgress;
         friend class TransferGroup;
+        friend class TransferBatch;
         std::shared_ptr<const AccessOrder> CheckedOrder() const;
         explicit TransferOperation(std::unique_ptr<State> state);
         explicit TransferOperation(std::unique_ptr<Detail::TransferProviderOperation> provider);
@@ -410,6 +472,31 @@ namespace DNDS::Runtime
         void EnqueueWait(const ExecutionStream &consumer) const;
         /// Portable MPI may need controller work and cannot be graph captured.
         bool RequiresHostProgress() const { return !_nativeCompletion; }
+    };
+
+    /// Controller entry for one independent phase across any number of prepared
+    /// peer routes. The caller supplies matching routes in protocol order. Rank
+    /// membership may differ by route. All control ranks enter, including ranks
+    /// with no payload. Borrowed binding pointers need only survive submission.
+    ///
+    /// The control context selects one optional agreement for the entire round.
+    /// Portable MPI reserves all local members before posting any. On rejection
+    /// all unmodified reservations are cancelled. Native stream providers own
+    /// their enqueue checks and are fail-fast once the round commits. For
+    /// CPU MPI workers the controller queues all posts before queuing
+    /// blocking completion work on any participating worker.
+    ///
+    /// Returned managed operations preserve field order. The controller must
+    /// order consumers after completion and progress every send in the round.
+    /// No consumer wait or engine drain is performed here.
+    class TransferBatch
+    {
+    public:
+        static std::vector<TransferOperation> SubmitAfter(
+            const CommunicationContext &control, EagerEngine &engine,
+            const ExecutionStream &communication, StreamEvent producer,
+            const std::vector<const TransferBinding *> &members,
+            std::exception_ptr preparationFailure = {});
     };
 
     /// Opt-in prepared CPU MPI bundle; existing separate starts remain default.

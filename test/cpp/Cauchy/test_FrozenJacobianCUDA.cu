@@ -96,10 +96,10 @@ TEST_CASE("CUDA frozen Jacobians match CPU blocks and actions including ALE peri
     const auto dall = all.To(context.device), dcore = core.To(context.device), ddep = dependent.To(context.device);
     const auto cRead = geometry.columns.Read(), oRead = geometry.offsets.Read();
     const auto pRead = geometry.points.Read();
-    const C::JacobianGeometryView hostGeometry{cRead.View<R::CSRRows>(), oRead.View<R::FixedRows<1>>(), pRead.View<R::CSRRows>(), hostStencil.Descriptor()};
+    const C::JacobianGeometryView hostGeometry{cRead.View<R::CSRRows>(), oRead.View<R::FixedRows<1, 1>>(), pRead.View<R::CSRRows>(), hostStencil.Descriptor()};
     const auto cDevice = dc.Read(context), oDevice = doff.Read(context);
     const auto pDevice = dp.Read(context);
-    const C::JacobianGeometryView deviceGeometry{cDevice.View<R::CSRRows>(), oDevice.View<R::FixedRows<1>>(), pDevice.View<R::CSRRows>(), deviceStencil.Descriptor()};
+    const C::JacobianGeometryView deviceGeometry{cDevice.View<R::CSRRows>(), oDevice.View<R::FixedRows<1, 1>>(), pDevice.View<R::CSRRows>(), deviceStencil.Descriptor()};
     // The compact descriptor must preserve the independent prescribed map,
     // including a translated/rotated image rather than only sharing CPU/GPU code.
     const auto point0 = hostGeometry.Point(0, 0), point1 = hostGeometry.Point(0, 1);

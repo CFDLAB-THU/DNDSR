@@ -32,6 +32,7 @@ install(FILES "${PROJECT_BINARY_DIR}/generated/include/DNDS/Config/IndexWidths.h
         DESTINATION include/DNDS/Config COMPONENT Development)
 add_compile_definitions(DNDS_RUNTIME_ARRAY_BOUNDS_CHECKS=$<BOOL:${DNDS_RUNTIME_ARRAY_BOUNDS_CHECKS}>)
 set(DNDS_USE_OMP ON CACHE BOOL "enables openmp functionality")
+option(DNDS_COMMUNICATION_AUDIT "Trace selected numerical communication origins and enable the PMPI regression" OFF)
 option(DNDS_USE_CALIPER "Enable optional Caliper performance annotations" OFF)
 set(DNDS_USE_CUDA OFF CACHE BOOL "enables cuda functionality")
 option(DNDS_CAUCHY_CUDA_REDUCED_PRECISION "Build reduced-precision (FP32 / FloatFloat) Cauchy CUDA RHS face kernels" ON)

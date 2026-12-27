@@ -6,8 +6,8 @@
 namespace DNDS::Algebra
 {
     /// Reserved backend-resident DoF payloads with deterministic slot selection.
-    /// Each slot owns full owned/ghost fields. Prepare all space-specific halo
-    /// bindings collectively before borrowing; borrow/return performs no MPI.
+    /// Each slot owns full owned/ghost fields. Prepare space-specific halo
+    /// bindings collectively only if needed. Borrow/return performs no MPI.
     /// Reconstruction scratch is a separate resource family.
     /// Controller-serialized facility: no concurrent Reserve/Prepare/Acquire
     /// or return, and no asynchronous return before numerical/transfer joins.
@@ -42,6 +42,7 @@ namespace DNDS::Algebra
             index slot;
             DofBundle fields;
             std::vector<Runtime::TransferBinding> halos;
+            Use capability = Use::OwnedOnly;
         };
         struct State
         {
@@ -138,12 +139,11 @@ namespace DNDS::Algebra
             _state->bytes += bytes;
             return index(_state->slots.size()) - 1;
         }
-        /// Build a level-specific row-space alias and its own saved bindings.
-        /// Equal shape does not prove equal routing: binder supplies the actual
-        /// level mapping. Caller proves cell order and schema compatibility.
-        index Prepare(index slot, const DofSpace &space, const HaloBinder &binder)
+
+    private:
+        Prepared Alias(index slot, const DofSpace &space) const
         {
-            DNDS_check_throw_info(!_state->active && slot >= 0 && slot < index(_state->slots.size()) && binder,
+            DNDS_check_throw_info(!_state->active && slot >= 0 && slot < index(_state->slots.size()),
                                   "invalid scratch preparation or active borrow");
             const auto &storage = _state->slots[slot].fields;
             DNDS_check_throw_info(space.OwnedRows() == storage.Space().OwnedRows() && space.GhostRows() == storage.Space().GhostRows(),
@@ -154,8 +154,29 @@ namespace DNDS::Algebra
                 const auto &name = storage.Name(i);
                 const auto &field = storage.Block(name);
                 prepared.fields.Add(name, DofField<real>(space, field.Owned(), field.Ghost()));
-                prepared.halos.push_back(binder(prepared.fields.Block(name)));
             }
+            return prepared;
+        }
+
+    public:
+        /// Local alias for owned-only algebra. No route is compiled and a
+        /// communicating borrow is rejected before any field is touched.
+        /// Caller proves cell order and schema compatibility with the slot.
+        index PrepareOwned(index slot, const DofSpace &space)
+        {
+            _state->prepared.push_back(Alias(slot, space));
+            return index(_state->prepared.size()) - 1;
+        }
+        /// Build a level-specific row-space alias and its own saved bindings.
+        /// Equal shape does not prove equal routing: binder supplies the actual
+        /// level mapping. Caller proves cell order and schema compatibility.
+        index Prepare(index slot, const DofSpace &space, const HaloBinder &binder)
+        {
+            DNDS_check_throw_info(binder, "missing scratch halo binder");
+            auto prepared = Alias(slot, space);
+            prepared.capability = Use::Communicating;
+            for (index i = 0; i < prepared.fields.BlockNumber(); ++i)
+                prepared.halos.push_back(binder(prepared.fields.Block(prepared.fields.Name(i))));
             _state->prepared.push_back(std::move(prepared));
             return index(_state->prepared.size()) - 1;
         }
@@ -163,6 +184,8 @@ namespace DNDS::Algebra
         {
             DNDS_check_throw_info(prepared >= 0 && prepared < index(_state->prepared.size()), "unknown prepared scratch descriptor");
             auto &entry = _state->prepared[prepared];
+            DNDS_check_throw_info(use == Use::OwnedOnly || entry.capability == Use::Communicating,
+                                  "communicating scratch requires prepared halo bindings");
             auto &slot = _state->slots[entry.slot];
             DNDS_check_throw_info(!slot.busy, "reserved DoF scratch slot is already borrowed");
             entry.fields.Validate();

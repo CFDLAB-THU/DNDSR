@@ -94,13 +94,14 @@ namespace DNDS::Cauchy::CPU
     struct EquationRHSPointScratch
     {
         EquationFVDetail::PointScratch left, right, face, cellMean;
-        std::vector<real> integrated, flux, speciesFlux, integratedLow, lowFlux;
+        std::vector<real> integrated, flux, speciesFlux, integratedLow, lowFlux, immersedWall, immersedTarget;
         ViscousFluxScratch transport;
         CFV::Math::SmallMatrix basis;
         EquationRHSPointScratch(index width, int species, bool low)
             : left(width), right(width), face(width), cellMean(width), integrated(size_t(width)),
               flux(size_t(width)), speciesFlux(size_t(std::max(0, species - 1))),
-              integratedLow(low ? size_t(width) : 0), lowFlux(low ? size_t(width) : 0), transport(species) {}
+              integratedLow(low ? size_t(width) : 0), lowFlux(low ? size_t(width) : 0),
+              immersedWall(size_t(width)), immersedTarget(size_t(width)), transport(species) {}
     };
     struct EquationRHSWorkerScratch
     {

@@ -88,9 +88,9 @@ namespace DNDS::Cauchy::CUDA
         return _data->Get<CartesianRHSGeometry<dim>>().host;
     }
     template <int dim>
-    R::ArrayView<const CartesianRHSGeometry<dim>, R::AccessBoundsChecks, R::FixedRows<1>> RHSGeometryPublication::CartesianView() const
+    Geom::GeometryRows<CartesianRHSGeometry<dim>, 1> RHSGeometryPublication::CartesianView() const
     {
-        return _data->Get<CartesianRHSGeometry<dim>>().read->template View<R::FixedRows<1>>();
+        return Geom::ReadGeometryRows<1>(*_data->Get<CartesianRHSGeometry<dim>>().read);
     }
     R::Device RHSGeometryPublication::Device() const { return _data->device; }
     int RHSGeometryPublication::MultiprocessorCount() const { return _data->multiprocessors; }
@@ -102,8 +102,8 @@ namespace DNDS::Cauchy::CUDA
     template RHSGeometryPublication::RHSGeometryPublication(CartesianRHSGeometry<3>, R::ExecutionContext);
     template const CartesianRHSGeometry<2> &RHSGeometryPublication::CartesianHostDescriptor<2>() const;
     template const CartesianRHSGeometry<3> &RHSGeometryPublication::CartesianHostDescriptor<3>() const;
-    template R::ArrayView<const CartesianRHSGeometry<2>, R::AccessBoundsChecks, R::FixedRows<1>> RHSGeometryPublication::CartesianView<2>() const;
-    template R::ArrayView<const CartesianRHSGeometry<3>, R::AccessBoundsChecks, R::FixedRows<1>> RHSGeometryPublication::CartesianView<3>() const;
+    template Geom::GeometryRows<CartesianRHSGeometry<2>, 1> RHSGeometryPublication::CartesianView<2>() const;
+    template Geom::GeometryRows<CartesianRHSGeometry<3>, 1> RHSGeometryPublication::CartesianView<3>() const;
     void RHSKernelParameters::Validate(int components) const
     {
         physics.Validate(components);

@@ -61,6 +61,53 @@ namespace DNDS::Geom::TreeOverset
         std::vector<size_t> &repeated;
     };
 
+    /// Native owned rows, with all peers in coupling rank order. Absent
+    /// domains still participate and have zero rows on the absent rank.
+    struct ForegroundTransition
+    {
+        Runtime::RowTransferPlan route;
+        std::vector<index> gained; // candidate rows
+        std::vector<index> lost;   // source rows
+    };
+
+    namespace HandoffDetail
+    {
+        /// Verify global identity once before the first successor. A native
+        /// recut is a permutation of these same owned rows.
+        void ValidateIdentities(const std::shared_ptr<Runtime::CommunicationContext> &context,
+                                const std::vector<MaterialCell> &owned);
+
+        /// One coupling-wide round for all FG gains and losses. Submit
+        /// retains the mask leases and row routes. It needs neither overlay
+        /// after returning. Recut activity can progress while the controller
+        /// builds the independent Cartesian overlap. An empty migration means
+        /// retained FG order and needs only one batched route admission.
+        class ForegroundRound
+        {
+            using Flags = Runtime::Array<uint8_t>;
+            std::shared_ptr<Runtime::CommunicationContext> _context;
+            Flags::ReadLease _before, _after;
+            std::vector<std::vector<index>> _source, _target;
+            std::vector<Runtime::RowTransferPlan> _routes;
+            std::optional<Flags> _mapped;
+            Runtime::TransferOperation _pending;
+
+            ForegroundRound(std::shared_ptr<Runtime::CommunicationContext> context,
+                            Flags::ReadLease before, Flags::ReadLease after)
+                : _context(std::move(context)), _before(std::move(before)), _after(std::move(after)) {}
+
+        public:
+            ForegroundRound(ForegroundRound &&) noexcept = default;
+            ~ForegroundRound();
+            static ForegroundRound Submit(
+                const std::shared_ptr<Runtime::CommunicationContext> &context, size_t bodies,
+                const std::vector<MaterialCell> &from, Flags::ReadLease before,
+                const std::vector<MaterialCell> &to, Flags::ReadLease after,
+                const std::vector<Runtime::RowTransferPlan> &migration);
+            std::vector<ForegroundTransition> Wait();
+        };
+    }
+
     /// Exact node mean, plus halfway points from the mean to each vertex
     /// for simplices. Additional user sites are validated before posing.
     std::vector<ElementsGeometry::GeometryPoint> GainSites(const MaterialCell &cell, const HandoffSettings &settings);
@@ -69,9 +116,12 @@ namespace DNDS::Geom::TreeOverset
     /// same material IDs, root and physical solids. Call after repaired B
     /// has excluded foreign walls. Strict interior sites are fluid under
     /// the wall-fitted input contract. Returns deferred next.Owned() rows.
+    /// Leave migration empty for standalone overlays. Manager routes use
+    /// coupling peers and native row order within each overlay body.
     template <int dim>
     std::vector<size_t> FilterForegroundGains(const SpatialOverlay<dim> &previous, const Runtime::Array<uint8_t> &previousFG,
                                               const Runtime::Array<uint8_t> &previousBG, const SpatialOverlay<dim> &next,
                                               Runtime::Array<uint8_t> &proposed, const HandoffSettings &settings, HandoffCounters &counters,
-                                              std::optional<ForegroundDeferralHistory> history = {});
+                                              std::optional<ForegroundDeferralHistory> history = {},
+                                              const std::vector<Runtime::RowTransferPlan> &migration = {});
 }

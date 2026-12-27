@@ -100,14 +100,14 @@ namespace DNDS::Cauchy::CUDA
         }
         struct StepIncrement
         {
-            TimeStageInput values;
+            const TimeStageInput &values;
             index row;
             real dtScale, volume;
             __device__ real operator[](index j) const { return dtScale * values(row, j) / volume; }
         };
         template <class Cells>
-        __global__ void PhysicalStep(Cells cells, TimeStageInput mean, TimeStageInput rhs,
-                                     ThermalView thermal, real dt, real relax, real scale, int power, TimeStageSummaryOutput partial)
+        __global__ void PhysicalStep(const __grid_constant__ Cells cells, const __grid_constant__ TimeStageInput mean, const __grid_constant__ TimeStageInput rhs,
+                                     const __grid_constant__ ThermalView thermal, real dt, real relax, real scale, int power, TimeStageSummaryOutput partial)
         {
             TimeStageSummary result;
             for (index iCell = index(blockIdx.x) * Threads + threadIdx.x; iCell < mean.RowCount(); iCell += index(gridDim.x) * Threads)

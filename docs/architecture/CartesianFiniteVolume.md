@@ -16,8 +16,9 @@ exports an explicit sparse operator from the same shared Cartesian bank.
 This matrix belongs to AMG; it does not add per-cell metric, basis or
 template-ID storage to the ordinary FV/VR publication. Arithmetic defect
 evaluation shares the placed bank and its activity read, including sorted
-physical-boundary packet addressing and periodic self-image folding. Hole
-rows have identity matrix blocks, zero defects and held output bytes.
+physical-boundary packet addressing and periodic self-image folding.
+Only inactive rows retained in a numerical space need identity matrix
+blocks, zero defects and held output bytes.
 The existing single-rank CUDA provider restrictions, fixed component
 correction schedule and explicit synchronization remain unchanged.
 
@@ -72,14 +73,14 @@ solid activity flags. Both expose `NumCell`, `NumCellProc`, `IsActive` and
 for a kernel only while the enclosing read remains alive and unsealed. No
 additional owner, transfer, face descriptor or per-cell metric array is created.
 
-`FiniteVolumeRead::SolidRecords()` separately borrows Geom's existing Cartesian
-solid records in the read's address space. It is empty for unstructured data.
-The enclosing read retains their publication and leases. Numerical consumers
-such as body forcing can access body/zone/classification without adding a second
-mask or widening every general cell-metric kernel descriptor.
+`FiniteVolumeRead::SolidRecords()` borrows the Cartesian solid records
+projected into numerical order at preparation. It is empty for unstructured
+data. The enclosing read retains the projection and leases. Body forcing
+can read body, zone and classification without repeating classification.
 
-Cell numerical kernels must test activity before reading physical input. Hole
-volume remains its positive geometric volume. Reductions exclude holes; defect,
+Cell numerical kernels must test activity before reading physical input.
+The following rules apply to retained inactive rows. Geometric volume
+remains positive. Reductions exclude those rows. Defect,
 rate and inverse-pseudo-time outputs are zero, and limiter alpha is one. A new
 stage/correction result copies the reference/mean hole state without physical
 arithmetic; an in-place pressure shift leaves hole bytes unchanged. These are
@@ -111,20 +112,32 @@ available for split-face measures and template signatures. Historical
 have its active cell in parent one; boundary normals and packets use that
 active side.
 
-`AcquireTopologyRead()` continues to expose material topology. Numerical
-consumers must use the active projection rather than treat its raw hole
-neighbors as fluid dependencies.
+Use `AcquireTopologyRead()` for material topology. Use `ActiveIncidences(cell)`
+for the numerical CSR row of an owned cell. Each live row preserves the
+material slots, including repeated occurrences of a self-periodic face.
+`ValidateHostIncidences()` checks the projected order, canonical parent side,
+numerical neighbor, boundary role and zone before publication and when
+replacing a solid stage. A masked row has no incidences.
 
-Field numbering and geometric volumes retain all tree cells. Hole rows have
-no numerical dependencies and remain empty-dependency core rows in the common
-work partition; actual operators filter activity and preserve inactive outputs.
-They do not read unused hole means, coefficients, targets or indicators.
+A face traversal reads the two parents directly. `FaceCells(face)` masks
+holes and geometry-only parents while retaining the two canonical slots.
+The fast path requires the all-active certificate over **both** owned and
+ghost cells and equal numerical and geometric extents. Identity numbering
+alone says nothing about activity. The caller can reuse the pair for the
+evaluation side and penalty distance. Cauchy's routed interface side takes
+precedence over the first active parent. Raw geometric parents remain
+available to evaluate the patch location.
+
+The [numerical space](CartesianDomain.md#numerical-rows-and-material-leaves)
+omits stationary holes. Moving IBM can retain an inactive row for another
+sample of the same interval. Such rows have no numerical dependencies.
+Operators preserve their held outputs and skip unused means, coefficients,
+targets and indicators.
 `SameNumericalDomain` checks the field identity and retained activity, including
 across placement. Borrowed reads pin geometry and activity until completion.
 Geom mask/incidence storage is distinct from the zero per-cell CFV metric and
 matrix payload. Cauchy cell reductions, diagnostics, initialization and time
-operators use the borrowed cell projection. This does not admit Domain evolution:
-identity implicit rows and the remaining solver consumers need separate coverage.
+operators use the borrowed cell projection.
 
 Root boundary label zero is allowed at the standalone CFV layer, where the
 caller supplies explicit boundary packets; it can also name a weight override
@@ -196,8 +209,8 @@ Acquire `AcquireVolumeQuadratureRead(order, context)` from the FV plan and
 dispatch with `VisitTyped` before a loop or launch. The stored and arithmetic
 views expose `ParentCount`, `Begin/End`, `GetPoint`, `GetWeight` and
 `IsActive`. Inspect request flags before using optional point/weight access.
-Geometric quadrature remains defined inside hole cells; numerical consumers
-use `IsActive` rather than a zero-volume convention. Stored prefix values must
+Geometric quadrature remains defined on retained inactive rows. Numerical
+consumers test `IsActive` before sampling. Stored prefix values must
 be read on their execution device; host code can inspect layout metadata but
 cannot dereference a device prefix to obtain sample offsets.
 
@@ -265,9 +278,9 @@ qualification of each selector is separate from its presence in this API.
 
 The internal owner is a checked backend variant. Cartesian storage consists
 of a shared signature bank, one root-frame Taylor adapter, boundary face IDs,
-and core/dependent row selections. There are no per-cell metrics, matrices,
-moments, or template IDs. Each owned row derives its bounded face signature
-from integer topology and selects a shared canonical operator; inverse
+core/dependent row selections and optional 3D sweep addresses. There are no
+per-cell metrics, matrices or moments. Each owned row derives its bounded
+face signature from integer topology and selects a shared canonical operator. Inverse
 variants retain their logical level because an absolute SVD threshold depends
 on the physical face measure. The storage report separates bank tables from
 boundary/work addressing. Repeating an existing geometric class does not
@@ -405,8 +418,8 @@ both phases before commit. There is no separate logical phase-completion tracker
 
 The ordinary plan/workspace facade retains scheduling arrays and their leases
 through execution. These integer work-address arrays are reported separately
-from the shared numerical bank; no cell metric, basis, matrix or template-ID
-cache is added. CPU workers and CUDA threads execute independent logical blocks.
+from the shared numerical bank. The SOR schedule adds no cell metrics, basis
+or matrices. CPU workers and CUDA threads execute independent logical blocks.
 The initial CUDA path is serial within each block, so the longest block bounds
 its sequential work; tree height does not bound that dependency chain. Explicit
 block size is a numerical ordering choice as well as a performance control.
@@ -444,7 +457,7 @@ incidence directly, including its coarse/fine multiplicity, and allocates no
 extra offsets, packed neighbors or boundary mask. Core execution reads owned
 fields only; full/dependent execution requires the caller-completed halos.
 Queued topology leases retire against the actual launch completion. Inactive
-outputs are preserved; Cauchy integration remains a separate acceptance gate.
+outputs in the interval support are preserved.
 
 Boundary values use one row per owned physical boundary face and reference
 quadrature point, addressed by the sorted local face ID and quadrature

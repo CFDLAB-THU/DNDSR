@@ -17,7 +17,7 @@ namespace DNDS::Cauchy::CUDA::Detail
                                                    const Fields &fields, const FiniteVolumeDetail::SampleRecord &sample,
                                                    const PerfectGasKernelPoint<Components> &left, PerfectGasKernelPoint<Components> &face) noexcept
     {
-        const auto wall = BoundaryFlow(geometry, parameters, controls, fields, sample, left.Flow(), false);
+        const auto wall = BoundaryFlow<false>(geometry, parameters, controls, fields, sample, left.Flow(), false);
         if (!wall)
             return wall.status;
         face.values = left.values;
@@ -53,7 +53,7 @@ namespace DNDS::Cauchy::CUDA::Detail
         }
         else
         {
-            const auto boundary = BoundaryFlow(geometry, parameters, controls, fields, sample, mean.Flow(), false);
+            const auto boundary = BoundaryFlow<true>(geometry, parameters, controls, fields, sample, mean.Flow(), false);
             if (!boundary)
                 return boundary.status;
             otherFlow = boundary.value;
@@ -66,9 +66,10 @@ namespace DNDS::Cauchy::CUDA::Detail
             b{other.density, other.velocity[0], other.velocity[1], other.velocity[2], other.temperature};
         Vector3 distance{};
         real lengthSquared = 0;
+        const auto barycenter = geometry.CellBarycenter(sample.cell);
         for (int d = 0; d < 3; ++d)
         {
-            distance[d] = (internal ? sample.otherPoint[d] : sample.ownPoint[d]) - geometry.CellBarycenter(sample.cell)[d];
+            distance[d] = (internal ? sample.otherPoint[d] : sample.ownPoint[d]) - barycenter[d];
             lengthSquared += sqr(distance[d]);
         }
         if (!(lengthSquared > 0))
@@ -124,14 +125,31 @@ namespace DNDS::Cauchy::CUDA::Detail
         index &fallbacks) noexcept
     {
         const auto &gas = parameters.physics.gas;
-        const auto &sample = geometry.FaceSample(iFace, iPoint);
+        // Cached Cartesian modal bases need only point IDs. Moving frames
+        // and primitive diffusion still consume physical coordinates. Wall
+        // and interface faces always obtain them through the stencil.
+        constexpr bool cachedModal = Fields::static_modes > 0 && std::is_same_v<Geometry, CartesianRHSGeometry<3>>;
+        const auto sample = [&]()
+        {
+            const bool coordinates = !cachedModal || controls.frame.moving || controls.primitiveGradient;
+            if constexpr (CartesianModal<Fields> || std::is_same_v<Fields, ModalCTAOperands<Fields::static_modes>>)
+            {
+                if constexpr (CartesianModal<Fields>)
+                    if (fields.HasSharedGeometry())
+                        return fields.InteriorSample(iFace, iPoint);
+                return geometry.ResolvedFaceSample(fields.face, fields.parents, iPoint, coordinates);
+            }
+            else
+                return geometry.FaceSample(iFace, iPoint, coordinates);
+        }();
         const auto &condition = geometry.conditions(sample.zoneSlot, 0);
         const bool internal = sample.other != UnInitIndex;
         const bool wall = !internal && condition.kind == BoundaryKind::NoSlipWall;
         const bool modelledWall = wall && condition.wallFunction != WallFunctionKind::Resolved;
         const bool interfaceFace = !internal && condition.kind == BoundaryKind::Interface;
-        const bool wallFluxState = wall && (controls.fluxPolicy.noRsOnWall || modelledWall);
-        const bool mirrorIsothermal = wall && condition.isothermal && controls.fluxPolicy.isothermalWallInviscidMirror && !wallFluxState;
+        const bool shifted = IsShifted(fields, sample);
+        const bool wallFluxState = !shifted && wall && (controls.fluxPolicy.noRsOnWall || modelledWall);
+        const bool mirrorIsothermal = !shifted && wall && condition.isothermal && controls.fluxPolicy.isothermalWallInviscidMirror && !wallFluxState;
         const auto wallVelocity = mirrorIsothermal ? PrepareWallVelocity(condition, sample.ownPoint, controls.frame) : Vector3{};
         RANSWallResult wallLaw{};
         bool hasWallLaw = false;
@@ -180,7 +198,7 @@ namespace DNDS::Cauchy::CUDA::Detail
         else
         {
             right = left;
-            const auto status = BoundaryPointValues<Components>(geometry, parameters, controls, fields, sample, right.values, true);
+            const auto status = BoundaryPointValues<Components>(geometry, parameters, controls, fields, sample, right.values, true, &fallbacks);
             if (!status)
                 return status.At(sample.cell, sample.point);
         }
@@ -227,7 +245,7 @@ namespace DNDS::Cauchy::CUDA::Detail
             }
             else
             {
-                const auto result = BoundaryFlow(geometry, parameters, controls, fields, sample, leftMean, true);
+                const auto result = BoundaryFlow<true>(geometry, parameters, controls, fields, sample, leftMean, true);
                 if (!result)
                     return result.status.At(sample.cell, sample.point);
                 rightMean = result.value;
@@ -253,7 +271,16 @@ namespace DNDS::Cauchy::CUDA::Detail
         }
         const auto grid = controls.frame.GridVelocity(sample.ownPoint);
         auto settings = controls.fluxPolicy.settings;
-        settings.dissipationScale = controls.fluxPolicy.DissipationAtFace(fields.centerViscosity, sample.cell, sample.other);
+        real donorShield = -1;
+        if (interfaceFace && controls.fluxPolicy.UsesDESDissipation())
+        {
+            if (sample.boundaryPoint < 0 || sample.boundaryPoint >= fields.boundaryData.RowCount() || fields.boundaryData.Width() != 1)
+                return NumericalStatus{NumericalError::InvalidInput}.At(sample.cell, sample.point);
+            donorShield = fields.boundaryData(sample.boundaryPoint, 0);
+            if (!(donorShield >= 0 && donorShield <= 1))
+                return NumericalStatus{NumericalError::InvalidState}.At(sample.cell, sample.point);
+        }
+        settings.dissipationScale = controls.fluxPolicy.DissipationAtFace(fields.centerViscosity, sample.cell, sample.other, donorShield);
         if (controls.useStencil && controls.fluxPolicy.transverseSignal)
         {
             real jump = fields.waveJump(sample.cell, 0);
@@ -276,7 +303,7 @@ namespace DNDS::Cauchy::CUDA::Detail
         {
             const auto result = TryPerfectGasRiemannCompute<FluxScalar>(gas, controls.solver, leftFlow, rightFlow,
                                                                         meanLeftData.flow.conservative, meanRightData.flow.conservative,
-                                                                        sample.normal, grid, settings, &faceNormal);
+                                                                        sample.normal, grid, settings, faceNormal);
             if (!result)
                 return result.status.At(sample.cell, sample.point);
             convection = result.value;
@@ -325,7 +352,7 @@ namespace DNDS::Cauchy::CUDA::Detail
             }
             else
             {
-                const real inverseDistance = wall && controls.fluxPolicy.noGRPOnWall ? 0 : 1 / sample.viscousDistance;
+                const real inverseDistance = !shifted && wall && controls.fluxPolicy.noGRPOnWall ? 0 : 1 / sample.viscousDistance;
                 auto vLeft = separateViscous ? leftViscous : left.values;
                 if (!internal && inverseDistance != 0)
                 {
@@ -339,7 +366,7 @@ namespace DNDS::Cauchy::CUDA::Detail
                             vLeft = left.values;
                     }
                     rightViscous = vLeft;
-                    auto status = BoundaryPointValues<Components>(geometry, parameters, controls, fields, sample, rightViscous, false);
+                    auto status = BoundaryPointValues<Components>(geometry, parameters, controls, fields, sample, rightViscous, false, &fallbacks);
                     if (!status && separateViscous && wall && allowFallback && Physics::AllowsMeanFallback(status))
                     {
                         vLeft = left.values;
@@ -352,7 +379,7 @@ namespace DNDS::Cauchy::CUDA::Detail
                 const auto &vRight = separateViscous || !internal ? rightViscous : right.values;
                 for (int j = 0; j < Components; ++j)
                 {
-                    face.values[j] = .5 * (left.values[j] + right.values[j]);
+                    face.values[j] = shifted ? vRight[j] : .5 * (left.values[j] + right.values[j]);
                     for (int d = 0; d < 3; ++d)
                         face.gradients[j][d] = .5 * (left.gradients[j][d] + right.gradients[j][d]) +
                                                sample.normal[d] * (vRight[j] - vLeft[j]) * inverseDistance;
@@ -370,14 +397,23 @@ namespace DNDS::Cauchy::CUDA::Detail
                         return status.At(sample.cell, sample.point);
                 }
                 const real distance = geometry.hasWall ? geometry.wallFaces(sample.face, sample.point - geometry.FaceBegin(sample.face)) : 0;
-                const auto diffusion = [&]() -> NumericalResult<std::array<real, Components>>
+                if (shifted && wall && !condition.isothermal)
+                {
+                    FlowGradient flowGradients{};
+                    for (int j = 0; j < 5; ++j)
+                        flowGradients[j] = face.gradients[j];
+                    const auto primitive = gas.PrimitiveGradient(face.Flow(), flowGradients);
+                    ShiftedWall::Insulate(fields.boundaryData[sample.boundaryPoint], primitive[4],
+                                          face.values[0] * gas.gasConstant / (gas.gamma - 1), face.gradients[4]);
+                }
+                auto diffusion = [&]() -> NumericalResult<std::array<real, Components>>
                 {
                     if constexpr (std::is_same_v<FluxScalar, real>)
                     {
                         real viscosity = -1;
                         if constexpr (Components > 5)
                             viscosity = fields.centerViscosity.AtFace(sample.cell, sample.other);
-                        return face.Diffusion(parameters.physics, sample.normal, distance, wall && !condition.isothermal, viscosity);
+                        return face.Diffusion(parameters.physics, sample.normal, distance, !shifted && wall && !condition.isothermal, viscosity);
                     }
                     else
                     {
@@ -394,6 +430,9 @@ namespace DNDS::Cauchy::CUDA::Detail
                 }();
                 if (!diffusion)
                     return diffusion.status.At(sample.cell, sample.point);
+                if constexpr (Components == 5)
+                    if (shifted)
+                        ShiftedWall::ReplaceShearHeat(fields.boundaryData[sample.boundaryPoint], face.values, diffusion.value);
                 for (int j = 0; j < Components; ++j)
                     flux[j] -= diffusion.value[j];
                 if (controls.produceLow)
@@ -417,7 +456,13 @@ namespace DNDS::Cauchy::CUDA::Detail
             for (int j = 0; j < Components; ++j)
                 if (!std::isfinite(flux[j]) || (controls.produceLow && !std::isfinite(low[j])))
                     return NumericalStatus{NumericalError::InvalidState, 15}.At(sample.cell, sample.point);
-        const real weight = geometry.FaceWeight(sample.point);
+        const real weight = [&]()
+        {
+            if constexpr (CartesianModal<Fields>)
+                if (fields.HasSharedGeometry())
+                    return fields.InteriorWeight(geometry, sample.point);
+            return geometry.FaceWeight(sample.face, sample.point);
+        }();
         if constexpr (!std::is_same_v<PolynomialScalar, real> || !std::is_same_v<FluxScalar, real> || !std::is_same_v<DissipationScalar, real>)
             for (int j = 0; j < Components; ++j)
                 if (!std::isfinite(weight * flux[j]) || (controls.produceLow && !std::isfinite(weight * low[j])))
@@ -445,9 +490,8 @@ namespace DNDS::Cauchy::CUDA::Detail
                                                       const RHSKernelControls &controls, const Fields &fields,
                                                       const Outputs &output, index iFace, index &fallbacks) noexcept
     {
-        const auto anchor = geometry.FaceAnchor(iFace);
-        const index first = geometry.FaceBegin(anchor.face);
-        const index end = first + geometry.FaceEnd(anchor.face) - geometry.FaceBegin(anchor.face);
+        const index face = geometry.FaceIndex(iFace);
+        const index first = geometry.FaceBegin(face), end = geometry.FaceEnd(face);
         std::array<real, Components> integrated{}, integratedLow{};
         // Reduced-precision comparison leaves retain a serial point sum.
         // The production FP64 path uses the separate CTA-segment shell above
@@ -462,7 +506,7 @@ namespace DNDS::Cauchy::CUDA::Detail
         if constexpr (!std::is_same_v<PolynomialScalar, real> || !std::is_same_v<FluxScalar, real> || !std::is_same_v<DissipationScalar, real>)
             for (int j = 0; j < Components; ++j)
                 if (!std::isfinite(integrated[j]) || (controls.produceLow && !std::isfinite(integratedLow[j])))
-                    return NumericalStatus{NumericalError::InvalidState, 15}.At(anchor.cell, anchor.point);
+                    return NumericalStatus{NumericalError::InvalidState, 15}.At(geometry.FaceAnchor(iFace).cell, first);
         for (int j = 0; j < Components; ++j)
         {
             output.high(iFace, j) = integrated[j];

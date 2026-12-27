@@ -187,121 +187,9 @@ namespace DNDS::Multigrid
             else
                 run();
         }
-        void Relax(index level, index corrections, FASCycleReport &report)
-        {
-            if (!corrections)
-                return;
-            auto &data = *_levels[level];
-            if (Selected())
-                RunLocal([&]
-                         { SaveFrozen(data); });
-            const index actual = Selected() ? data.operation.smoothSelected(data.operation.state, data.source, corrections, _settings.updateComponents)
-                                            : data.operation.smooth(data.operation.state, data.source, corrections);
-            RunLocal([&]
-                     {
-                DNDS_check_throw_info(actual >= 0 && actual <= corrections, "FAS smoother correction count is invalid");
-                CheckBinding(data); CheckFrozen(data); });
-            report.corrections[level] += actual;
-        }
         static void CheckBinding(const Level &level)
         {
             level.binding.Check(level.operation.state);
-        }
-        void ApplyOperator(Level &level, Field &value, FASCycleReport &report, bool identityTau = false)
-        {
-            std::optional<typename Operations::Binding> input, output;
-            RunLocal([&]
-                     {
-                CheckBinding(level);
-                input.emplace(level.operation.state); output.emplace(value); });
-            const auto &apply = identityTau ? level.operation.applyForIdentityTau : level.operation.apply;
-            apply(level.operation.state, value);
-            RunLocal([&]
-                     {
-                input->Check(level.operation.state, true); output->Check(value); });
-            ++report.operatorEvaluations;
-        }
-        void Restrict(index level, FASCycleReport &report)
-        {
-            auto &fine = *_levels[level];
-            auto &transfer = _transfers[level];
-            auto &coarse = *_levels[level + 1];
-            {
-                auto fineValue = Acquire(level, ScratchKind::Value, 0);
-                auto fineResidual = Acquire(level, ScratchKind::Residual, 0);
-                auto coarseValue = Acquire(level + 1, ScratchKind::Value, 1);
-                auto coarseResidual = Acquire(level + 1, ScratchKind::Residual, 1);
-                ApplyOperator(fine, fineValue.field, report, transfer.cancelIdentityLinearTerm);
-                if (!transfer.cancelIdentityLinearTerm)
-                    RunLocal([&]
-                             { _operations.LinearCombination(fineResidual.field, real(1), fine.source, real(-1), fineValue.field); });
-                transfer.restrictState(fine.operation.state, coarse.operation.state);
-                std::optional<typename Operations::Binding> sourceBinding, differenceBinding;
-                RunLocal([&]
-                         { CheckBinding(coarse); });
-                RunLocal([&]
-                         {
-                _operations.Copy(coarse.reference, coarse.operation.state);
-                sourceBinding.emplace(coarse.source);
-                if (transfer.cancelIdentityLinearTerm) differenceBinding.emplace(coarseResidual.field); });
-                ApplyOperator(coarse, coarseValue.field, report, transfer.cancelIdentityLinearTerm);
-                if (transfer.cancelIdentityLinearTerm)
-                {
-                    transfer.restrictResidual(fineValue.field, coarseResidual.field);
-                    RunLocal([&]
-                             {
-                    differenceBinding->Check(coarseResidual.field);
-                    _operations.Axpy(coarseResidual.field, real(-1), coarseValue.field); });
-                    transfer.restrictResidual(fine.source, coarse.source);
-                    RunLocal([&]
-                             {
-                    sourceBinding->Check(coarse.source);
-                    // Form the small spatial difference first, then add the
-                    // history source once. Two separate additions to a large
-                    // resOther can lose a representable net tau correction.
-                    _operations.Axpy(coarse.source, real(-1), coarseResidual.field); });
-                }
-                else
-                {
-                    transfer.restrictResidual(fineResidual.field, coarse.source);
-                    RunLocal([&]
-                             {
-                    sourceBinding->Check(coarse.source);
-                    _operations.Axpy(coarse.source, real(1), coarseValue.field); });
-                }
-            } // Release temporary values before recursive child work.
-            // F_c(U_c)=F_c(R U_f)+R(b_f-F_f(U_f)). The entrance reference
-            // belongs to the incoming edge and is never overwritten by a
-            // recursive child cycle, including in a hierarchy of 3+ levels.
-        }
-
-        void Prolong(index level)
-        {
-            auto &fine = *_levels[level];
-            auto &coarse = *_levels[level + 1];
-            auto &transfer = _transfers[level];
-            {
-                auto coarseCorrection = Acquire(level + 1, ScratchKind::Correction, 1);
-                auto fineCorrection = Acquire(level, ScratchKind::Correction, 0);
-                std::optional<typename Operations::Binding> correctionBinding;
-                RunLocal([&]
-                         {
-                _operations.LinearCombination(coarseCorrection.field, real(1), coarse.operation.state, real(-1), coarse.reference);
-                correctionBinding.emplace(fineCorrection.field); });
-                transfer.prolongCorrection(coarseCorrection.field, fineCorrection.field);
-                RunLocal([&]
-                         {
-                correctionBinding->Check(fineCorrection.field);
-                ProjectCorrection(fineCorrection.field); SaveFrozen(fine); });
-                if (fine.operation.update)
-                    fine.operation.update(fine.operation.state, fineCorrection.field);
-                else
-                    RunLocal([&]
-                             { _operations.AddSelected(fine.operation.state, fineCorrection.field, _settings.updateComponents); });
-
-                RunLocal([&]
-                         { CheckBinding(fine); CheckFrozen(fine); });
-            } // Correction remains borrowed through physical PP/update.
         }
         index PreCount(index level) const
         {
@@ -311,18 +199,53 @@ namespace DNDS::Multigrid
         {
             return _settings.postSmoothByLevel.empty() ? _settings.postSmooth : _settings.postSmoothByLevel[level];
         }
-        void Cycle(index level, FASCycleReport &report)
+        bool _busy = false;
+        void ValidateSchedule(const std::vector<FASOperation> &steps) const
         {
-            if (level + 1 == index(_levels.size()))
-            {
-                Relax(level, _settings.coarseSmooth, report);
-                return;
-            }
-            Relax(level, PreCount(level), report);
-            Restrict(level, report);
-            Cycle(level + 1, report);
-            Prolong(level);
-            Relax(level, PostCount(level), report);
+            const index last = index(_levels.size()) - 1;
+            RunLocal([&]
+                     {
+                index level = 0;
+                bool smoothedCoarse = false;
+                for (auto op : steps)
+                {
+                    switch (op)
+                    {
+                    case FASOperation::PreSmooth:
+                    case FASOperation::PostSmooth:
+                        DNDS_check_throw_info(level < last, "FAS pre/post smoother requires a finer level");
+                        break;
+                    case FASOperation::CoarseSmooth:
+                        DNDS_check_throw_info(level == last, "FAS coarse smoother requires the coarsest level");
+                        smoothedCoarse = true;
+                        break;
+                    case FASOperation::Restrict:
+                        DNDS_check_throw_info(level < last, "FAS restriction has no child level");
+                        ++level;
+                        break;
+                    case FASOperation::Prolong:
+                        DNDS_check_throw_info(level > 0, "FAS prolongation has no parent level");
+                        --level;
+                        break;
+                    default:
+                        DNDS_check_throw_info(false, "unknown FAS operation");
+                    }
+                }
+                DNDS_check_throw_info(level == 0 && smoothedCoarse, "FAS traversal must smooth the coarsest level and return to the finest"); });
+        }
+        void Enter(const Field &source, index cycles)
+        {
+            RunLocal([&]
+                     {
+                Operations::CheckCompatible(State(), source);
+                DNDS_check_throw_info(!_failed && !_busy, "FAS callback failed; rebuild the hierarchy before reuse");
+                DNDS_check_throw_info(cycles > 0, "invalid FAS cycle count");
+                for (const auto &level : _levels)
+                {
+                    CheckBinding(*level);
+                    Operations::RequireDistinct(source, level->operation.state);
+                }
+                _operations.Copy(_levels.front()->source, source); });
         }
 
     public:
@@ -365,94 +288,317 @@ namespace DNDS::Multigrid
         StateFASCycle(const StateFASCycle &) = delete;
         StateFASCycle &operator=(const StateFASCycle &) = delete;
         const Field &State(index level = 0) const { return _levels.at(level)->operation.state; }
-        /// Apply fixed V-cycles in place to the bound fine state. This reports
-        /// work, not convergence; the physical caller checks its original
-        /// unmodified finest equation. Coarse forcing stays internal.
+
+        /// One local dependency at a time. Scratch and binding stamps stay
+        /// live through both evaluations on a restriction edge. There is no
+        /// pending transfer or collective in a request. The controller supplies
+        /// its result by writing the borrowed fields, then advances the visit.
+        enum class Request
+        {
+            Smooth,
+            FineValue,
+            CoarseValue,
+            Update,
+            Complete
+        };
+        class Visit final
+        {
+            friend class StateFASCycle;
+            StateFASCycle &owner;
+            std::vector<FASOperation> steps;
+            index cycles, level = 0, count = 0;
+            size_t at = 0;
+            Request next = Request::Complete;
+            FASCycleReport report;
+            using Stamp = typename Operations::Binding;
+            std::optional<Stamp> input, output, sourceBinding, differenceBinding;
+            std::optional<Scratch> fineValue, fineResidual, coarseValue, coarseResidual;
+            std::optional<Scratch> fineCorrection, coarseCorrection;
+            Visit(StateFASCycle &owner, const Field &source, std::vector<FASOperation> steps, index cycles)
+                : owner(owner), steps(std::move(steps)), cycles(cycles)
+            {
+                owner.Enter(source, cycles);
+                report.corrections.assign(owner._levels.size(), 0);
+                owner._busy = true;
+                try
+                {
+                    Select();
+                }
+                catch (...)
+                {
+                    owner._busy = false;
+                    owner._failed = true;
+                    throw;
+                }
+            }
+            void StampEvaluation()
+            {
+                owner.RunLocal([&]
+                               {
+                    CheckBinding(*owner._levels[LevelIndex()]);
+                    input.emplace(State());
+                    output.emplace(Value()); });
+            }
+            void CompleteEvaluation()
+            {
+                owner.RunLocal([&]
+                               {input->Check(State(),true);output->Check(Value()); });
+                input.reset();
+                output.reset();
+                ++report.operatorEvaluations;
+            }
+            void Coarse()
+            {
+                auto &fine = *owner._levels[level];
+                auto &coarse = *owner._levels[level + 1];
+                auto &transfer = owner._transfers[level];
+                if (!transfer.cancelIdentityLinearTerm)
+                    owner.RunLocal([&]
+                                   { owner._operations.LinearCombination(fineResidual->field, real(1), fine.source, real(-1), fineValue->field); });
+                transfer.restrictState(fine.operation.state, coarse.operation.state);
+                owner.RunLocal([&]
+                               { CheckBinding(coarse); });
+                owner.RunLocal([&]
+                               {
+                owner._operations.Copy(coarse.reference, coarse.operation.state);
+                sourceBinding.emplace(coarse.source);
+                if (transfer.cancelIdentityLinearTerm) differenceBinding.emplace(coarseResidual->field); });
+
+                next = Request::CoarseValue;
+                StampEvaluation();
+            }
+            void Restrict()
+            {
+                auto &fine = *owner._levels[level];
+                auto &coarse = *owner._levels[level + 1];
+                auto &transfer = owner._transfers[level];
+                if (transfer.cancelIdentityLinearTerm)
+                {
+                    transfer.restrictResidual(fineValue->field, coarseResidual->field);
+                    owner.RunLocal([&]
+                                   {
+                    differenceBinding->Check(coarseResidual->field);
+                    owner._operations.Axpy(coarseResidual->field, real(-1), coarseValue->field); });
+                    transfer.restrictResidual(fine.source, coarse.source);
+                    owner.RunLocal([&]
+                                   {
+                    sourceBinding->Check(coarse.source);
+                    // Form the small spatial difference first, then add the
+                    // history source once. Two separate additions to a large
+                    // resOther can lose a representable net tau correction.
+                    owner._operations.Axpy(coarse.source, real(-1), coarseResidual->field); });
+                }
+                else
+                {
+                    transfer.restrictResidual(fineResidual->field, coarse.source);
+                    owner.RunLocal([&]
+                                   {
+                    sourceBinding->Check(coarse.source);
+                    owner._operations.Axpy(coarse.source, real(1), coarseValue->field); });
+                }
+
+                sourceBinding.reset();
+                differenceBinding.reset();
+                coarseResidual.reset();
+                coarseValue.reset();
+                fineResidual.reset();
+                fineValue.reset();
+                ++level;
+            }
+            void Prolong()
+            {
+                auto &fine = *owner._levels[level];
+                auto &coarse = *owner._levels[level + 1];
+                auto &transfer = owner._transfers[level];
+                coarseCorrection.emplace(owner.Acquire(level + 1, ScratchKind::Correction, 1));
+                fineCorrection.emplace(owner.Acquire(level, ScratchKind::Correction, 0));
+                std::optional<typename Operations::Binding> correctionBinding;
+                owner.RunLocal([&]
+                               {
+                owner._operations.LinearCombination(coarseCorrection->field, real(1), coarse.operation.state, real(-1), coarse.reference);
+                correctionBinding.emplace(fineCorrection->field); });
+                transfer.prolongCorrection(coarseCorrection->field, fineCorrection->field);
+                owner.RunLocal([&]
+                               {
+                correctionBinding->Check(fineCorrection->field);
+                owner.ProjectCorrection(fineCorrection->field); owner.SaveFrozen(fine); });
+
+                next = Request::Update;
+            }
+            void Select()
+            {
+                if (at == steps.size())
+                {
+                    if (++report.cycles == cycles)
+                    {
+                        next = Request::Complete;
+                        return;
+                    }
+                    at = 0;
+                }
+                const auto op = steps.at(at++);
+                switch (op)
+                {
+                case FASOperation::Restrict:
+                    fineValue.emplace(owner.Acquire(level, ScratchKind::Value, 0));
+                    fineResidual.emplace(owner.Acquire(level, ScratchKind::Residual, 0));
+                    coarseValue.emplace(owner.Acquire(level + 1, ScratchKind::Value, 1));
+                    coarseResidual.emplace(owner.Acquire(level + 1, ScratchKind::Residual, 1));
+                    next = Request::FineValue;
+                    StampEvaluation();
+                    return;
+                case FASOperation::Prolong:
+                    --level;
+                    return Prolong();
+                case FASOperation::PreSmooth:
+                    count = owner.PreCount(level);
+                    break;
+                case FASOperation::CoarseSmooth:
+                    count = owner._settings.coarseSmooth;
+                    break;
+                case FASOperation::PostSmooth:
+                    count = owner.PostCount(level);
+                    break;
+                }
+                if (count && owner.Selected())
+                    owner.RunLocal([&]
+                                   { owner.SaveFrozen(*owner._levels[level]); });
+                next = Request::Smooth;
+            }
+
+        public:
+            Visit(const Visit &) = delete;
+            Visit &operator=(const Visit &) = delete;
+            ~Visit()
+            {
+                owner._busy = false;
+                if (next != Request::Complete)
+                    owner._failed = true;
+            }
+            Request Next() const { return next; }
+            index LevelIndex() const { return level + index(next == Request::CoarseValue); }
+            Field &State() const { return owner._levels.at(LevelIndex())->operation.state; }
+            const Field &Source() const { return owner._levels.at(LevelIndex())->source; }
+            index Count() const
+            {
+                DNDS_check_throw_info(next == Request::Smooth, "no FAS smoother requested");
+                return count;
+            }
+            bool IdentityTau() const
+            {
+                DNDS_check_throw_info(next == Request::FineValue || next == Request::CoarseValue, "no FAS evaluation requested");
+                return owner._transfers.at(level).cancelIdentityLinearTerm;
+            }
+            Field &Value()
+            {
+                DNDS_check_throw_info(next == Request::FineValue || next == Request::CoarseValue, "no FAS output requested");
+                return next == Request::FineValue ? fineValue->field : coarseValue->field;
+            }
+            const Field &Correction() const
+            {
+                DNDS_check_throw_info(next == Request::Update, "no FAS correction requested");
+                return fineCorrection->field;
+            }
+            const FASCycleReport &Report() const
+            {
+                DNDS_check_throw_info(next == Request::Complete, "FAS visit incomplete");
+                return report;
+            }
+            void Advance(index actual = 0)
+            {
+                DNDS_check_throw_info(next != Request::Complete && (next == Request::Smooth || !actual),
+                                      "invalid FAS request completion");
+                switch (next)
+                {
+                case Request::Smooth:
+                    owner.RunLocal([&]
+                                   {
+                        DNDS_check_throw_info(actual>=0 && actual<=count,"invalid FAS smoother count");
+                        if(count)
+                        {
+                            auto &entry=*owner._levels[level];
+                            CheckBinding(entry);owner.CheckFrozen(entry);
+                        } });
+                    report.corrections[level] += actual;
+                    break;
+                case Request::FineValue:
+                    CompleteEvaluation();
+                    return Coarse();
+                case Request::CoarseValue:
+                    CompleteEvaluation();
+                    Restrict();
+                    break;
+                case Request::Update:
+                    owner.RunLocal([&]
+                                   {auto &entry=*owner._levels[level]; CheckBinding(entry); owner.CheckFrozen(entry); });
+                    fineCorrection.reset();
+                    coarseCorrection.reset();
+                    break;
+                case Request::Complete:
+                    break;
+                }
+                Select();
+            }
+        };
+        std::unique_ptr<Visit> Begin(const Field &source, index cycles = 1)
+        {
+            std::vector<FASOperation> steps;
+            const auto last = _transfers.size();
+            for (size_t i = 0; i < last; ++i)
+            {
+                steps.push_back(FASOperation::PreSmooth);
+                steps.push_back(FASOperation::Restrict);
+            }
+            steps.push_back(FASOperation::CoarseSmooth);
+            for (size_t i = 0; i < last; ++i)
+            {
+                steps.push_back(FASOperation::Prolong);
+                steps.push_back(FASOperation::PostSmooth);
+            }
+            return std::unique_ptr<Visit>(new Visit(*this, source, std::move(steps), cycles));
+        }
         FASCycleReport Apply(const Field &source, index cycles = 1)
         {
-            return ApplyWith(source, cycles, [&](auto &report)
-                             { Cycle(0, report); });
+            return Drive(Begin(source, cycles));
         }
-
-        /// Execute an externally ordered traversal. As with Apply, every domain rank must
-        /// supply the same order. Validate the entire cursor walk before mutating fields.
+        /// Validate an externally supplied walk before mutating level fields.
         FASCycleReport ApplySchedule(const Field &source, const std::vector<FASOperation> &steps)
         {
-            const index last = index(_levels.size()) - 1;
-            RunLocal([&]
-                     {
-                index level = 0;
-                bool smoothedCoarse = false;
-                for (auto op : steps)
-                {
-                    switch (op)
-                    {
-                    case FASOperation::PreSmooth:
-                    case FASOperation::PostSmooth:
-                        DNDS_check_throw_info(level < last, "FAS pre/post smoother requires a finer level");
-                        break;
-                    case FASOperation::CoarseSmooth:
-                        DNDS_check_throw_info(level == last, "FAS coarse smoother requires the coarsest level");
-                        smoothedCoarse = true;
-                        break;
-                    case FASOperation::Restrict:
-                        DNDS_check_throw_info(level < last, "FAS restriction has no child level");
-                        ++level;
-                        break;
-                    case FASOperation::Prolong:
-                        DNDS_check_throw_info(level > 0, "FAS prolongation has no parent level");
-                        --level;
-                        break;
-                    default:
-                        DNDS_check_throw_info(false, "unknown FAS operation");
-                    }
-                }
-                DNDS_check_throw_info(level == 0 && smoothedCoarse, "FAS traversal must smooth the coarsest level and return to the finest"); });
-            return ApplyWith(source, 1, [&](auto &report)
-                             {
-                index level = 0;
-                for (auto op : steps)
-                    switch (op)
-                    {
-                    case FASOperation::PreSmooth: Relax(level, PreCount(level), report); break;
-                    case FASOperation::Restrict: Restrict(level++, report); break;
-                    case FASOperation::CoarseSmooth: Relax(level, _settings.coarseSmooth, report); break;
-                    case FASOperation::Prolong: Prolong(--level); break;
-                    case FASOperation::PostSmooth: Relax(level, PostCount(level), report); break;
-                    } });
+            ValidateSchedule(steps);
+            return Drive(std::unique_ptr<Visit>(new Visit(*this, source, steps, 1)));
         }
 
     private:
-        template <class Traverse>
-        FASCycleReport ApplyWith(const Field &source, index cycles, Traverse traverse)
+        FASCycleReport Drive(std::unique_ptr<Visit> visit)
         {
-            RunLocal([&]
-                     {
-                Operations::CheckCompatible(State(), source);
-                DNDS_check_throw_info(!_failed, "FAS callback failed; rebuild the hierarchy before reuse");
-                DNDS_check_throw_info(cycles > 0, "invalid FAS cycle count");
-                for (const auto &level : _levels)
-                {
-                    CheckBinding(*level);
-                    Operations::RequireDistinct(source, level->operation.state);
-                }
-                _operations.Copy(_levels.front()->source, source); });
-            FASCycleReport report;
-            report.corrections.assign(_levels.size(), 0);
-            try
+            while (visit->Next() != Request::Complete)
             {
-                for (index cycle = 0; cycle < cycles; ++cycle)
+                auto &operation = _levels.at(visit->LevelIndex())->operation;
+                auto &state = visit->State();
+                if (visit->Next() == Request::Smooth)
                 {
-                    traverse(report);
-                    ++report.cycles;
+                    const auto count = visit->Count();
+                    const auto actual = !count ? 0 : Selected() ? operation.smoothSelected(state, visit->Source(), count, _settings.updateComponents)
+                                                                : operation.smooth(state, visit->Source(), count);
+                    visit->Advance(actual);
+                    continue;
                 }
+                if (visit->Next() == Request::Update)
+                {
+                    if (operation.update)
+                        operation.update(state, visit->Correction());
+                    else
+                        RunLocal([&]
+                                 { _operations.AddSelected(state, visit->Correction(), _settings.updateComponents); });
+                }
+                else
+                {
+                    const auto &apply = visit->IdentityTau() ? operation.applyForIdentityTau : operation.apply;
+                    apply(state, visit->Value());
+                }
+                visit->Advance();
             }
-            catch (...)
-            {
-                _failed = true;
-                throw;
-            }
-            return report;
+            return visit->Report();
         }
     };
 }

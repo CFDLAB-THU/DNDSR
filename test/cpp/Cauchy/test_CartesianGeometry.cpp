@@ -374,6 +374,33 @@ TEST_CASE("Cartesian configuration round trips through the canonical mesh schema
     CHECK_NOTHROW(settings.Validate(2));
 }
 
+TEST_CASE("Passive mesh sizing configuration completes entries and validates controls")
+{
+    using Json = T::C::Json;
+    Json input{{"defaults", {{"mesh", {{"kind", "cartesian"}, {"dimension", 2}, {"cartesian", {{"meshSizeSources", Json::array({{{"file", "source.cgns"}, {"boundaryIds", {{"WALL", 7}}}, {"motion", "body"}}})}}}}}, {"numerics", {{"reconstruction", "constant"}, {"limiter", "none"}}}, {"implicit", {{"nIterCellSmoothScale", 0}}}}}};
+    const auto config = T::C::SimulationConfig::Resolve(input, 1);
+    const auto &cart = config.Domains()[0].settings.mesh.cartesian;
+    REQUIRE(cart.meshSizeSources.size() == 1);
+    const auto &source = cart.meshSizeSources.front();
+    CHECK(source.file == "source.cgns");
+    CHECK(source.metric == "volume");
+    CHECK(source.motion == "body");
+    CHECK(source.boundaryIds.at("WALL") == 7);
+    CHECK(source.averageMinPasses == 0);
+    CHECK(source.multiplier == 1);
+    CHECK(source.padding == 0);
+    CHECK_FALSE(source.repartition);
+    CHECK(cart.sizingRoute == "backgroundOwner");
+    CHECK(cart.construction.imbalanceTolerance == doctest::Approx(.4));
+    for (const auto &entry : std::vector<std::pair<std::string, Json>>{
+             {"metric", "bad"}, {"averageMinPasses", -1}, {"multiplier", 0}, {"padding", -1}})
+    {
+        auto bad = input;
+        bad["defaults"]["mesh"]["cartesian"]["meshSizeSources"][0][entry.first] = entry.second;
+        CHECK_THROWS(T::C::SimulationConfig::Resolve(bad, 1));
+    }
+}
+
 TEST_CASE("Cartesian setup coordinates rank-local failures and admits a subsequent valid factory operation")
 {
     const DNDS::MPIInfo mpi(MPI_COMM_WORLD);

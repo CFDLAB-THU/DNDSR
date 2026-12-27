@@ -39,6 +39,29 @@ completion, or records and waits for the acquisition stream when none was
 attached. CPU worker tasks must retain their read until their work returns.
 Archive and visualization APIs continue to require a host mesh publication.
 
+### Storage of geometry and topology
+
+Every fixed-width material or projected Cartesian geometry table uses
+`Runtime::FixedRows<N,N>` on both host and device. Here `N` counts elements
+of the stored record type, so a row containing one structure has width and
+pitch one. [GeometryRows](../../src/Geom/Access/GeometryRows.hpp) checks the
+owning layout when the lease is bound, even when a rank has no rows. The
+borrowed view points at the original allocation.
+
+| Table | Physical width |
+|---|---:|
+| Cell and integration-face keys | `d+1` and `d+2` |
+| Canonical face parents, cell ownership | 2 |
+| Parent patch maps, cell side offsets | 4 and `2*d+1` |
+| Face owner, sign, element data, activity or solid record | 1 |
+| Cell faces, periodic incidence bits, active face incidences | CSR |
+
+CSR retains the stored row offsets, empty rows and slot ordering even when
+every local row happens to have the same length. Changing the solution
+layout leaves this contract unchanged. Generic solution fields, user query
+buffers and shared matrices whose width depends on the reconstruction order
+retain their own physical storage contracts.
+
 `MeshFacade::AcquireRead` always requests face data, even for a primary-only
 request. Direct `MeshFacadeView` construction requires a face-enabled host
 read with complete owned incidence. Generic access checks cell, face and slot
@@ -99,7 +122,10 @@ identify half-scale tangential patches in geometric axis-bit order.
 The raw queries include `CellFaces`, `FacesOnBoxSide`, `FaceCells`, `OtherCell`,
 `FaceInCell`, `CellKey`, `IntegrationFaceKey`, `CellCenter`, `CellVolume`,
 `FaceGeometry` and `BoxSideGeometry`. These perform local bounded work, with
-no tree traversal, dynamic allocation or MPI. `Incidence()` projects the same
+no tree traversal, dynamic allocation or MPI. `GetFaceZone` and
+`FaceParentSlot` read the compact tables directly. Both mesh kinds use
+the same side-selection rule, including the original slot bit when a
+periodic face has identical parents. `Incidence()` projects the same
 buffers into the existing `Geom::CellFaceIncidenceView`, with configured root
 BC zones, internal-face zones and optional periodic incidence bits. Those bits
 occupy one byte per owned incidence only when a periodic policy is enabled;
@@ -128,7 +154,11 @@ assembly. The published mesh owns its compact topology independently.
 Set `DNDS_CAUCHY_PROFILE_CARTESIAN_SETUP=1` on all ranks for a
 `CartesianSetupMax` JSON line. Each value is a separate rank maximum.
 Times cover sizing, refinement repartition, balance outside contact discovery,
-contacts across all rounds, assembly, cell space and mask preparation.
+contacts, assembly and mask preparation. During grouped construction,
+`assembly_s` includes cell numbering and halo setup, and the compatibility
+field `cell_space_s` is zero. Each participating slot reports the shared
+phase elapsed time. Do not sum it over domains. The detailed sizing
+counters describe the final sizing pass for that tree.
 The counters include locally issued and remotely routed probes, serviced
 queries, peak buffered remote rows, sent record bytes and world-box counts.
 The byte counts exclude transport overhead. Successful reuse gives zero
@@ -211,25 +241,45 @@ and minima made exclusively of these constants. Unprepared constant sizing
 records `localConstantEvaluations` and skips per-key world geometry in full
 scans. Opaque and prepared callbacks receive the conservative world box.
 Dirty scans keep selected enclosures for evaluation. `localProviderCalls`
-counts actual callback calls. Level-wise initialization preserves the
-first-crossing partition and the publication generation at each refinement.
+counts actual callback calls. Level-wise initialization applies the configured construction policy
+at each refinement.
 An empty solid set still publishes the all-fluid mask and its volume checks
 while skipping per-cell world enclosures. Both fast paths check the entire
 root enclosure once to reject unrepresentable transformed extents. The
 per-cell box counters exclude this admission check.
 
-Distributed cap evaluation uses the complete tree-box route, then applies the
-closed world-box predicate at the contribution owner. A deterministic map
-caches bounds and the minimum cap for each requested `(rank, local leaf)`.
-Only one two-word leaf/cap record per target and source is sent; the receiver
-takes the minimum again. Associativity and commutativity of minimum preserve
-the lower envelope, including closed contacts. Valid caps no smaller than the
-background cap cannot affect the result and do not issue queries.
-For I routed incidences and K distinct requested leaves, the local reduction
-cost is O(I log(K+1)), with O(K) cached bounds and O(K) scalar records. Tree
-query costs and rounds remain separate. `routedCandidates`/`boxTests` count
-pre-reduction work, `issuedMinima`/`receivedCandidates` count reduced records;
-exchange byte counters exclude the separately recorded tree queries.
+Use `PrepareMaterialSizes` on the control communicator to build scalar
+metrics on independent foreground or passive meshes. An absent mesh has
+an empty slot. Each synchronous smoothing pass uses one joint halo for
+the unfinished slots. The controller reuses its binding while that set
+stays fixed. Every neighbor reads the previous pass. A cell takes the
+smaller of its previous value and the average over itself and its unique
+face neighbors, ordered by persistent ID. `PrepareMaterialSize` is the
+single-mesh entry point.
+
+Use `AppendLocalSizeContributions` to append all owned P1 cells, then
+agree on success once for the entire group before distributed evaluation.
+`AppendNativeSizeContributions` retains the standalone collective
+validation contract. A scalar cell field can replace vertex diameter. Apply
+the multiplier to this material size and the pose to the original vertices.
+Padding expands their world bounds once. Include any displacement budget in it.
+
+Distributed cap evaluation uses the complete tree-box route, then intersects
+the closed enclosures in both normalized and world coordinates. Lattice
+rounding affects only discovery. Local minima go straight to the cap array.
+With the default BG-owner route, each candidate rank receives a box and
+cap and reduces the minimum locally. The source route streams remote hits
+back in bounded pages, applies the two geometric tests at the source,
+and sends one minimum per source rank and remote target. A deterministic
+map retains these minima. Its storage scales with distinct remote targets.
+A local-only cover sends no remote box payload. Count controls, requests,
+replies and final minima separately.
+
+Analytical regions and epoch-bound adaptation requests can tighten these
+caps. Regional sizing exclusions affect the analytical channel. A separate
+certified solid interior can suppress volume refinement when enabled.
+Re-evaluate the geometry after each accepted merge and balance change.
+Periodic sizing requires contained support until explicit images are provided.
 
 `PrepareSizeUpdate` refines until each affected leaf side is no greater than
 the lower endpoint, while enforcing a prescribed positive minimum side and
@@ -276,14 +326,13 @@ projection. Size-update tests compare a moving refinement region with a full
 rebuild through finest-cell point locations, and check unchanged-field
 stability, empty dirty supports and incompatible size/version rejection.
 
-`InitializeTree` starts from one root and enables unit-weight redistribution
-after every refinement and balance round. It does not build the whole final
-tree on rank zero first. Each expansion has at most `2^d` times the preceding
-balanced local leaf count; counters report peak owned-leaf count and migration
-payload separately from other scratch/storage. Initialization currently needs
-the callback to cover every visited region on each new owner, as the analytic
-providers do. Distributed contributions use the collective preparation below
-instead of treating a partition-local FG cache as globally available.
+`InitializeTree` starts from one root on the first BG rank. After each
+marked split or balance round the [construction policy](../guides/cartesian_construction.md#construction-cuts)
+compares the predicted peak with the ceiling mean over eligible BG ranks.
+The default tolerance is 0.40. A configured local leaf limit can require a
+precut of unsplit parents together with their marks. Distributed contributions
+are queried again on the new owners. An in-memory local FG cache alone is
+insufficient to certify the local BG leaves.
 Ordinary `PrepareSizeUpdate`
 retains its placement unless `redistributeRefinement` is explicitly enabled;
 TreeOverset's later weighted load/locality policy remains a separate decision.
@@ -298,10 +347,8 @@ their volume-clipping adapters. P2 is refused. Two-dimensional support must
 lie in the XY plane. Domain nonmembers omit native capture and submit an empty
 contribution list on the coupling communicator.
 
-`EvaluateDistributedSize` routes every complete contribution box to affected
-BG owners through the tree. The source prunes candidates against certified
-world boxes and sends one target leaf and minimum cap per source and target.
-The owner takes the minimum over sources. Analytic sizing, dirty-region tests
+`EvaluateDistributedSize` routes each effective box to candidate BG
+owners with the configured reduction route. Analytic sizing, dirty-region tests
 and prospective parent checks use the same `RootQueryGeometry` affine
 enclosures as distributed sizing. Rank placement may change between evaluations;
 no global size-field object or global FG list is needed. Outside-root support
@@ -312,8 +359,9 @@ the same minimum again.
 depth limit on entry and checks it again after balance. It repeats the size
 collective after leaf transitions. It supports refinement, complete-sibling coarsening, parent-contact
 balance admission and optional per-round redistribution. Every sibling must
-allow the proposed parent side according to its whole-child cap; the union of
-child domains covers the parent. Supplied local BC/stencil eligibility may
+allow the proposed parent side according to its whole-child cap; a new parent is checked
+again before another merge or publication. Conservative axis-aligned boxes
+of rotated children can miss a support that intersects the parent box. Supplied local BC/stencil eligibility may
 veto coarsening and must not perform MPI. Background and contribution caps,
 maximum level and the prescribed side floor must be compatible. Coarsening
 and refinement prepare detached geometry; final solver-field remap is separate.

@@ -195,6 +195,55 @@ TEST_CASE("Live DITR controls respect explicit overrides and the inherited lower
     CHECK(patch("linear/iterations", 3));
 }
 
+TEST_CASE("Live linear changes validate every domain and inherited coarse solver before publication")
+{
+    C::Json input{
+        {"domains", C::Json::array({{{"name", "left"}}, {{"name", "right"}}})},
+        {"time", {{"method", "bdf1"}}},
+        {"linearCoupling", "perDomain"},
+        {"defaults", {{"mesh", {{"dimension", 2}}}, {"numerics", {{"reconstruction", "variational"}, {"cfv", {{"maxOrder", 2}, {"intOrder", 3}}}}}, {"implicit", {{"iterations", 3}, {"multigrid", {{"levels", 1}, {"coarseSmooth", 1}}}, {"diagonal", "block"}, {"linear", {{"method", "jacobi"}, {"iterations", 2}, {"stopping", "fixedCount"}}}}}}}};
+    const auto resolve = [&]()
+    { return C::SimulationConfig::ResolveCollective(input, mpi.comm); };
+    const auto config = resolve();
+    const std::string left = "/domains/0/settings/implicit/linear/", right = "/domains/1/settings/implicit/linear/";
+    const C::Json common{{left + "iterations", 3}, {right + "iterations", 3}};
+    const auto accepted = [&](const C::SimulationConfig &c, const C::Json &patch)
+    {
+        C::RunControl control(c, mpi.rank);
+        return control.EnqueueConfigPatch(patch, C::ControlBoundary::Iteration).first;
+    };
+    CHECK_FALSE(accepted(config, {{left + "iterations", 3}}));
+    CHECK_FALSE(accepted(config, {{right + "relativeTolerance", .003}}));
+    CHECK_FALSE(accepted(config, {{left + "absoluteTolerance", .009}}));
+    CHECK(accepted(config, common));
+    // Both domains agree initially, but only one would inherit a higher cap.
+    input["domains"][1]["overrides"]["implicit"]["multigrid"]["coarseLevelSettings"]["1"]["solver"]["linear"]["iterations"] = 2;
+    CHECK_FALSE(accepted(resolve(), common));
+    CHECK_FALSE(accepted(config, {{"/domains/1/settings/implicit/minIterations", 5}}));
+    auto single = input;
+    single.erase("domains");
+    single["defaults"]["implicit"]["multigrid"]["coarseLevelSettings"]["1"]["solver"]["pseudoCFL"] = 50;
+    const auto one = C::SimulationConfig::ResolveCollective(single, mpi.comm);
+    CHECK_FALSE(accepted(one, {{"/implicit/maxPseudoCFL", 25}}));
+
+    C::Simulation run(config, mpi.comm, [](DNDS::index, const auto &, const auto &domainMPI)
+                      { return CauchyTest::PeriodicQuads(domainMPI, 6, 10); });
+    std::vector<C::ImplicitSettings> batch;
+    for (const auto &domain : config.Domains())
+        batch.push_back(domain.settings.implicit);
+    batch[0].linear.iterations = 3;
+    CHECK_THROWS(run.ApplyLiveImplicitSettings(0, batch[0]));
+    CHECK_THROWS(run.GetDomain(0).UpdateImplicitSettings(batch[0]));
+    CHECK_THROWS(run.ApplyLiveImplicitSettings(batch));
+    REQUIRE(run.Advance(.0001).accepted);
+    batch[1].linear.iterations = 3;
+    REQUIRE_NOTHROW(run.ApplyLiveImplicitSettings(batch));
+    auto invalid = batch;
+    invalid[1].minIterations = 10;
+    CHECK_THROWS(run.ApplyLiveImplicitSettings(invalid));
+    REQUIRE(run.Advance(.0001).accepted);
+}
+
 TEST_CASE("Steering aliases retain canonical rule positions and single-domain scope")
 {
     namespace S = DNDS::Cauchy::Steering;
@@ -629,15 +678,39 @@ TEST_CASE("Per-boundary flux and tangential force CSV matches Euler sign, MPI in
 
     const std::string noslipCsv = prefix + "-D0-bc-NoSlip_Wall_Top.csv";
     const std::string slipCsv = prefix + "-D0-bc-Slip_Wall_Bottom.csv";
-    size_t rowsAfterStep1 = 0;
+    // Each accepted BDF1 step emits three nonlinear observations and one
+    // endpoint. Keep both records when the final iterate is the endpoint.
+    const auto checkHistory = [](const std::string &path, int steps, double area)
+    {
+        const auto lines = ReadCsvLines(path);
+        REQUIRE(lines.size() == size_t(2 + 4 * steps));
+        for (int row = 0; row <= 4 * steps; ++row)
+        {
+            std::istringstream input(lines[size_t(row + 1)]);
+            std::string item;
+            std::vector<double> fields;
+            while (std::getline(input, item, ','))
+                fields.push_back(std::stod(item));
+            REQUIRE(fields.size() == 18);
+            const int step = (row + 3) / 4;
+            const int iteration = row % 4;
+            CHECK(fields[0] == step);
+            CHECK(fields[1] == (iteration ? 0 : -1));
+            CHECK(fields[3] == (iteration ? iteration : -1));
+            CHECK(fields[5] == doctest::Approx(step * 0.001));
+            CHECK(fields[8] == (iteration ? 0 : 2));
+            CHECK(fields[9] == doctest::Approx(area));
+            for (size_t j = 10; j < fields.size(); ++j)
+                CHECK(std::isfinite(fields[j]));
+        }
+    };
     if (mpi.rank == 0)
     {
         CHECK(std::filesystem::exists(noslipCsv));
         CHECK(std::filesystem::exists(slipCsv));
         const auto lines = ReadCsvLines(noslipCsv);
-        // Header + initial step-0 residual row (since Residual() ran before OutputCoordinator) + 3 nonlinear iterations
-        CHECK(lines.size() == 5);
-        rowsAfterStep1 = lines.size() - 1;
+        checkHistory(noslipCsv, 1, 5);
+        checkHistory(slipCsv, 1, 1);
         CHECK(lines[0].find("area") != std::string::npos);
         CHECK(lines[0].find("flux_rho") != std::string::npos);
         CHECK(lines[0].find("force_t_x") != std::string::npos);
@@ -669,13 +742,24 @@ TEST_CASE("Per-boundary flux and tangential force CSV matches Euler sign, MPI in
         REQUIRE(resumed.Advance(0.001).accepted);
         outputs.FlushPending();
         outputs.CompleteAcceptedStep(0.001, 0, {}, false, false);
+        if (mpi.rank == 0)
+        {
+            const auto status = control.CurrentStatus();
+            CHECK(status.at("launchStep") == 1);
+            CHECK(status.at("step") == 2);
+            CHECK(status.at("targetSteps") == 2);
+        }
         CHECK(outputs.Finalize(C::RunStop::None, false) == 0);
     }
 
     if (mpi.rank == 0)
     {
-        const auto lines = ReadCsvLines(noslipCsv);
-        CHECK(lines.size() == 1 + rowsAfterStep1 + 3);
+        checkHistory(noslipCsv, 2, 5);
+        checkHistory(slipCsv, 2, 1);
+        C::HistoryQuery query;
+        const auto accepted = query.Query(noslipCsv, {{"kind", "step"}, {"columns", "step"}});
+        CHECK(accepted.at("indices") == C::Json::array({0, 4, 8}));
+        CHECK(accepted.at("rows").back().at("step") == 2);
     }
     RemoveDir(dir);
 }

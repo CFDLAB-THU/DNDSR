@@ -1,5 +1,6 @@
 #pragma once
 #include "DNDS/Core/Defines.hpp"
+#include "DNDS/Core/OptionalRef.hpp"
 #include "DNDS/MPI/MPI.hpp"
 #include "Geom/Quadratures/Quadrature.hpp"
 #include "Geom/Unstructured/UnstructuredMesh.hpp"
@@ -91,8 +92,8 @@ namespace DNDS::CFV
      */
     struct ReconstructionMaskView
     {
-        const tUDof<1> *values = nullptr;
-        const std::vector<index> *selectedCells = nullptr;
+        OptionalRef<const tUDof<1>> values;
+        OptionalRef<const std::vector<index>> selectedCells;
 
         [[nodiscard]] bool IsMasked(index iCell) const
         {

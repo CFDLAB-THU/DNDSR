@@ -2,6 +2,7 @@
 
 #include "Cauchy/Discretization/CUDA/FiniteVolumeRHSKernels_Inputs.hpp"
 #include "DNDS/Core/Span.hpp"
+#include <array>
 
 namespace DNDS::Cauchy::CUDA::Detail
 {
@@ -19,11 +20,11 @@ namespace DNDS::Cauchy::CUDA::Detail
         using Row = Runtime::RowSpan<const real, false, extent, extent, 1>;
         const real *values = nullptr;
         index own = UnInitIndex, pitch = 0;
-        DNDS_DEVICE_CALLABLE Row operator[](index iCell) const
+        DNDS_HD_INLINE Row operator[](index iCell) const
         {
             return {values + (iCell == own ? 0 : 1) * pitch, Width, 1};
         }
-        DNDS_DEVICE_CALLABLE real operator()(index iCell, index j) const
+        DNDS_HD_INLINE real operator()(index iCell, index j) const
         {
             return (*this)[iCell][j];
         }
@@ -32,7 +33,7 @@ namespace DNDS::Cauchy::CUDA::Detail
     /// Shared-memory indexing preserves the same C/M/D operand roles as the
     /// host-projected whole-array views. Physical gradients are never modal
     /// coefficient rows, including the non-VR M=0 path.
-    template <int Components, int Modes, int Dimension, template <int> class Field>
+    template <int Components, int Modes, int Dimension, template <int> class Field, class Prepared = Field<2>>
     struct StaticFaceOperands
     {
         static constexpr int static_modes = Modes, static_dimension = Dimension;
@@ -43,14 +44,36 @@ namespace DNDS::Cauchy::CUDA::Detail
         Field<5 * Dimension> primitiveGradients;
         Field<1> waveJump;
         Field<2> pressureMinimum;
-        Field<2> preparedMean;
-        CellCenterViscosityView centerViscosity;
-        Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::FixedRows<Components, Components>> incoming;
-        bool hasPreparedMean = false, hasIncoming = false, hasWave = false, hasPressure = false;
+        Prepared preparedMean;
+        // Reuse the launch metadata in both face mappings. Only the parent
+        // rows and the shared bank offsets are specific to the current face.
+        const CellCenterViscosityView &centerViscosity;
+        const RHSInput &boundaryData;
+        const Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::FixedRows<Components, Components>> &incoming;
+        bool hasPreparedMean, hasIncoming, hasWave, hasPressure;
+
+        __device__ __forceinline__ StaticFaceOperands(const RHSShapeFields<Components, Modes, Dimension> &input, Prepared prepared)
+            : preparedMean(prepared), centerViscosity(input.centerViscosity), boundaryData(input.boundaryData),
+              incoming(input.incoming), hasPreparedMean(input.hasPreparedMean), hasIncoming(input.hasIncoming),
+              hasWave(input.hasWave), hasPressure(input.hasPressure) {}
     };
 
     template <int C, int M, int D>
     using StagedFaceFields = StaticFaceOperands<C, M, D, StagedFaceField>;
+
+    // The separate 128-thread instantiation can use a larger register
+    // budget in both the kernel and its point evaluator. A distinct operand
+    // type prevents device-link coalescing with the 512-thread catalog.
+    template <int Modes>
+    struct ModalCTAOperands : StagedFaceFields<5, Modes, 3>
+    {
+        using StagedFaceFields<5, Modes, 3>::StagedFaceFields;
+
+        // Both meshes resolve the canonical parent pair during staging.
+        // Keep it for each quadrature point, including routed interfaces.
+        index face = UnInitIndex;
+        std::array<index, 2> parents{UnInitIndex, UnInitIndex};
+    };
 
     template <int C, int M, int D>
     __device__ const real *FaceStageSource(const RHSShapeFields<C, M, D> &fields, const RHSKernelControls &controls,
@@ -82,12 +105,10 @@ namespace DNDS::Cauchy::CUDA::Detail
     }
 
     template <int C, int M, int D>
-    __device__ StagedFaceFields<C, M, D> BindFaceStage(SpanView<const real, false> bank, RHSFaceStageShape shape,
-                                                       int slot, index own,
-                                                       const RHSKernelControls &controls, const RHSShapeFields<C, M, D> &fields)
+    __device__ __forceinline__ void BindFaceStage(StagedFaceFields<C, M, D> &result, SpanView<const real, false> bank,
+                                                  RHSFaceStageShape shape, int slot, index own, const RHSKernelControls &controls)
     {
         const auto values = bank.Subspan(index(slot) * 2 * shape.width, 2 * shape.width);
-        StagedFaceFields<C, M, D> result;
         result.mean = {values.data(), own, shape.width};
         if constexpr (M == 0)
         {
@@ -104,12 +125,5 @@ namespace DNDS::Cauchy::CUDA::Detail
         result.preparedMean = {values.data() + shape.AuxFirst(), own, shape.width};
         result.waveJump = {values.data() + shape.AuxFirst() + 2, own, shape.width};
         result.pressureMinimum = {values.data() + shape.AuxFirst() + 3, own, shape.width};
-        result.incoming = fields.incoming;
-        result.centerViscosity = fields.centerViscosity;
-        result.hasPreparedMean = fields.hasPreparedMean;
-        result.hasIncoming = fields.hasIncoming;
-        result.hasWave = fields.hasWave;
-        result.hasPressure = fields.hasPressure;
-        return result;
     }
 }

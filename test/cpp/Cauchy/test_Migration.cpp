@@ -2,7 +2,9 @@
 #include "doctest.h"
 #include "Cauchy/Core/Simulation.hpp"
 #include "CartesianFixture.hpp"
+#include "../CFV/ReconstructionFixture.hpp"
 #include <cstdlib>
+#include <map>
 
 namespace C = DNDS::Cauchy;
 namespace R = DNDS::Runtime;
@@ -30,7 +32,7 @@ namespace
         MPI_Allreduce(MPI_IN_PLACE, result.data(), int(result.size()), MPI_DOUBLE, MPI_SUM, mpi.comm);
         return result;
     }
-    void Queue(C::Simulation &simulation)
+    void Queue(C::Simulation &simulation, bool retainBoundary = false)
     {
         DNDS::Geom::ReorderInput input;
         const auto cells = simulation.GetDomain(0).Discretization().Metrics().NumCell();
@@ -42,8 +44,15 @@ namespace
             input.localPermutations.emplace(DNDS::Geom::EntityKind::Cell, std::move(reversed));
         }
         else
+        {
             input.explicitMaps.push_back({DNDS::Geom::EntityKind::Cell,
                                           std::vector<DNDS::MPI_int>(size_t(cells), (mpi.rank + 1) % mpi.size)});
+            if (retainBoundary)
+            {
+                const auto count = simulation.GetDomain(0).Discretization().Mesh().NumBnd();
+                input.explicitMaps.push_back({DNDS::Geom::EntityKind::Bnd, std::vector<DNDS::MPI_int>(size_t(count), mpi.rank)});
+            }
+        }
         simulation.QueueRedistribution({std::move(input)}, 1);
     }
     void Report(const C::Simulation &simulation, const std::vector<double> &reference,
@@ -63,6 +72,84 @@ namespace
             std::cout << "MIGRATION_EVIDENCE " << C::Json{{"case", kind}, {"ranks", mpi.size}, {"step", step + 1}, {"max_abs_state_difference", error}, {"owned_payload_bytes", bytes}}.dump() << '\n';
     }
 }
+TEST_CASE("Boundary-only recut preserves face moments when a rank receives its first cell")
+{
+    C::Json input{
+        {"time", {{"method", "bdf1"}}},
+        {"output", {{"statistics", {{"enabled", true}, {"volume", false}, {"boundary", true}, {"timeScale", .003}}}}},
+        {"defaults", {{"mesh", {{"dimension", 3}}}, {"initialPrimitive", {1., .3, .2, -.1, 1.}}, {"boundaries", {{"7", {{"kind", "slipWall"}}}}}, {"numerics", {{"reconstruction", "constant"}, {"flux", "rusanov"}}}, {"implicit", {{"iterations", 3}, {"minIterations", 3}, {"rejectUnconvergedStages", false}, {"linear", {{"method", "jacobi"}, {"stopping", "fixedCount"}, {"iterations", 2}}}}}}}};
+    const auto factory = [](I, const auto &, const auto &group)
+    { return CFVTest::CartesianHexes(group, 1); };
+    C::Simulation reference(C::SimulationConfig::ResolveCollective(input, MPI_COMM_SELF), MPI_COMM_SELF, factory);
+    C::Simulation moved(C::SimulationConfig::ResolveCollective(input, mpi.comm), mpi.comm, factory);
+    // A slip-wall momentum flux is normal to its face. Key each row by
+    // signed axis so the comparison is independent of the new face order.
+    const auto rows = [](const C::StatisticsFrame &frame)
+    {
+        std::map<int, std::vector<double>> result;
+        const auto read = frame.faces.Read();
+        const auto values = read.View();
+        const I firstMomentum = I(frame.faceNames.size()) - 4;
+        for (I i = 0; i < frame.faces.RowCount(); ++i)
+        {
+            int axis = 0;
+            for (int j = 1; j < 3; ++j)
+                if (std::abs(values(i, firstMomentum + j)) > std::abs(values(i, firstMomentum + axis)))
+                    axis = j;
+            const double p = values(i, firstMomentum + axis);
+            CHECK(std::abs(p) > .1);
+            auto &row = result[2 * axis + int(p > 0)];
+            for (I j = 0; j < I(frame.faceNames.size()); ++j)
+                row.push_back(values(i, j));
+        }
+        return result;
+    };
+    std::map<int, std::vector<double>> first;
+    for (int step = 1; step <= 3; ++step)
+    {
+        const bool owned = moved.GetDomain(0).Discretization().Metrics().NumCell() != 0;
+        // The default follow policy leaves faces behind on the first
+        // recut. Also retain the file boundary on the second recut.
+        if (step > 1)
+            Queue(moved, step == 3);
+        const double dt = step * .001;
+        REQUIRE(reference.Advance(dt).accepted);
+        REQUIRE(moved.Advance(dt).accepted);
+        const auto a = *reference.GetDomain(0).ReadStatistics();
+        const auto b = *moved.GetDomain(0).ReadStatistics();
+        CHECK(b.cells.RowCount() == 0);
+        CHECK(b.metadata.at("volume").at("samples") == 0);
+        CHECK(b.metadata.at("boundary").at("samples") == step);
+        CHECK(b.metadata.at("lastStep") == step);
+        CHECK(b.metadata == a.metadata);
+        CHECK(b.faceNames == a.faceNames);
+        const bool now = moved.GetDomain(0).Discretization().Metrics().NumCell() != 0;
+        if (step > 1 && mpi.size > 1 && now)
+            CHECK_FALSE(owned);
+        if (step == 3 && mpi.size > 1)
+            CHECK(moved.GetDomain(0).Discretization().Mesh().NumBnd() == (owned ? 6 : 0));
+        CHECK(b.faces.RowCount() == (now ? 6 : 0));
+        const auto expected = rows(a);
+        REQUIRE(expected.size() == 6);
+        if (step == 1)
+            first = expected;
+        else
+            CHECK(expected != first);
+        if (now)
+        {
+            const auto actual = rows(b);
+            REQUIRE(actual.size() == expected.size());
+            for (const auto &[key, row] : expected)
+            {
+                const auto &got = actual.at(key);
+                REQUIRE(got.size() == row.size());
+                for (size_t j = 0; j < row.size(); ++j)
+                    CHECK(got[j] == doctest::Approx(row[j]).epsilon(1.e-12).scale(1));
+            }
+        }
+    }
+}
+
 TEST_CASE("Live finest redistribution retains steady BDF DIRK and DITR numerical trajectories")
 {
     for (const std::string method : {"steady", "bdf2", "esdirk3", "ditr"})

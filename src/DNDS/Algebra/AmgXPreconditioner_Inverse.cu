@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <limits>
+#include <new>
 
 namespace DNDS::Algebra
 {
@@ -111,7 +112,8 @@ namespace DNDS::Algebra
             // an ill-conditioned normalized SVD problem. This fallback
             // uses row maxima for every equation system. The signed-diagonal
             // implementation remains in ScaledBlockInverse.hpp for comparison.
-            const auto status = InvertBlock<N, RowNormalization::MaximumMagnitude>(
+            // The sparse matrix and the output inverse are distinct arrays.
+            const auto status = InvertBlock<N, RowNormalization::MaximumMagnitude, N == 19>(
                 values + size_t(diag[row]) * N * N, output + row * N * N, &details);
             if (details.svd)
                 atomicAdd(record + 5, 1);
@@ -119,6 +121,118 @@ namespace DNDS::Algebra
                 atomicAdd(record + 6, details.truncatedModes);
             if (status != Success && atomicCAS(record + 7, -1, int(row)) == -1)
                 record[8] = status;
+        }
+
+        // One sparse rejection can otherwise activate a 12 KiB private frame
+        // on every resident thread. Use a half warp per 19x19 block. The
+        // leader preserves the serial pivot, condition and Jacobi orders.
+        constexpr int replayWidth = 19;
+        constexpr int replayLanes = 16;
+        constexpr int replayGroups = 4;
+        struct ReplayWorkspace
+        {
+            Direct::SmallDenseMatrix<replayWidth> matrix, inverse, rotated;
+            Direct::SmallPartialPivLU<replayWidth> lu;
+            double divisor[replayWidth];
+            bool useSVD;
+            InverseStatus status;
+        };
+        static_assert(sizeof(ReplayWorkspace) * replayGroups <= 48 * 1024);
+        static_assert(alignof(ReplayWorkspace) <= alignof(double));
+
+        __global__ void ReplaySparseRows19(int rows, const int *diag, const double *values, double *output, int *record)
+        {
+            constexpr int N = replayWidth;
+            const int group = threadIdx.x / replayLanes;
+            const int lane = threadIdx.x % replayLanes;
+            const unsigned mask = 0xffffu << ((group % 2) * replayLanes);
+            const int row = int(blockIdx.x * replayGroups + group);
+            if (row >= rows || !isnan(output[size_t(row) * N * N]))
+                return;
+
+            extern __shared__ double storage[];
+            auto *slot = reinterpret_cast<ReplayWorkspace *>(storage) + group;
+            if (!lane)
+            {
+                new (slot) ReplayWorkspace;
+                slot->status = Success;
+            }
+            __syncwarp(mask);
+            auto &work = *slot;
+            const auto *input = values + size_t(diag[row]) * N * N;
+            bool any = false, finite = true;
+            for (int i = lane; i < N; i += replayLanes)
+            {
+                double largest = 0;
+                for (int j = 0; j < N; ++j)
+                {
+                    const double x = input[i * N + j];
+                    finite = finite && std::isfinite(x);
+                    largest = std::fmax(largest, std::fabs(x));
+                }
+                any = any || largest > 0;
+                const double divisor = largest > 0 ? largest : 1;
+                work.divisor[i] = divisor;
+                for (int j = 0; j < N; ++j)
+                    work.matrix(i, j) = input[i * N + j] / divisor;
+            }
+            const bool empty = !__any_sync(mask, any);
+            const bool bad = !__all_sync(mask, finite);
+            __syncwarp(mask);
+            if (!lane)
+            {
+                work.useSVD = false;
+                if (bad)
+                    work.status = NonfiniteInput;
+                else if (empty)
+                    atomicAdd(record + 6, N);
+                else
+                {
+                    const double cond = work.lu.Factor(work.matrix) ? work.lu.ConditionReciprocal() : 0;
+                    work.useSVD = !(std::isfinite(cond) && cond >= Direct::DiagonalLUConditionMinimum);
+                }
+            }
+            __syncwarp(mask);
+            bool ok = true;
+            if (!bad && !empty && !work.useSVD)
+                for (int j = lane; j < N; j += replayLanes)
+                {
+                    double v[N];
+                    for (int i = 0; i < N; ++i)
+                        v[i] = i == j ? 1 : 0;
+                    work.lu.Solve(v);
+                    for (int i = 0; i < N; ++i)
+                    {
+                        work.inverse(i, j) = v[i];
+                        ok = ok && std::isfinite(v[i]);
+                    }
+                }
+            const bool failed = !__all_sync(mask, ok);
+            __syncwarp(mask);
+            if (!lane && (failed || work.useSVD))
+            {
+                // All column solves have finished. Reuse the factors for V.
+                atomicAdd(record + 5, 1);
+                int discarded = 0;
+                if (Direct::SmallSVDInverse<N, false>(work.matrix, work.inverse, discarded, work.rotated, work.lu.factors))
+                    atomicAdd(record + 6, discarded);
+                else
+                    work.status = SVDNoConvergence;
+            }
+            __syncwarp(mask);
+            auto *dst = output + size_t(row) * N * N;
+            ok = true;
+            if (work.status == Success)
+                for (int j = lane; j < N; j += replayLanes)
+                    for (int i = 0; i < N; ++i)
+                    {
+                        const double x = empty ? 0 : work.inverse(i, j) / work.divisor[j];
+                        dst[i * N + j] = x;
+                        ok = ok && std::isfinite(x);
+                    }
+            const bool invalid = !__all_sync(mask, ok);
+            if (!lane && (invalid || work.status != Success) && atomicCAS(record + 7, -1, row) == -1)
+                record[8] = invalid ? NonfiniteOutput : work.status;
         }
 
         template <int N>
@@ -225,7 +339,12 @@ namespace DNDS::Algebra
             {
                 if (host[0])
                 {
-                    DispatchBlocks<true>(width, rows, diag, values, output, record);
+                    // Dense singular batches favor the original per-thread
+                    // path. Reuse the guard count already available here.
+                    if (width == replayWidth && host[0] <= 128)
+                        ReplaySparseRows19<<<1 + (rows - 1) / replayGroups, replayGroups * replayLanes, replayGroups * sizeof(ReplayWorkspace)>>>(rows, diag, values, output, record);
+                    else
+                        DispatchBlocks<true>(width, rows, diag, values, output, record);
                     if (cudaGetLastError() == cudaSuccess &&
                         cudaMemcpy(host, record, sizeof(host), cudaMemcpyDeviceToHost) == cudaSuccess)
                         result = host[7] != -1;

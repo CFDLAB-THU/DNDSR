@@ -46,14 +46,14 @@ namespace DNDS::CFV::Detail
                                     { if constexpr (std::is_same_v<std::decay_t<decltype(metric)>, CartesianFiniteVolumeView<dim>>) view.geometry = metric; });
                 std::get<CartesianReconstructionBank<dim>>(owner->Cartesian()->bank).ValidateFor(CartesianNumericalTopologyView<dim>{view.geometry.mesh, view.geometry.activeFaces});
                 view.bank = bank.View();
-                view.launchDescriptor = launchDescriptor.View();
-                view.radialParameters = radialParameters.View();
-                view.radialBoundaryWeights = radialBoundaryWeights.View();
+                view.launchDescriptor = Geom::ReadGeometryRows<1>(launchDescriptor);
+                view.radialParameters = Geom::ReadGeometryRows<1>(radialParameters);
+                view.radialBoundaryWeights = Geom::ReadGeometryRows<4>(radialBoundaryWeights);
                 view.nq = owner->Cartesian()->nq;
                 if (rhs)
                 {
                     boundaryFaces.emplace(owner->Cartesian()->boundaryFaces.Read(context));
-                    view.boundaryFaces = boundaryFaces->View();
+                    view.boundaryFaces = Geom::ReadGeometryRows<1>(*boundaryFaces);
                 }
             }
             void Complete(R::ExecutionContext context)
@@ -70,7 +70,7 @@ namespace DNDS::CFV::Detail
         };
         template <CartesianLinearOperation operation, int dim>
         void Submit(const std::shared_ptr<const ReconstructionData> &data, R::EagerEngine &engine, const R::ExecutionStream &stream,
-                    const FVField &input, FVField &output, const FVField *rhs, const ReconstructionBoundaryValues *boundary,
+                    const FVField &input, FVField &output, OptionalRef<const FVField> rhs, OptionalRef<const ReconstructionBoundaryValues> boundary,
                     R::Array<int> &status, index components)
         {
             auto retained = std::make_shared<Read<dim>>(data, stream.Context(), operation == CartesianLinearOperation::RightHandSide);
@@ -106,7 +106,7 @@ namespace DNDS::CFV::Detail
         template <int dim>
         void Dispatch(const std::shared_ptr<const ReconstructionData> &data, CartesianLinearOperation operation,
                       R::EagerEngine &engine, const R::ExecutionStream &stream, const FVField &input, FVField &output,
-                      const FVField *rhs, const ReconstructionBoundaryValues *boundary, R::Array<int> &status, index components)
+                      OptionalRef<const FVField> rhs, OptionalRef<const ReconstructionBoundaryValues> boundary, R::Array<int> &status, index components)
         {
             switch (operation)
             {
@@ -126,8 +126,8 @@ namespace DNDS::CFV::Detail
         }
     }
     void CartesianLinear(const std::shared_ptr<const ReconstructionData> &data, CartesianLinearOperation operation,
-                         const FVField &input, FVField &output, const FVField *rhs,
-                         const ReconstructionBoundaryValues *boundary, const std::vector<index> &vectors)
+                         const FVField &input, FVField &output, OptionalRef<const FVField> rhs,
+                         OptionalRef<const ReconstructionBoundaryValues> boundary, const std::vector<index> &vectors)
     {
         data->metrics.Validate();
         DNDS_check_throw_info(operation == CartesianLinearOperation::Apply || operation == CartesianLinearOperation::RightHandSide ||
@@ -194,7 +194,7 @@ namespace DNDS::CFV::Detail
                     const auto recipe = source->Cartesian()->radialParameters.Read();
                     const auto palette = source->Cartesian()->radialBoundaryWeights.Read();
                     CartesianRadialReconstructionRow<dim> row;
-                    DNDS_check_throw_info(row.PrepareCell(metric, bank, recipe.View()(0, 0), palette.View(), cell, true),
+                    DNDS_check_throw_info(row.PrepareCell(metric, bank, recipe.View()(0, 0), Geom::ReadGeometryRows<4>(palette), cell, true),
                         "radial Cartesian inverse diagnostics did not converge");
                     const auto &diagnostics = row.diagnostics;
                     result = {diagnostics.modes, diagnostics.rank, diagnostics.relativeCutoff,

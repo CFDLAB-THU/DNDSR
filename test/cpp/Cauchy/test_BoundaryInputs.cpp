@@ -1,6 +1,9 @@
 #define DOCTEST_CONFIG_IMPLEMENT
 #include "doctest.h"
 #include "Cauchy/Discretization/FiniteVolume.hpp"
+#include "Cauchy/Discretization/BoundaryMigration.hpp"
+#include "Cauchy/Core/DomainPlacement.hpp"
+#include "Cauchy/Geometry/GeometryRedistribution.hpp"
 #include "Cauchy/Discretization/CPU/FiniteVolumeBoundaryKernels.hpp"
 #include "CompactManagedStencilFixture.hpp"
 #include "Cauchy/Input/FlowProfile.hpp"
@@ -472,6 +475,246 @@ TEST_CASE("P1 least squares uses affine receiver face-center values from an inte
         CHECK(std::abs(read.View()(iCell, 0) - densityRhs * metrics.GetCellVol(iCell)) < 2e-13);
 }
 
+TEST_CASE("Boundary migration separates translated quadrature points from centers and normals" * doctest::test_suite("rank-local"))
+{
+    constexpr double x = 1e12;
+    std::array<std::array<double, 7>, 4> rows{{{x + .5, 0, 0, 0, 1, 0, 0},
+                                               {x, 0, 0, 0, 1, 0, 1},
+                                               {x, 0, 0, 0, 1, 0, 0},
+                                               {x, 0, 0, 0, 1, 0, 0}}};
+    C::BoundaryPoint target{};
+    target.point = {x, 0, 0};
+    target.normal = {0, 1, 0};
+    std::vector<bool> used(rows.size());
+    const auto match = [&]
+    {
+        return C::Detail::MatchBoundaryPoint(target, .5, [&](I i, int j)
+                                             { return rows[i][j]; }, 0, rows.size(), used);
+    };
+    CHECK(match() == 2);
+    used[2] = true;
+    CHECK(match() == 3); // Exactly repeated quadrature entry.
+    target.quadrature = -1;
+    CHECK(match() == 1);
+    target.normal[1] = -1;
+    CHECK_THROWS(match());
+    target.normal[1] = 1;
+    target.quadrature = 0;
+    target.point[0] = x + .25;
+    CHECK_THROWS(match());
+    // Two distinct near matches, neither exact. Consuming one arbitrarily
+    // would silently change which payload is attached to the other point.
+    used[2] = false;
+    rows[2][0] = target.point[0] - .001;
+    rows[3][0] = target.point[0] + .001;
+    CHECK_THROWS(match());
+}
+
+TEST_CASE("Boundary migration admits ordered packet identities and validates cached publications")
+{
+    C::DomainSettings settings;
+    settings.mesh.dimension = 3;
+    settings.boundaries["7"].kind = "interface";
+    settings.numerics.reconstruction = "constant";
+    const C::FiniteVolume source(CFVTest::CartesianHexes(mpi, 2), settings, C::EquationSystem::Resolve(settings.equation));
+    DNDS::Geom::ReorderInput request;
+    request.explicitMaps.push_back({DNDS::Geom::EntityKind::Cell, std::vector<DNDS::MPI_int>(
+                                                                      size_t(source.Metrics().NumCell()), (mpi.rank + 1) % mpi.size)});
+    auto transition = C::PreparedGeometryRedistribution::Prepare(source.PreparedGeometry(), request, 1, source.Metrics().Communication());
+    auto &transfer = transition->Transfer();
+    const auto target = source.Redistribute(transfer, DNDS::CFV::DerivedDataPolicy::Migrate, R::ExecutionContext::Host());
+    constexpr uint64_t generation = uint64_t(1) << 60;
+    const auto make = [&](int mismatch)
+    {
+        C::StateEpoch epoch{3, 7, 2, generation, 1};
+        C::BoundaryInterfaceSource origin;
+        origin.donorDomain = 3;
+        origin.receiverDomain = 4;
+        origin.routeOwner = std::make_shared<int>(mpi.rank);
+        origin.routeGeneration = generation;
+        double time = .25;
+        if (mpi.rank == 0)
+        {
+            if (mismatch == 1)
+                ++epoch.couplingIteration;
+            if (mismatch == 2)
+                ++origin.routeGeneration;
+            if (mismatch == 3)
+                origin.donorPose.translation[1] = 1e-14;
+            if (mismatch == 4)
+                time = std::nextafter(time, 1.);
+            if (mismatch == 5)
+                ++epoch.coupledStage;
+        }
+        auto packet = source.BuildBoundaryInputs();
+        for (auto *values : {&packet.QuadratureValues(), &packet.FaceCenterValues()})
+        {
+            auto write = values->WriteOwned();
+            const auto rows = write.Block("flow");
+            for (I i = 0; i < I(values->Space().OwnedRows()); ++i)
+                for (int j = 0; j < 5; ++j)
+                    rows(i, j) = j == 0 ? 1. : j == 4 ? 3.
+                                                      : 0.;
+        }
+        source.PublishBoundaryInputs(packet, time, epoch, {origin});
+        return packet;
+    };
+    auto packet = make(0);
+    if (mpi.size > 1)
+    {
+        const auto before = transfer.Records().size();
+        for (int mismatch = 1; mismatch <= 5; ++mismatch)
+        {
+            CAPTURE(mismatch);
+            const auto other = make(mismatch);
+            CHECK_THROWS(target.TransferBoundaryPackets(source, {packet, other}, transfer, {}));
+        }
+        const std::vector<C::BoundaryInputs> packets{packet, make(0)};
+        C::Detail::BoundaryPacketRoles roles{0, 1, 0, 1, 0};
+        if (!mpi.rank)
+            std::swap(roles[0], roles[1]);
+        const auto info = C::Detail::DescribeBoundaryPackets(mpi, packets, std::cref(roles));
+        CHECK_THROWS(DNDS::MPI::AgreeGroupDescriptions(mpi, {info}));
+        CHECK(transfer.Records().size() == before);
+    }
+    C::BoundaryMigrationCache cache;
+    const auto migrate = [&]()
+    { return target.TransferBoundaryInputs(source, packet, transfer, cache); };
+    const auto moved = migrate();
+    CHECK(migrate().SamePublication(moved));
+    CHECK(moved.Epoch().couplingIteration == generation);
+    REQUIRE(moved.InterfaceSources().size() == 1);
+    CHECK(moved.InterfaceSources()[0].routeGeneration == generation);
+    if (packet.FaceCenterValues().Space().OwnedRows())
+    {
+        auto write = packet.FaceCenterValues().WriteOwned();
+        write.Block("flow")(0, 0) = 1.25;
+    }
+    CHECK_THROWS(migrate());
+    packet = make(0);
+    const auto fresh = migrate();
+    if (!mpi.rank)
+        cache.clear();
+    const auto rebuilt = migrate();
+    CHECK_FALSE(rebuilt.SamePublication(fresh));
+    CHECK_NOTHROW(target.ValidateBoundaryInputs(rebuilt, .25));
+}
+
+TEST_CASE("Boundary packet migration combines reversed groups and retries a rejected child rule")
+{
+    using Group = C::Detail::BoundaryPacketGroup;
+    const std::vector<int> peers = mpi.size > 1 ? std::vector<int>{0, 1} : std::vector<int>{0};
+    const std::vector<int> reverse(peers.rbegin(), peers.rend());
+    C::DomainPlacement placement(mpi.comm, {{"first", peers}, {"reverse", reverse}, {"solo", {0}}});
+    const auto control = placement.ControlContext();
+    constexpr uint64_t generation = (uint64_t(1) << 60) + 7;
+    C::DomainSettings settings;
+    settings.mesh.dimension = 3;
+    settings.boundaries["7"].kind = "interface";
+    settings.numerics.reconstruction = "constant";
+    const auto equation = C::EquationSystem::Resolve(settings.equation);
+    std::array<std::optional<C::FiniteVolume>, 3> sources, targets;
+    std::array<std::unique_ptr<C::PreparedGeometryRedistribution>, 3> changes;
+    std::array<std::vector<C::BoundaryInputs>, 3> packets;
+    std::array<size_t, 3> records{};
+    std::vector<std::optional<Group>> groups(3);
+    const auto density = [](I slot, int packet, const C::BoundaryPoint &point)
+    {
+        return 1. + 8 * slot + 2 * packet + (point.quadrature < 0 ? 1. : 0.) +
+               .5 * point.point[0] + .25 * point.point[1] + .125 * point.point[2];
+    };
+    const auto select = [&](I slot, const C::FiniteVolume &target)
+    {
+        groups[slot].emplace(Group{target, *sources[slot], packets[slot], changes[slot]->Transfer(), {}, nullptr, {}});
+    };
+    for (auto slot : placement.LocalDomains())
+    {
+        const DNDS::MPIInfo domain(placement.Context(slot)->Communicator());
+        const auto &source = sources[slot].emplace(CFVTest::CartesianHexes(domain, 2), settings, equation);
+        DNDS::Geom::ReorderInput request;
+        // The reverse group leaves one member without destination rows.
+        const int owner = slot == 1 ? 0 : (domain.rank + 1) % domain.size;
+        request.explicitMaps.push_back({DNDS::Geom::EntityKind::Cell,
+                                        std::vector<DNDS::MPI_int>(size_t(source.Metrics().NumCell()), owner)});
+        changes[slot] = C::PreparedGeometryRedistribution::Prepare(source.PreparedGeometry(), request, 1, source.Metrics().Communication());
+        auto &transfer = changes[slot]->Transfer();
+        targets[slot].emplace(source.Redistribute(transfer, DNDS::CFV::DerivedDataPolicy::Migrate, R::ExecutionContext::Host()));
+        records[slot] = transfer.Records().size();
+        for (int id = 0; id <= int(slot == 1); ++id)
+        {
+            auto &packet = packets[slot].emplace_back(source.BuildBoundaryInputs());
+            const auto fill = [&](auto &section, const auto &points)
+            {
+                auto write = section.WriteOwned();
+                const auto rows = write.Block("flow");
+                for (I i = 0; i < I(points.size()); ++i)
+                    for (int j = 0; j < 5; ++j)
+                        rows(i, j) = j == 0 ? density(slot, id, points[i]) : j == 4 ? 3.
+                                                                                    : 0.;
+            };
+            fill(packet.QuadratureValues(), source.BoundaryPoints());
+            fill(packet.FaceCenterValues(), source.BoundaryFaces());
+            source.PublishBoundaryInputs(packet, .25, {3, 7, 2, generation + id, 1});
+        }
+        select(slot, *targets[slot]);
+    }
+    C::Detail::BoundaryPacketRoles roles{0, 1, 0, 1, 0};
+    if (groups[1])
+        groups[1]->roles.Emplace(roles);
+    if (mpi.size > 1)
+    {
+        if (mpi.rank == 0)
+            roles[2] = 1;
+        CHECK_THROWS(Group::Transfer(control, groups));
+        roles[2] = 0;
+    }
+    std::optional<C::FiniteVolume> incompatible;
+    if (targets[1])
+    {
+        auto physical = settings;
+        physical.boundaries["7"].kind = "extrapolate";
+        incompatible.emplace(targets[1]->PreparedGeometry(), physical, equation);
+        select(1, *incompatible);
+    }
+    // Validation of a changed receiver rule remains collective even when
+    // optional hot-loop checks have been disabled.
+    const auto unchecked = control->WithPreflight(false);
+    CHECK_THROWS(Group::Transfer(unchecked, groups));
+    for (auto slot : placement.LocalDomains())
+    {
+        CHECK(groups[slot]->moved.empty());
+        CHECK(changes[slot]->Transfer().Records().size() == records[slot]);
+    }
+    if (targets[1])
+    {
+        select(1, *targets[1]);
+        groups[1]->roles.Emplace(roles);
+    }
+    Group::Transfer(control, groups);
+    for (auto slot : placement.LocalDomains())
+    {
+        const auto &target = *targets[slot];
+        const auto &moved = groups[slot]->moved;
+        REQUIRE(moved.size() == packets[slot].size());
+        CHECK(changes[slot]->Transfer().Records().size() == records[slot] + moved.size());
+        for (int id = 0; id < int(moved.size()); ++id)
+        {
+            const auto &packet = moved[id];
+            CHECK(packet.Epoch().couplingIteration == generation + id);
+            CHECK_NOTHROW(target.ValidateBoundaryInputs(packet, .25));
+            const auto check = [&](const auto &section, const auto &points)
+            {
+                const auto read = section.ReadOwned();
+                const auto rows = read.Block("flow");
+                for (I i = 0; i < I(points.size()); ++i)
+                    CHECK(rows(i, 0) == doctest::Approx(density(slot, id, points[i])).epsilon(1e-13));
+            };
+            check(packet.QuadratureValues(), target.BoundaryPoints());
+            check(packet.FaceCenterValues(), target.BoundaryFaces());
+        }
+    }
+}
+
 TEST_CASE("Published interface packets reproduce analytic P3 boundaries through auxiliary RHS and frozen Jacobian operators")
 {
     const auto mesh = CFVTest::CartesianHexes(mpi, 3);
@@ -709,7 +952,7 @@ TEST_CASE("Physical and interface gradient targets evaluate nonconstant fields a
     const auto stencilRead = geometry.stencil.Read();
     const auto stencil = stencilRead.View();
     const auto rangesRead = geometry.boundaryFaces.Read();
-    const auto ranges = rangesRead.View<R::FixedRows<1>>();
+    const auto ranges = rangesRead.View<R::FixedRows<1, 1>>();
     {
         auto mean = means.Write(), coefficient = coefficients.Write(), packet = incoming.Write();
         for (I iCell = 0; iCell < cells; ++iCell)

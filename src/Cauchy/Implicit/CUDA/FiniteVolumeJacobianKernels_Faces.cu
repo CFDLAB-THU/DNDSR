@@ -3,11 +3,13 @@
 #include "Cauchy/Implicit/CUDA/FiniteVolumeJacobianKernels.hpp"
 #include "Cauchy/Implicit/CUDA/FrozenJacobianKernels_Point.hpp"
 #include "Cauchy/Boundary/BoundaryJacobian.hpp"
+#include "Cauchy/Boundary/ShiftedWall.hpp"
 #include "Cauchy/Physics/PerfectGasCompute.hpp"
 #include "Cauchy/Physics/PerfectGasPoint.hpp"
 #include "Cauchy/Riemann/RiemannFluxMath.hpp"
 #include "DNDS/Runtime/Execution/KernelArguments.hpp"
 #include <cuda_runtime.h>
+#include <type_traits>
 
 namespace DNDS::Cauchy::CUDA
 {
@@ -22,29 +24,64 @@ namespace DNDS::Cauchy::CUDA
             if (!stencil.IsActive(iCell))
                 return {};
             const auto &p = q.parameters;
+            const auto initial = [&](index j)
+            { return q.mapping ? q.localDiagonal(iCell, j) : diagonal(iCell, j); };
             std::array<real, N * N> own{};
             for (int j = 0; j < N; ++j)
                 for (int i = 0; i < N; ++i)
-                    own[i + N * j] = FullBlock ? diagonal(iCell, Algebra::DenseBlockEntry<N>(i, j, N, q.rowMajorBlocks)) : (i == j ? diagonal(iCell, i) : 0);
+                    own[i + N * j] = FullBlock ? initial(Algebra::DenseBlockEntry<N>(i, j, N, q.rowMajorBlocks)) : (i == j ? initial(i) : 0);
             std::array<real, N> mean{};
             for (int j = 0; j < N; ++j)
                 mean[j] = q.means(iCell, j);
             const FlowState left{mean[0], mean[1], mean[2], mean[3], mean[4]};
             for (index entry = stencil.jacobianOffsets(iCell, 0); entry < stencil.jacobianOffsets(iCell + 1, 0); ++entry)
             {
-                const auto sample = stencil.JacobianSample(iCell, entry);
-                const real weight = stencil.metric.GetFaceArea(sample.face), convection = q.radius(sample.auxiliaryFace, 0), diffusion = q.radius(sample.auxiliaryFace, 1);
-                if (!(std::isfinite(weight) && weight >= 0 && std::isfinite(convection) && convection >= 0 && std::isfinite(diffusion) && diffusion >= 0))
-                    return NumericalStatus{NumericalError::InvalidState, 1, iCell, entry};
-                // The axisymmetric axis has zero weighted area but a valid
-                // geometric normal. It contributes no approximate flux block.
-                if (weight == 0)
-                    continue;
-                const real factor = .5 * p.scale * weight, lambda = convection + diffusion;
-                const bool boundary = sample.other == UnInitIndex;
-                if (!Roe)
+                const auto addRadius = [&](real factor, real lambda)
+                {
                     for (int i = 0; i < N; ++i)
                         own[i + N * i] += factor * lambda;
+                };
+                real weight, factor, lambda, convection, diffusion;
+                const auto rates = [&](index face, index auxiliary)
+                {
+                    weight = stencil.metric.GetFaceArea(face);
+                    convection = q.radius(auxiliary, 0);
+                    diffusion = q.radius(auxiliary, 1);
+                    factor = .5 * p.scale * weight;
+                    lambda = convection + diffusion;
+                    return std::isfinite(weight) && weight >= 0 && std::isfinite(convection) && convection >= 0 &&
+                           std::isfinite(diffusion) && diffusion >= 0;
+                };
+                // A distinct Cartesian neighbor only contributes the scalar
+                // diagonal radius here. Boundaries, self-periodic faces and
+                // directed interface cuts still need the complete sample.
+                if constexpr (!Roe && !std::is_same_v<Stencil, FiniteVolumeStencilView>)
+                {
+                    const auto incidence = stencil.topology.Incidence(iCell, rowsize(entry - stencil.jacobianOffsets(iCell, 0)));
+                    const auto &route = stencil.routing(incidence.face, 0);
+                    if (incidence.kind == Geom::TreeOverset::ActiveFaceKind::Neighbor &&
+                        incidence.neighbor != iCell && route.internalInterfaceSide < 0)
+                    {
+                        if (!rates(incidence.face, route.auxiliaryFace))
+                            return NumericalStatus{NumericalError::InvalidState, 1, iCell, entry};
+                        if (weight != 0)
+                            addRadius(factor, lambda);
+                        continue;
+                    }
+                }
+                const auto sample = stencil.JacobianSample(iCell, entry);
+                if (!rates(sample.face, sample.auxiliaryFace))
+                    return NumericalStatus{NumericalError::InvalidState, 1, iCell, entry};
+                // Axisymmetric faces on the axis have zero weighted area.
+                if (weight == 0)
+                    continue;
+                const bool boundary = sample.other == UnInitIndex;
+                const auto wallNormal = ShiftedWall::PhysicalNormal(q.shiftedWallCenters, sample.boundaryPoint, sample.normal);
+                // The directed interface operator supplies BOTH blocks.
+                if (q.mapping && boundary && q.conditions(sample.zoneSlot, 0).kind == BoundaryKind::Interface)
+                    continue;
+                if (!Roe)
+                    addRadius(factor, lambda);
                 if (boundary && !Roe && !q.physicalBoundary)
                     continue; // Euler scalar approximation does not evaluate BCs.
                 if (!boundary && !Roe && sample.other != iCell)
@@ -70,7 +107,7 @@ namespace DNDS::Cauchy::CUDA
                     {
                         const auto checked = TryPerfectGasBoundaryState<N>(condition, p.gas, q.rans, right, mean,
                                                                            q.wallMean.RowCount() ? q.wallMean(iCell, 0) : 0,
-                                                                           sample.normal, sample.ownPoint, q.time, p.frame, true);
+                                                                           wallNormal, sample.ownPoint, q.time, p.frame, true);
                         if (!checked)
                             return checked.At(iCell, entry);
                     }
@@ -151,7 +188,7 @@ namespace DNDS::Cauchy::CUDA
                 // Apply the complete exterior derivative first, then project
                 // the completed diagonal. This preserves cross-component wall
                 // reflection even when only some equation columns are active.
-                const auto wall = ApproximateFlowExteriorJacobian(kind, sample.normal, wallVelocity);
+                const auto wall = ApproximateFlowExteriorJacobian(kind, wallNormal, wallVelocity);
                 for (int j = 0; j < N; ++j)
                 {
                     std::array<real, N> direction{}, contribution{};
@@ -182,11 +219,11 @@ namespace DNDS::Cauchy::CUDA
                         return NumericalStatus{NumericalError::InvalidState, 5, iCell};
                 }
             for (int j = 0; j < (FullBlock ? N * N : N); ++j)
-                diagonal(iCell, FullBlock ? Algebra::DenseBlockEntry<N>(j % N, j / N, N, q.rowMajorBlocks) : j) = FullBlock ? own[j] : own[j + N * j];
+                diagonal(q.mapping.Row(iCell), FullBlock ? Algebra::DenseBlockEntry<N>(j % N, j / N, N, q.rowMajorBlocks) : j) = FullBlock ? own[j] : own[j + N * j];
             return {};
         }
         template <int N, bool FullBlock, bool Roe, class Stencil>
-        __global__ void AssemblePerfectGasFluxJacobianRows(JacobianFaceInputT<Stencil> input, LocalRowSelection selected, MatrixWriteRows diagonal,
+        __global__ void AssemblePerfectGasFluxJacobianRows(const __grid_constant__ JacobianFaceInputT<Stencil> input, LocalRowSelection selected, MatrixWriteRows diagonal,
                                                            LinearWriteRows magnitudes, JacobianStatus status)
         {
             for (index iRow = index(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -210,7 +247,7 @@ namespace DNDS::Cauchy::CUDA
                                         LinearWriteRows magnitudes, JacobianStatus status)
     {
         const auto &p = input.parameters;
-        const index rows = diagonal.RowCount(), all = input.means.RowCount();
+        const index rows = input.ownedCells, all = input.means.RowCount();
         DNDS_check_throw_info(context.device.space == R::MemorySpace::CUDA && p.components >= 5 && p.components <= 7 &&
                                   (!p.roe || (p.components == 5 && fullBlock)) && std::isfinite(p.scale) && p.scale >= 0 && std::isfinite(input.time),
                               "unsupported CUDA Jacobian face request");
@@ -231,7 +268,12 @@ namespace DNDS::Cauchy::CUDA
         Table(input.pressure, all, 1);
         Table(input.pressureDerivative, all, p.components);
         Table(input.radius, input.radius.RowCount(), 2);
-        Table(diagonal, rows, fullBlock ? p.components * p.components : p.components);
+        Table(diagonal, input.mapping ? diagonal.RowCount() : rows, fullBlock ? p.components * p.components : p.components);
+        if (input.mapping)
+        {
+            input.localDiagonal.ValidateDevice(context.device);
+            Table(input.localDiagonal, rows, p.components * p.components);
+        }
         if (input.incoming.RowCount())
         {
             input.incoming.ValidateDevice(context.device);

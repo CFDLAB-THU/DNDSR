@@ -2,7 +2,10 @@
 
 #include "Geom/Unstructured/UnstructuredMesh.hpp"
 #include "Geom/IO/NativeMeshOutput.hpp"
+#include "DNDS/Runtime/Communication/RowTransfer.hpp"
+#include <map>
 #include <mutex>
+#include <optional>
 
 namespace DNDS::Geom
 {
@@ -68,8 +71,12 @@ namespace DNDS::Geom
         bool _published = false;
         std::shared_ptr<const NativeMeshOutput> _output;
         std::unordered_map<EntityKind, PermutationTransfer> _parentTransfers;
+        std::map<EntityKind, std::vector<index>> _incoming;
+        std::optional<Runtime::RowTransferPlan> _cellRows, _boundaryRows;
         std::unordered_set<EntityKind> _recreated;
 
+        void CheckPublication(const std::shared_ptr<MeshTransitionHandle::Slot> &) const;
+        void CommitPublication(MeshTransitionHandle::Slot &) noexcept;
         explicit PreparedMeshTransition(MeshTransitionHandle &handle) : _destination(handle._slot) {}
 
     public:
@@ -87,6 +94,40 @@ namespace DNDS::Geom
             const std::function<void(const char *)> &checkpoint = {}, int ghostLayers = 1,
             TransitionCachePolicy caches = TransitionCachePolicy::Invalidate);
 
+        struct Request
+        {
+            MeshTransitionHandle &handle;
+            const ReorderInput &input;
+            const std::vector<CompanionEntry> &fields;
+            int ghostLayers;
+            TransitionCachePolicy caches = TransitionCachePolicy::Invalidate;
+        };
+        class Batch;
+        /// Ordered slots have the same meaning on every control rank. Supply
+        /// a request exactly on the members of its established mesh group.
+        /// All handles and field destinations must be distinct. Sources must
+        /// remain serialized against unrelated writers through publication.
+        /// Face and edge recreation shares the topology round. Native host
+        /// scalar attachments may follow surviving families only. Standalone
+        /// Prepare also supports custom callbacks and device fields.
+        static Batch PrepareBatch(const MPIInfo &control, const std::vector<std::optional<Request>> &requests,
+                                  const std::function<void(const char *)> &checkpoint = {});
+        /// Reuse an existing matching namespace for the combined setup routes.
+        static Batch PrepareBatch(const std::shared_ptr<Runtime::CommunicationContext> &control,
+                                  const std::vector<std::optional<Request>> &requests,
+                                  const std::function<void(const char *)> &checkpoint = {});
+
+    private:
+        static Batch PrepareBatchImpl(const MPIInfo &control,
+                                      const std::shared_ptr<Runtime::CommunicationContext> &context,
+                                      const std::vector<std::optional<Request>> &requests,
+                                      const std::function<void(const char *)> &checkpoint);
+
+    public:
+        /// Reserve every local target and validate all attachments before
+        /// publishing any part of the batch. Includes control-only ranks.
+        static void PublishBatch(const MPIInfo &control, Batch &prepared);
+
         /// All validation and MPI agreement precede nonthrowing publication.
         /// A failed validation leaves the handle and every field unpublished.
         void Publish();
@@ -98,9 +139,14 @@ namespace DNDS::Geom
         /// Selected/reordered families only: an unchanged family can be absent.
         /// Internal topology and ghost assembly still handle every family.
         const std::unordered_map<EntityKind, PermutationTransfer> &ParentTransfers() const;
+        /// Local sender and receiver lists in domain peer order. For a joint
+        /// plan, translate both lists to the common communicator before
+        /// KnownBatch. Obtain these while the transition is still pending.
+        Runtime::RowTransferPlan::KnownRows DescribeParentRows(EntityKind kind) const;
         /// Authoritative owned-row route, including identity correspondence for
-        /// an untouched family. Collective setup; recreated families have no
-        /// correspondence and are rejected. The new ghost suffix is separate.
+        /// an untouched family. Returns an admitted batch route locally, or
+        /// prepares the requested family collectively. Recreated families have
+        /// no correspondence and are rejected. Ghost suffixes remain separate.
         Runtime::RowTransferPlan ParentRows(EntityKind kind) const;
         /// Recreated topology has new identities; an absent transfer alone can
         /// also mean an unchanged family and must not imply reconstruction.
@@ -108,6 +154,36 @@ namespace DNDS::Geom
         /// Prepared output-only native payload, or null for Invalidate. It
         /// retains its own buffers after transition/source destruction.
         const std::shared_ptr<const NativeMeshOutput> &PreparedOutput() const { return _output; }
+    };
+
+    /// An indivisible set of private targets. The submitting controller
+    /// cannot remove individual slots between preparation and publication.
+    class PreparedMeshTransition::Batch
+    {
+        friend class PreparedMeshTransition;
+        std::vector<std::optional<PreparedMeshTransition>> _slots;
+        Batch() = default;
+
+    public:
+        Batch(const Batch &) = delete;
+        Batch(Batch &&) noexcept = default;
+        /// Borrow a retained parent correspondence for downstream numerical
+        /// preparation. A consumer cannot publish or remove a single slot.
+        const PreparedMeshTransition &At(size_t slot) const { return _slots.at(slot).value(); }
+        /// Admit Cell and Bnd together using the sender buckets from placement.
+        /// Supply one domain context per local mesh and null for other slots.
+        /// Membership and peer order must match the source mesh communicator.
+        void PrepareParentRows(const MPIInfo &control,
+                               const std::vector<std::shared_ptr<Runtime::CommunicationContext>> &domains);
+        /// Admit additional routes in the unused slots of this batch.
+        /// Keep the original slot indices and return the additional plans
+        /// there. Every member route posts before the first count wait.
+        std::vector<std::vector<Runtime::RowTransferPlan>> PrepareParentRows(
+            const MPIInfo &control, const std::vector<std::shared_ptr<Runtime::CommunicationContext>> &domains,
+            std::vector<Runtime::RowTransferPlan::KnownGroup> additional);
+        /// Local-only access for the numerical setup phase. No fallback to
+        /// per-mesh communication if admission has not occurred.
+        const Runtime::RowTransferPlan &CellRows(size_t slot) const;
     };
 
     /// Collective primary-only checkpoint, including per-rank JSON. Preserves

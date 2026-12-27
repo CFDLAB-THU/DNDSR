@@ -18,17 +18,16 @@ namespace DNDS::Cauchy::CUDA::Detail
      */
     template <int Components, class PolynomialScalar = real, class FluxScalar = real,
               class DissipationScalar = real, class Fields, class Outputs, class GeometryView>
-    __global__ void FluxFaces(GeometryView published, RHSParametersView parameters, RHSKernelControls controls,
-                              Fields fields, Outputs output, RHSIndices selected)
+    __global__ void FluxFaces(const __grid_constant__ GeometryView published, const __grid_constant__ RHSParametersView parameters,
+                              const __grid_constant__ RHSKernelControls controls, const __grid_constant__ Fields fields,
+                              const __grid_constant__ Outputs output, const __grid_constant__ RHSIndices selected)
     {
         const auto &geometry = published(0, 0);
         const auto &physics = parameters(0, 0);
         const index thread = index(blockIdx.x) * blockDim.x + threadIdx.x;
-        selected.Visit([&](auto rowAt)
-                       {
-            for (index iRow = thread; iRow < selected.RowCount(); iRow += index(gridDim.x) * blockDim.x)
+        for (index iRow = thread; iRow < selected.RowCount(); iRow += index(gridDim.x) * blockDim.x)
         {
-            const index iFace = rowAt(iRow);
+            const index iFace = selected.RowAt(iRow);
             index fallbacks = 0;
             const auto status = physics.physics.rans.Supported() && physics.physics.rans.ComponentNumber() + 5 == Components &&
                                         physics.physics.dimension == controls.dimension && (!controls.viscous || physics.physics.viscous) &&
@@ -37,7 +36,7 @@ namespace DNDS::Cauchy::CUDA::Detail
                                     : NumericalStatus{NumericalError::InvalidInput, 1};
             output.status(iFace, 0) = status;
             output.fallbackCounts(iFace, 0) = fallbacks;
-        } });
+        }
     }
     template <int Components, class PolynomialScalar = real, class FluxScalar = real,
               class DissipationScalar = real, class Fields, class Outputs>

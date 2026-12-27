@@ -14,6 +14,19 @@ namespace DNDS::CFV::Math
         int modes = 0;
         real inverseScale = 1;
 
+        /// Load one value and optionally its first physical derivatives.
+        /// The caller holds the prepared row and supplies its static width.
+        template <int Modes>
+        DNDS_HD_INLINE void LoadMode(int mode, bool gradient, real (&result)[dim + 1]) const noexcept
+        {
+            static_assert(Modes >= dim);
+            DNDS_HD_assert(modes == Modes && mode >= 0 && mode < Modes);
+            result[0] = values[mode];
+            if (gradient)
+                for (int d = 1; d <= dim; ++d)
+                    result[d] = values[d * Modes + mode] * inverseScale;
+        }
+
         DNDS_DEVICE_CALLABLE real operator()(int derivative, int mode) const noexcept
         {
             DNDS_HD_assert(mode >= 0 && mode < modes && derivative >= 0 && derivative <= modes);

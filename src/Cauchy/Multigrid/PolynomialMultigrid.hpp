@@ -10,6 +10,21 @@ namespace DNDS::Multigrid
 namespace DNDS::Cauchy
 {
     struct NonlinearSolveSetup;
+    class SpatialBatch;
+    class CorrectionBatch;
+    /// One common traversal. A nonmember has no level storage for that slot.
+    class PolynomialBatch final
+    {
+        std::vector<index> down, up;
+        bool _checked;
+
+    public:
+        explicit PolynomialBatch(const SimulationConfig &);
+        index Depth() const { return index(down.size()) - 1; }
+        using Smoother = std::function<void(const std::vector<DomainLinearRows> &, index)>;
+        void Execute(const std::vector<DomainLinearRows> &, const std::vector<index> &, SpatialBatch &, CorrectionBatch &,
+                     const Smoother &) const;
+    };
     class DomainExecutionContext;
     /// Same-cell FAS hierarchy: high-order VR -> direct-gradient O2 -> first
     /// order convection. All levels retain viscous gradients/physical BCs.
@@ -31,6 +46,8 @@ namespace DNDS::Cauchy
     {
         struct Data;
         std::shared_ptr<Data> _data;
+        friend class NonlinearPreparation;
+        explicit PolynomialMultigrid(std::shared_ptr<Data> data) : _data(std::move(data)) {}
 
     public:
         PolynomialMultigrid(const PolynomialMultigrid &) = delete;
@@ -79,11 +96,16 @@ namespace DNDS::Cauchy
         /// CorrectOnce. Caller guarantees current owned means/time/stage and
         /// reconstruction provenance. It is consumed only by the first finest
         /// smoother; further corrections evaluate their updated states normally.
+        DomainLinearRows PrepareVisit(const EquationDofs &source, real mass, real scale, real time, int stage,
+                                      const EquationDofs &rate, OptionalRef<const Runtime::Array<real>> derivative,
+                                      NonlinearIterationReport &total, bool correcting);
         NonlinearIterationReport ApplyCycle(const EquationDofs &source, real mass, real rhsScale, real time,
                                             int stage = 0, real pseudoCFL = 0,
                                             OptionalRef<const EquationDofs> rate = {}, OptionalRef<const Runtime::Array<real>> derivative = {});
         /// Number of edges below the finest level, fixed at hierarchy setup.
         index CoarseLevelCount() const;
+        /// Refresh inherited linear limits without replacing the level matrices.
+        void UpdateLinearLimits(const ImplicitSettings &fine);
         /// Apply one caller-ordered traversal with the configured per-level smoothers.
         /// All domain ranks supply the same steps and frozen stage source.
         NonlinearIterationReport ApplySchedule(const std::vector<Multigrid::FASOperation> &steps,

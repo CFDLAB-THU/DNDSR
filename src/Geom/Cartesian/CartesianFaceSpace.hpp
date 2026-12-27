@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CartesianCellSpace.hpp"
+#include "Geom/Access/GeometryRows.hpp"
 #include <map>
 
 namespace DNDS::Geom::Cartesian
@@ -46,11 +47,12 @@ namespace DNDS::Geom::Cartesian
             context->LocalStage([&]
                                 {
                 for (auto &peer : peers) peer.clear();
-                const auto rows = incoming.rows.Read();
+                const auto read = incoming.rows.Read();
+                const auto rows = ReadGeometryRows<dim + 3>(read);
                 for (int rank = 0; rank < tree.Size(); ++rank)
                     for (index i = incoming.sourceOffsets[rank]; i < incoming.sourceOffsets[rank + 1]; ++i)
                     {
-                        const auto row = rows.BorrowRow(i);
+                        const auto row = rows[i];
                         FaceKey<dim> key;
                         key.axis = uint8_t(row[1]);
                         key.level = uint8_t(row[2]);
@@ -62,9 +64,10 @@ namespace DNDS::Geom::Cartesian
             std::vector<index> ghosts;
             context->LocalStage([&]
                                 {
-                const auto rows = returned.rows.Read();
+                const auto read = returned.rows.Read();
+                const auto rows = ReadGeometryRows<2>(read);
                 for (index i = 0; i < returned.rows.RowCount(); ++i)
-                    ghosts.push_back(rows.View()(i, 1)); });
+                    ghosts.push_back(rows(i, 1)); });
             _faces = _faces.WithGhosts(ghosts);
             context->LocalStage([&]
                                 {
@@ -73,11 +76,12 @@ namespace DNDS::Geom::Cartesian
                 _meshFace.resize(size_t(mesh.localFaces), UnInitIndex);
                 for (index face = 0; face < mesh.ownedFaces; ++face)
                     _fieldRow[face] = _meshFace[face] = face;
-                const auto rows = returned.rows.Read();
+                const auto read = returned.rows.Read();
+                const auto rows = ReadGeometryRows<2>(read);
                 for (index i = 0; i < returned.rows.RowCount(); ++i)
                 {
-                    const auto face = rows.View()(i, 0);
-                    const auto local = _faces.GlobalToLocal(rows.View()(i, 1)).value();
+                    const auto face = rows(i, 0);
+                    const auto local = _faces.GlobalToLocal(rows(i, 1)).value();
                     DNDS_check_throw_info(_fieldRow.at(face) == UnInitIndex && _meshFace.at(local) == UnInitIndex, "duplicate face mapping");
                     _fieldRow[face] = local;
                     _meshFace[local] = face;

@@ -4,6 +4,11 @@
 #include "CFV/Plans/FiniteVolumePlan.hpp"
 #include <variant>
 
+namespace DNDS::Runtime
+{
+    class LocalCompute;
+}
+
 namespace DNDS::CFV
 {
     namespace Detail
@@ -77,6 +82,7 @@ namespace DNDS::CFV
     /// No legacy VR owner or boundary callback is used.
     class GradientPlan
     {
+        friend class Detail::CartesianOperatorPreparation;
         struct Data
         {
             struct Stored
@@ -125,7 +131,7 @@ namespace DNDS::CFV
                                 const VariationalReconstructionPlan &reconstruction, bool toCoefficients, bool ghost) const;
         void ConvertFields(const FVField &source, FVField &destination, const VariationalReconstructionPlan &reconstruction,
                            bool toCoefficients, bool ghost) const;
-        void ConvertFields(Runtime::EagerEngine &engine, const Runtime::ExecutionStream &stream,
+        void ConvertFields(const Runtime::LocalCompute &,
                            const FVField &source, FVField &destination, const VariationalReconstructionPlan &reconstruction,
                            bool toCoefficients, bool ghost, index firstComponent = 0, index componentCount = -1) const;
 
@@ -177,6 +183,8 @@ namespace DNDS::CFV
         void ConvertToCoefficients(const FVField &gradient, const VariationalReconstructionPlan &reconstruction,
                                    FVField &coefficients) const;
         void ConvertToCoefficients(Runtime::EagerEngine &engine, const Runtime::ExecutionStream &stream,
+                                   const FVField &gradient, const VariationalReconstructionPlan &reconstruction, FVField &coefficients) const;
+        void ConvertToCoefficients(const Runtime::LocalCompute &,
                                    const FVField &gradient, const VariationalReconstructionPlan &reconstruction, FVField &coefficients) const;
         /// Replace just the named component interval in an existing modal field.
         void SetLinearCoefficients(Runtime::EagerEngine &engine, const Runtime::ExecutionStream &stream,

@@ -2,6 +2,11 @@
 #include "Cauchy/Core/Domain.hpp"
 #include "Cauchy/Core/Simulation.hpp"
 #include "Cauchy/Core/StepResult.hpp"
+#include "Cauchy/Core/DomainMesh.hpp"
+#include "Cauchy/IO/RunSimulation.hpp"
+#include "DNDS/Core/OMP.hpp"
+#include "DNDS/MPI/Failure.hpp"
+#include <fstream>
 #include "DNDS/Runtime/Interop/Array_bind.hpp"
 #include "Geom/Unstructured/UnstructuredMesh.hpp"
 #include "DNDS/MPI/CollectiveStage.hpp"
@@ -13,6 +18,50 @@ PYBIND11_MODULE(cauchy_pybind11, m)
     namespace C = DNDS::Cauchy;
     namespace R = DNDS::Runtime;
     py::module_::import("DNDSR.CFV");
+    // Resolve and validate input before entering the same fatal numerical
+    // scope as cauchy.exe. The Python caller owns MPI initialization.
+    m.def("_run_configured",
+          [](const DNDS::MPIInfo &mpi, const std::string &source, bool file, const std::string &restart, bool meansOnly)
+    {
+        const auto started = MPI_Wtime();
+        C::Json input;
+        DNDS::MPI::LocalStage(mpi, [&]
+        {
+            DNDS_check_throw_info(!meansOnly || !restart.empty(), "means_only requires a checkpoint");
+            if (file)
+            {
+                std::ifstream stream(source);
+                DNDS_check_throw_info(bool(stream), "cannot open Cauchy config");
+                stream >> input;
+            }
+            else
+                input = C::Json::parse(source);
+        });
+        auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+        const DNDS::MPI::SolverFailureScope solverFailures(mpi.comm);
+        try
+        {
+            DNDS::OMP::set_serial_ingress_OMP();
+            if (!restart.empty())
+                config = C::Simulation::ResolveRestartConfiguration(config, restart, mpi.comm);
+            if (config.Time().partitionMeshOnly)
+            {
+                DNDS_check_throw_info(restart.empty(), "partition-only mesh output cannot load a checkpoint");
+                C::WritePartitionedMeshes(config, mpi.comm);
+                return 0;
+            }
+            const auto status = C::RunSimulation(config, mpi, started, restart, meansOnly);
+            return DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Max>(status, mpi.comm);
+        }
+        catch (const std::exception &e)
+        {
+            DNDS::MPI::Abort(mpi.comm, "pyCauchy solver failed", e.what());
+        }
+        catch (...)
+        {
+            DNDS::MPI::Abort(mpi.comm, "pyCauchy unknown solver failure");
+        }
+    }, py::call_guard<py::gil_scoped_release>());
     py::enum_<C::CheckpointLoadMode>(m, "CheckpointLoadMode")
         .value("Resume", C::CheckpointLoadMode::Resume)
         .value("MeansOnly", C::CheckpointLoadMode::MeansOnly);
@@ -204,56 +253,6 @@ PYBIND11_MODULE(cauchy_pybind11, m)
         .def(
             "prepare_step", &C::Domain::PrepareStep, py::arg("dt"), py::call_guard<py::gil_scoped_release>(),
             "Prepare all stages without publication. Discard a failed trial before smaller-dt retry; release debug views before preparation and commit.")
-        .def("_begin_standalone_step",
-             [](C::Domain &domain, DNDS::real dt)
-    {
-        DNDS_check_throw_info(!domain.Discretization().HasInterfaces(),
-                              "interface domains advance through their Simulation");
-        return domain.BeginStep(dt);
-    }, py::arg("dt"), py::call_guard<py::gil_scoped_release>())
-        .def_property_readonly("_has_next_group", &C::Domain::HasNextGroup)
-        .def("_advance_group",
-             [](C::Domain &domain, const py::function &solve)
-    {
-        // Python chooses the nonlinear update order. Keep the trial and all
-        // method history in the domain, including an exact-restart cursor.
-        const auto comm = domain.Communicator();
-        DNDS::MPI::SolverFailureScope failure(comm);
-        try
-        {
-            py::gil_scoped_release release;
-            domain.PrepareGroup();
-            if (auto session = domain.PrepareGroupSolve())
-            {
-                {
-                    py::gil_scoped_acquire acquire;
-                    // Move back before returning. Even a retained Python
-                    // handle cannot subsequently reach a retired trial.
-                    py::object active = py::cast(std::move(*session));
-                    auto &borrowed = active.cast<C::NonlinearSession &>();
-                    try
-                    {
-                        solve(active, borrowed.Policy().Descriptor().name);
-                    }
-                    catch (...)
-                    {
-                        DNDS::MPI::AbortCaught(comm, "Python Cauchy nonlinear policy failed");
-                    }
-                    *session = std::move(borrowed);
-                }
-                if (auto outcome = domain.FinishGroupSolve(*session); !outcome)
-                    return outcome;
-            }
-            else if (auto outcome = domain.ApplyExplicitGroup(); !outcome)
-                return outcome;
-            return domain.CompleteGroup();
-        }
-        catch (...)
-        {
-            DNDS::MPI::AbortCaught(comm, "Python Cauchy stage policy failed");
-        }
-    }, py::arg("solve"),
-             "Collective. Run one prepared time group. A Python exception in the collective policy aborts the domain.")
         .def("commit_step", &C::Domain::CommitStep, py::call_guard<py::gil_scoped_release>())
         .def("discard_step", &C::Domain::DiscardStep)
         .def("stable_step", &C::Domain::StableStep, py::arg("cfl"), py::call_guard<py::gil_scoped_release>())
@@ -332,6 +331,14 @@ PYBIND11_MODULE(cauchy_pybind11, m)
              py::arg("meshes"), py::arg("mpi"), py::arg("config_json") = "{}", py::call_guard<py::gil_scoped_release>())
         .def_property_readonly("time", &C::Simulation::Time)
         .def_property_readonly("step", &C::Simulation::Step)
+        .def("select_physical_step",
+             [](C::Simulation &simulation)
+    {
+        std::vector<C::PhysicalStepLimit> reports;
+        const auto dt = simulation.SelectPhysicalStep(simulation.Config().Time(), reports);
+        return std::make_pair(dt, std::move(reports));
+    }, py::call_guard<py::gil_scoped_release>(),
+             "Collective next dt and per-domain reports before output-time snapping. Release all borrowed views first.")
         .def("local", &C::Simulation::Local, py::arg("domain"))
         .def(
             "domain", static_cast<C::Domain &(C::Simulation::*)(DNDS::index)>(&C::Simulation::GetDomain),

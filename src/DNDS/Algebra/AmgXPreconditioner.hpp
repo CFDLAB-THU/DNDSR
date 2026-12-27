@@ -12,6 +12,17 @@ namespace DNDS::Algebra
         RowMajor,
         ColumnMajor
     };
+    /// Only an explicit native-only pattern may exceed the public upload limit.
+    enum class AmgXPatternUse
+    {
+        General,
+        NativeAttachment
+    };
+
+    /// Validate the CSR, vector and numeric extents without allocating them.
+    /// The linked provider's wide version also certifies the registered inverse.
+    bool AmgXPatternFits(index rows, index entries, int width, bool separateDiagonal,
+                         AmgXPatternUse use, bool geometric, int aggregateSize, int wideVersion) noexcept;
     /// Fixed linear cycle parameters. No residual-based inner stopping or inner
     /// Krylov method: ordinary left GMRES requires a fixed linear action.
     struct AmgXSettings
@@ -136,7 +147,8 @@ namespace DNDS::Algebra
         /// After native attachment the pattern is frozen; construct another
         /// provider for a replacement pattern. This is checked before mutation.
         void SetPattern(const Runtime::Array<int> &offsets,
-                        const Runtime::Array<int> &columns, int blockSize = 1, bool separateDiagonal = false);
+                        const Runtime::Array<int> &columns, int blockSize = 1, bool separateDiagonal = false,
+                        AmgXPatternUse use = AmgXPatternUse::General);
         /// Supply one immutable CUDA FP64 conductance per CSR slot, after SetPattern
         /// and before the first setup. The fork consumes a copy at first setup.
         /// A new geometry, numbering or connectivity requires a new provider.

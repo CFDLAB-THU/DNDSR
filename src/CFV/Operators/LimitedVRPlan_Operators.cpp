@@ -22,8 +22,8 @@ namespace DNDS::CFV
         _metrics.ValidateField(output, output.Width());
         DNDS_check_throw_info(previous.GetDevice() == Device() && !previous.Layout().IsVariable() && previous.RowCount() == _metrics.NumCell() && previous.Layout().Width() + 1 == output.Width(),
                               "LVR previous-gate shape or placement differs");
-        for (const auto *source : {&meanScalars.Owned(), &meanScalars.Ghost(), &baseGates.Owned(), &baseGates.Ghost(), &previous})
-            DNDS_check_throw_info(!Algebra::Detail::Overlaps(source->Storage(), output.Owned().Storage()), "LVR seed output aliases input");
+        for (const R::Array<real> &source : {std::cref(meanScalars.Owned()), std::cref(meanScalars.Ghost()), std::cref(baseGates.Owned()), std::cref(baseGates.Ghost()), std::cref(previous)})
+            DNDS_check_throw_info(!Algebra::Detail::Overlaps(source.Storage(), output.Owned().Storage()), "LVR seed output aliases input");
     }
     void LimitedVRPlan::BuildExtremumSeeds(const FVField &meanScalars, const FVField &baseGates, const R::Array<real> &previous,
                                            FVField &output, const LimitedVRSettings &settings, ReconstructionRegion region) const
@@ -59,8 +59,8 @@ namespace DNDS::CFV
     void LimitedVRPlan::ValidateMaximumOutput(const FVField &input, const FVField &output) const
     {
         _metrics.ValidateField(output, input.Width());
-        for (const auto *source : {&input.Owned(), &input.Ghost()})
-            DNDS_check_throw_info(!Algebra::Detail::Overlaps(source->Storage(), output.Owned().Storage()), "LVR maximum output aliases input");
+        for (const R::Array<real> &source : {std::cref(input.Owned()), std::cref(input.Ghost())})
+            DNDS_check_throw_info(!Algebra::Detail::Overlaps(source.Storage(), output.Owned().Storage()), "LVR maximum output aliases input");
     }
     void LimitedVRPlan::NeighborMaximum(const FVField &input, FVField &output, std::array<bool, 4> active,
                                         bool excludeBoundary, bool saturatedOnly, std::array<real, 4> caps, ReconstructionRegion region) const

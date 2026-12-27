@@ -140,11 +140,12 @@ namespace DNDS
      * data (rows needed from other ranks) is stored in *globally ascending*
      * order so that binary search may be used for the reverse mapping.
      *
-     * Two construction modes:
+     * Two distributed construction modes:
      *  - **Pull**: the caller provides the set of global indices this rank needs.
      *  - **Push**: the caller provides which local rows to send to which ranks.
      * Both modes exchange the complementary information via `MPI_Alltoall(v)`
-     * so the resulting mapping is valid on both sides.
+     * so the resulting mapping is valid on both sides. An owned-only
+     * construction has no ghost rows on any peer and needs no exchange.
      *
      * Internal structure (all vectors are per-peer-rank layouts, sorted by rank):
      *  - `ghostSizes` / `ghostStart` / `ghostIndex`: what this rank *pulls* from
@@ -186,6 +187,24 @@ namespace DNDS
         /// @details Encoding: `>=0` means `array[i]`, `<0` means `ghost_array[-i-1]`.
         /// Retained for potential future reconstruction paths.
         t_IndexVec pullingRequestLocal;
+
+        /// A construction invariant over the entire group. A rank whose
+        /// local pull list is empty can still have remote customers and must
+        /// use the collective constructor unless this invariant holds.
+        struct OwnedOnly
+        {
+            MPI_int members;
+        };
+
+        OffsetAscendIndexMapping(index offset, index count, OwnedOnly group)
+            : mainOffset(offset), mainSize(count)
+        {
+            DNDS_check_throw_info(group.members > 0 && offset >= 0 && count >= 0, "invalid owned-only numbering");
+            ghostSizes.assign(group.members, 0);
+            ghostStart.assign(size_t(group.members) + 1, 0);
+            pushIndexSizes.assign(group.members, 0);
+            pushIndexStarts.assign(size_t(group.members) + 1, 0);
+        }
 
         /**
          * @brief Construct the mapping from a pull specification.

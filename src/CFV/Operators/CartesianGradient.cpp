@@ -1,3 +1,4 @@
+#include "DNDS/Runtime/Execution/LocalCompute.hpp"
 #include "CFV/Detail/CartesianGradientKernels.hpp"
 #include "CFV/Detail/CharacteristicKernels.hpp"
 #include "DNDS/Runtime/Execution/EagerArray.hpp"
@@ -17,6 +18,7 @@ namespace DNDS::CFV::Detail
             R::Array<real>::ReadLease weights;
             R::Array<LocalIndex>::ReadLease boundaries;
             R::Array<int32_t>::ReadLease policies;
+            std::optional<ImmersedRows::Read> immersed;
             CartesianGradientView<dim> view;
             Read(std::shared_ptr<const CartesianGradientData> data, const FiniteVolumePlan &metrics, R::ExecutionContext context)
                 : owner(std::move(data)), geometry(metrics.AcquireRead(context)),
@@ -33,10 +35,15 @@ namespace DNDS::CFV::Detail
                 DNDS_check_throw_info(view.mesh.publicationIdentity == owner->publicationIdentity &&
                                           view.activeFaces.publicationIdentity == owner->activityIdentity,
                                       "Cartesian gradient geometry publication differs");
-                view.signatures = signatures.View();
-                view.weights = weights.View();
-                view.boundaryFaces = boundaries.View();
-                view.boundaryPolicies = policies.View();
+                if (owner->immersed)
+                {
+                    immersed.emplace(*owner->immersed, context);
+                    view.immersed = immersed->View();
+                }
+                view.signatures = Geom::ReadGeometryRows<CartesianGradientView<dim>::KeyWidth>(signatures);
+                view.weights = Geom::ReadGeometryRows<3 * CartesianGradientView<dim>::Capacity>(weights);
+                view.boundaryFaces = Geom::ReadGeometryRows<3>(boundaries);
+                view.boundaryPolicies = Geom::ReadGeometryRows<2>(policies);
                 view.inverseAxes = owner->inverseAxes;
                 view.identityAxes = owner->identityAxes;
                 view.axisymmetric = owner->axisymmetric;
@@ -52,12 +59,14 @@ namespace DNDS::CFV::Detail
                 weights.Complete(done);
                 boundaries.Complete(done);
                 policies.Complete(done);
+                if (immersed)
+                    immersed->Complete(done);
             }
         };
         template <int dim>
         void SubmitEvaluation(std::shared_ptr<const CartesianGradientData> data, const FiniteVolumePlan &metrics,
                               const CellRegionRows &selected, R::EagerEngine &engine, const R::ExecutionStream &stream,
-                              const FVField &mean, const R::Array<real> &boundary, FVField &raw, FVField *limited,
+                              const FVField &mean, const R::Array<real> &boundary, FVField &raw, OptionalRef<FVField> limited,
                               const GradientWorkspace &work, ReconstructionRegion region)
         {
             auto read = std::make_shared<Read<dim>>(std::move(data), metrics, stream.Context());
@@ -87,14 +96,14 @@ namespace DNDS::CFV::Detail
         }
         template <int dim>
         void SubmitConversion(std::shared_ptr<const CartesianGradientData> data, const FiniteVolumePlan &metrics,
-                              R::EagerEngine &engine, const R::ExecutionStream &stream, const FVField &input, FVField &output,
+                              const R::LocalCompute &compute, const FVField &input, FVField &output,
                               index modes, bool toCoefficients, bool ghost, index first, index count)
         {
-            auto read = std::make_shared<Read<dim>>(std::move(data), metrics, stream.Context());
+            auto read = std::make_shared<Read<dim>>(std::move(data), metrics, compute.Context());
             auto &destination = ghost ? output.Ghost() : output.Owned();
             const auto operand = R::ReadWriteAs<R::UniformTableRows>(destination);
-            R::SubmitArrays(engine, stream, [read, firstCell = ghost ? metrics.NumCell() : 0, modes, toCoefficients, first, count](R::ExecutionContext context, auto source, auto destination)
-                            {
+            compute.SubmitArrays([read, firstCell = ghost ? metrics.NumCell() : 0, modes, toCoefficients, first, count](R::ExecutionContext context, auto source, auto destination)
+                                 {
                     if (context.device == R::Device::Host())
                         OMP::ForRows(0, destination.RowCount(), [&](index row) noexcept
                         { CartesianGradientConversionRow(read->view, source, destination, row, firstCell, modes, toCoefficients, first, count); });
@@ -138,7 +147,7 @@ namespace DNDS::CFV::Detail
     }
     void SubmitCartesianGradient(std::shared_ptr<const CartesianGradientData> data, const FiniteVolumePlan &metrics,
                                  const CellRegionRows &selected, R::EagerEngine &engine, const R::ExecutionStream &stream,
-                                 const FVField &mean, const R::Array<real> &boundary, FVField &raw, FVField *limited,
+                                 const FVField &mean, const R::Array<real> &boundary, FVField &raw, OptionalRef<FVField> limited,
                                  const GradientWorkspace &work, ReconstructionRegion region)
     {
         if (metrics.Dimension() == 2)
@@ -147,13 +156,13 @@ namespace DNDS::CFV::Detail
             SubmitEvaluation<3>(std::move(data), metrics, selected, engine, stream, mean, boundary, raw, limited, work, region);
     }
     void SubmitCartesianGradientConversion(std::shared_ptr<const CartesianGradientData> data, const FiniteVolumePlan &metrics,
-                                           R::EagerEngine &engine, const R::ExecutionStream &stream, const FVField &input, FVField &output,
+                                           const R::LocalCompute &compute, const FVField &input, FVField &output,
                                            index modes, bool toCoefficients, bool ghost, index first, index count)
     {
         if (metrics.Dimension() == 2)
-            SubmitConversion<2>(std::move(data), metrics, engine, stream, input, output, modes, toCoefficients, ghost, first, count);
+            SubmitConversion<2>(std::move(data), metrics, compute, input, output, modes, toCoefficients, ghost, first, count);
         else
-            SubmitConversion<3>(std::move(data), metrics, engine, stream, input, output, modes, toCoefficients, ghost, first, count);
+            SubmitConversion<3>(std::move(data), metrics, compute, input, output, modes, toCoefficients, ghost, first, count);
     }
     void SubmitCartesianGradientLimiter(std::shared_ptr<const CartesianGradientData> data, const FiniteVolumePlan &metrics,
                                         const CellRegionRows &selected, R::EagerEngine &engine, const R::ExecutionStream &stream,
@@ -174,15 +183,19 @@ namespace DNDS::CFV::Detail
                              {
             if constexpr (!std::is_same_v<std::decay_t<decltype(metric)>, FiniteVolumeHostView>)
                 R::SubmitArrays(engine, stream,
-                    [geometry, faces = metric.activeFaces.faces, first = transform.first, count = transform.count]
+                    [geometry
+#ifdef DNDS_USE_CUDA
+                     , faces = metric.activeFaces.faces, first = transform.first, count = transform.count
+#endif
+                    ]
                     (R::ExecutionContext context, auto policy, auto left, auto right, auto status)
                     {
 #ifdef DNDS_USE_CUDA
-                        LaunchValidateCharacteristics(context, {left, right, first, count}, {faces, policy, 1, 2}, status);
+                        LaunchValidateCharacteristics(context, {left, right, first, count}, CartesianCharacteristicFacesView<2>{faces, policy}, status);
 #else
                         DNDS_check_throw_info(false, "queued CUDA characteristic validation unavailable");
 #endif
                         geometry->Complete(R::Completion::Record(context));
-                    }, R::Read(data->boundaryPolicies), R::Read(transform.forward), R::Read(transform.inverse), R::ReadWrite(work.deviceStatus)); });
+                    }, R::ReadAs<R::FixedRows<2, 2>>(data->boundaryPolicies), R::Read(transform.forward), R::Read(transform.inverse), R::ReadWrite(work.deviceStatus)); });
     }
 }

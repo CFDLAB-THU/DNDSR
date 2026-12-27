@@ -180,7 +180,7 @@ namespace DNDS::Geom
         adopt(state->edgeNodesPbi, data.edgeNodesPbi, "edgeNodesPbi");
         UnstructuredMeshSnapshot result(state);
         auto read = std::make_shared<MeshReadAccess>(result.AcquireRead());
-        read->Validate(requirements, state->audit);
+        read->Validate(requirements, state->audit, HasPartialCellStar(data.ghostSpec, requirements));
         state->immutableRead = std::move(read);
         return result;
     }

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "DNDS/Core/OptionalRef.hpp"
+
 #include "Cauchy/Core/Domain.hpp"
 #include "Cauchy/Discretization/ImmersedDiagnostics.hpp"
 #include "Cauchy/Interface/InterfaceDiagnostics.hpp"
@@ -10,6 +12,10 @@
 
 namespace DNDS::Cauchy
 {
+    class RunControl;
+    struct DomainMeshInput;
+    class SpatialBatch;
+    class IndependentLinearSystems;
     class InterfaceCoupling;
     class RankLinearSystem;
     class ConnectedPressureGauge;
@@ -40,21 +46,39 @@ namespace DNDS::Cauchy
         /// an arbitrary user factory, which must still use identity transforms.
         struct CheckpointGeometry
         {
-            GeometryFactory read;
+            GeometryFactory material;
+            std::vector<std::string> paths;
+            std::optional<TreeOversetSettings> group;
             std::shared_ptr<OversetResume> resume;
             real time = 0;
-            PreparedDomainGeometry operator()(index id, const DomainConfig &domain, const MPIInfo &mpi) const
-            {
-                return read(id, domain, mpi);
-            }
+
+            /// File shards and external material factories are explicit provider
+            /// boundaries. Submit built-in mesh readers and archive reconstruction
+            /// in aligned batches before accepting any domain geometry.
+            std::vector<std::optional<PreparedDomainGeometry>> Restore(
+                const std::shared_ptr<Runtime::CommunicationContext> &control,
+                const std::vector<std::optional<DomainMeshInput>> &inputs) const;
+            PreparedDomainGeometry operator()(index id, const DomainConfig &domain, const MPIInfo &mpi) const;
         };
         struct GeometryFactoryTag
         {
         };
         Simulation(SimulationConfig config, MPI_Comm comm, const GeometryFactory &factory, GeometryFactoryTag);
         friend class OutputCoordinator;
+        friend int RunSimulation(const SimulationConfig &, const MPIInfo &, real, const std::string &, bool,
+                                 const std::function<void(RunControl &)> &);
+        /// Commit numerical state only. The canonical driver immediately
+        /// observes the accepted interval with all due output consumers.
+        /// The standalone Advance API completes its observation before return.
+        [[nodiscard]] StepResult AdvanceState(real dt, std::optional<real> acceptedTime);
+        /// The output controller passes the agreed configuration at this
+        /// snapshot. Standalone callers use the construction configuration.
+        void WriteResolvedCheckpoint(const std::string &path, bool includeReconstruction,
+                                     const Json &outputController, const Json &resolved) const;
+        friend class HistoryBatch;
         SimulationConfig _config;
         DomainPlacement _placement;
+        std::shared_ptr<RankExecution> _rank;
         OversetDiagnostics _overset;
         std::unique_ptr<TreeOversetRuntime> _tree;
         bool _awaitingOversetRestart = false, _awaitingImmersedRestart = false;
@@ -79,14 +103,25 @@ namespace DNDS::Cauchy
         std::vector<DomainSetupTimings> _setupTimings;
         std::unique_ptr<InterfaceCoupling> _interfaces;
         std::unique_ptr<RankLinearSystem> _rankLinear;
+        std::unique_ptr<IndependentLinearSystems> _independentLinear;
+        index _liveIterationLimit = _config.Domains().front().settings.implicit.iterations;
+        ImplicitLinearSettings _liveLinear = _config.Domains().front().settings.implicit.linear;
+        void PublishImplicitSettings(index domain, const ImplicitSettings &controls, bool updatePseudoCFL);
         std::unique_ptr<ConnectedPressureGauge> _pressureGauge;
         std::shared_ptr<const UpdatePolicy> _updatePolicy;
         bool _nonlinearCollectiveChecks = false;
         real _time = 0;
         uint64_t _step = 0;
         std::optional<Json> _restoredOutputController;
+        /// Duration of an in-flight transient checkpoint, even on ranks
+        /// outside its domain. Consumed by the first completed attempt.
+        std::optional<real> _resumedTrialDt;
         std::function<bool(index stage, index completedIteration)> _stopAfterCorrection;
-        std::vector<std::optional<NonlinearSession>> *_activeSessions = nullptr;
+        /// Control-wide output boundary, including ranks with no local session.
+        /// Called after every local cursor is published, before any rebind.
+        std::function<void(index stage, index completedIteration, bool terminal, bool redistributing)> _observePublication;
+        using Sessions = std::vector<std::optional<NonlinearSession>>;
+        OptionalRef<Sessions> _activeSessions;
         struct PendingRedistribution
         {
             std::vector<DomainRedistributionInput> domains;
@@ -96,9 +131,15 @@ namespace DNDS::Cauchy
         std::optional<PendingRedistribution> _pendingRedistribution;
         std::vector<std::vector<CFV::DerivedTransferRecord>> _redistributionRecords;
         void ApplyPendingRedistribution(std::vector<std::optional<NonlinearSession>> &sessions);
+        std::unique_ptr<SpatialBatch> _spatialBatch;
+        /// Coordinate one donor phase over either the live domains or the
+        /// unpublished replacement group. All simulation ranks participate.
+        void PrepareDonors(std::vector<std::unique_ptr<Domain>> &domains, int slot, bool reconstruct, real time);
         int InitialTraceSweeps() const;
         int AcceptedTraceSweeps() const;
-        static real EvaluateOversetContinuity(Domain &domain, EquationDofs &rate, real time);
+        void RestoreCheckpointDonors(std::vector<std::optional<Domain::CheckpointCandidate>> &checkpoints, real time, uint64_t step);
+        std::vector<real> EvaluateOversetContinuity(const std::vector<std::unique_ptr<Domain>> &,
+                                                    const std::vector<EquationDofs *> &, real time);
         StepResult CheckOversetEndpoint(real time);
         void BindCoupling(std::vector<std::unique_ptr<Domain>> &domains, std::vector<VolumeConnection> volume,
                           std::unique_ptr<InterfaceCoupling> &interfaces, std::unique_ptr<ConnectedPressureGauge> &gauge,
@@ -119,7 +160,13 @@ namespace DNDS::Cauchy
         /// Tree weights are per owned leaf; explicit cuts must be leaf edges.
         void QueueRedistribution(GeometryRedistributionRequest request, index afterIteration = 1, int ghostLayers = 1);
         const auto &RedistributionRecords() const { return _redistributionRecords; }
-        /// Supply domain controls before method overrides, on every control rank.
+        /// Supply the same controls on every simulation rank, in configuration
+        /// order, before method overrides. The caller owns rank agreement.
+        /// Linear limits must change together, even with independent matrices.
+        void ApplyLiveImplicitSettings(const std::vector<ImplicitSettings> &settings,
+                                       const std::vector<bool> &updatePseudoCFL = {});
+        /// Single-domain convenience and domain-specific nonlinear steering.
+        /// A multidomain linear change requires the group overload.
         void ApplyLiveImplicitSettings(index domain, const ImplicitSettings &settings, bool updatePseudoCFL = false);
         const DomainSetupTimings &SetupTimings(index iDomain) const { return _setupTimings.at(size_t(iDomain)); }
         Simulation(SimulationConfig config, MPI_Comm comm, const MeshFactory &factory = {});
@@ -154,6 +201,12 @@ namespace DNDS::Cauchy
         /// Starts the next assembly if due. Return the maximum physical
         /// step to the next reassembly, or infinity on fixed grids.
         real PreparePhysicalInterval();
+        /// Start the next accepted interval if due. Apply the live CFL and
+        /// low-order positivity limits across the entire placement before
+        /// any output-time snapping. Reports follow global domain order.
+        /// An exact transient resume reuses the saved trial duration and
+        /// reports no new limiter work until that attempt finishes.
+        real SelectPhysicalStep(const TimeSettings &, std::vector<PhysicalStepLimit> &reports);
         const DomainPlacement &Placement() const { return _placement; }
         bool Local(index domain) const;
         const ImmersedUpdate &LastImmersedUpdate() const { return _immersedUpdate; }

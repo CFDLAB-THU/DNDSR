@@ -1,5 +1,8 @@
 #include "doctest.h"
 #include "CartesianPolynomialFixture.hpp"
+#include "CartesianSolidNumericsFixture.hpp"
+#include "CFV/Plans/ImmersedConstraints.hpp"
+#include <optional>
 #include "DNDS/Runtime/Execution/CUDAExecution.hpp"
 #include <limits>
 
@@ -14,6 +17,148 @@ namespace
     namespace F = P::F;
     namespace R = P::R;
     using I = DNDS::index;
+
+    void CheckDenseFiveComponentJacobi(int degree, bool adaptive, std::optional<F::ImmersedLaw> law = {})
+    {
+        INFO("five-component dense 3D Jacobi, degree=", degree, ", adaptive=", adaptive);
+        constexpr int components = 5;
+        const auto device = CartesianLimitedSweepTest::TestDevice();
+        const auto context = device == R::Device::Host() ? R::ExecutionContext::Host() : R::ExecutionContext::CUDA(device.ordinal);
+        const auto space = P::T::Space<3>(P::T::D::SfcOrdering::Morton, adaptive, true, law ? 3 : 2);
+        auto settings = P::Settings(degree);
+        settings.SORInstead = false;
+        settings.coreFirst = true;
+        F::FiniteVolumeMetricOptions options;
+        options.integrationOrder = settings.intOrder;
+        namespace S = CartesianSolidNumericsTest;
+        if (law)
+        {
+            auto wall = std::make_shared<F::ImmersedConstraints>();
+            wall->gamma = 1.4;
+            wall->zones[S::WallZone] = {*law, *law == F::ImmersedLaw::Isothermal ? .85 : 0.};
+            const double x = S::Fixture<3>::Bounds(space, S::SolidCase::High).first.x();
+            wall->project = [x](int, const S::Point &face, const S::Point &, double)
+            {
+                auto point = face;
+                point.x() = x;
+                return F::ImmersedSample{point, -S::Point::UnitX()};
+            };
+            options.immersed = std::move(wall);
+        }
+        const auto metrics = law ? F::FiniteVolumePlan::ConstructMetrics(space, S::Fixture<3>::BuildMask(space, S::SolidCase::High), options)
+                                 : F::FiniteVolumePlan::ConstructMetrics(P::G::MeshFacade(space), options);
+        const auto host = F::VariationalReconstructionPlan::ConstructRecCoeff(metrics, settings, P::V::Capabilities());
+        const auto placedMetrics = device == R::Device::Host() ? metrics : metrics.Placed(device, context);
+        const auto plan = device == R::Device::Host() ? host : host.Place(device, context, {}, &placedMetrics);
+        const I width = components * host.NRecDOF();
+        const auto recLayout = R::RowLayout::Dense(metrics.NumCell(), width);
+        const auto meanLayout = R::RowLayout::Dense(metrics.NumCell(), components);
+        auto means = metrics.BuildField(meanLayout), coefficients = host.BuildCoefficients(components, recLayout);
+        auto target = host.BuildCoefficients(components, recLayout);
+        auto boundary = host.BuildBoundaryValues(components);
+        R::Array<double> alpha(R::RowLayout::Dense(metrics.NumCell(), 1));
+        {
+            const auto read = space.Mesh().AcquireRead();
+            const auto mesh = read.View();
+            auto mean = means.Owned().Write(), rec = coefficients.Owned().Write();
+            auto goal = target.Owned().Write();
+            for (I cell = 0; cell < metrics.NumCell(); ++cell)
+            {
+                const auto center = P::V::Center(mesh, metrics.CartesianNumbering().CellToLeaf(cell));
+                for (int component = 0; component < components; ++component)
+                {
+                    mean.View()(cell, component) = 1. + .2 * component + .1 * center[0] - .07 * center[1] + .04 * center[2];
+                    if (law && component == 4)
+                        mean.View()(cell, component) += 10.;
+                    for (I mode = 0; mode < host.NRecDOF(); ++mode)
+                    {
+                        const I column = component * host.NRecDOF() + mode;
+                        rec.View()(cell, column) = .01 * (component + 1) * std::sin(center[0] + 2 * center[1] + 3 * center[2] + mode);
+                        goal.View()(cell, column) = -.4 * rec.View()(cell, column) + .003 * (column + 1);
+                    }
+                }
+            }
+        }
+        {
+            auto values = boundary.values.Write();
+            for (I q = 0; q < host.NumBoundaryQuadrature(); ++q)
+            {
+                const auto point = host.GetBoundaryQuadrature(q).point;
+                for (int component = 0; component < components; ++component)
+                    values.View()(q, component) = 1. + .2 * component + .1 * point[0] - .07 * point[1] + .04 * point[2];
+            }
+        }
+        metrics.BindHalo(means).Begin().Wait();
+        host.BindHalo(coefficients).Begin().Wait();
+        host.BindHalo(target).Begin().Wait();
+        auto inputMeans = placedMetrics.BuildField(meanLayout), input = plan.BuildCoefficients(components, recLayout);
+        auto inputTarget = plan.BuildCoefficients(components, recLayout);
+        auto referenceWork = host.BuildWorkspace(components, recLayout), work = plan.BuildWorkspace(components, recLayout);
+        auto inspected = host.BuildCoefficients(components, recLayout);
+        inputMeans.Owned().CopyFrom(means.Owned(), context).Wait();
+        inputMeans.Ghost().CopyFrom(means.Ghost(), context).Wait();
+        input.Owned().CopyFrom(coefficients.Owned(), context).Wait();
+        input.Ghost().CopyFrom(coefficients.Ghost(), context).Wait();
+        inputTarget.Owned().CopyFrom(target.Owned(), context).Wait();
+        inputTarget.Ghost().CopyFrom(target.Ghost(), context).Wait();
+        const auto inputBoundary = device == R::Device::Host() ? boundary : plan.PlaceBoundaryValues(boundary);
+        for (int policy : {-1, 0, 1, 2})
+        {
+            CAPTURE(policy);
+            {
+                auto values = alpha.Write();
+                for (I cell = 0; cell < metrics.NumCell(); ++cell)
+                    values.View()(cell, 0) = policy == 0 ? 0. : policy == 1 ? 1.
+                                                                            : .37;
+            }
+            const auto penalty = alpha.To(device, context);
+            if (policy < 0)
+                host.DoReconstructionIterTo(means, coefficients, referenceWork, boundary);
+            else
+                host.DoReconstructionIterLimitedTo(means, coefficients, referenceWork, boundary, target, alpha);
+            for (bool split : {false, true})
+            {
+                CAPTURE(split);
+                const auto run = [&](F::ReconstructionRegion region)
+                {
+                    if (policy < 0)
+                        plan.DoReconstructionIterTo(inputMeans, input, work, inputBoundary, region);
+                    else
+                        plan.DoReconstructionIterLimitedTo(inputMeans, input, work, inputBoundary, inputTarget, penalty, region);
+                };
+                if (split)
+                {
+                    run(F::ReconstructionRegion::Core);
+                    run(F::ReconstructionRegion::HaloDependent);
+                }
+                else
+                    run(F::ReconstructionRegion::All);
+                inspected.Owned().CopyFrom(work.temporary.Owned(), context).Wait();
+                const auto expected = referenceWork.temporary.Owned().Read(), actual = inspected.Owned().Read();
+                for (I cell = 0; cell < metrics.NumCell(); ++cell)
+                    for (I column = 0; column < width; ++column)
+                    {
+                        CHECK(std::isfinite(actual.View()(cell, column)));
+                        CHECK(actual.View()(cell, column) == doctest::Approx(expected.View()(cell, column)).epsilon(1e-9).scale(1));
+                    }
+            }
+        }
+        if (!adaptive && metrics.NumCell())
+        {
+            // Exercise a nonzero lane in the last, partial warp of both
+            // 45- and 95-column targets, even with zero penalty weight.
+            {
+                auto weight = alpha.Write();
+                auto goal = target.Owned().Write();
+                weight.View()(metrics.NumCell() - 1, 0) = 0;
+                goal.View()(metrics.NumCell() - 1, width - 1) = std::numeric_limits<double>::infinity();
+            }
+            const auto penalty = alpha.To(device, context);
+            inputTarget.Owned().CopyFrom(target.Owned(), context).Wait();
+            CHECK_THROWS(plan.DoReconstructionIterLimitedTo(inputMeans, input, work, inputBoundary, inputTarget, penalty));
+            CHECK_THROWS(plan.CommitReconstruction(input, work));
+        }
+    }
 
     template <int dim>
     void CheckLimited(int degree, P::T::D::SfcOrdering ordering, bool sor, bool coreFirst,
@@ -410,6 +555,24 @@ namespace
                     CHECK(after.View()(row, column) == doctest::Approx(before.View()(row, column)).epsilon(1e-13).scale(1));
         }
     }
+}
+
+TEST_CASE("Cartesian dense five-component 3D Jacobi agrees with host")
+{
+    for (int degree : {2, 3})
+        for (bool adaptive : {false, true})
+            CheckDenseFiveComponentJacobi(degree, adaptive);
+}
+
+TEST_CASE("Three-dimensional immersed Jacobi preserves every constrained mode across core and halo")
+{
+    for (int degree : {2, 3})
+        for (const auto law : {F::ImmersedLaw::Slip, F::ImmersedLaw::NoSlip, F::ImmersedLaw::Isothermal})
+        {
+            CAPTURE(degree);
+            CAPTURE(int(law));
+            CheckDenseFiveComponentJacobi(degree, true, law);
+        }
 }
 
 TEST_CASE("Cartesian limited Jacobi and SOR match independent penalty-weighted face systems")

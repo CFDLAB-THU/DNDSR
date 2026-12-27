@@ -1,4 +1,6 @@
 #include "DNDS/Core/Algorithm.hpp"
+#include "DNDS/Core/CommunicationAnnotations.hpp"
+#include "Geom/Setup/MeshRecords.hpp"
 #include "DNDS/MPI/Failure.hpp"
 #include "Geom/Connectivity/AdjacencyRegistry.hpp"
 #include "Geom/Connectivity/ConnectivityComposeRows.hpp"
@@ -96,144 +98,86 @@ namespace DNDS::Geom
                                SharedCountPredicate{1, removeSelf});
     }
 
-    MeshAdjacency AdjacencyRegistry::Inverse(const MeshAdjacencyRead &cone, const MPIInfo &mpi)
+    /// Local incidence inversion. The target owner receives only nonlocal
+    /// contributions. Retained reads pin both numberings for the whole round.
+    struct AdjacencyRegistry::Inversion : Setup::MeshMember
     {
-        int ownerPolicy[]{cone.Source().NumOwned() ? mpi.rank : -1,
-                          int(cone.Source().ChecksCollectivePreflight()), -int(cone.Source().ChecksCollectivePreflight())};
-        MPI_Allreduce(MPI_IN_PLACE, ownerPolicy, 3, MPI_INT, MPI_MAX, mpi.comm);
-        DNDS_check_throw_info(ownerPolicy[1] == -ownerPolicy[2], "inverse preparation policies differ between ranks");
-        const int sourceOwner = ownerPolicy[0];
-        int localOnly = sourceOwner < 0 ||
-                        (mpi.rank == sourceOwner && cone.Source().NumOwned() == cone.Source().NumGlobal() &&
-                         cone.Target().NumOwned() == cone.Target().NumGlobal()) ||
-                        (mpi.rank != sourceOwner && cone.Source().NumOwned() == 0 && cone.Target().NumOwned() == 0);
-        MPI_Allreduce(MPI_IN_PLACE, &localOnly, 1, MPI_INT, MPI_MIN, mpi.comm);
-        if (localOnly)
-        {
-            int validLocal = 1;
-            std::vector<std::vector<index>> support(size_t(cone.Target().NumOwned()));
-            try
-            {
-                cone.Validate();
-                cone.CheckCommunicator(mpi.comm);
-                for (index sourceRow = 0; sourceRow < cone.NumOwned(); ++sourceRow)
-                {
-                    const auto sourceGlobal = cone.Source().LocalToGlobalPinned(sourceRow);
-                    for (size_t slot = 0; slot < cone.RowSize(sourceRow); ++slot)
-                    {
-                        const auto entry = cone.ReadEntry(sourceRow, slot);
-                        if (entry.absent)
-                            continue;
-                        const auto targetRow = cone.Target().GlobalToLocalPinned(entry.global);
-                        DNDS_check_throw_info(targetRow && size_t(*targetRow) < support.size(),
-                                              "local inverse target row is unavailable");
-                        support[size_t(*targetRow)].push_back(sourceGlobal);
-                    }
-                }
-                OMP::ForSetupRows(0, index(support.size()), [&](index iRow)
-                                  { DNDS::SortUnique(support[size_t(iRow)]); });
-            }
-            catch (...)
-            {
-                MPI::AbortIfSolverFailure("native connectivity preparation failed");
-                validLocal = 0;
-            }
-            cone.Source().Preflight(validLocal, "local inverse relation validation failed on a rank");
-            DNDS_check_throw_info(validLocal, "local inverse relation/communicator validation failed on a rank");
-            return MeshAdjacency(cone.Kind().Inverted(), cone.Target(), cone.Source(), BuildNativeRows(support));
-        }
-        int valid = 1;
-        std::vector<std::vector<index>> batches;
-        try
+        const MeshAdjacencyRead &cone;
+        std::vector<std::vector<index>> support;
+        std::vector<Setup::MeshRecord> outgoing, received;
+        std::optional<MeshAdjacency> result;
+
+        explicit Inversion(const InverseInput &input) : MeshMember(input.mpi), cone(input.cone) {}
+
+        std::string Describe() const
         {
             cone.Validate();
             cone.CheckCommunicator(mpi.comm);
-            // Packing can detect an unmanaged corrupted entry even when the
-            // retained scope's construction scan is cached. Agree on those
-            // errors before any rank enters the exchange collectives.
-            batches.resize(size_t(mpi.size));
-            for (index source = 0; source < cone.NumOwned(); ++source)
+            return cone.Kind().Signature() + "/" + std::to_string(cone.Source().ChecksCollectivePreflight());
+        }
+
+        DNDS_LOCAL_OPERATOR void Prepare()
+        {
+            support.resize(size_t(cone.Target().NumOwned()));
+            const auto &target = cone.Target();
+            const auto first = target._global->ROffsets()[mpi.rank];
+            for (index row = 0; row < cone.NumOwned(); ++row)
             {
-                const auto sourceGlobal = cone.Source().LocalToGlobalPinned(source);
-                for (size_t slot = 0; slot < cone.RowSize(source); ++slot)
+                const auto source = cone.Source().LocalToGlobalPinned(row);
+                for (size_t j = 0; j < cone.RowSize(row); ++j)
                 {
-                    const auto entry = cone.ReadEntry(source, slot);
+                    const auto entry = cone.ReadEntry(row, j);
                     if (entry.absent)
                         continue;
-                    // The retained adjacency scope pins both immutable maps.
-                    // Find owner and row together; public descriptor queries
-                    // would each repeat the epoch lock and binary search.
-                    MPI_int owner = -1;
-                    index ownerRow = -1;
-                    DNDS_check_throw_info(cone.Target()._global->search(entry.global, owner, ownerRow),
-                                          "inverse target is outside its entity space");
-                    batches[size_t(owner)].push_back(ownerRow);
-                    batches[size_t(owner)].push_back(sourceGlobal);
+                    if (entry.global >= first && entry.global - first < target.NumOwned())
+                        support[size_t(entry.global - first)].push_back(source);
+                    else
+                    {
+                        int rank = -1;
+                        index local = -1;
+                        DNDS_check_throw_info(target._global->search(entry.global, rank, local),
+                                              "inverse target is outside its entity space");
+                        outgoing.push_back({rank, local, source});
+                    }
                 }
             }
         }
-        catch (...)
-        {
-            MPI::AbortIfSolverFailure("native connectivity preparation failed");
-            valid = 0;
-        }
-        cone.Source().Preflight(valid, "inverse relation/communicator validation failed on a rank");
-        DNDS_check_throw_info(valid, "inverse relation/communicator validation failed on a rank");
-        // Each peer receives one ragged batch of (target-owned row, source
-        // global ID) contributions. Only the owning rank sees that incidence;
-        // the all-to-all discovery communicates presence, never global topology.
-        std::vector<int> sendPresence(size_t(mpi.size)), receivePresence(size_t(mpi.size));
-        for (int peer = 0; peer < mpi.size; ++peer)
-        {
-            sendPresence[size_t(peer)] = !batches[size_t(peer)].empty();
-        }
-        auto source = BuildNativeRows(batches);
-        MPI_Alltoall(sendPresence.data(), 1, MPI_INT, receivePresence.data(), 1, MPI_INT, mpi.comm);
-        std::vector<std::vector<index>> send(size_t(mpi.size)), receive(size_t(mpi.size));
-        for (int peer = 0; peer < mpi.size; ++peer)
-        {
-            if (sendPresence[size_t(peer)])
-                send[size_t(peer)].push_back(index(peer));
-            if (receivePresence[size_t(peer)])
-                receive[size_t(peer)].push_back(index(peer));
-        }
-        auto context = cone.Source().Communication() ? cone.Source().Communication() : std::make_shared<Runtime::CommunicationContext>(mpi.comm);
-        auto route = Runtime::RowTransferPlan::Known(context, size_t(mpi.size), size_t(mpi.size),
-                                                     std::move(send), std::move(receive),
-                                                     {cone.Source().Stamp(), cone.Target().Stamp()});
-        Runtime::PayloadPlan payload(route, source.Layout(), Runtime::ElementSchema::Arithmetic<index>());
-        Runtime::Array<index> incoming(payload.DestinationLayout());
-        Runtime::TransferOptions options;
-        options.mode = Runtime::TransferMode::Transient;
-        options.context = context;
-        payload.Bind(source, incoming, Runtime::TransferTransport::Direct, options).Begin().Wait();
 
-        std::vector<std::vector<index>> support(size_t(cone.Target().NumOwned()));
-        auto values = incoming.Read();
-        auto view = values.View();
-        valid = 1;
-        for (int peer = 0; peer < mpi.size; ++peer)
+        DNDS_LOCAL_OPERATOR void Finish()
         {
-            const auto length = view.RowSize(size_t(peer));
-            valid = valid && length % 2 == 0;
-            const auto &sourceOffsets = cone.Source()._global->ROffsets();
-            for (size_t slot = 0; slot + 1 < length; slot += 2)
+            const auto &offsets = cone.Source()._global->ROffsets();
+            for (const auto &[peer, row, global] : received)
             {
-                const auto targetRow = view(size_t(peer), slot), sourceGlobal = view(size_t(peer), slot + 1);
-                const bool entryValid = targetRow >= 0 && size_t(targetRow) < support.size() &&
-                                        sourceGlobal >= sourceOffsets[size_t(peer)] &&
-                                        sourceGlobal < sourceOffsets[size_t(peer + 1)];
-                valid = valid && entryValid;
-                if (entryValid)
-                    support[size_t(targetRow)].push_back(sourceGlobal);
+                DNDS_check_throw_info(row >= 0 && size_t(row) < support.size() &&
+                                          global >= offsets[peer] && global < offsets[peer + 1],
+                                      "invalid inverse contribution");
+                support[size_t(row)].push_back(global);
             }
+            OMP::ForSetupRows(0, index(support.size()), [&](index row)
+                              { DNDS::SortUnique(support[size_t(row)]); });
+            result.emplace(cone.Kind().Inverted(), cone.Target(), cone.Source(), BuildNativeRows(support));
         }
-        cone.Source().Preflight(valid, "inverse relation/communicator validation failed on a rank");
-        DNDS_check_throw_info(valid, "inverse contribution payload contains an invalid row or source entity");
-        OMP::ForSetupRows(0, index(support.size()), [&](index iRow)
-                          { DNDS::SortUnique(support[size_t(iRow)]); });
-        return MeshAdjacency(cone.Kind().Inverted(), cone.Target(), cone.Source(),
-                             BuildNativeRows(support));
+    };
+
+    std::vector<std::optional<MeshAdjacency>> AdjacencyRegistry::InverseBatch(
+        const MPIInfo &control, const std::shared_ptr<Runtime::CommunicationContext> &context,
+        const std::vector<std::optional<InverseInput>> &inputs)
+    {
+        Setup::MeshGroup<Inversion> batch(control, context, inputs);
+        using Invert = Setup::MeshPhase<&Inversion::Prepare, Setup::MeshRecords<Inversion>, &Inversion::Finish>;
+        Setup::RunMeshPhases<Invert>(batch);
+        std::vector<std::optional<MeshAdjacency>> result;
+        MPI::LocalStage(control, [&]
+                        {
+            result.resize(inputs.size());
+            for (Inversion &lane : batch.members)
+                result[lane.slot] = std::move(lane.result); });
+        return result;
     }
 
+    MeshAdjacency AdjacencyRegistry::Inverse(const MeshAdjacencyRead &cone, const MPIInfo &mpi)
+    {
+        auto rows = InverseBatch(mpi, cone.Source().Communication(), {InverseInput{cone, mpi}});
+        return std::move(*rows.front());
+    }
 }

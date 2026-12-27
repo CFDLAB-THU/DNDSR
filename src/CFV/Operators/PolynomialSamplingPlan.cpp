@@ -15,16 +15,16 @@ namespace DNDS::CFV
         DNDS_check_throw_info(derivative >= 0 && derivative <= _maximumDerivative && output.GetDevice() == Device() &&
                                   !output.Layout().IsVariable() && output.RowCount() == Size() && output.Layout().Width() == index(mean.Width()),
                               "polynomial sample output shape/placement or derivative mismatch");
-        Algebra::Detail::RequirePairwiseDisjoint(
-            {&output},
-            {&mean.Owned(), &mean.Ghost(), &coefficients.Owned(), &coefficients.Ghost()},
+        Algebra::Detail::RequirePairwiseDisjoint<R::Array<real>, R::Array<real>>(
+            {std::cref(output)},
+            {std::cref(mean.Owned()), std::cref(mean.Ghost()), std::cref(coefficients.Owned()), std::cref(coefficients.Ghost())},
             "polynomial sample output overlaps an input");
         if (IsCartesian())
-            Algebra::Detail::RequirePairwiseDisjoint({&output}, {&_points}, "polynomial sample output overlaps immutable query points");
+            Algebra::Detail::RequirePairwiseDisjoint<R::Array<real>, R::Array<real>>({std::cref(output)}, {std::cref(_points)}, "polynomial sample output overlaps immutable query points");
         if (Device().space == R::MemorySpace::CUDA)
         {
-            for (const auto *array : {&mean.Owned(), &mean.Ghost(), &coefficients.Owned(), &coefficients.Ghost(), &output})
-                DNDS_check_throw_info(IsCartesian() ? !array->Layout().IsVariable() : array->Layout().Kind() == R::RowLayoutKind::Table,
+            for (const R::Array<real> &array : {std::cref(mean.Owned()), std::cref(mean.Ghost()), std::cref(coefficients.Owned()), std::cref(coefficients.Ghost()), std::cref(output)})
+                DNDS_check_throw_info(IsCartesian() ? !array.Layout().IsVariable() : array.Layout().Kind() == R::RowLayoutKind::Table,
                                       "Cartesian CUDA sampling requires uniform rows; unstructured CUDA sampling requires AoS tables");
         }
     }
@@ -103,7 +103,7 @@ namespace DNDS::CFV
     }
     void PolynomialSamplingPlan::EvaluateDeviceValueGradient(const FVField &mean, const FVField &coefficients, const PolynomialSampleOutputs &outputs) const
     {
-        const std::array<R::Array<real> *, 4> arrays{outputs.values, outputs.gradients[0], outputs.gradients[1], outputs.gradients[2]};
+        const auto arrays = outputs.InDerivativeOrder();
         bool any = false;
         for (int i = 0; i < 4; ++i)
             if (arrays[i])

@@ -83,6 +83,112 @@ TEST_CASE("Distributed sliding matches exact Cartesian donors across geometry an
         }
 }
 
+TEST_CASE("Surface batches keep posed patches, repeated IDs and dislocated ownership separate")
+{
+    using Map = DistributedInterfacePointMap;
+    const int members = std::max(1, mpi.size - 2);
+    const bool member = mpi.rank < members;
+    MPI_Comm donors = MPI_COMM_NULL;
+    MPI_Comm_split(mpi.comm, member ? 0 : MPI_UNDEFINED, mpi.size - 1 - mpi.rank, &donors);
+    {
+        const auto coupling = R::CommunicationContext::Duplicate(mpi.comm);
+        const auto occupied = coupling->Reserve(0);
+        CHECK(Map::MatchBatch(coupling, {}).empty());
+        std::optional<BoundaryPatch> donor;
+        if (member)
+        {
+            const auto mesh = OverlapTest::BuildNativeFixture(DNDS::MPIInfo(donors)).mesh;
+            std::vector<I> selected(size_t(mesh->Entities(EntityKind::Bnd).NumOwned()));
+            std::iota(selected.begin(), selected.end(), I(0));
+            donor = BoundaryPatch::Create(mesh, selected, {}, mpi.rank % 2 ? BoundingBoxBackend::Native : BoundingBoxBackend::CGAL);
+        }
+        std::vector<Map::Input> inputs;
+        const auto append = [&](bool shifted, bool dense, bool empty)
+        {
+            RigidPose pose;
+            if (shifted)
+                pose.translation = {3, 2, -.5};
+            const bool query = !empty && (mpi.rank == mpi.size - 1 || (!shifted && mpi.rank == 0));
+            R::Array<double> points(R::RowLayout::Dense(query, 3));
+            R::Array<I> ids(R::RowLayout::Dense(query, 1));
+            if (query)
+            {
+                const auto point = pose.Apply({0, shifted ? .5 : .237, 0});
+                auto write = points.Write();
+                std::copy_n(point.data(), 3, write.View()[0].data());
+                ids.Write().View()(0, 0) = 42;
+            }
+            InterfaceSearchSettings settings;
+            settings.coarseBoxesPerRank = shifted ? 3 : 1;
+            // The seam at y=0.5 can require a continuation on one owner.
+            settings.requestBytes = 5 * sizeof(uint64_t);
+            settings.replyBytes = 17 * sizeof(uint64_t);
+            inputs.push_back({donor ? std::make_optional(donor->WithPose(pose)) : std::nullopt,
+                              std::move(points), std::move(ids),
+                              dense ? InterfaceRoutingMode::AllGatherBoundary : InterfaceRoutingMode::CoarseBoxes, settings});
+        };
+        append(false, false, false);
+        append(true, true, false);
+        append(true, false, false);
+        append(false, true, false);
+        append(false, false, true);
+        if (mpi.size > 1)
+        {
+            auto wrong = inputs;
+            if (!mpi.rank)
+                wrong.pop_back();
+            CHECK_THROWS(Map::MatchBatch(coupling, std::move(wrong)));
+            wrong = inputs;
+            if (!mpi.rank)
+                ++wrong[2].settings.requestBytes;
+            CHECK_THROWS(Map::MatchBatch(coupling, std::move(wrong)));
+        }
+        {
+            std::optional<R::Array<double>::WriteLease> writing;
+            if (!mpi.rank)
+                writing.emplace(inputs[3].points.Write());
+            CHECK_THROWS(Map::MatchBatch(coupling, inputs));
+        }
+        const auto maps = Map::MatchBatch(coupling, inputs);
+        REQUIRE(maps.size() == inputs.size());
+        for (size_t i = 0; i < maps.size(); ++i)
+        {
+            const auto &map = maps[i];
+            CHECK(map.Context() == coupling);
+            CHECK(map.HasLocalDonor() == member);
+            if (member)
+                CHECK_NOTHROW(map.ValidateFor(*inputs[i].donor));
+            REQUIRE(map.Size() == inputs[i].points.RowCount());
+            if (!map.Size())
+                continue;
+            const bool shifted = i == 1 || i == 2;
+            const I row = shifted ? 5 : 2;
+            const auto match = map.Get(0);
+            CHECK(match.geometry.queryId == 42);
+            CHECK(match.geometry.donorOriginalId == 39 - row);
+            CHECK(match.donorCellOriginalId == 10 * row);
+            const tPoint point{0, shifted ? .5 : .237, 0};
+            CHECK((match.geometry.donorPoint - point).norm() < 1.e-12);
+            const tPoint world = shifted ? tPoint{3, 2.5, -.5} : point;
+            CHECK((match.geometry.queryPoint - world).norm() < 1.e-12);
+            for (int peer = 0; peer < members; ++peer)
+            {
+                const auto cells = DNDS::EvenSplitRange(peer, members, I(10));
+                if (row >= cells.first && row < cells.second)
+                {
+                    CHECK(match.donorRank == members - 1 - peer);
+                    CHECK(match.donorOwnedCell == 10 * (row - cells.first));
+                }
+                const auto edges = DNDS::EvenSplitRange(peer, members, I(40));
+                if (39 - row >= edges.first && 39 - row < edges.second)
+                    CHECK(match.geometryRank == members - 1 - peer);
+            }
+        }
+    }
+    if (member)
+        MPI_Comm_free(&donors);
+}
+
 TEST_CASE("Coarse boxes retain reference-tolerance projections outside physical endpoints")
 {
     auto mesh = OverlapTest::BuildNativeFixture(mpi, true).mesh;

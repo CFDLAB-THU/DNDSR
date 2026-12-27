@@ -3,6 +3,7 @@
 #include "Cauchy/Config/SimulationConfig.hpp"
 #include "Cauchy/Discretization/BoundaryFluxIntegral.hpp"
 #include "Cauchy/IO/BoundaryName.hpp"
+#include "Cauchy/Geometry/OversetSizingProgress.hpp"
 #include "Cauchy/Implicit/NonlinearSolver.hpp"
 #include "DNDS/IO/CsvLog.hpp"
 
@@ -114,6 +115,7 @@ namespace DNDS::Cauchy
         index repairIterations = 0;
         bool repartitioned = false;
         uint64_t migratedForegroundCells = 0;
+        OversetSizingProgress sizing;
     };
 
     struct AcceptedStepProgress

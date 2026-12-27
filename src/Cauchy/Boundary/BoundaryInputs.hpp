@@ -1,5 +1,7 @@
 #pragma once
 
+#include "DNDS/Core/OptionalRef.hpp"
+
 #include "Cauchy/Physics/EquationSystem.hpp"
 #include "DNDS/Config/IndexWidths.hpp"
 #include "Cauchy/State/EquationDofs.hpp"
@@ -87,6 +89,8 @@ namespace DNDS::Cauchy
         struct Shields
         {
             Runtime::Array<real> quadrature, centers;
+            // One device-side failure flag per packet, independent of its size.
+            std::optional<Runtime::Array<int>> invalid;
         };
         std::optional<Shields> _shields;
         EquationDofs _quadrature;
@@ -128,9 +132,11 @@ namespace DNDS::Cauchy
               _property(std::move(property)), _admissibility(std::move(admissibility)) {}
 
     public:
-        const Runtime::Array<real> *InterfaceShield(bool quadrature) const
+        OptionalRef<const Runtime::Array<real>> InterfaceShield(bool quadrature) const &
         {
-            return _shields ? (quadrature ? &_shields->quadrature : &_shields->centers) : nullptr;
+            if (!_shields)
+                return {};
+            return std::cref(quadrature ? _shields->quadrature : _shields->centers);
         }
         bool IsPublished() const { return bool(Published()); }
         /// O(1) identity of a completed publication, preserved by packet alias.

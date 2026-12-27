@@ -16,6 +16,7 @@ namespace DNDS::Direct
         real values[N * N];
         DNDS_DEVICE_CALLABLE real &operator()(int i, int j) { return values[i + N * j]; }
         DNDS_DEVICE_CALLABLE real operator()(int i, int j) const { return values[i + N * j]; }
+        DNDS_DEVICE_CALLABLE void StoreLU(int i, int j, real value) { (*this)(i, j) = value; }
     };
 
     /** @brief Allocation-free partial-pivot LU retained for small-block inversion.
@@ -173,11 +174,10 @@ namespace DNDS::Direct
 
     /// Invert an already row-normalized block. False requests SVD, never a
     /// regularization, identity substitute, or change to the condition guard.
-    template <int N, bool Refine>
+    template <int N, bool Refine, class Output>
     DNDS_DEVICE_CALLABLE bool TrySmallLUInverse(const SmallDenseMatrix<N> &a,
-                                                SmallDenseMatrix<N> &inverse, int steps = 0)
+                                                Output &inverse, SmallPartialPivLU<N> &lu, int steps = 0)
     {
-        SmallPartialPivLU<N> lu;
         if (!lu.Factor(a))
             return false;
         const real rcond = lu.ConditionReciprocal();
@@ -193,7 +193,7 @@ namespace DNDS::Direct
             {
                 if (!std::isfinite(v[i]))
                     return false;
-                inverse(i, j) = v[i];
+                inverse.StoreLU(i, j, v[i]);
             }
         }
         if constexpr (Refine)
@@ -204,19 +204,29 @@ namespace DNDS::Direct
         return true;
     }
 
+    template <int N, bool Refine>
+    DNDS_DEVICE_CALLABLE bool TrySmallLUInverse(const SmallDenseMatrix<N> &a,
+                                                SmallDenseMatrix<N> &inverse, int steps = 0)
+    {
+        SmallPartialPivLU<N> lu;
+        return TrySmallLUInverse<N, Refine>(a, inverse, lu, steps);
+    }
+
     /** @brief Filtered one-sided Jacobi SVD fallback for small normalized blocks.
      * @details Orthogonalize columns of B and accumulate right vectors V.
      * Singular values are column norms and U contains normalized columns.
      * Scaling by max(abs(B)) avoids overflow in dot products. Retain precisely
      * sigma > epsilon*sigma_max, including the same strict inequality as CPU.
+     * Without refinement B may alias A. The scale scan precedes the
+     * elementwise copy, and the Jacobi iteration needs only B and V.
      * No diagonal perturbation is allowed. Failure to converge in 100 sweeps
      * returns false; the wrapper publishes a numerical error, not an LU inverse.
      */
-    template <int N, bool Refine>
+    template <int N, bool Refine, bool ReuseRight = false, class Output>
     DNDS_DEVICE_CALLABLE bool SmallSVDInverse(const SmallDenseMatrix<N> &a,
-                                              SmallDenseMatrix<N> &inverse, int &truncated, int steps = 0)
+                                              Output &inverse, int &truncated,
+                                              SmallDenseMatrix<N> &b, Output &v, int steps = 0)
     {
-        SmallDenseMatrix<N> b, v;
         real scale = 0;
         for (int j = 0; j < N; ++j)
             for (int i = 0; i < N; ++i)
@@ -284,17 +294,28 @@ namespace DNDS::Direct
         truncated = 0;
         for (int k = 0; k < N; ++k)
             truncated += singular[k] <= cutoff;
-        for (int j = 0; j < N; ++j)
-            for (int i = 0; i < N; ++i)
+        // Dense replay keeps V in the result block. Snapshot one right
+        // singular-vector row before overwriting it. The normal matrix
+        // path retains its column-major traversal and refinement inputs.
+        static_assert(!ReuseRight || !Refine, "refinement requires distinct right singular vectors");
+        for (int outer = 0; outer < N; ++outer)
+        {
+            real right[N];
+            if constexpr (ReuseRight)
+                for (int k = 0; k < N; ++k)
+                    right[k] = v(outer, k);
+            for (int inner = 0; inner < N; ++inner)
             {
+                const int i = ReuseRight ? outer : inner, j = ReuseRight ? inner : outer;
                 real value = 0;
                 for (int k = 0; k < N; ++k)
                     if (singular[k] > cutoff)
-                        value += (v(i, k) / singular[k]) * (b(j, k) / singular[k]);
+                        value += ((ReuseRight ? right[k] : v(i, k)) / singular[k]) * (b(j, k) / singular[k]);
                 inverse(i, j) = value / scale;
                 if (!std::isfinite(inverse(i, j)))
                     return false;
             }
+        }
         if constexpr (Refine)
         {
             SmallDenseMatrix<N> u, c, z, residual, trial;
@@ -312,5 +333,13 @@ namespace DNDS::Direct
             RefineSVDInverse(a, u, v, Singular{singular}, inverse, c, z, residual, trial, N, steps);
         }
         return true;
+    }
+
+    template <int N, bool Refine>
+    DNDS_DEVICE_CALLABLE bool SmallSVDInverse(const SmallDenseMatrix<N> &a,
+                                              SmallDenseMatrix<N> &inverse, int &truncated, int steps = 0)
+    {
+        SmallDenseMatrix<N> b, v;
+        return SmallSVDInverse<N, Refine>(a, inverse, truncated, b, v, steps);
     }
 }

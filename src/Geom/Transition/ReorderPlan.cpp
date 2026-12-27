@@ -74,53 +74,62 @@ namespace DNDS::Geom
     // ReorderPlan::apply
     // =================================================================
 
+    std::string ReorderPlan::CompanionDescription(const std::vector<CompanionEntry> &fields, bool detached) const
+    {
+        std::string signature;
+        std::unordered_map<EntityKind, std::pair<uint64_t, uint64_t>> distributions;
+        std::unordered_set<std::string> names;
+        std::unordered_set<const void *> destinations;
+        auto append = [&](const std::string &value)
+        { signature += std::to_string(value.size()) + ":" + value + ";"; };
+        for (const auto &field : fields)
+        {
+            DNDS_check_throw_info(detached || !field.requiresEntityBinding,
+                                  "entity-bound fields require detached PreparedMeshTransition destination binding");
+            DNDS_check_throw_info(field.name.empty() || names.insert(field.name).second,
+                                  "duplicate companion registration name");
+            append(std::to_string(static_cast<int>(field.kind)));
+            append(field.name);
+            append(std::to_string(static_cast<int>(field.disposition)));
+            append(field.prepare ? "staged" : "legacy");
+            DNDS_check_throw_info(!field.prepare || (field.preflight && field.attachment), "incomplete staged field registration");
+            DNDS_check_throw_info(field.prepare || (!field.preflight && !field.attachment), "incomplete staged field registration");
+            const bool active = reorderedKinds.count(field.kind);
+            DNDS_check_throw_info(!active || field.disposition == CompanionDisposition::TransferIfReordered,
+                                  "field disposition prohibits reordering its entity space");
+            append(field.requiresEntityBinding ? "bound" : "raw");
+            append(active ? "active" : "unchanged");
+            if (!field.prepare)
+                continue;
+            auto attached = field.attachment();
+            DNDS_check_throw_info(attached.destination && destinations.insert(attached.destination).second,
+                                  "staged destination handle registered more than once");
+            append(attached.schema);
+            append(attached.association);
+            append(attached.hasDistribution ? "distributed" : "array");
+            if (attached.hasDistribution)
+            {
+                append(std::to_string(attached.domain));
+                append(std::to_string(attached.epoch));
+                auto metadata = std::make_pair(attached.domain, attached.epoch);
+                auto [entry, inserted] = distributions.emplace(field.kind, metadata);
+                DNDS_check_throw_info(inserted || entry->second == metadata,
+                                      "fields attached to one entity space have different domains/epochs");
+            }
+            if (active)
+                field.preflight(transfers.at(field.kind));
+        }
+        DNDS_check_throw_info(signature.size() <= size_t(std::numeric_limits<int>::max()), "field schedule too large");
+        return signature;
+    }
+
     PreparedCompanionBundle ReorderPlan::prepareCompanions(const ReorderRegistry &registry, const MPIInfo &mpi) const
     {
         std::string signature;
         int valid = 1;
         try
         {
-            std::unordered_map<EntityKind, std::pair<uint64_t, uint64_t>> distributions;
-            std::unordered_set<std::string> names;
-            std::unordered_set<const void *> destinations;
-            auto append = [&](const std::string &value)
-            { signature += std::to_string(value.size()) + ":" + value + ";"; };
-            for (const auto &field : registry.companions)
-            {
-                DNDS_check_throw_info(!field.requiresEntityBinding,
-                                      "entity-bound fields require detached PreparedMeshTransition destination binding");
-                DNDS_check_throw_info(field.name.empty() || names.insert(field.name).second,
-                                      "duplicate companion registration name");
-                append(std::to_string(static_cast<int>(field.kind)));
-                append(field.name);
-                append(std::to_string(static_cast<int>(field.disposition)));
-                append(field.prepare ? "staged" : "legacy");
-                DNDS_check_throw_info(!field.prepare || (field.preflight && field.attachment), "incomplete staged field registration");
-                DNDS_check_throw_info(field.prepare || (!field.preflight && !field.attachment), "incomplete staged field registration");
-                const bool active = reorderedKinds.count(field.kind);
-                DNDS_check_throw_info(!active || field.disposition == CompanionDisposition::TransferIfReordered,
-                                      "field disposition prohibits reordering its entity space");
-                if (!field.prepare)
-                    continue;
-                auto attached = field.attachment();
-                DNDS_check_throw_info(attached.destination && destinations.insert(attached.destination).second,
-                                      "staged destination handle registered more than once");
-                append(attached.schema);
-                append(attached.association);
-                append(attached.hasDistribution ? "distributed" : "array");
-                if (attached.hasDistribution)
-                {
-                    append(std::to_string(attached.domain));
-                    append(std::to_string(attached.epoch));
-                    auto metadata = std::make_pair(attached.domain, attached.epoch);
-                    auto [entry, inserted] = distributions.emplace(field.kind, metadata);
-                    DNDS_check_throw_info(inserted || entry->second == metadata,
-                                          "fields attached to one entity space have different domains/epochs");
-                }
-                if (active)
-                    field.preflight(transfers.at(field.kind));
-            }
-            DNDS_check_throw_info(signature.size() <= size_t(std::numeric_limits<int>::max()), "field schedule too large");
+            signature = CompanionDescription(registry.companions, false);
         }
         catch (...)
         {

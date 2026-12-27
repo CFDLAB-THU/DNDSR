@@ -391,7 +391,9 @@ namespace DNDS::CFV
             uRecNew[iCell] = uRec[iCell];
         for (; cPOrder >= 1; cPOrder--)
         {
-            auto [LimStart, LimEnd] = GetRecDOFRange<dim>(cPOrder);
+            // Use ordinary variables for the OpenMP capture in C++17.
+            const auto range = GetRecDOFRange<dim>(cPOrder);
+            const int LimStart = range.first, LimEnd = range.second;
 #if defined(DNDS_DIST_MT_USE_OMP)
 #    pragma omp parallel for schedule(runtime)
 #endif

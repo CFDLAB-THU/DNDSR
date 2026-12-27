@@ -5,6 +5,7 @@
 /// Extracted from Mesh.cpp for use by both the legacy ReorderLocalCellsLegacy
 /// and the new ReorderLocalCells (in Mesh_Reorder.cpp).
 
+#include "DNDS/Core/OptionalRef.hpp"
 #include "DNDS/Core/Defines.hpp"
 #include "DNDS/Core/OMP.hpp"
 #include "DNDS/Core/Permutation.hpp"
@@ -53,7 +54,7 @@ namespace DNDS::Geom::detail
         index nCell,
         int nParts,
         int nPartsInner,
-        const std::vector<uint8_t> *hasRemote = nullptr, bool coreFirst = false)
+        OptionalRef<const std::vector<uint8_t>> hasRemote = {}, bool coreFirst = false)
     {
         DNDS_check_throw_info(!hasRemote || hasRemote->size() == size_t(nCell),
                               "cell permutation remote-marker extent differs from cells");

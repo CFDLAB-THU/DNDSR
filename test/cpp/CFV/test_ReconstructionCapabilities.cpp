@@ -1,9 +1,11 @@
 #include "doctest.h"
 #include "CFV/Plans/FiniteVolumePlan.hpp"
+#include "CFV/Detail/ReconstructionPreparation.hpp"
 #include "ReconstructionFixture.hpp"
 #include "MirroredWBAPFixture.hpp"
 #include "RotatedSectorFixture.hpp"
 #include "../Geom/NativeMeshOverlapFixture.hpp"
+#include "../Geom/InterfaceFixture.hpp"
 
 namespace C = DNDS::CFV;
 namespace G = DNDS::Geom;
@@ -190,6 +192,60 @@ TEST_CASE("Sweep capability profiles preserve full Jacobi SOR and WBAP arithmeti
             }
         }
     }
+}
+
+TEST_CASE("Grouped VR diagnostics preserve owned spectra and break cross-rank condition ties by original ID")
+{
+    using Preparation = C::Detail::ReconstructionPreparation;
+    const auto mpi = CapabilitiesMPI();
+    const auto sector = C::FiniteVolumePlan::ConstructMetrics(CFVTest::Sector(mpi));
+    const auto disjoint = C::FiniteVolumePlan::ConstructMetrics(InterfaceFixture::WarpedHexes(mpi));
+    std::optional<C::FiniteVolumePlan> singleton;
+    if (!mpi.rank)
+        singleton.emplace(C::FiniteVolumePlan::ConstructMetrics(CFVTest::Sector(DNDS::MPIInfo(MPI_COMM_SELF))));
+
+    C::ReconstructionSettings settings, singular;
+    singular.boundaryDerivativeWeights = {0, 0, 0, 0};
+    const auto sweeps = C::ReconstructionCapabilities::ForSweeps(false);
+    auto silent = sweeps;
+    silent.inverseDiagnostics = false;
+    std::vector<std::optional<Preparation::Input>> inputs(4);
+    inputs[0].emplace(Preparation::Input{sector, settings, sweeps, {}});
+    if (singleton)
+        inputs[1].emplace(Preparation::Input{*singleton, settings, sweeps, {}});
+    inputs[2].emplace(Preparation::Input{disjoint, singular, sweeps, {}});
+    inputs[3].emplace(Preparation::Input{sector, settings, silent, {}});
+    if (mpi.size > 1)
+    {
+        auto invalid = inputs;
+        if (mpi.rank == 1)
+            invalid[0]->capabilities.wbap = true;
+        CHECK_THROWS(Preparation::Build(mpi, invalid));
+    }
+    const auto plans = Preparation::Build(mpi, inputs);
+    REQUIRE(plans.size() == inputs.size());
+    REQUIRE(bool(plans[1]) == bool(singleton));
+    if (singleton)
+        CHECK(plans[1]->GetInverseDiagnostics().cells == 2);
+    CHECK_THROWS(plans[3]->GetInverseDiagnostics());
+    const auto reference = C::VariationalReconstructionPlan::ConstructRecCoeff(sector, settings, sweeps).GetInverseDiagnostics();
+    const auto actual = plans[0]->GetInverseDiagnostics();
+    CHECK(actual.cells == reference.cells);
+    CHECK(actual.filteredCells == reference.filteredCells);
+    CHECK(actual.discardedModes == reference.discardedModes);
+    CHECK(actual.rankZeroCells == reference.rankZeroCells);
+    CHECK(actual.rankCounts == reference.rankCounts);
+    CHECK(actual.maxCondition == reference.maxCondition);
+    CHECK(actual.maxConditionCell == reference.maxConditionCell);
+    // All six faces are physical on every rank. Each owned matrix is zero,
+    // so all cells attain the same infinite raw condition number.
+    const auto tied = plans[2]->GetInverseDiagnostics();
+    CHECK(tied.cells == mpi.size);
+    CHECK(tied.rankZeroCells == mpi.size);
+    CHECK(tied.rankCounts[0] == mpi.size);
+    CHECK(tied.discardedModes == mpi.size * plans[2]->NRecDOF());
+    CHECK(std::isinf(tied.maxCondition));
+    CHECK(tied.maxConditionCell == 0);
 }
 
 TEST_CASE("Original operator and preconditioner profiles remain independent under complete SVD truncation")

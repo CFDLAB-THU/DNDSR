@@ -2,6 +2,7 @@
 
 #include "Cauchy/State/EquationDofs.hpp"
 #include <nlohmann/json.hpp>
+#include <optional>
 #include "DNDS/Runtime/Array/ArrayIO.hpp"
 #include "DNDS/Runtime/Communication/RowTransfer.hpp"
 
@@ -30,6 +31,25 @@ namespace DNDS::Cauchy
                                  const std::string &prefix, nlohmann::ordered_json storage, const MPIInfo &mpi,
                                  Serializer::ArrayGlobalOffset shard);
         bool Compatible(const EquationDofs &destination) const;
+        /// Local targets retained until the controller finishes every
+        /// physical field. Use the unpublished destination directly when
+        /// possible, a host ingress mirror on CUDA, and scratch only for
+        /// logical blocks whose physical grouping changed.
+        class Ingress
+        {
+            const StateArchive &_source;
+            EquationDofs &_destination;
+            Runtime::ExecutionContext _execution;
+            std::optional<EquationDofs> _host;
+            bool _direct = false;
+            std::vector<Runtime::Array<real>> _targets;
+
+        public:
+            Ingress(const StateArchive &, EquationDofs &, const Runtime::RowTransferPlan &, Runtime::ExecutionContext);
+            const Runtime::Array<real> &Target(size_t i) const { return _targets.at(i); }
+            void Finish();
+        };
+
         /// Collective. Destination must be unpublished scratch: failure may
         /// alter it. Matching grouping transfers directly into target layouts.
         /// Changed grouping remaps temporary fields then scatters logical blocks.

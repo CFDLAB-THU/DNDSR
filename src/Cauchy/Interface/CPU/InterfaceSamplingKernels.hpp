@@ -10,13 +10,13 @@ namespace DNDS::Cauchy::CPU
     struct InterfaceQueryRequest
     {
         Runtime::ArrayView<const real, Runtime::AccessBoundsChecks,
-                           Runtime::FixedRows<3>>
+                           Runtime::FixedRows<3, 3>>
             referencePoints;
         Runtime::ArrayView<real, Runtime::AccessBoundsChecks,
-                           Runtime::FixedRows<3>>
+                           Runtime::FixedRows<3, 3>>
             worldPoints;
         Runtime::ArrayView<index, Runtime::AccessBoundsChecks,
-                           Runtime::FixedRows<1>>
+                           Runtime::FixedRows<1, 1>>
             ids;
         std::array<real, 9> rotation{1, 0, 0, 0, 1, 0, 0, 0, 1};
         std::array<real, 3> translation{};

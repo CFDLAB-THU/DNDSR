@@ -8,6 +8,7 @@
 #endif
 
 #include <algorithm>
+#include <numeric>
 #include <unordered_map>
 
 namespace DNDS::Cauchy
@@ -19,7 +20,37 @@ namespace DNDS::Cauchy
         R::ExecutionContext context;
         std::vector<int> selectedZones;
         R::Array<BoundaryOutputRow> selectedRows;
-        R::MetadataBuffer<int> rowSlots;
+        std::vector<int> rowSlots;
+#ifdef DNDS_USE_CUDA
+        R::MetadataBuffer<RowInterval> ranges;
+        R::Array<real> partials;
+
+        // Stable counting sort preserves face order within each zone. Cache
+        // both levels of the reduction tree with the immutable face selection.
+        void PrepareRanges(std::vector<BoundaryOutputRow> &rows, const std::vector<int> &slots, size_t zones)
+        {
+            std::vector<index> offsets(zones + 1);
+            for (const auto slot : slots)
+                ++offsets[size_t(slot) + 1];
+            std::partial_sum(offsets.begin(), offsets.end(), offsets.begin());
+            auto next = offsets;
+            std::vector<BoundaryOutputRow> grouped(rows.size());
+            for (size_t i = 0; i < rows.size(); ++i)
+                grouped[size_t(next[size_t(slots[i])]++)] = rows[i];
+            rows.swap(grouped);
+
+            std::vector<RowInterval> plan(zones);
+            for (size_t zone = 0; zone < zones; ++zone)
+            {
+                const index first = index(plan.size() - zones);
+                for (index i = offsets[zone]; i < offsets[zone + 1]; i += CUDA::BoundaryFluxThreads)
+                    plan.push_back({i, std::min(i + CUDA::BoundaryFluxThreads, offsets[zone + 1])});
+                plan[zone] = {first, index(plan.size() - zones)};
+            }
+            ranges = R::MetadataBuffer<RowInterval>(plan).CopyTo(context.device, context);
+            ranges.SetDiagnosticName("boundaryFlux/ranges", DNDS_ALLOCATION_SITE());
+        }
+#endif
         std::vector<real> hostResult;
         R::Array<real> deviceTotals;
         explicit Data(R::ExecutionContext where) : context(where) {}
@@ -74,6 +105,12 @@ namespace DNDS::Cauchy
                     hostSlots.push_back(it->second);
                 }
             }
+#ifdef DNDS_USE_CUDA
+            if (retained->context.device.space == R::MemorySpace::CUDA)
+                retained->PrepareRanges(hostRows, hostSlots, zones.size());
+            else
+#endif
+                retained->rowSlots = std::move(hostSlots);
             R::Array<BoundaryOutputRow> staged(R::RowLayout::Dense(index(hostRows.size()), 1), R::Device::Host());
             {
                 auto write = staged.Write();
@@ -85,8 +122,6 @@ namespace DNDS::Cauchy
                                          ? std::move(staged)
                                          : staged.To(retained->context.device, retained->context);
             retained->selectedRows.SetName("boundaryFlux/selectedRows", DNDS_ALLOCATION_SITE());
-            retained->rowSlots = R::MetadataBuffer<int>(hostSlots).CopyTo(retained->context.device, retained->context);
-            retained->rowSlots.SetDiagnosticName("boundaryFlux/rowSlots", DNDS_ALLOCATION_SITE());
             retained->selectedZones = zones;
         }
 
@@ -102,7 +137,7 @@ namespace DNDS::Cauchy
                 engine, stream,
                 [retained, geometry, normals, nZones, components, stride](auto, auto rows, auto flux, auto momentum)
                 {
-                    const auto slots = retained->rowSlots.HostView();
+                    const auto &slots = retained->rowSlots;
                     const index count = rows.RowCount();
                     auto accumulateFace = [&](index iRow, real *out)
                     {
@@ -113,23 +148,7 @@ namespace DNDS::Cauchy
                             return;
                         for (index j = 0; j < components; ++j)
                             out[base + 1 + j] += flux(row.auxiliary, j);
-                        Vector3 tangent{};
-                        for (index iPoint = 0; iPoint < row.count; ++iPoint)
-                        {
-                            Vector3 n = row.normal;
-                            if (!row.centerNormal)
-                            {
-                                const auto normal = normals.Normal(row.face, row.quadratureBegin + iPoint);
-                                for (int d = 0; d < 3; ++d)
-                                    n[d] = normal[d];
-                            }
-                            const auto weighted = momentum[row.boundaryBegin + iPoint];
-                            real normalMomentum = 0;
-                            for (int d = 0; d < 3; ++d)
-                                normalMomentum += weighted[d] * n[d];
-                            for (int d = 0; d < 3; ++d)
-                                tangent[d] -= weighted[d] - normalMomentum * n[d];
-                        }
+                        const auto tangent = BoundaryTangentialForce(row, momentum, normals);
                         for (int d = 0; d < 3; ++d)
                             out[base + 1 + components + d] += tangent[d];
                     };
@@ -163,10 +182,14 @@ namespace DNDS::Cauchy
         }
 
 #ifdef DNDS_USE_CUDA
-        if (retained->deviceTotals.RowCount() != nZones || retained->deviceTotals.Layout().Width() != stride)
+        const index nTiles = index(retained->ranges.size()) - nZones;
+        if (retained->deviceTotals.RowCount() != nZones || retained->deviceTotals.Layout().Width() != stride ||
+            retained->partials.RowCount() != nTiles)
         {
             engine.Synchronize();
             retained->deviceTotals = R::Array<real>(R::RowLayout::Dense(nZones, stride), retained->context.device);
+            retained->partials = R::Array<real>(R::RowLayout::Dense(nTiles, stride), retained->context.device);
+            retained->partials.SetName("boundaryFlux/partials", DNDS_ALLOCATION_SITE());
             retained->deviceTotals.SetName("boundaryFlux/deviceTotals", DNDS_ALLOCATION_SITE());
         }
         geometry->VisitTyped([&](const auto &metric)
@@ -174,14 +197,15 @@ namespace DNDS::Cauchy
         const auto normals = BoundaryNormals(metric);
         R::SubmitArrays(
             engine, stream,
-            [retained, geometry, normals](auto context, auto rows, auto flux, auto momentum, auto totals)
+            [retained, geometry, normals](auto context, auto rows, auto flux, auto momentum, auto partials, auto totals)
             {
-                CUDA::AccumulateBoundaryFluxes(context, rows, retained->rowSlots.View(context.device),
-                                               flux, momentum, normals, totals);
+                CUDA::AccumulateBoundaryFluxes(context, rows, retained->ranges.View(context.device),
+                                               flux, momentum, normals, partials, totals);
             },
             R::ReadAs<R::FixedRows<1>>(retained->selectedRows),
             R::ReadAs<R::TableRows>(faceFlux),
             R::ReadAs<R::FixedRows<3>>(boundaryMomentum),
+            R::WriteAs<R::TableRows>(retained->partials),
             R::WriteAs<R::TableRows>(retained->deviceTotals)); });
         engine.Synchronize();
         const auto host = retained->deviceTotals.To(R::Device::Host(), stream.Context());

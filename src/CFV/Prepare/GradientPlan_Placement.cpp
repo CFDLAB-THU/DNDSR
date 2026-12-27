@@ -63,6 +63,7 @@ namespace DNDS::CFV
         }
         if (Device() != R::Device::Host())
             starts = starts.To(Device(), {Device(), nullptr});
+        starts.SetName("CFV/gradient/workspace/periodicVectorStarts", DNDS_ALLOCATION_SITE());
         GradientWorkspace work{_data->identity, std::move(starts), R::Array<real>(R::RowLayout::Dense(0, 0), Device()), components};
         work.vectorIdentity = work.periodicVectorStarts.Identity();
         work.vectorVersion = work.periodicVectorStarts.Version();
@@ -84,6 +85,8 @@ namespace DNDS::CFV
                                                      : R::RowLayout::Dense(0, 0),
                                                  Device());
             work.deviceStatus = R::Array<int>(R::RowLayout::Dense(Device() == R::Device::Host() ? 0 : 1, 1), Device());
+            work.limiterScratch.SetName("CFV/gradient/workspace/limiterScratch", DNDS_ALLOCATION_SITE());
+            work.deviceStatus.SetName("CFV/gradient/workspace/deviceStatus", DNDS_ALLOCATION_SITE());
         }
         return work;
     }

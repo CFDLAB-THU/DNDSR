@@ -1,6 +1,8 @@
 #pragma once
 
-#include "Cauchy/Physics/FlowState.hpp"
+#include "DNDS/Core/Types.hpp"
+#include <array>
+#include <vector>
 
 namespace DNDS::Cauchy
 {
@@ -15,14 +17,32 @@ namespace DNDS::Cauchy
         real finestSide = 0, travelBound = 0;
     };
 
-    /// Force on the represented body per unit density, and its moment about
-    /// the instantaneous rotation center. 2D values are per unit depth.
+    /// Force on the represented body and moment about the instantaneous
+    /// rotation center. ACM values are per density. 2D values are per depth.
     struct ImmersedLoads
     {
-        Vector3 pressureForce{}, viscousForce{}, moment{};
+        std::array<real, 3> pressureForce{}, viscousForce{}, moment{};
         real area = 0, maximumSpeed = 0;
         real minimumPressure = 0, maximumPressure = 0;
         real worstCondition = 0, maximumAmplification = 0;
         index remoteDonors = 0;
+        /// Physical integrals. Leakage measures the unsigned normal
+        /// velocity defect before applying the shifted boundary trace.
+        real heatIntoWall = 0, leakage = 0, pressureGradientDefect = 0;
+        index sites = 0, unresolvedCurvature = 0, stateFallbacks = 0;
+        index equilibriumSites = 0, molecularSites = 0, mixedSites = 0, resolvedSites = 0, remoteStations = 0;
+        real maximumStationHeight = 0;
+    };
+
+    /// One physical quadrature contribution before any MPI reduction. The
+    /// force, moment and heat values are already integrated by site weight.
+    struct ImmersedSiteObservation
+    {
+        index body = -1, primitive = -1, site = -1, ownerRow = -1;
+        int zone = -1, ownerRank = -1;
+        std::array<real, 3> point{}, normal{}, pivot{};
+        ImmersedLoads loads{};
+        real mechanicalPower = 0;
+        bool shearAvailable = false, heatAvailable = false, powerAvailable = false, leakageAvailable = false;
     };
 }

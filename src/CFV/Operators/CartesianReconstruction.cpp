@@ -30,8 +30,8 @@ namespace DNDS::CFV::Detail
         {
             data->metrics.ValidateField(mean, components);
             data->metrics.ValidateField(input, data->n * components);
-            for (const auto *array : {&mean.Owned(), &mean.Ghost(), &input.Owned(), &input.Ghost()})
-                DNDS_check_throw_info(array->GetDevice() == data->metrics.Device(), "Cartesian reconstruction input device mismatch");
+            for (const R::Array<real> &array : {std::cref(mean.Owned()), std::cref(mean.Ghost()), std::cref(input.Owned()), std::cref(input.Ghost())})
+                DNDS_check_throw_info(array.GetDevice() == data->metrics.Device(), "Cartesian reconstruction input device mismatch");
         }
         void CheckStream(const std::shared_ptr<const ReconstructionData> &data, R::EagerEngine &engine, const R::ExecutionStream &stream)
         {
@@ -53,12 +53,12 @@ namespace DNDS::CFV::Detail
             FiniteVolumeRead geometry;
             typename CartesianReconstructionBank<dim>::Read bank;
             std::optional<CartesianSweepStorage::Read> sweeps;
+            std::optional<ImmersedRows::Read> immersed;
             R::Array<CartesianRadialReconstructionParameters>::ReadLease radialParameters;
             R::Array<real>::ReadLease radialBoundaryWeights;
             std::optional<typename R::Array<CartesianReconstructionLaunchView<dim>>::ReadLease> launchDescriptor;
             R::Array<LocalIndex>::ReadLease boundaries;
             R::Array<index>::ReadLease selected;
-            R::Array<Math::CartesianTaylorBasisParameters>::ReadLease basis;
             std::optional<R::Array<WorkerRowRanges>::ReadLease> workers;
             std::optional<R::Array<LocalIndex>::ReadLease> positions;
             CartesianReconstructionKernelView<dim> view;
@@ -69,21 +69,25 @@ namespace DNDS::CFV::Detail
                   radialParameters(owner->Cartesian()->radialParameters.Read(context)),
                   radialBoundaryWeights(owner->Cartesian()->radialBoundaryWeights.Read(context)),
                   boundaries(owner->Cartesian()->boundaryFaces.Read(context)),
-                  selected((region == ReconstructionRegion::Core ? owner->Cartesian()->core : owner->Cartesian()->dependent).Read(context)),
-                  basis(owner->Cartesian()->basis.Read(context))
+                  selected((region == ReconstructionRegion::Core ? owner->Cartesian()->core : owner->Cartesian()->dependent).Read(context))
             {
                 geometry.VisitTyped([&](const auto &values)
                                     {
                     if constexpr (std::is_same_v<std::decay_t<decltype(values)>, CartesianFiniteVolumeView<dim>>)
                         view.geometry = values; });
+                if (owner->Cartesian()->immersed)
+                {
+                    immersed.emplace(*owner->Cartesian()->immersed, context);
+                    view.immersed = immersed->View();
+                }
                 view.bank = bank.View();
                 if (owner->capabilities.sweeps)
                 {
                     launchDescriptor.emplace(std::get<R::Array<CartesianReconstructionLaunchView<dim>>>(owner->Cartesian()->launchDescriptor).Read(context));
-                    view.launchDescriptor = launchDescriptor->View();
+                    view.launchDescriptor = Geom::ReadGeometryRows<1>(*launchDescriptor);
                 }
-                view.radialParameters = radialParameters.View();
-                view.radialBoundaryWeights = radialBoundaryWeights.View();
+                view.radialParameters = Geom::ReadGeometryRows<1>(radialParameters);
+                view.radialBoundaryWeights = Geom::ReadGeometryRows<4>(radialBoundaryWeights);
                 if (owner->Cartesian()->sweeps)
                 {
                     sweeps.emplace(owner->Cartesian()->sweeps->AcquireRead(context));
@@ -91,9 +95,8 @@ namespace DNDS::CFV::Detail
                     view.regular = owner->Cartesian()->sweeps->Regular();
                 }
                 std::get<CartesianReconstructionBank<dim>>(owner->Cartesian()->bank).ValidateFor(view.geometry.NumericalTopology());
-                view.boundaryFaces = boundaries.View();
+                view.boundaryFaces = Geom::ReadGeometryRows<1>(boundaries);
                 view.selected = selected.View();
-                view.basis = basis.View();
                 view.all = region == ReconstructionRegion::All;
                 view.resetStatus = region != ReconstructionRegion::HaloDependent;
                 view.count = view.all ? owner->metrics.NumCell() : view.selected.RowCount();
@@ -126,11 +129,12 @@ namespace DNDS::CFV::Detail
                     sweeps->Complete(done);
                 radialParameters.Complete(done);
                 radialBoundaryWeights.Complete(done);
+                if (immersed)
+                    immersed->Complete(done);
                 if (launchDescriptor)
                     launchDescriptor->Complete(done);
                 boundaries.Complete(done);
                 selected.Complete(done);
-                basis.Complete(done);
                 if (workers)
                     workers->Complete(done);
                 if (positions)
@@ -180,13 +184,13 @@ namespace DNDS::CFV::Detail
         void SubmitSweep(const std::shared_ptr<const ReconstructionData> &data, R::EagerEngine &engine,
                          const R::ExecutionStream &stream, const FVField &mean, const FVField &input,
                          ReconstructionWorkspace &work, const ReconstructionBoundaryValues &boundary, ReconstructionRegion region,
-                         const FVField *target, const R::Array<real> *alpha, ReconstructionDeviceKernel kernel)
+                         OptionalRef<const FVField> target, OptionalRef<const R::Array<real>> alpha, ReconstructionDeviceKernel kernel)
         {
             auto retained = std::make_shared<Read<dim>>(data, stream.Context(), region);
             auto view = retained->view;
             view.components = work.components;
             view.kernel = kernel;
-            view.limited = target != nullptr;
+            view.limited = bool(target);
             using Operand = R::ArrayOperand<real, false>;
             std::vector<Operand> inputs{R::Read(mean.Owned()), R::Read(input.Owned()), R::Read(boundary.values)};
             if (region != ReconstructionRegion::Core)
@@ -270,14 +274,12 @@ namespace DNDS::CFV::Detail
             const CartesianBasisPublication publication(data->metrics, payload.basis, data->settings.maxOrder, payload.identityAxes,
                                                         payload.referenceFaceBasis, payload.cachedDerivatives, payload.nq);
             auto retained = std::make_shared<CartesianBasisRead>(publication.AcquireRead(stream.Context()));
-            CartesianReconstructionKernelView<dim> view;
+            CartesianReconstructionSampleView<dim> view;
             retained->VisitTyped([&](const auto &basis)
                                  {
                 if constexpr (std::is_same_v<std::decay_t<decltype(basis)>, CartesianPointBasisView<dim>>)
                 {
-                    view.geometry.mesh = basis.mesh.Geometry();
-                    view.basis = basis.parameters;
-                    view.sampleActive = basis.active;
+                    view.basis = basis;
                 } });
             view.components = mean.Owned().Layout().Width();
             const bool identity = data->Cartesian()->identityAxes;
@@ -355,7 +357,7 @@ namespace DNDS::CFV::Detail
                               const R::ExecutionStream &stream, const FVField &mean, const FVField &input,
                               ReconstructionWorkspace &work, const ReconstructionBoundaryValues &boundary,
                               ReconstructionRegion region, ReconstructionDeviceKernel kernel,
-                              const FVField *target, const R::Array<real> *alpha)
+                              OptionalRef<const FVField> target, OptionalRef<const R::Array<real>> alpha)
     {
         CheckStream(data, engine, stream);
         DNDS_check_throw_info(CartesianSupportsKernel(data, kernel), "Cartesian reconstruction selector is incompatible with prepared storage, device or build");
@@ -373,15 +375,15 @@ namespace DNDS::CFV::Detail
         data->workPartition->Validate();
         DNDS_check_throw_info(boundary.plan == data->identity, "Cartesian boundary values belong to another plan");
         CheckShape(boundary.values, data->Cartesian()->boundaryFaces.RowCount() * data->Cartesian()->nq, work.components, data->metrics.Device());
-        for (const auto *array : {&mean.Owned(), &mean.Ghost(), &input.Owned(), &input.Ghost(), &boundary.values})
-            Disjoint(work.temporary.Owned(), *array);
+        for (const R::Array<real> &array : {std::cref(mean.Owned()), std::cref(mean.Ghost()), std::cref(input.Owned()), std::cref(input.Ghost()), std::cref(boundary.values)})
+            Disjoint(work.temporary.Owned(), array);
         if (target)
         {
             data->metrics.ValidateField(*target, data->n * work.components);
             DNDS_check_throw_info(target->Device() == data->metrics.Device(), "Cartesian penalty target device mismatch");
             CheckShape(*alpha, data->metrics.NumCell(), 1, data->metrics.Device());
-            for (const auto *array : {&target->Owned(), &target->Ghost(), alpha})
-                Disjoint(work.temporary.Owned(), *array);
+            for (const R::Array<real> &array : {std::cref(target->Owned()), std::cref(target->Ghost()), std::cref(*alpha)})
+                Disjoint(work.temporary.Owned(), array);
         }
         if (data->metrics.Dimension() == 2)
             SubmitSweep<2>(data, engine, stream, mean, input, work, boundary, region, target, alpha, kernel);
@@ -398,7 +400,7 @@ namespace DNDS::CFV::Detail
         DNDS_check_throw_info(coefficients.Owned().GetDevice() == data->metrics.Device(), "Cartesian commit device mismatch");
         Disjoint(coefficients.Owned(), work.temporary.Owned());
         std::shared_ptr<FiniteVolumeRead> retained;
-        R::ArrayView<const uint8_t> active;
+        Geom::GeometryRows<uint8_t, 1> active;
         const auto &sweeps = data->Cartesian()->sweeps;
         if (!sweeps || !sweeps->Regular().enabled)
         {
@@ -437,8 +439,8 @@ namespace DNDS::CFV::Detail
         CheckShape(cells, cells.RowCount(), 1, device);
         CheckShape(points, cells.RowCount(), 3, device);
         CheckShape(values, cells.RowCount(), components, device);
-        for (const auto *array : {&mean.Owned(), &mean.Ghost(), &coefficients.Owned(), &coefficients.Ghost(), &points})
-            Disjoint(values, *array);
+        for (const R::Array<real> &array : {std::cref(mean.Owned()), std::cref(mean.Ghost()), std::cref(coefficients.Owned()), std::cref(coefficients.Ghost()), std::cref(points)})
+            Disjoint(values, array);
         R::Array<int> status(R::RowLayout::Dense(1, 1), device);
         R::EagerEngine engine;
         const auto stream = device == R::Device::Host() ? engine.CreateCPUStream() : engine.CreateStream(std::make_shared<R::CUDALauncher>(device.ordinal));
@@ -453,7 +455,7 @@ namespace DNDS::CFV::Detail
     }
 
 #ifndef DNDS_USE_CUDA
-    void LaunchCartesianCommit(R::ExecutionContext, R::ArrayView<const uint8_t>, R::ArrayView<const real>,
+    void LaunchCartesianCommit(R::ExecutionContext, Geom::GeometryRows<uint8_t, 1>, R::ArrayView<const real>,
                                R::ArrayView<real>, R::ArrayView<const int>)
     {
         DNDS_check_throw_info(false, "Cartesian CUDA reconstruction commit unavailable");
@@ -466,11 +468,11 @@ namespace DNDS::CFV::Detail
     {
         DNDS_check_throw_info(false, "Cartesian CUDA reconstruction unavailable");
     }
-    void LaunchCartesianSample(R::ExecutionContext, CartesianReconstructionKernelView<2>, R::ArrayView<const index>, R::ArrayView<const real>, int, bool, R::ArrayView<int>)
+    void LaunchCartesianSample(R::ExecutionContext, CartesianReconstructionSampleView<2>, R::ArrayView<const index>, R::ArrayView<const real>, int, bool, R::ArrayView<int>)
     {
         DNDS_check_throw_info(false, "Cartesian CUDA sampling unavailable");
     }
-    void LaunchCartesianSample(R::ExecutionContext, CartesianReconstructionKernelView<3>, R::ArrayView<const index>, R::ArrayView<const real>, int, bool, R::ArrayView<int>)
+    void LaunchCartesianSample(R::ExecutionContext, CartesianReconstructionSampleView<3>, R::ArrayView<const index>, R::ArrayView<const real>, int, bool, R::ArrayView<int>)
     {
         DNDS_check_throw_info(false, "Cartesian CUDA sampling unavailable");
     }

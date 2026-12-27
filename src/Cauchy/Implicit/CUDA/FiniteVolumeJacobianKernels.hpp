@@ -71,7 +71,7 @@ namespace DNDS::Cauchy::CUDA
     template <class Stencil>
     struct JacobianFaceInputT
     {
-        Runtime::ArrayView<const Stencil, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> stencil;
+        Geom::GeometryRows<Stencil, 1> stencil;
         index ownedCells = 0, incidences = 0;
         Runtime::ArrayView<const PerfectGasBoundaryParameters, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> conditions;
         VectorReadRows means;
@@ -84,7 +84,10 @@ namespace DNDS::Cauchy::CUDA
         Riemann::FluxSettings fluxSettings;
         real time = 0;
         bool physicalBoundary = true;
+        JacobianAssemblyMap mapping{};
+        VectorReadRows localDiagonal{};
         bool rowMajorBlocks = false;
+        LinearReadRows shiftedWallCenters{};
     };
     using JacobianFaceInput = JacobianFaceInputT<FiniteVolumeStencilView>;
     /** @brief Add face dissipation, wall chain rules and self-periodic terms.

@@ -23,8 +23,7 @@ namespace DNDS::Cauchy
         : scalars(data.metrics.BuildField(2)),
           branches(data.metrics.BuildField(data.settings.numerics.limitedVR.GateWidth())), seeds(data.metrics.BuildField(data.settings.numerics.limitedVR.GateWidth())), temporary(data.metrics.BuildField(data.settings.numerics.limitedVR.GateWidth())),
           base(R::RowLayout::Dense(data.metrics.NumCell(), 2), data.metrics.Device()),
-          alpha(R::RowLayout::Dense(data.metrics.NumCell(), 1), data.metrics.Device()),
-          branchHalo(data.BindHalo(branches)), seedHalo(data.BindHalo(seeds)), temporaryHalo(data.BindHalo(temporary))
+          alpha(R::RowLayout::Dense(data.metrics.NumCell(), 1), data.metrics.Device())
     {
         const auto modes = data.reconstruction->NRecDOF();
         FiniteVolumeDetail::NameField(scalars, "Cauchy/LVR/scalars", DNDS_ALLOCATION_SITE());

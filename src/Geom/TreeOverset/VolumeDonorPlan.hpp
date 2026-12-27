@@ -1,9 +1,12 @@
 #pragma once
 
 #include "ActiveAssembly.hpp"
+#include "Geom/Setup/QueryRound.hpp"
 #include "Geom/Interface/DistributedDonorPointRoute.hpp"
+#include "DNDS/Runtime/Communication/FixedBindingBatch.hpp"
 #include <set>
 #include <tuple>
+#include <type_traits>
 
 namespace DNDS::Geom::TreeOverset
 {
@@ -27,6 +30,7 @@ namespace DNDS::Geom::TreeOverset
         uint64_t solidQueries = 0, fluidQueries = 0, sentBytes = 0, receivedBytes = 0;
         uint64_t preparedPointGeometries = 0, mappedExclusionBoxes = 0;
         DyadicTree::TreeQueryCounters tree;
+        Setup::RoundCounters traffic;
     };
 
     /// Time-specific active-volume location through the existing BG overlay.
@@ -56,9 +60,57 @@ namespace DNDS::Geom::TreeOverset
         std::shared_ptr<const State> _state;
         explicit VolumeDonorPlan(std::shared_ptr<const State> state) : _state(std::move(state)) {}
 
+        /// One credited host geometry round. Keep indices, canonical byte
+        /// strings and real coordinates in their original typed storage.
+        /// Reserve both columns before posting either, including on idle ranks.
+        template <class T>
+        static void TransferColumns(const Runtime::RowTransferPlan &route, Runtime::Array<index> &ids,
+                                    Runtime::Array<T> &points)
+        {
+            const auto context = route.Context();
+            Runtime::Array<index> incomingIds;
+            Runtime::Array<T> incomingPoints;
+            std::vector<Runtime::TransferBinding> bindings;
+            if constexpr (std::is_same_v<T, uint8_t>)
+            {
+                // Request points have different exact lengths. Infer the CSR
+                // shape before launching the two independent payloads.
+                const Runtime::PayloadPlan headers(route, ids.Layout(), Runtime::ElementSchema::For<index>());
+                const Runtime::PayloadPlan bytes(route, points.Layout(), Runtime::ElementSchema::For<uint8_t>());
+                context->LocalStage([&]
+                                    {
+                    incomingIds = Runtime::Array<index>(headers.DestinationLayout());
+                    incomingPoints = Runtime::Array<T>(bytes.DestinationLayout());
+                    bindings.reserve(2); });
+                bindings.push_back(headers.Bind(ids, incomingIds));
+                bindings.push_back(bytes.Bind(points, incomingPoints));
+            }
+            else
+            {
+                static_assert(std::is_same_v<T, real>);
+                // Reply widths are fixed, so both bindings can be compiled
+                // together without a row-length exchange.
+                Runtime::FixedBindingBatch::Requests requests;
+                context->LocalStage([&]
+                                    {
+                    incomingIds = Runtime::Array<index>(ids.Layout().WithRowCount(route.DestinationRows()));
+                    incomingPoints = Runtime::Array<T>(points.Layout().WithRowCount(route.DestinationRows()));
+                    auto &slot = requests.emplace_back();
+                    slot.emplace_back(route, ids, incomingIds);
+                    slot.emplace_back(route, points, incomingPoints); });
+                auto prepared = Runtime::FixedBindingBatch::Prepare(MPIInfo(context->Communicator()), requests);
+                bindings = std::move(prepared.front());
+            }
+            auto posted = Runtime::TransferGroup(context, std::move(bindings)).Begin();
+            for (auto &operation : posted)
+                operation.Wait();
+            ids = std::move(incomingIds);
+            points = std::move(incomingPoints);
+        }
+
     public:
         static VolumeDonorPlan Prepare(ActiveAssembly<dim> active, std::vector<VolumeQuery> queries,
-                                       real lambda, uint64_t timeId, uint64_t layoutId, size_t pointByteLimit = 65536, bool buildRoutes = true)
+                                       real lambda, uint64_t timeId, uint64_t layoutId, size_t pointByteLimit = 65536, bool buildRoutes = true, size_t requestBytes = 8u << 20, size_t replyBytes = 8u << 20)
         {
             const auto &epoch = active.AssemblyEpoch();
             const auto &assembly = epoch.Masks();
@@ -66,7 +118,7 @@ namespace DNDS::Geom::TreeOverset
             const auto &tree = overlay.Tree();
             const auto context = tree.Context();
             const auto bodies = epoch.Foreground().size();
-            Setup::AgreeControl(context, std::array<uint64_t, 7>{epoch.Id(), RealBits(lambda), timeId, layoutId, bodies, pointByteLimit, buildRoutes});
+            Setup::AgreeControl(context, std::array<uint64_t, 9>{epoch.Id(), RealBits(lambda), timeId, layoutId, bodies, pointByteLimit, buildRoutes, requestBytes, replyBytes});
             std::shared_ptr<State> result;
             std::vector<ElementsGeometry::RigidPose> poses;
             std::vector<DyadicTree::LatticeBox<dim>> boxes;
@@ -98,51 +150,47 @@ namespace DNDS::Geom::TreeOverset
             struct Request
             {
                 index query, leaf;
-                int owner;
             };
-            std::vector<Request> requests;
-            std::vector<std::vector<index>> destinations;
-            Runtime::Array<index> metadata;
-            Runtime::Array<uint8_t> points;
+            using Packet = std::pair<int, Request>;
+            size_t largest = 0;
+            for (const auto &bytes : encoded)
+                largest = std::max(largest, bytes.size());
+            largest = MPI::AllreduceValue<MPI::Reduction::Max>(uint64_t(largest), context->Communicator());
+            constexpr size_t responseBytes = 6 * sizeof(index) + 4 * sizeof(real);
+            const size_t capacity = std::min(requestBytes / (3 * sizeof(index) + largest), replyBytes / responseBytes);
             context->LocalStage([&]
                                 {
                 tree.ValidateFor(leaves);
-                const auto candidates=leaves.leaves.Read();
-                destinations.resize(size_t(tree.Size()));
-                for (size_t query=0;query<result->queries.size();++query)
-                {
-                    DNDS_check_throw_info(!candidates.View()[query].empty(),"required volume query has no candidate BG leaf");
-                    for (const auto &leaf:candidates.BorrowRow(query))
-                    {
-                        destinations[size_t(leaf.owner)].push_back(index(requests.size()));
-                        requests.push_back({index(query),leaf.local,leaf.owner});
-                        if (leaf.owner!=tree.Rank()) result->counters.sentBytes+=3*sizeof(index)+encoded[query].size();
-                    }
-                }
-                result->counters.leafCandidates=requests.size();
+                DNDS_check_throw_info(capacity,"one exact donor request or response exceeds the byte budget"); });
+            const auto candidates = leaves.leaves.Read();
+            size_t queryCursor = 0, candidateCursor = 0;
+            MaterialBounds vertices(poses);
+            std::vector<std::optional<ElementsGeometry::QueryBox>> posedBounds(overlay.SupportGeometry().size());
+            std::vector<std::optional<ElementsGeometry::PreparedP1Point>> pointGeometry(overlay.SupportGeometry().size());
+            auto &traffic = result->counters.traffic;
+            Setup::ForBatches<Packet>(context, capacity, [&]() -> std::optional<Packet>
+                                      {
+                if(queryCursor==result->queries.size())return {};
+                const auto hits=candidates.BorrowRow(queryCursor);
+                DNDS_check_throw_info(hits.size()!=0,"required volume query has no candidate BG leaf");
+                const auto &leaf=hits[candidateCursor++];
+                const auto query=queryCursor;
+                if(candidateCursor==hits.size()){++queryCursor;candidateCursor=0;}
+                if(leaf.owner!=tree.Rank())result->counters.sentBytes+=3*sizeof(index)+encoded[query].size();
+                ++result->counters.leafCandidates;
+                return Packet{leaf.owner,{index(query),leaf.local}}; }, [&](const auto &requests, const auto &requestRoute)
+                                      {
+            Runtime::Array<index> metadata;
+            Runtime::Array<uint8_t> points;
+            context->LocalStage([&]{
                 metadata=Runtime::BuildArrayRows<index>(requests.size(),[](size_t) { return size_t(3); },
-                    [&](size_t row,auto out) { out[0]=index(row); out[1]=requests[row].leaf;
-                        out[2]=result->queries[size_t(requests[row].query)].receiverDomain; },3);
+                    [&](size_t row,auto out) { out[0]=index(row); out[1]=requests[row].second.leaf;
+                        out[2]=result->queries[size_t(requests[row].second.query)].receiverDomain; },3);
                 points=Runtime::BuildArrayRows<uint8_t>(requests.size(),
-                    [&](size_t row) { return encoded[size_t(requests[row].query)].size(); },
-                    [&](size_t row,auto out) { const auto &text=encoded[size_t(requests[row].query)];
+                    [&](size_t row) { return encoded[size_t(requests[row].second.query)].size(); },
+                    [&](size_t row,auto out) { const auto &text=encoded[size_t(requests[row].second.query)];
                         std::copy(text.begin(),text.end(),out.begin()); }); });
-            const auto requestRoute = Runtime::SparseBatchExchange::Build(context, index(requests.size()), std::move(destinations));
-            metadata = requestRoute.Exchange(metadata);
-            // SparseBatchExchange's convenience Exchange is intentionally for
-            // fixed records. Bind its same route through the ordinary dynamic
-            // row-layout PayloadPlan for exact-coordinate byte strings.
-            const Runtime::PayloadPlan requestPayload(requestRoute.Route(), points.Layout(), Runtime::ElementSchema::Arithmetic<uint8_t>());
-            Runtime::Array<uint8_t> receivedPoints;
-            context->LocalStage([&]
-                                {
-                const auto &shape=requestPayload.DestinationLayout();
-                for (size_t row=0;row<shape.RowCount();++row)
-                    DNDS_check_throw_info(shape.RowSize(row)<=pointByteLimit,"received exact point row exceeds its byte cap");
-                receivedPoints=Runtime::Array<uint8_t>(shape); });
-            auto requestBinding = requestPayload.Bind(points, receivedPoints);
-            requestBinding.Begin().Wait();
-            points = std::move(receivedPoints);
+            TransferColumns(requestRoute.Route(), metadata, points);
             Runtime::Array<index> replyIds;
             Runtime::Array<real> replyPoints;
             context->LocalStage([&]
@@ -158,9 +206,9 @@ namespace DNDS::Geom::TreeOverset
                 replyPoints=Runtime::Array<real>(Runtime::RowLayout::Dense(metadata.RowCount(),4));
                 auto ids=replyIds.Write();
                 auto locations=replyPoints.Write();
-                MaterialBounds vertices(poses);
-                std::vector<std::optional<ElementsGeometry::QueryBox>> posedBounds(overlay.SupportGeometry().size());
-                std::vector<std::optional<ElementsGeometry::PreparedP1Point>> pointGeometry(overlay.SupportGeometry().size());
+                traffic.peakServed=std::max<uint64_t>(traffic.peakServed,metadata.RowCount());
+                traffic.peakRequests=std::max<uint64_t>(traffic.peakRequests,requests.size());
+                traffic.peakReplyBytes=std::max<uint64_t>(traffic.peakReplyBytes,responseBytes*metadata.RowCount());
                 for (int origin=0;origin<tree.Size();++origin)
                     for (index row=requestRoute.ReceiveOffsets()[size_t(origin)];row<requestRoute.ReceiveOffsets()[size_t(origin)+1];++row)
                     {
@@ -231,24 +279,15 @@ namespace DNDS::Geom::TreeOverset
             // Reverse the exact request route: one response per candidate,
             // including explicit no-donor and solid responses. Omitted rows
             // cannot be mistaken for an exhaustive negative search.
+            metadata = {};
+            points = {};
             const auto back = requestRoute.Route().Reverse();
-            Runtime::Array<index> returnedIds;
-            Runtime::Array<real> returnedPoints;
-            const Runtime::PayloadPlan idPayload(back, replyIds.Layout(), Runtime::ElementSchema::Arithmetic<index>());
-            const Runtime::PayloadPlan pointPayload(back, replyPoints.Layout(), Runtime::ElementSchema::Arithmetic<real>());
+            TransferColumns(back, replyIds, replyPoints);
             context->LocalStage([&]
                                 {
-                returnedIds=Runtime::Array<index>(idPayload.DestinationLayout());
-                returnedPoints=Runtime::Array<real>(pointPayload.DestinationLayout()); });
-            auto idBinding = idPayload.Bind(replyIds, returnedIds);
-            auto pointBinding = pointPayload.Bind(replyPoints, returnedPoints);
-            idBinding.Begin().Wait();
-            pointBinding.Begin().Wait();
-            context->LocalStage([&]
-                                {
-                const auto ids=returnedIds.Read();
-                const auto locations=returnedPoints.Read();
-                DNDS_check_throw_info(returnedIds.RowCount()==requests.size(),"incomplete volume donor replies");
+                const auto ids=replyIds.Read();
+                const auto locations=replyPoints.Read();
+                DNDS_check_throw_info(replyIds.RowCount()==requests.size() && replyPoints.RowCount()==requests.size(),"incomplete volume donor replies");
                 for (int peer=0;peer<tree.Size();++peer) if (peer!=tree.Rank())
                 {
                     result->counters.sentBytes+=back.SendRows()[size_t(peer)].size()*(6*sizeof(index)+4*sizeof(real));
@@ -258,7 +297,7 @@ namespace DNDS::Geom::TreeOverset
                 {
                     const auto answer=ids.BorrowRow(row);
                     DNDS_check_throw_info(answer[0]==index(row) && (answer[1]==0 || answer[1]==1),"mismatched volume query reply");
-                    const size_t query=size_t(requests[row].query);
+                    const size_t query=size_t(requests[row].second.query);
                     auto &output=result->locations[query];
                     if (answer[1]) output.solid=true;
                     if (answer[2]<0) continue;
@@ -278,6 +317,9 @@ namespace DNDS::Geom::TreeOverset
                         output.match.coordinateError=locations.View()(row,3);
                     }
                 }
+            }); }, traffic);
+            context->LocalStage([&]
+                                {
                 for (auto &location:result->locations)
                     if (location.solid)
                     {
@@ -290,19 +332,30 @@ namespace DNDS::Geom::TreeOverset
                     } });
             // A multi-domain consumer may need its own rank translation and one
             // return channel per directed connection.
-            for (size_t domain = 0; buildRoutes && domain <= bodies; ++domain)
+            if (buildRoutes)
             {
-                std::vector<DonorPointMatch> matches;
-                std::optional<EntitySpace> donorCells;
+                std::vector<DistributedDonorPointRoute::Input> inputs;
                 context->LocalStage([&]
                                     {
-                    for (const auto &location:result->locations) if (location.donorDomain==domain) matches.push_back(location.match);
-                    if (domain==bodies) donorCells=epoch.BackgroundCells().Cells();
-                    else if (epoch.Snapshots()[domain]) donorCells=epoch.Snapshots()[domain]->cellSpace; });
-                const auto retained = result->geometry;
-                result->routes.push_back(DistributedDonorPointRoute::Prepare(context, std::move(donorCells), std::move(matches), retained, [retained]
-                                                                             { retained->active.Validate(); }, [epoch, domain, bodies](index row)
-                                                                             { return domain == bodies ? epoch.BackgroundCells().OwnedRouteCellId(row) : epoch.Snapshots()[domain]->cells.at(size_t(row)).persistentId; }, {domain, epoch.Id(), timeId, layoutId}, true));
+                    inputs.reserve(bodies + 1);
+                    const auto retained = result->geometry;
+                    for (size_t domain = 0; domain <= bodies; ++domain)
+                    {
+                        std::optional<EntitySpace> donorCells;
+                        if (domain == bodies)
+                            donorCells = epoch.BackgroundCells().Cells();
+                        else if (epoch.Snapshots()[domain])
+                            donorCells = epoch.Snapshots()[domain]->cellSpace;
+                        inputs.push_back({std::move(donorCells), {}, retained, [retained]
+                            { retained->active.Validate(); }, [epoch, domain, bodies](index row)
+                            { return domain == bodies ? epoch.BackgroundCells().OwnedRouteCellId(row)
+                                                      : epoch.Snapshots()[domain]->cells.at(size_t(row)).persistentId; },
+                            {domain, epoch.Id(), timeId, layoutId}, false});
+                    }
+                    for (const auto &location : result->locations)
+                        if (!location.solid)
+                            inputs.at(location.donorDomain).matches.push_back(location.match); });
+                result->routes = DistributedDonorPointRoute::PrepareBatch(context, std::move(inputs));
             }
             return VolumeDonorPlan(std::move(result));
         }

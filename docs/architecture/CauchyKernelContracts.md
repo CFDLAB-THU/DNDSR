@@ -5,12 +5,21 @@ contract, not a CUDA implementation or a numerical validation receipt.
 
 ## CUDA RHS shape catalog
 
-The perfect-gas, non-species FP64 RHS uses CTA segments. Its shared private
+The perfect-gas, non-species FP64 RHS supports face threads and CTA segments. Its shared private
 numerical implementation specializes component count C=5/6/7, geometry
 dimension D=2/3 and modal count M. Valid VR shapes are M=2/5/9 in 2D and
-M=3/9/19 in 3D. M=0 is the non-VR constant/direct-gradient path; implicit P1
-VR still uses M=D and retains its VR allocations. Block size, optional input
-roles and face reduction choice do not multiply the kernel catalog.
+M=3/9/19 in 3D. M=0 is the non-VR constant/direct-gradient path. Implicit P1
+VR still uses M=D and retains its VR allocations. The host visits the concrete
+geometry publication before launch. Each geometry uses a typed instantiation
+of the same numerical body. The general flux evaluator takes the Riemann
+solver from the controls, including for unrotated Rusanov.
+
+The generated FP64 entries support blocks through 512 threads. For five
+components in 3D, M=9 or 19 and exactly 128 threads, the CTA launcher uses
+the same body with a tighter launch bound and a higher register budget.
+`FiniteVolumeRHSKernels_ModalCTA.cu` gives the staged operands a distinct
+type so that device linking preserves the point evaluator's register budget.
+Face threads and other widths continue through the generated entries.
 
 Mean/interface rows have width C, polynomial rows C*M, conservative physical
 gradients C*D and flow5 primitive gradients 5*D. Optional viscous polynomial
@@ -18,12 +27,11 @@ coefficients also have width C*M. The host wrapper validates residency, compact
 AoS row shape and selected roles once; static typed row access is used within
 the specialized numerical body. No per-element device/residency validation or
 hidden input transfer is added. Thread-mapped reduced-precision flow5 kernels
-remain separate comparison leaves; discarded FP64 mapping experiments are not
-fallbacks. Gradient construction and gradient-specific limiter kernels keep
+remain separate comparison leaves. Gradient construction and gradient-specific limiter kernels keep
 their existing runtime-dimension interfaces.
 
-`scripts/manifests/cauchy_rhs_shapes.json` is the only instantiation registry.
-The stdlib Python generator writes 24 one-kernel CUDA translation units plus a
+`scripts/manifests/cauchy_rhs_shapes.json` declares the allowed C/M/D shapes.
+The stdlib Python generator writes one CUDA unit per enabled gas shape plus a
 host switch/declarations/source index into the build tree. CMake tracks script
 and manifest changes, shares one generation target between static/shared
 libraries, and restores missing outputs. Numerical implementation changes are

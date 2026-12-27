@@ -1,7 +1,11 @@
 #include "CartesianTreeCellFixture.hpp"
+#include "CartesianGeometryCases.hpp"
 #include "../Geom/CartesianPeriodicFixture.hpp"
 #include "Cauchy/IO/OutputFields.hpp"
+#include "Cauchy/IO/CheckpointMetadata.hpp"
+#include "Cauchy/Core/Domain.hpp"
 #include "Cauchy/Config/SimulationConfig.hpp"
+#include "DNDS/Serializer/SerializerH5.hpp"
 #include <hdf5.h>
 #include <filesystem>
 #include <future>
@@ -10,6 +14,7 @@
 namespace
 {
     namespace T = CartesianTreeCellTest;
+    namespace G = CartesianGeometryTest;
     namespace P = CartesianPeriodicTest;
     namespace C = DNDS::Cauchy;
     namespace R = DNDS::Runtime;
@@ -68,17 +73,6 @@ namespace
         }
         MPI_Barrier(MPI_COMM_WORLD);
     }
-    void PaintHoles(const T::Geometry &geometry, Matrix &means)
-    {
-        for (I row = 0; row < means.rows(); ++row)
-            if (!geometry.active[size_t(row)])
-                for (I j = 0; j < means.cols(); ++j)
-                {
-                    const uint64_t bits = j == 1 ? UINT64_C(0x8000000000000000) : UINT64_C(0x7ff8000000000041) + uint64_t(j);
-                    std::memcpy(&means(row, j), &bits, sizeof(double));
-                }
-    }
-
     template <int dim>
     void Fields()
     {
@@ -90,8 +84,7 @@ namespace
             T::Backends(host, [&](const auto &plan, auto &engine, const auto &lane, int layout)
                         {
                 auto field = T::Field(plan, layout);
-                auto means = T::Means(fixture.geometry, acm);
-                PaintHoles(fixture.geometry, means);
+                auto means = G::CompactRows(T::Means(fixture.geometry, acm), plan.PreparedGeometry().CartesianNumbering());
                 T::Upload(field.CoupledField().Owned(), means, lane.Context());
                 const auto output = C::OutputFields::Submit(engine, lane, plan.Metrics(), field, plan.Equation());
                 engine.Synchronize();
@@ -103,29 +96,22 @@ namespace
                         CHECK(std::memcmp(&actual(row, j), &means(row, j), sizeof(double)) == 0);
                     if (!acm)
                     {
-                        if (!fixture.geometry.active[size_t(row)])
-                            for (I j = means.cols(); j < actual.cols(); ++j) CHECK(actual(row, j) == 0);
-                        else
-                        {
-                            const double rho = means(row, 0);
-                            const Point velocity = means.template block<1, 3>(row, 1).transpose() / rho;
-                            const double pressure = (settings.equation.gamma - 1) * (means(row, 4) - .5 * rho * velocity.squaredNorm());
-                            CHECK(actual(row, 5) == doctest::Approx(pressure).epsilon(2e-13));
-                            CHECK(actual(row, 6) == doctest::Approx(pressure / (rho * plan.Equation().Gas().gasConstant)).epsilon(2e-13));
-                            for (int d = 0; d < 3; ++d) CHECK(actual(row, 7 + d) == doctest::Approx(velocity[d]).epsilon(2e-13));
-                            CHECK(actual(row, 10) == doctest::Approx(velocity.norm() / std::sqrt(settings.equation.gamma * pressure / rho)).epsilon(2e-13));
-                        }
+                        const double rho = means(row, 0);
+                        const Point velocity = means.template block<1, 3>(row, 1).transpose() / rho;
+                        const double pressure = (settings.equation.gamma - 1) * (means(row, 4) - .5 * rho * velocity.squaredNorm());
+                        CHECK(actual(row, 5) == doctest::Approx(pressure).epsilon(2e-13));
+                        CHECK(actual(row, 6) == doctest::Approx(pressure / (rho * plan.Equation().Gas().gasConstant)).epsilon(2e-13));
+                        for (int d = 0; d < 3; ++d) CHECK(actual(row, 7 + d) == doctest::Approx(velocity[d]).epsilon(2e-13));
+                        CHECK(actual(row, 10) == doctest::Approx(velocity.norm() / std::sqrt(settings.equation.gamma * pressure / rho)).epsilon(2e-13));
                     }
                 }
                 auto changed = means;
                 bool bad = false;
-                for (I row = 0; row < means.rows(); ++row)
-                    if (fixture.geometry.active[size_t(row)])
-                    {
-                        changed(row, 0) = T::Poison;
-                        bad = true;
-                        break;
-                    }
+                if (means.rows())
+                {
+                    changed(0, 0) = T::Poison;
+                    bad = true;
+                }
                 T::Upload(field.CoupledField().Owned(), changed, lane.Context());
                 const auto invalid = C::OutputFields::Submit(engine, lane, plan.Metrics(), field, plan.Equation());
                 engine.Synchronize();
@@ -152,12 +138,13 @@ namespace
         auto residual = C::EquationDofOperations::NewVector(state);
         auto reconstruction = plan.BuildReconstructionState(state);
         auto workspace = plan.BuildWorkspace(state, {}, C::FiniteVolume::WorkspaceOptions(C::FiniteVolume::RHSKernelPolicy::Auto, true));
-        T::Upload(state.CoupledField().Owned(), means, execution.ComputeStream().Context());
+        const auto compact = G::CompactRows(means, plan.PreparedGeometry().CartesianNumbering());
+        T::Upload(state.CoupledField().Owned(), compact, execution.ComputeStream().Context());
         T::Upload(state.CoupledField().Ghost(), Matrix::Constant(state.CoupledField().Ghost().RowCount(), means.cols(), T::Poison), execution.ComputeStream().Context());
         plan.Execute(state, *reconstruction, *workspace, execution, C::FiniteVolumeEvaluation::Spatial(residual, .375));
         auto result = plan.PrepareVisualization(state, *reconstruction, *workspace, .375, 0, {});
         // Capture must be detached from numerical values as well as lifetime.
-        T::Upload(state.CoupledField().Owned(), Matrix::Constant(means.rows(), means.cols(), 99), execution.ComputeStream().Context());
+        T::Upload(state.CoupledField().Owned(), Matrix::Constant(compact.rows(), compact.cols(), 99), execution.ComputeStream().Context());
         return result;
     }
 
@@ -190,7 +177,6 @@ namespace
                                                                            double(face.zone), pressure});
                             }
                     }
-                    PaintHoles(fixture.geometry, means);
                     prepared.emplace(Capture(C::PreparedDomainGeometry(fixture.space, fixture.mask), settings, means, device));
                     CHECK(T::Global(fixture.geometry.parentOneWalls) > 0);
                     CHECK(T::Global(fixture.geometry.splitWalls) > 0);
@@ -357,9 +343,166 @@ namespace
             Remove(prefix);
         }
     }
+
+    void CompactCheckpointStatistics()
+    {
+        T::Fixture<2> first(true, T::Solid::Low, 0, true, false, 2, T::D::SfcOrdering::Morton);
+        T::Fixture<2> second(true, T::Solid::Low, 0, true, false, 2, T::D::SfcOrdering::Hilbert);
+        auto settings = T::Settings(first.geometry, false, true);
+        settings.mesh.kind = "cartesian";
+        settings.statistics.enabled = true;
+        settings.statistics.timeScale = .01;
+        settings.visualizationSharedMesh = false;
+        C::TimeSettings time;
+        time.method = "ssprk3";
+        C::Domain source("compact", C::PreparedDomainGeometry(first.space, first.mask), settings, time);
+        C::Domain target("compact", C::PreparedDomainGeometry(second.space, second.mask), settings, time);
+        auto initial = T::Read(source.Dofs().CoupledField().Owned());
+        const auto &sourceNumbering = source.Discretization().PreparedGeometry().CartesianNumbering();
+        for (I cell = 0; cell < initial.rows(); ++cell)
+        {
+            const auto &point = first.geometry.physical.centers[size_t(sourceNumbering.CellToLeaf(cell))];
+            initial.row(cell) = T::State(point, false, 0, false, true).transpose();
+        }
+        T::Upload(source.Dofs().CoupledField().Owned(), initial, {source.Discretization().Device(), nullptr});
+        REQUIRE(source.Advance(.00001).accepted);
+        const auto path = Prefix() + ".h5";
+        source.WriteCheckpoint(path, C::Json::object(), true);
+        {
+            auto reader = std::make_shared<DNDS::Serializer::SerializerH5>(DNDS::MPIInfo(MPI_COMM_WORLD));
+            reader->OpenFile(path, true);
+            std::string encoded;
+            reader->ReadString("metadata_json", encoded);
+            CHECK(C::Json::parse(encoded).at("cartesian_field_rows") == "compact_morton_v1");
+            const auto entries = reader->ListCurrentPath();
+            CHECK(entries.count("cartesian_tree"));
+            CHECK(entries.count("cartesian_solid"));
+            const auto stored = C::CheckpointMetadata::StoredRows(reader, "cell_ids");
+            const auto active = T::Global(I(initial.rows()));
+            CHECK(stored == active);
+            CHECK(stored < T::Global(first.geometry.physical.owned));
+            reader->CloseFile();
+        }
+        target.ReadCheckpoint(path, C::Json::object());
+        const auto before = T::Read(source.Dofs().CoupledField().Owned());
+        const auto after = T::Read(target.Dofs().CoupledField().Owned());
+        const auto sourceStats = source.ReadStatistics(), targetStats = target.ReadStatistics();
+        REQUIRE(sourceStats);
+        REQUIRE(targetStats);
+        CHECK(sourceStats->metadata.at("volume").at("samples") == 1);
+        CHECK(targetStats->metadata.at("volume") == sourceStats->metadata.at("volume"));
+        const auto saved = sourceStats->cells.Read();
+        std::vector<double> local;
+        for (I cell = 0; cell < before.rows(); ++cell)
+        {
+            const auto &point = first.geometry.physical.centers[size_t(sourceNumbering.CellToLeaf(cell))];
+            local.insert(local.end(), {point[0], point[1], before(cell, 0), saved.View()(cell, 0)});
+        }
+        const auto expected = Gather(local);
+        const auto &targetNumbering = target.Discretization().PreparedGeometry().CartesianNumbering();
+        const auto restored = targetStats->cells.Read();
+        for (I cell = 0; cell < after.rows(); ++cell)
+        {
+            const auto &point = second.geometry.physical.centers[size_t(targetNumbering.CellToLeaf(cell))];
+            size_t match = expected.size();
+            for (size_t i = 0; i < expected.size(); i += 4)
+                if (std::abs(expected[i] - point[0]) < 1e-12 && std::abs(expected[i + 1] - point[1]) < 1e-12)
+                    match = i;
+            REQUIRE(match < expected.size());
+            CHECK(after(cell, 0) == doctest::Approx(expected[match + 2]).epsilon(2e-12));
+            CHECK(restored.View()(cell, 0) == doctest::Approx(expected[match + 3]).epsilon(2e-12));
+        }
+        const auto prefix = Prefix();
+        target.WriteVisualization(prefix, 0);
+        const auto points = Dataset<double>(prefix + ".vtkhdf", "Points", H5T_NATIVE_DOUBLE);
+        const auto holes = Dataset<uint8_t>(prefix + ".vtkhdf", "CellData/Hole", H5T_NATIVE_UCHAR);
+        const auto pressure = Dataset<double>(prefix + ".vtkhdf", "CellData/mean_p", H5T_NATIVE_DOUBLE);
+        REQUIRE(points.size() == holes.size() * 12);
+        REQUIRE(pressure.size() == holes.size());
+        for (size_t row = 0; row < holes.size(); ++row)
+        {
+            if (holes[row])
+            {
+                CHECK(std::isnan(pressure[row]));
+                continue;
+            }
+            double x = 0, y = 0;
+            for (size_t vertex = 0; vertex < 4; ++vertex)
+            {
+                x += points[row * 12 + vertex * 3] / 4;
+                y += points[row * 12 + vertex * 3 + 1] / 4;
+            }
+            size_t match = expected.size();
+            for (size_t i = 0; i < expected.size(); i += 4)
+                if (std::abs(expected[i] - x) < 1e-12 && std::abs(expected[i + 1] - y) < 1e-12)
+                    match = i;
+            REQUIRE(match < expected.size());
+            CHECK(pressure[row] == doctest::Approx(expected[match + 3]).epsilon(2e-12));
+        }
+        Remove(prefix);
+        MPI_Barrier(MPI_COMM_WORLD);
+        if (DNDS::MPIInfo(MPI_COMM_WORLD).rank == 0)
+            std::filesystem::remove(path);
+        MPI_Barrier(MPI_COMM_WORLD);
+    }
+
+    void CompactInternalCheckpoint()
+    {
+        T::Fixture<2> fixture(true, T::Solid::Low, 0, true, false, 2);
+        auto settings = T::Settings(fixture.geometry, false, true);
+        settings.mesh.kind = "cartesian";
+        settings.implicit.iterations = settings.implicit.minIterations = 3;
+        settings.implicit.relativeTolerance = 1;
+        settings.statistics.enabled = true;
+        settings.statistics.timeScale = .01;
+        C::TimeSettings time;
+        time.method = "bdf2";
+        C::Domain direct("compact-internal", C::PreparedDomainGeometry(fixture.space, fixture.mask), settings, time);
+        C::Domain resumed("compact-internal", C::PreparedDomainGeometry(fixture.space, fixture.mask), settings, time);
+        C::OutputSettings output;
+        output.implicit.exactCheckpoint = true;
+        const C::Json config{{"test", "compact internal"}, {"output", output}};
+        const auto path = Prefix() + ".h5";
+        bool written = false;
+        direct.SetQuiescentObserver([&](const C::NonlinearSolveState &cursor)
+                                    {
+            if (!written && !cursor.terminal)
+            {
+                direct.WriteInternalCheckpoint(path, config, cursor);
+                written = true;
+            } });
+        REQUIRE(direct.Advance(.00001).accepted);
+        REQUIRE(written);
+        resumed.ReadCheckpoint(path, config);
+        REQUIRE(resumed.Advance(.00001).accepted);
+        const auto a = T::Read(direct.Dofs().CoupledField().Owned());
+        const auto b = T::Read(resumed.Dofs().CoupledField().Owned());
+        REQUIRE(a.rows() == b.rows());
+        REQUIRE(a.cols() == b.cols());
+        for (I row = 0; row < a.rows(); ++row)
+            for (I column = 0; column < a.cols(); ++column)
+                CHECK(a(row, column) == doctest::Approx(b(row, column)).epsilon(2e-12).scale(1));
+        REQUIRE(direct.ReadStatistics());
+        REQUIRE(resumed.ReadStatistics());
+        CHECK(direct.ReadStatistics()->metadata.at("volume") == resumed.ReadStatistics()->metadata.at("volume"));
+        MPI_Barrier(MPI_COMM_WORLD);
+        if (DNDS::MPIInfo(MPI_COMM_WORLD).rank == 0)
+            std::filesystem::remove(path);
+        MPI_Barrier(MPI_COMM_WORLD);
+    }
 }
 
-TEST_CASE("Cartesian output fields skip hole physics while retaining raw payloads on CPU and CUDA")
+TEST_CASE("Cartesian compact checkpoint and statistics survive a changed tree ordering")
+{
+    CompactCheckpointStatistics();
+}
+
+TEST_CASE("Cartesian compact exact internal checkpoint resumes its nonlinear solve")
+{
+    CompactInternalCheckpoint();
+}
+
+TEST_CASE("Cartesian output fields evaluate compact active rows on CPU and CUDA")
 {
     Fields<2>();
     Fields<3>();

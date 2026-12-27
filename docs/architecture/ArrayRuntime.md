@@ -230,6 +230,28 @@ leases are unnecessary for this owned/ghost pattern and remain deferred.
 
 ## MPI routing and payloads
 
+For several meshes with precomputed row lists, use
+`RowTransferPlan::KnownGroups`. All control ranks pass the same ordered
+slots. A nonmember supplies a null context and no lanes. A member supplies
+every lane, including any empty send and receive lists. Peer numbers always
+refer to the mesh communicator. After membership admission the controller
+posts the count exchanges on the member groups before waiting for them.
+The caller must preserve the meaning and order of rows within each lane.
+
+`FixedBindingBatch::Prepare` compiles independent, non-reducing arithmetic
+bindings for uniform logical widths. The two physical layouts can differ.
+Supply the same route and channel sequence on each member, hold the arrays
+and routes stable and exclude concurrent tag reservations on these contexts
+during setup. Shared context aliases use a common MPI tag namespace. Native
+providers must support local binding compilation. The result retains the
+payload state. Preparation sends no numerical values. A failed batch
+releases its tag reservations. `DofHalo::FromPrepared` checks the route,
+layout and storage identity before adopting a binding.
+
+Use the scalar payload API for ragged records, reduction transfers or
+explicit tag selection. Grouping the admission of fixed layouts does not
+start any payloads. Schedule their transfer and completion separately.
+
 All plan setup, binding and `Begin` calls are collective on the route
 communicator and must be called in the same order. Structural orchestration is
 serialized; this is not a multi-threaded distributed lock manager. By default

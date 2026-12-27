@@ -7,11 +7,13 @@ Historical case results and earlier capability limits are retained in the [imple
 The public FV preparation, sparse matrix, evaluated action and linear-solver
 entry points share one schedule. Their leaf requests use typed numerical
 stencils for stored unstructured geometry and arithmetic Cartesian geometry.
-Legacy unstructured aliases remain available. Cartesian field numbering still
-includes solid cells, while the numerical stencil has empty hole incidence
-rows and no active-to-hole neighbor columns.
+Legacy unstructured aliases remain available. The
+[Cartesian field space](CartesianDomain.md#numerical-rows-and-material-leaves)
+omits stationary solid holes. The numerical stencil excludes active-to-hole
+columns. A retained interval row that is inactive at a given stage has no
+numerical incidence at that stage.
 
-Every prepared hole diagonal is identity, independently of component selection,
+Every retained inactive diagonal is identity, independently of component selection,
 physical mass or pseudo-time. Preparation checks activity before reading those
 physical inputs. Frozen state/EOS/signal buffers initialize inactive owned and
 ghost entries neutrally without evaluating them. Thus a matrix action returns
@@ -35,28 +37,29 @@ Apply/Jacobi/SGS orchestration remains shared. Geometry owners and immutable
 numerical snapshots stay alive through asynchronous completion and may outlive
 the FV owner that created them.
 
-The Cartesian library profile here is stationary, nonperiodic Euclidean P0
-ACM/perfect-gas flow with physical solids. These operators alone do not admit
-Cartesian Domain evolution. Higher reconstruction, viscous/RANS and source
-coupling, disconnected pressure components, pMG and output/restart require
-their separate integration. In particular, the existing unstructured RANS
-source-Jacobian path is not a Cartesian source adapter.
+The geometry adapter supplies row and face data. The
+[Cartesian domain](CartesianDomain.md) and
+[immersed wall](CartesianImmersedWall.md#scope) profiles specify the
+admitted equations, reconstruction and execution modes. In particular,
+[projected ACM traces](CauchyIteration.md#projected-immersed-traces) use
+CPU sampling and fitting.
 
 ## Nonlinear submission and observation
 
-The finest single-stage spatial operator submits reconstruction, flux, source,
-defect assembly, the local norm and the domain sum. The controller receives a
-pending publication. At the stopping decision it observes the scalar results
-and publishes the spatial diagnostics. The domain owns one reduction
-communicator. The native and Python group policies call `ObserveAll`
-(`observe_all()` in Python). It submits every local domain's norm before it
-observes the first one. The pressure datum shared across connected ACM
-domains is projected after all corrections and observations for that iteration,
-before iteration checkpoint publication. DITR submits the stopping residual and each active continuity
-norm before reading any of them. The endpoint rate can remain queued across
-residual assembly. The intermediate stage and endpoint share FV scratch, so the first
-publication precedes its reuse. A discarded publication retires its prefix
-before releasing its arrays and session leases.
+The native and Python group policies call `ObserveAll` (`observe_all()` in
+Python). In a simulation the controller requests a fresh spatial residual
+for each single-stage solve. DITR already has the two refreshed rates.
+Each local session fills its norm slots, including the DITR stopping
+residual and any stage continuity checks. `SpatialBatch::CombineResiduals`
+combines the contributions before sessions observe the results and publish
+diagnostics. Control ranks with no local domains join the same round.
+Standalone sessions can submit and observe their own reductions.
+
+The pressure datum shared across connected ACM domains is projected after
+all corrections and observations for that iteration, before iteration
+checkpoint publication. When two stages share FV scratch, the first
+publication precedes its reuse. A discarded publication retires its
+prefix before releasing its arrays and session leases.
 
 With `execution.nonlinearReduction="mpi"`, CUDA stages only the scalar vector
 to host for ordinary MPI. MPI progress follows the controller-thread transport
@@ -345,7 +348,7 @@ Cantera auxiliary and RHS passes acquire worker contexts sequentially. Aux
 publication releases its worker before the RHS evaluator acquires one; this
 supports a pool with a single context without copying/recreating Cantera state.
 
-## Time-method revision in progress
+## Time methods and nonlinear policies
 
 `Solver/TimeIntegration` now exposes normalized `TimeEquationCoefficients`,
 variable-step `BDFCoefficients`, Euler-compatible `DIRKTableau` and the
@@ -360,18 +363,16 @@ caches. The caller owns the endpoint trial. `Begin` evaluates the initial RHS
 and uses it for the two initial rate guesses. The external controller prepares
 coupledStage 0 (intermediate), applies one correction or spatial V-cycle, and
 completes it by refreshing that RHS. It then does the same for coupledStage 1
-(endpoint). `AssembleStoppingResidual` produces `I+H` after both updates. It
-does not test convergence or perform a solve. The controller owns stopping and
-CFL progression; a prepared `resOther` and the other stage/rate must remain
-unchanged throughout each correction, including its FAS recursion.
-`NonlinearDetail::Iterate` accepts an explicit residual-observation order:
-ordinary stage solves retain before-update observation, while a DITR problem
-can request observation after its two coupled updates. Both use the same norm,
-reference, CFL and cap policy. Round zero evaluates both stage rates at their
-own times and tests the combined stopping residual before any correction.
+(endpoint). `AssembleStoppingResidual` produces `I+H` on common support.
+See [moving wall stage rates](DITR.md#moving-wall-stage-rates) for the
+extension and separate residuals needed on different supports. The
+controller owns stopping and CFL progression. A prepared `resOther` and
+the other stage and rate must remain unchanged throughout each correction,
+including its FAS recursion. Round zero evaluates both stage rates at their
+own times and tests the stopping residual before any correction.
 
-That choice is now prepared through `UpdatePolicyRegistry`, not selected by an
-outer orchestration branch. `singleStageImplicit` invokes exactly one update
+`UpdatePolicyRegistry` selects the observation order at setup.
+`singleStageImplicit` invokes exactly one update
 with before-update residual observation. `ditrSequential2Stage` invokes the
 method-owned intermediate and endpoint updates in that order, then observes DITR's
 combined stopping residual. A descriptor records the stage-group size,
@@ -384,12 +385,11 @@ the already validated time method/configuration.
 
 The registry is a setup-time extension point. A focused test registers another
 compatible one-stage policy without modifying `NonlinearSolver` or `Domain` and
-rejects the same policy under a two-stage DITR requirement. p-FAS smoothers do
-not resolve or nest the finest policy: they continue to call bounded
-`CorrectOnce` operations inside a cycle. The finest p-FAS `ApplyCycle` is a
-correction provider invoked by the same prepared update policy as a
-non-multigrid correction. Standalone pMG uses a one-domain solve group for its
-operator/Python facade.
+rejects the same policy under a two-stage DITR requirement. The finest policy
+requests a correction. A p-FAS cycle supplies bounded smoother requests without
+recursively entering that policy. In a multidomain simulation the controller
+groups the ready smoothers at each level. The standalone operator and Python
+facade use `ApplyCycle` with `CorrectOnce` in a one-domain solve group.
 
 Production one-domain and multi-domain stepping share `Simulation::Advance`.
 `StateTimeStepper::BeginStep` initializes the selected method; `PrepareGroup`
@@ -399,9 +399,8 @@ group. Simulation prepares domain sessions and dispatches once through
 of domain sweeps. Each DITR slot has its own packets and frozen route caches.
 Asynchronous refresh publications retain actual packet/receiver
 owners, not raw `Domain*` or interface-facade pointers. Standalone
-`Domain::PrepareStep` also uses this group protocol. Completion of every nested
-per-evaluation refresh and queued overlap remains in the active source audit;
-DITR interstage compute overlap is deferred.
+`Domain::PrepareStep` also uses this group protocol. The endpoint depends
+on the completed midpoint rate, so the two stage corrections run in order.
 
 Queued interface readiness is expressed through a completion event and compute
 stream dependency. Compute workers never poll MPI. Ordinary MPI requests still
@@ -444,19 +443,69 @@ rate refreshes. The group agrees restored cursors once at entry and termination
 each round. These algorithmic agreements remain enabled independently of
 optional diagnostic checks.
 
+### Independent linear preparation
+
+At initialization and redistribution,
+[`DomainInitialization::BindImplicit`](../../src/Cauchy/Core/Domain_ImplicitStep.cpp)
+reserves two slots per domain. The first holds the endpoint solver.
+Fixed-support DITR uses the second for the midpoint, with separate means
+and reconstruction bindings. Nonmembers leave slots empty. A member with
+zero owned cells still participates. Moving IBM binds the midpoint once
+stage geometry is available and can allocate a separate FV workspace
+when the independent rows change.
+
+[`NonlinearPreparation::Build`](../../src/Cauchy/Implicit/NonlinearSolver.cpp)
+checks membership, equation layout and solver controls, then coordinates
+Cartesian pseudo-time smoothing and validates the initial means. Each
+pass exchanges only the slots that need another sweep.
+It leaves combined `rankLocal` matrices for the coupled graph setup.
+For independent systems,
+[`LinearPreparation::Build`](../../src/Cauchy/Implicit/LinearSolver.cpp)
+checks rank order, equation bindings, tolerances, diagonal mode and
+reduction backend before allocating solver work vectors. It visits the
+actual matrix inputs, including GMRES vectors and any Jacobi, SGS or
+repeated ILU scratch used for neighbor reads. `SpatialPreparation::BindHalos`
+binds their physical fields across slots. Each solve exchanges current
+values and retains its own matrix and stopping decision.
+
+Coordinated solves combine ready scalar products through the linear
+controller and include optional finite checks in the same admission.
+Standalone solvers bind their own reduction tables. The polynomial
+hierarchy groups the coarse FV plans by domain and level, then prepares
+their workspaces and smoothers. CUDA polynomial multigrid is restricted
+to a single domain.
+
 ### Multidomain correction
 
-Multidomain simulations require CPU execution on every domain. The root
-setting `linearCoupling` defaults to `auto`. It selects `rankLocal` for a
+Every steady or implicit multidomain simulation uses one linear schedule
+per level. This applies to shared, overlapping and disjoint rank groups.
+Resolution compares the effective `implicit.linear`, `implicit.sgs`,
+`implicit.ilu`, `diagonal` and `jacobianAction` settings after profiles,
+defaults, overrides and CLI patches. Independent matrices may choose their
+own `linear.matrixStorage`. Active polynomial hierarchies must agree on
+depth, cycle count, finest iteration budget, coarse residual reuse,
+effective smoothing counts and each level's solver settings. A coarse
+level may differ from the fine level. Explicit and
+inherited values are equivalent when they resolve to the same schedule.
+
+The root setting `linearCoupling` defaults to `auto`. It selects `rankLocal` for a
 connected system with a common equation and schema, assembled
-block ILU, SGS or Jacobi, a supported implicit policy and common linear
+block Jacobi, CPU ILU or SGS, or CUDA AmgX, a supported implicit policy and common linear
 controls. Surface interfaces must refresh at `nonlinearIteration` cadence.
-TreeOverset refreshes at that cadence automatically. Single-domain, uncoupled
-and incompatible configurations resolve to `perDomain`. Read the concrete
-choice in the resolved root. Explicit `rankLocal` rejects incompatible inputs.
-Use explicit `perDomain` to reproduce independent corrections or to request
+TreeOverset refreshes at that cadence automatically. A schedule mismatch
+fails during configuration, before coupling selection. With a valid schedule,
+single-domain, uncoupled and otherwise incompatible configurations resolve
+to `perDomain`. Explicit `rankLocal` rejects incompatible inputs.
+Use explicit `perDomain` for independent corrections or to request
 mid-solve redistribution. Ownership stays fixed during a rank-local solve.
-Apply a live change to the iteration cap or linear tolerances on all domains.
+
+Change the linear iteration cap and tolerances in one live patch covering
+all domains. The C++ equivalent is the vector overload of
+`Simulation::ApplyLiveImplicitSettings`, in configuration order. An
+inherited coarse limit follows the new value. A pinned limit remains
+fixed. If the resulting level controls disagree, the request is rejected
+before publication. Both the rank-local graph and a shared polynomial
+cycle need a common nonlinear iteration cap.
 
 The single-stage policy observes all residuals before correcting. In
 `rankLocal` mode each domain writes its ordinary blocks directly through
@@ -465,6 +514,38 @@ diagonal and a donor block for each flux sample, accumulated into one slot
 per donor cell. The approximate Jacobian uses cell means and frozen face
 signals. The nonlinear flux still receives the reconstructed trace. Held
 rows supply their physical means and impose zero increments.
+
+The [correction controller](../../src/Cauchy/Implicit/CorrectionBatch.cpp)
+orders four operations around the common linear solve.
+
+1. Resolve which DITR cached rates need fresh auxiliary quantities. A
+   receiver that invalidates its packet requires all members of its domain
+   to serve the mean and, where needed, gradient exchange. A rank with
+   no cells can still be a member. A nonmember has no such exchange.
+2. Collect the local pseudo-time forecasts. Sum limited-cell counts and
+   take alpha minima in separate arrays indexed by the simulation domain
+   number. Missing and held slots contribute zero counts and unit minima.
+   Apply each domain's own decision before gathering the linear RHS.
+3. After the common solve, scatter increments into private candidates.
+   Apply wall constraints, combine increment statistics and project a
+   free, disconnected pressure datum when present. Connected pressure
+   components retain their separate group projection.
+4. Validate all candidates before publishing any mean. A control-only rank
+   participates in admission and has no domain callback or CUDA workspace.
+   The same protocol handles both stage slots and ordinary implicit updates.
+
+The independent `perDomain` providers have separate solver workspaces,
+matrices, residual histories, stopping decisions and reports. For any number of simulation domains,
+[the independent controller](CauchyIteration.md#independent-implicit-matrices)
+also uses the common forecast, trial and publication protocol. It batches
+ready actions from the separate systems, including smoothers on
+[polynomial hierarchies](CauchyIteration.md#polynomial-hierarchies).
+The group prepares component widths once. Every level using mean-state GMRES
+scaling reduces fresh partials before its smoother consumes them. Coarse
+positivity forecasts use the resolved smoother mode and the coarse-level
+opt-in. Inactive slots contribute the appropriate identity.
+Only `rankLocal` inserts the
+interface blocks into a combined matrix.
 
 The block width includes the turbulence variables and independent species.
 ACM differentiates its numerical flux across the complete state. Compressible
@@ -498,6 +579,25 @@ All three use the same distributed operator and persistent halo, including
 ranks with zero rows. The zero-start first sweep has zero remote increments.
 Use at least two sweeps for off-rank increments to influence the correction.
 Linear reports on participating domains refer to the same solve.
+
+For stationary CUDA coupling the same graph binds a device gather,
+domain row and block-slot maps, interface accumulation and an increment
+scatter. An active local donor occupies an ordinary owned column.
+Off-rank columns use a common halo for the local domains. The assembled
+block Jacobi and AmgX iterations both apply the full directed matrix
+when forming a defect. The AmgX cycle acts on the owned principal block.
+Keep two or more outer corrections when remote increments matter.
+
+AmgX aggregation uses geometric strengths. Ordinary faces contribute
+area divided by center separation. For a receiver face distribute its
+area over donor samples in proportion to absolute quadrature weight.
+Sum repeated hits on each donor. For local pairs divide by the mean of
+the two volume-based lengths and use the larger directional strength
+in both directions. A missing physical reverse block gets a structural
+zero. For a remote donor use the receiver length and retain the directed
+halo entry. The signed physical flux weights are unchanged. Reusing the
+graph across nonlinear iterations still requires refreshing the matrix
+values. Held increments are projected out after a local correction.
 
 Nonlinear, linear and pMG sessions are move-only. Their mutable implementations
 reserve an operation-level exclusion ticket, outside numerical loops. The finest
@@ -850,6 +950,25 @@ time coefficient, giving `resOther_c = resOther_f + alpha*(F_f-F_c)` directly.
 The full time coefficient remains in every smoother and finest norm. The
 separate DITR coupledStage cycles freeze their current resOther independently;
 no temporal coarsening or nested stage-convergence loop is introduced.
+
+### Simulation preflight policy
+
+The production configuration resolves optional agreement from the complete
+domain list. An omitted `implicit.collectiveChecks` selects local checks by
+default. An explicitly requested `execution.transferPreflight="collective"`
+or `execution.haloFreshnessChecks=true` enables agreement when the master
+is omitted. An explicit master value wins. Profiles, defaults, domain
+overrides and CLI patches keep their normal precedence. Resolved inputs
+contain the master value, so reading an expanded configuration preserves
+its choice. An old expanded input with the master enabled stays checked.
+
+The run manifest records the effective `preflight.localBatchAgreement` and
+`preflight.transferBatchAgreement` flags. A shared operation adopts the
+strongest request across configured members. Control-only ranks therefore
+make the same decision as numerical ranks. Raw C++ library construction
+and general Runtime bindings retain their checked defaults. A driver that
+expects to recover from rank-asymmetric invalid input must request
+collective checks before starting an operation.
 
 `implicit.collectiveChecks` also controls the optional agreement around local
 cycle algebra, identity copies, and repeated nonlinear/linear entry checks.
@@ -1713,12 +1832,17 @@ tickets. No time coefficient or history formula is duplicated in orchestration;
 a trial becomes committable only after its final group completes. Steady BDF1
 is `BeginStep(..., steady=true)`, with zero physical mass and source.
 
-Round zero refreshes the physical RHS at the midpoint and endpoint stage times and checks the coupled residual without correcting either state or growing CFL. Each subsequent DITR iteration applies the midpoint correction and then the endpoint correction. Each stage refreshes its rate. The policy observes the method-provided `I+H` residual after both updates and reports one iteration using the common CFL and convergence controls.
+Round zero refreshes the physical RHS at the midpoint and endpoint stage
+times and checks the coupled residual without correcting either state or
+growing CFL. Each subsequent DITR iteration applies the midpoint correction
+and then the endpoint correction. Each stage refreshes its rate. The policy
+observes the stopping residual after both updates and reports one iteration
+using the common CFL and convergence controls.
 
 `time.ditr.variant` selects `U2R2` (default) or `U2R1` for reaction-dominated
 stepping. Fraction and theta default to .55 and .9146. See [DITR](DITR.md) for
 its equations, state ownership and callback contracts. `LastCoupledTargetRatio`
-combines the component result on I+H with any independent stage continuity
+combines the component result with any independent stage continuity
 ratios, taking their maximum. A ratio at most one passes the residual
 criterion; the reconstruction criterion may also be required. A cap accepted
 by the default policy retains `converged=false`.
@@ -1748,7 +1872,10 @@ For `numerics.positivity`, the implicit path uses Euler's RHS compression or
 dTau compression, relaxed delta compression and final flow5 increment repair.
 Convergence always uses the uncompressed defect. Reconstruction quadrature PP
 now uses the Euler rule by default (explicit Segment compatibility remains).
-Physical-dt PP remains phase work. This is not yet the full PP suite.
+For a transient physical-step forecast,
+[`PhysicalStepCoordinator`](../../src/Cauchy/Core/Domain_TimeStep.cpp)
+prepares mean residuals, reduces each domain's limiting factors and counts,
+applies growth caps and selects the smallest permitted step.
 
 `implicit.positivity.rhsFPPReduction` selects Euler's `cell` (default),
 `minimumLimited` (`MIN_IF_NOT_ONE`) or `minimumAll` (`MIN_ALL`) policy. Select
@@ -1759,8 +1886,7 @@ only global modes allocate one reusable owned scalar alpha array and perform
 a second application pass. The two existing count/min statistics reductions
 also validate statistics and scope agreement, without an extra collective.
 No RHS statistics reduction is needed when PP/RHS compression is disabled.
-This scope applies to RHS/dTau only, not an invented global increment limiter.
-Physical-dt PP remains separate phase work.
+This scope applies only to RHS/dTau compression.
 
 Corrections are computed into separate candidate storage, then admissibility
 is agreed before any trial-state write. This required safety agreement remains
@@ -1993,7 +2119,10 @@ algorithm is introduced. A finite correction-capped report is
 unconverged; the time orchestrator retains the Euler default acceptance policy
 unless rejection is explicitly requested.
 
-The configured Domain frontend uses equation-aware stage operators. Supported CPU and CUDA spatial routes are listed in the [kernel dispatch catalog](CauchyDispatch.md).
+The [stage and step controllers](CauchyIteration.md#step-and-stage-dispatch)
+give equation-aware operators a `LocalCompute` lane for explicit updates
+and own blend and step-size reductions. Supported CPU and CUDA spatial
+routes are listed in the [kernel dispatch catalog](CauchyDispatch.md).
 
 ### Equation-state thermal and species PP
 

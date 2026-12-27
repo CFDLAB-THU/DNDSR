@@ -93,6 +93,7 @@ namespace DNDS::Cauchy
             scope.output.boundaryMomentum = scope.boundaryMomentum->View<R::FixedRows<3>>();
         }
         diagnostics.Merge(fixedFlowRHS->ApplyFluxBorrowedFatal(input, scope.output, region, time));
+        faceFallbacks = {diagnostics.FaceFallbacks(), 0};
     }
     void FiniteVolume::Workspace::ApplyRHS(const EquationDofs &state, EquationDofs &result, CFV::ReconstructionRegion region,
                                            PointEvaluator &evaluator, real time,
@@ -265,7 +266,7 @@ namespace DNDS::Cauchy
         request.incoming = incoming;
         std::optional<R::Array<real>::ReadLease> shield;
         if (this->incoming)
-            if (const auto *buffer = this->incoming->InterfaceShield(owner->stencil.quadratureBoundaryValues))
+            if (const auto buffer = this->incoming->InterfaceShield(owner->stencil.quadratureBoundaryValues))
             {
                 shield.emplace(buffer->Read());
                 request.interfaceShield = shield->View<R::UniformTableRows>();

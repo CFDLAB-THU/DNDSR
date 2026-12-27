@@ -45,7 +45,21 @@ namespace DNDS::Cauchy
         static std::unique_ptr<PreparedGeometryRedistribution> Prepare(
             const PreparedDomainGeometry &, const DomainRedistributionInput &,
             int ghostLayers, std::shared_ptr<Runtime::CommunicationContext>);
+        struct Request
+        {
+            const PreparedDomainGeometry &source;
+            const DomainRedistributionInput &input;
+            int ghostLayers;
+            std::shared_ptr<Runtime::CommunicationContext> domain;
+        };
+        /// Submit all local geometry requests in the configured domain
+        /// order. Omit nonmembers. One transaction pins the resulting parent
+        /// routes through numerical setup and publishes all handles together.
+        static std::unique_ptr<PreparedGeometryRedistribution> PrepareBatch(
+            const std::shared_ptr<Runtime::CommunicationContext> &control,
+            const std::vector<std::optional<Request>> &requests);
         CFV::DerivedDataTransfer &Transfer() const;
+        CFV::DerivedDataTransfer &Transfer(size_t slot) const;
         void Publish();
     };
 }

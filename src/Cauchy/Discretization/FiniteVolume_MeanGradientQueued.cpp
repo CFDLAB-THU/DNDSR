@@ -137,7 +137,7 @@ namespace DNDS::Cauchy
             {
             CPU::BoundaryTraceRequestT<std::decay_t<decltype(stencil)>> request;
             request.stencil = stencil;
-            request.faces = pin->faces.View<R::FixedRows<1>>();
+            request.faces = pin->faces.View<R::FixedRows<1, 1>>();
             request.centers = true;
             request.repairRANS = false;
             request.means = {means.data(), index(means.size())};

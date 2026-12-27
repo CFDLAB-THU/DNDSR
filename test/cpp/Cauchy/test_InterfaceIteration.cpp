@@ -2,9 +2,11 @@
 #include "doctest.h"
 #include "UnsafeMathComparison.hpp"
 #include "Cauchy/Core/DomainPlacement.hpp"
+#include "Cauchy/Core/OperatorSchedule.hpp"
 #include "Cauchy/Implicit/NonlinearSolve.hpp"
 #include "Cauchy/Physics/PhysicsResources.hpp"
 #include "DNDS/Runtime/Communication/RowTransfer.hpp"
+#include "DNDS/Runtime/Communication/TransferProvider.hpp"
 #include "DNDS/Runtime/Execution/EagerArray.hpp"
 #include "DNDS/MPI/CollectiveStage.hpp"
 #include <array>
@@ -126,21 +128,16 @@ TEST_CASE("Production single-stage policy preserves frozen/updated traces and re
                     for (const auto domain : localDomains)
                     {
                         C::NonlinearProblem problem;
+                        problem.localEvaluation = true;
                         problem.evaluate = [&]
                         {
-                            exchange.Finish();
                             CHECK(exchange.published);
                             const auto packet = exchange.packet.Read();
                             for (I iDomain = 0; iDomain < 2; ++iDomain)
                                 CHECK(CauchyTest::EqualWithUnsafeMath(packet.View()(iDomain, 0), donors[size_t(iDomain)]));
                         };
-                        problem.measure = [&, domain](auto &norms)
-                        {
-                            // Domain norms use the subset, not the simulation communicator.
-                            const auto comm = exchange.placement.Context(domain)->Communicator();
-                            const double norm = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Max>(1., comm);
-                            std::fill(norms.begin(), norms.end(), norm);
-                        };
+                        problem.measure = [](auto &norms)
+                        { std::fill(norms.begin(), norms.end(), 1.); };
                         problem.reconstruction = []
                         { return std::make_pair(0, 0.); };
                         problem.advanceStage = [&, domain](int slot, auto &, bool apply)
@@ -218,6 +215,10 @@ TEST_CASE("Production single-stage policy preserves frozen/updated traces and re
                         for (const auto domain : exchange.rootsHere)
                             sum += local[size_t(domain)];
                         CHECK(scratch.View()(0, 0) == 2 * sum);
+                        // The controller retires the packet after the independent
+                        // work. Every evaluator below sees a ready local input.
+                        if (overlap)
+                            exchange.Finish();
                     };
                     group.finishInterfaces = [&]
                     { exchange.Finish(); };
@@ -232,6 +233,160 @@ TEST_CASE("Production single-stage policy preserves frozen/updated traces and re
                     }
                     engine.Synchronize();
                 }
+}
+
+namespace
+{
+    // The wire completes the last send first. All three logical fields share
+    // an ordered stream prefix. A host wait cannot make progress on its own.
+    struct DelayedWire final : R::TransferProvider, R::StreamLauncher
+    {
+        struct Gate final : R::StreamEvent::State
+        {
+            std::vector<int> posts;
+            mutable std::vector<int> arrived;
+            std::atomic<bool> coreReady{false};
+            mutable std::atomic<bool> complete{false};
+            const std::thread::id controller = std::this_thread::get_id();
+            static constexpr int width = 3;
+            const std::chrono::steady_clock::time_point limit = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            bool Ready() const override
+            {
+                if (complete || std::this_thread::get_id() != controller)
+                    return complete.load();
+                DNDS_check_throw_info(std::chrono::steady_clock::now() < limit, "test transfer progress stalled");
+                if (posts.size() != width || !coreReady)
+                    return false;
+                arrived.push_back(posts[width - 1 - arrived.size()]);
+                complete = arrived.size() == width;
+                return complete.load();
+            }
+            void Wait() const override
+            {
+                DNDS_check_throw_info(complete.load(), "blocking observation before batch retirement");
+            }
+        };
+        struct Field final : R::Detail::TransferProviderBinding
+        {
+            const DelayedWire &wire;
+            int slot;
+            Field(const DelayedWire &owner, int id) : wire(owner), slot(id) {}
+            std::unique_ptr<R::Detail::TransferProviderOperation> Begin(R::ExecutionContext, bool) const override
+            {
+                throw std::logic_error("test expects native stream submission");
+            }
+            void Enqueue(R::EagerEngine &, const R::ExecutionStream &) const override
+            {
+                wire.gate->posts.push_back(slot);
+            }
+        };
+        std::shared_ptr<Gate> gate;
+        const char *Name() const override { return "delayed-test"; }
+        std::shared_ptr<R::Detail::TransferProviderBinding> Bind(
+            const R::TransferPayload &, R::Buffer, R::Buffer, std::shared_ptr<const R::Reducer>,
+            R::TransferTransport, const R::TransferOptions &options, bool valid) const override
+        {
+            DNDS_check_throw_info(valid, "invalid delayed test payload");
+            return std::make_shared<Field>(*this, std::stoi(options.channel));
+        }
+        R::ExecutionContext Context() const override { return R::ExecutionContext::Host(); }
+        void Submit(Work, R::CommandKind, Retirement) override { throw std::logic_error("test wire accepts only transfers"); }
+        void WaitFor(R::StreamEvent producer) override { producer.WaitHost(); }
+        R::StreamEvent Record() override { return R::StreamEvent(gate); }
+        void Drain() override {}
+    };
+}
+
+TEST_CASE("A delayed provider requires every post before the common nonlinear observation")
+{
+    for (bool overlap : {false, true})
+        for (int workers : {0, 2})
+        {
+            CAPTURE(overlap);
+            CAPTURE(workers);
+            R::EagerEngine engine(workers);
+            const auto wire = std::make_shared<DelayedWire>();
+            const auto compute = engine.CreateCPUStream(), communication = engine.CreateStream(wire);
+            C::OperatorSchedule schedule(engine, compute, communication, overlap);
+            auto control = std::make_shared<R::CommunicationContext>(mpi.comm, true);
+            std::vector<R::TransferBinding> fields;
+            std::vector<const R::TransferBinding *> batch;
+            // Reverse send-only and receive-only ranks in field 1. Field 2
+            // and all nonparticipants still take part in batch admission.
+            for (int i = 0; i < DelayedWire::Gate::width; ++i)
+            {
+                const int from = (i % 2) % mpi.size, to = (1 - i % 2) % mpi.size;
+                const bool sender = i != 2 && mpi.rank == from, receiver = i != 2 && mpi.rank == to;
+                std::vector<R::RowRequest> requests;
+                if (receiver)
+                    requests.push_back({from, 0, 0});
+                R::RowTransferPlan route(control, sender, receiver, requests);
+                R::Array<double> input(R::RowLayout::Dense(sender, 1)), output(R::RowLayout::Dense(receiver, 1));
+                R::TransferOptions options;
+                options.channel = std::to_string(i);
+                options.provider = wire;
+                fields.push_back(R::PayloadPlan(route, input.Layout(), output.Layout(), R::ElementSchema::For<double>())
+                                     .Bind(input, output, R::TransferTransport::Direct, options));
+            }
+            for (const auto &field : fields)
+                batch.push_back(&field);
+            const auto schema = C::EquationSystem::Resolve(C::EquationSettings{}).Schema();
+            C::NonlinearSolveSetup setup(Settings(1), schema, 0, "singleStageImplicit", {});
+            C::NonlinearProblem problem;
+            problem.localEvaluation = true;
+            I published = -1, consumed = 0;
+            problem.evaluate = [&]
+            {
+                CHECK(published == consumed);
+                ++consumed;
+            };
+            problem.measure = [](auto &norms)
+            { std::fill(norms.begin(), norms.end(), 1.); };
+            problem.reconstruction = []
+            { return std::make_pair(0, 0.); };
+            problem.advanceStage = [](int, auto &, bool) {};
+            auto session = C::NonlinearSession::Prepare(setup, 0, std::move(problem));
+            C::NonlinearSolveGroup group;
+            group.communication = control;
+            group.policy = setup.policy;
+            group.domains.emplace_back(session);
+            group.refreshInterfaces = [&](int, I iteration)
+            {
+                const auto previous = wire->gate;
+                const auto gate = wire->gate = std::make_shared<DelayedWire::Gate>();
+                gate->coreReady = !overlap;
+                if (previous)
+                {
+                    CHECK(previous->Ready());
+                    CHECK_FALSE(gate->Ready());
+                }
+                else
+                {
+                    auto bad = batch;
+                    if (!mpi.rank)
+                        bad.back() = bad.front();
+                    CHECK_THROWS(R::TransferBatch::SubmitAfter(*control, engine, communication, compute.Record(), bad));
+                    CHECK(gate->posts.empty());
+                }
+                CHECK(iteration == consumed);
+                auto pending = R::TransferBatch::SubmitAfter(*control, engine, communication, compute.Record(), batch);
+                const std::vector<int> order{0, 1, 2};
+                CHECK(gate->posts == order);
+                CHECK_THROWS(gate->Wait());
+                if (schedule.RunsCoreSeparately())
+                    schedule.Submit([gate]
+                                    { gate->coreReady = true; });
+                schedule.Await(pending);
+                schedule.Submit([&published, gate, iteration]
+                                { if (gate->complete) published = iteration; });
+                schedule.Join();
+                CHECK(published == iteration);
+                const std::vector<int> reversed{2, 1, 0};
+                CHECK(gate->arrived == reversed);
+            };
+            C::SolveNonlinearGroup(group);
+            CHECK(consumed == 2);
+        }
 }
 
 TEST_CASE("Retained packet reads reject refresh before posting and preserve received values")
@@ -272,6 +427,7 @@ TEST_CASE("Coordinated DITR policy retains idle ranks and midpoint-before-endpoi
     std::vector<std::string> order;
     std::optional<C::NonlinearSession> session;
     C::NonlinearProblem problem;
+    problem.localEvaluation = true;
     problem.evaluate = [&]
     { order.push_back("observe"); };
     problem.measure = [](auto &norms)

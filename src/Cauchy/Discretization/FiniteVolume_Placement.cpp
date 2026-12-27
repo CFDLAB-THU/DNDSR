@@ -1,44 +1,35 @@
 #include "Cauchy/Discretization/FiniteVolumeInternal.hpp"
-#include "Cauchy/Boundary/WallRaySearch.hpp"
-#include <set>
+#include "Cauchy/Boundary/WallModelExchange.hpp"
+#include "Cauchy/Discretization/ImmersedColumns.hpp"
 #include "Cauchy/Discretization/LimitedVRInternal.hpp"
 #include "Cauchy/Discretization/PerfectGasKernelPoint.hpp"
 #include "Cauchy/Config/CUDAKernelDefaults.hpp"
+#include "Cauchy/Implicit/JacobianGeometry.hpp"
 #include "DNDS/Runtime/Communication/NCCLTransfer.hpp"
 
 namespace DNDS::Cauchy
 {
-    void FiniteVolume::Data::PrepareWallColumns(Runtime::ExecutionContext context)
+    /// The host already admitted the table and matched its peers. A
+    /// placement changes only numerical storage. Reuse the prepared route.
+    void FiniteVolume::Data::PlaceWallColumns(Runtime::ExecutionContext context)
     {
-        const auto &wall = settings.numerics.wallModel;
-        if (wall.search.enabled || !wall.archive.empty())
-        {
-            DNDS_check_throw_info(!motion.At(0).moving && !geometry.IsCartesian() && !geometry.Activity(),
-                                  "wall-model columns require a stationary body-fitted unstructured domain");
-            auto &mesh = *geometry.UnstructuredOwner();
-            if (wall.search.enabled)
-                wallTables = std::make_shared<WallModel::WallTables>(
-                    WallModel::BuildWallRayTables(mesh, metrics, boundary, wall.search, wall.referenceLength, context));
-            else
-            {
-                const auto original = mesh.CurrentNativeState()->ReadOriginalEntityIds(Geom::EntityKind::Cell);
-                const auto ids = original->View();
-                std::set<std::pair<int, int>> keys;
-                const auto validate = [&](WallModel::RayRow ray, WallModel::WallReference ref)
-                {
-                    const auto &bc = boundary.At(ray.zone);
-                    DNDS_check_throw_info(bc.kind == BoundaryKind::NoSlipWall && bc.isothermal && bc.velocity == Vector3{} &&
-                                              std::abs(bc.temperature - ref.temperature) < 1e-8 && keys.emplace(ray.parent, ray.zone).second,
-                                          "invalid or duplicate isothermal wall-model ray");
-                };
-                wallTables = std::make_shared<WallModel::WallTables>(WallModel::WallTables::Read(
-                    wall.archive, mesh.getMPI(), metrics.Communication(), mesh.NumCell(), [&](index i)
-                    { return ids(i, 0); }, validate, context));
-            }
-        }
+        if (!wallTables)
+            return;
+        const auto &from = *wallTables;
+        auto placed = std::make_shared<WallModel::WallTables>();
+        placed->local = from.local.To(context.device, context);
+        placed->exchanged = from.exchanged.To(context.device, context);
+        placed->points = from.points.To(context.device, context);
+        placed->localReference = from.localReference.To(context.device, context);
+        placed->exchangedReference = from.exchangedReference.To(context.device, context);
+        placed->tasks = from.tasks.To(context.device, context);
+        placed->cells = from.cells.To(context.device, context);
+        placed->sparse = from.sparse;
+        placed->route = from.route;
+        wallTables = std::move(placed);
     }
 
-    FiniteVolume FiniteVolume::Placed(Runtime::Device device, Runtime::ExecutionContext context) const
+    FiniteVolume FiniteVolume::Placed(Runtime::Device device, Runtime::ExecutionContext context, std::shared_ptr<RankExecution> rank) const
     {
         namespace R = Runtime;
         DNDS_check_throw_info(_data && context.device == device,
@@ -63,15 +54,38 @@ namespace DNDS::Cauchy
         // host-owned; replaced numerical payloads do not retain CPU duplicates.
         auto placed = std::make_shared<Data>(*_data);
         ResolveAutomaticCUDAKernels(placed->settings, GetCUDAKernelDeviceProfile(device), !_data->equation.HasRANS());
-        placed->PrepareWallColumns(context);
+        placed->PlaceWallColumns(context);
         placed->metrics = _data->metrics.Placed(device, context);
+        if (_data->shiftedWallSites)
+            placed->shiftedWallSites.emplace(_data->shiftedWallSites->To(device, context));
+        if (_data->shiftedWallCenters)
+            placed->shiftedWallCenters.emplace(_data->shiftedWallCenters->To(device, context));
+        if (_data->immersedColumns)
+            placed->immersedColumns = std::make_shared<ImmersedColumnPlan>(_data->immersedColumns->Placed(context));
+        if (_data->immersedObservations)
+            placed->immersedObservations = std::make_shared<const ImmersedObservations>(_data->immersedObservations->Placed(context));
         placed->preparedRANSWallTargets = _data->preparedRANSWallTargets.To(device, context);
         if (!_data->wallFunctionConstraintMasks.empty())
             placed->wallFunctionConstraintMasks = _data->wallFunctionConstraintMasks.CopyTo(device, context);
-        if (placed->settings.execution.nonlinearReduction == "nccl")
-            placed->reductions = NumericalReductions(placed->metrics.Communication(), device);
-        if (placed->settings.execution.communication == "nccl")
-            placed->haloProvider = R::NCCLTransferProvider::Create(placed->metrics.Communication(), device);
+        if (auto &pending = placed->preparedProviders)
+        {
+            DNDS_check_throw_info(pending->device == device, "NCCL placement differs from prepared device");
+            placed->haloProvider = std::move(pending->halo);
+            if (pending->reductions)
+            {
+                placed->reductions = std::move(*pending->reductions);
+                placed->reductions.AttachRank(device, std::move(rank));
+            }
+            pending.reset();
+        }
+        else
+        {
+            // Only standalone host plans defer their choice of CUDA device.
+            if (placed->settings.execution.nonlinearReduction == "nccl")
+                placed->reductions = NumericalReductions(placed->metrics.Communication(), device, std::move(rank));
+            if (placed->settings.execution.communication == "nccl")
+                placed->haloProvider = R::NCCLTransferProvider::Create(placed->metrics.Communication(), device);
+        }
         placed->gradient = _data->gradient.Placed(placed->metrics, context);
         if (_data->reconstruction)
         {
@@ -88,7 +102,7 @@ namespace DNDS::Cauchy
             options.retainHostPayloads = false;
             // Centered boundary consumers evaluate independently of the face
             // quadrature cache and therefore retain central moments/scale.
-            options.arbitraryPointSampling = _data->hasInterfaces ||
+            options.arbitraryPointSampling = _data->hasInterfaces || bool(_data->geometry.Activity()) || bool(_data->shiftedWallSites) ||
                                              _data->settings.numerics.reconstructionBoundaryFromPolynomial;
             options.basis = true;
             options.basisDerivativeOrder = 1;
@@ -119,6 +133,18 @@ namespace DNDS::Cauchy
                                   "requested CFV reconstruction kernel is unsupported on this device/build (legacy selectors require DNDS_CFV_CUDA_ENABLE_V1_KERNELS)");
         }
         placed->stencil = _data->stencil.Placed(placed->metrics, context);
+        // Build symbolic incidence from the very same numerical rows that
+        // supplied the offsets. An inactive foreground row is empty even
+        // when its material cell has faces. Never reconstruct this map by
+        // downloading device offsets and joining them to material topology.
+        if (!_data->equation.IsACM())
+        {
+            const auto host = _data->stencil.Read();
+            host.VisitTyped([&](const auto &view)
+                            { placed->placedJacobian = std::make_shared<JacobianGeometryStorage>(
+                                  placed->stencil.Read({device, nullptr}), _data->jacobianColumns, view.topology, view.jacobianOffsets,
+                                  !placed->hasRotatedFrames, context); });
+        }
         const auto moveField = [&](const auto &source, const char *name)
         {
             auto target = source.To(device, context);
@@ -127,6 +153,7 @@ namespace DNDS::Cauchy
         };
         placed->boundaryLayout = std::make_shared<Detail::BoundaryPointLayout>(*_data->boundaryLayout);
         placed->boundaryLayout->deviceFaces.emplace(moveField(_data->boundaryLayout->faces, "boundary/faces"));
+        placed->boundaryLayout->PlaceInterfaceRows(context);
         if (_data->equation.IsACM())
         {
             placed->deviceACMBoundaryConditions = R::MetadataBuffer<ACM::BoundaryParameters>::Generate(

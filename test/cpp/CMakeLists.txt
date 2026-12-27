@@ -36,10 +36,12 @@ endif()
 message(STATUS "DNDS_TEST_OMP_THREADS: ${DNDS_TEST_OMP_THREADS}")
 
 # These independent numerical/admission oracles exercise NaNs, signed zero,
-# strict singular-value cutoffs and tiny representable singular modes.
+# strict singular-value cutoffs, tiny representable singular modes and
+# exact boundary injection across different Cartesian bank profiles.
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     set_source_files_properties(
         CFV/test_SmallFilteredInverse.cpp CFV/SmallFilteredInverseFixture.cpp
+        CFV/test_CartesianBankCapabilities.cpp
         CFV/CartesianSweepStorageCases.cpp CFV/CartesianRadialCases.cpp
         CFV/CartesianReconstructionAMGFixture.cpp CFV/CartesianReconstructionAMGExportCases.cpp
         CFV/CartesianReconstructionAMGProviderCases.cpp
@@ -308,6 +310,9 @@ dnds_add_mpi_test(cauchy_rans_fv "Cauchy/test_RANSFiniteVolume.cpp" "cauchy;phys
 dnds_add_mpi_test(cauchy_static_overset "Cauchy/test_StaticOverset.cpp" "cauchy;cfv;geom;dnds")
 target_sources(dnds_test_cauchy_static_overset PRIVATE Cauchy/MovingOversetCases.cpp)
 dnds_add_mpi_test(cauchy_overset_physics "Cauchy/test_OversetPhysics.cpp" "cauchy;cfv;geom;dnds")
+if(DNDS_COMMUNICATION_AUDIT)
+    set_property(SOURCE Cauchy/test_Multidomain.cpp APPEND PROPERTY COMPILE_DEFINITIONS DNDS_COMMUNICATION_AUDIT=1)
+endif()
 dnds_add_mpi_test(cauchy_multidomain "Cauchy/test_Multidomain.cpp" "cauchy;cfv;geom;dnds")
 dnds_add_mpi_test(cauchy_migration "Cauchy/test_Migration.cpp" "cauchy;cfv;geom;dnds")
 # Fixture-only exact predicates use CGAL's header-only Boost backend. Disable
@@ -653,7 +658,10 @@ if(DNDS_USE_CUDA)
         TIMEOUT 600 ENVIRONMENT "OMP_NUM_THREADS=1;DNDS_DIST_OMP_NUM_THREADS=1" LABELS "cuda;mpi")
 
     dnds_add_unit_test(cauchy_spatial_schedule_cuda "Cauchy/test_SpatialScheduleCUDA.cu" "cauchy;physics;cfv;geom;dnds")
-    target_sources(dnds_test_cauchy_spatial_schedule_cuda PRIVATE Cauchy/test_InterfaceCUDA.cu)
+    target_sources(dnds_test_cauchy_spatial_schedule_cuda PRIVATE
+        Cauchy/test_InterfaceCUDA.cu Cauchy/StaticCouplingCUDA.cpp)
+    set_source_files_properties(Cauchy/StaticCouplingCUDA.cpp PROPERTIES
+        COMPILE_DEFINITIONS "CGAL_CORE_USE_BOOST_BACKEND=1;CGAL_DISABLE_GMP=1")
     add_dependencies(cauchy_unit_tests dnds_test_cauchy_spatial_schedule_cuda)
     dnds_register_test(dnds_test_cauchy_spatial_schedule_cuda dnds_cauchy_spatial_schedule_cuda_np2
         COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS}
@@ -701,6 +709,8 @@ geom_add_unit_test(p1_boundary_queries "Geom/test_P1BoundaryQueries.cpp" "geom;d
 add_dependencies(geom_unit_tests geom_test_p1_boundary_queries)
 geom_add_unit_test(analytic_size_field "Geom/test_AnalyticSizeField.cpp" "geom;dnds")
 add_dependencies(geom_unit_tests geom_test_analytic_size_field)
+geom_add_mpi_test(distributed_wall_search "Geom/test_DistributedWallSearch.cpp" "geom;dnds")
+add_dependencies(geom_unit_tests geom_test_distributed_wall_search)
 geom_add_mpi_test(boundary_cgns "Geom/test_BoundaryCGNS.cpp" "geom;dnds")
 add_dependencies(geom_unit_tests geom_test_boundary_cgns)
 geom_add_mpi_test(prepared_boundary_queries "Geom/test_PreparedBoundaryQueries.cpp" "geom;dnds")
@@ -751,6 +761,8 @@ if(DNDS_USE_CUDA)
     set_tests_properties(geom_cartesian_tree_mesh_cuda_np2 PROPERTIES
         PROCESSORS 2 TIMEOUT 180 LABELS "cuda;geom;mpi" ENVIRONMENT "OMP_NUM_THREADS=1")
 endif()
+geom_add_mpi_test(material_sizing "Geom/test_MaterialSizing.cpp" "geom;dnds")
+add_dependencies(geom_unit_tests geom_test_material_sizing)
 geom_add_mpi_test(distributed_size_field "Geom/test_DistributedSizeField.cpp" "geom;dnds")
 add_dependencies(geom_unit_tests geom_test_distributed_size_field)
 geom_add_unit_test(bounding_box_tree "Geom/test_BoundingBoxTree.cpp" "geom;dnds")
@@ -979,6 +991,7 @@ cfv_add_mpi_test(limited_vr "CFV/test_LimitedVR.cpp" "cfv;geom;dnds")
 cfv_add_mpi_test(fv_completion "CFV/test_FVCompletion.cpp" "cfv;geom;dnds")
 cfv_add_mpi_test(parent_range_transfer "CFV/test_ParentRangeTransfer.cpp" "cfv;geom;dnds")
 cfv_add_mpi_test(immersed_extension "CFV/test_ImmersedExtension.cpp" "cfv;geom;dnds")
+target_sources(cfv_test_immersed_extension PRIVATE CFV/ImmersedRowCases.cpp)
 cfv_add_mpi_test(cell_average_transfer "CFV/test_CellAverageTransfer.cpp" "cfv;geom;dnds")
 add_dependencies(cfv_unit_tests cfv_test_parent_range_transfer cfv_test_cell_average_transfer cfv_test_immersed_extension)
 target_sources(cfv_test_fv_completion PRIVATE CFV/test_ReconstructionCapabilities.cpp)

@@ -14,7 +14,7 @@ namespace DNDS::Cauchy
     };
 
     /// Local validation only. The caller still compares the ordered description
-    /// and agrees on success collectively before splitting communicators.
+    /// and agrees on success collectively before creating member communicators.
     bool ValidDomainRankGroups(const std::vector<DomainRankGroup> &groups, int size);
     /// Position within the ordered group, or -1 for a nonmember.
     int RankInGroup(const DomainRankGroup &group, int rank);

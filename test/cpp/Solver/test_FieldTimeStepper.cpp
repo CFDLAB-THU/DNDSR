@@ -152,6 +152,30 @@ TEST_CASE("U2R1 at one third recovers the two-stage Radau IIA rows")
     CHECK(h[3] + h[1] * w[2] == doctest::Approx(-1. / 12.));
     CHECK(std::abs(c.AlgebraicSweepFactor(theta)) < 1.e-15);
 }
+TEST_CASE("DITR controllers can post all initial rates before publishing either guess")
+{
+    const A::DofSpace space(1);
+    Field initial(space, 1), a(space, 1), b(space, 1);
+    A::Fill(initial, 3.);
+    O::DITRMethod<Field, O::FieldTimeOperations> first(initial), second(initial);
+    auto &firstRate = first.PrepareBegin(initial, a, 0., .1);
+    auto &secondRate = second.PrepareBegin(initial, b, 0., .1);
+    CHECK_THROWS(first.PrepareCoupledStage(a, 0));
+    CHECK_THROWS(second.CheckpointControl());
+    A::Fill(secondRate, 5.);
+    A::Fill(firstRate, 7.);
+    second.PublishInitialRate(b);
+    first.PublishInitialRate(a);
+    CHECK(Value(first.IntermediateRate()) == 7.);
+    CHECK(Value(first.EndpointRate()) == 7.);
+    CHECK(Value(second.IntermediateRate()) == 5.);
+    CHECK(Value(second.EndpointRate()) == 5.);
+    CHECK_THROWS(first.PublishInitialRate(a));
+    first.PrepareBegin(initial, a, 0., .1);
+    first.Discard();
+    CHECK_THROWS(first.PublishInitialRate(a));
+}
+
 TEST_CASE("Public DITR method preserves Euler one-correction sequence and I plus H stopping")
 {
     const A::DofSpace space(1);
@@ -728,4 +752,88 @@ TEST_CASE("Time facade restores DITR coupled state at a completed iteration boun
     original.CompleteGroup(group, trial);
     restored.CompleteGroup(resumed, restoredTrial);
     CHECK(Value(restoredTrial) == Value(trial));
+}
+
+TEST_CASE("Deferred live migration publishes time equations after their payloads")
+{
+    const A::DofSpace space(1);
+    for (const std::string method : {"bdf1", "bdf2", "esdirk3", "ditr"})
+    {
+        CAPTURE(method);
+        Field state(space, 1), trial(space, 1), moved(space, 1);
+        A::Fill(state, 3.);
+        O::FieldTimeStepper source(state, method), destination(state, method);
+        if (method == "bdf2")
+        {
+            Field previous(space, 1);
+            A::Fill(previous, 1.25);
+            source.RestoreHistory(previous, .025);
+        }
+        source.BeginStep(state, trial, .5, .1, Evaluate());
+        if (method == "esdirk3")
+        {
+            const auto first = source.PrepareGroup(trial);
+            source.CompleteGroup(first, trial, Evaluate());
+        }
+        const auto group = source.PrepareGroup(trial);
+        if (method == "esdirk3")
+            A::Fill(*source.ImplicitStageRate(group, trial), 41.);
+        if (method == "ditr")
+        {
+            A::Fill(source.GroupState(group, trial, 0), 7.);
+            destination.InitializeIntermediate(state);
+        }
+        A::Copy(moved, trial);
+        std::vector<std::pair<Field *, const Field *>> fields;
+        auto pending = destination.CollectTransfer(source, moved, [&](Field &out, const Field &in)
+                                                   { fields.emplace_back(&out, &in); }, true);
+        CHECK_THROWS(destination.ActiveGroup());
+        CHECK_FALSE(destination.HasHistory());
+        REQUIRE(fields.size() == (method == "ditr" ? 5 : method == "esdirk3" ? 4
+                                                     : method == "bdf2"      ? 3
+                                                                             : 2));
+        for (auto it = fields.rbegin(); it != fields.rend(); ++it)
+            A::Copy(*it->first, *it->second);
+        pending.Publish();
+        CHECK_THROWS(pending.Publish());
+        CHECK_THROWS(destination.ValidateGroup(group, moved));
+        const auto current = destination.ActiveGroup();
+        CHECK(current.stage == group.stage);
+        CHECK(current.coupledStages == group.coupledStages);
+        CHECK(current.times == group.times);
+        CHECK(destination.PreviousDt() == source.PreviousDt());
+        if (method == "bdf2")
+            CHECK(Value(destination.PreviousState()) == 1.25);
+        if (method == "esdirk3")
+            CHECK(Value(*destination.ImplicitStageRate(current, moved)) == 41.);
+        if (method == "ditr")
+            CHECK(Value(destination.GroupState(current, moved, 0)) == 7.);
+        auto expected = source.CaptureActive(trial);
+        auto result = destination.CaptureActive(moved);
+        REQUIRE(expected.names == result.names);
+        REQUIRE(expected.fields.size() == result.fields.size());
+        for (size_t i = 0; i < result.fields.size(); ++i)
+            CHECK(Value(expected.fields[i]) == Value(result.fields[i]));
+    }
+}
+
+TEST_CASE("Deferred migration detects changed trial and preserves the synchronous adapter")
+{
+    const A::DofSpace space(1);
+    Field state(space, 1), trial(space, 1), moved(space, 1);
+    A::Fill(state, 6.);
+    O::FieldTimeStepper source(state, "bdf1"), destination(state, "bdf1");
+    source.BeginStep(state, trial, .25, .1);
+    const auto old = source.PrepareGroup(trial);
+    A::Copy(moved, trial);
+    auto copy = [](Field &a, const Field &b)
+    { A::Copy(a, b); };
+    auto pending = destination.CollectTransfer(source, moved, copy);
+    A::Fill(moved, 4.);
+    CHECK_THROWS(pending.Publish());
+    CHECK_THROWS(destination.ActiveGroup());
+    A::Copy(moved, trial);
+    destination.TransferFrom(source, moved, copy);
+    CHECK_NOTHROW(destination.ValidateGroup(destination.ActiveGroup(), moved));
+    CHECK_THROWS(destination.ValidateGroup(old, moved));
 }

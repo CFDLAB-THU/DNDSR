@@ -29,7 +29,7 @@ namespace DNDS::Geom::TreeOverset
 
     public:
         /// Every coupling rank supplies the same per-body far-zone sets.
-        /// Nonmembers have no FG view and never enter that domain's halo. All
+        /// Nonmembers have no FG view but join the shared mask route. All
         /// active-hole faces and the active part of each far set are enumerated.
         static ActiveAssembly Build(Epoch epoch, std::vector<std::vector<int32_t>> farZones)
         {
@@ -57,39 +57,18 @@ namespace DNDS::Geom::TreeOverset
                 bgActive.resize(size_t(epoch.BackgroundCells().Cells().NumOwned()));
                 for (size_t row = 0; row < bgActive.size(); ++row)
                     bgActive[row] = bg.View()(row, 0);
-                backgroundActivity.emplace(epoch.BackgroundCells().Cells(), bgActive);
-                for (auto &zones : farZones)
-                {
-                    std::sort(zones.begin(), zones.end());
-                    zones.erase(std::unique(zones.begin(), zones.end()), zones.end());
-                } });
-            for (const auto &zones : farZones)
-            {
-                Setup::AgreeControl(context, std::array<uint64_t, 1>{zones.size()});
-                for (const auto zone : zones)
-                    Setup::AgreeControl(context, std::array<uint64_t, 1>{uint64_t(int64_t(zone))});
-            }
+                backgroundActivity.emplace(epoch.BackgroundCells().Cells(), bgActive); });
             const auto backgroundRead = epoch.Background().AcquireRead();
-            auto background = ActiveCellFaces::Prepare(context, epoch.BackgroundCells().Cells(),
-                                                       backgroundRead.HostView().Incidence(), std::move(bgActive), {}, epoch.Background().Publication(),
-                                                       epoch.Masks().Publication(), [epoch]
-                                                       { epoch.Validate(); });
-            std::shared_ptr<State> result;
+            std::vector<std::optional<MeshReadAccess>> reads(farZones.size());
+            std::vector<std::optional<ActiveCellFaces::Input>> slots(farZones.size() + 1);
             context->LocalStage([&]
                                 {
-                result = std::make_shared<State>(epoch, std::move(background), std::move(*backgroundActivity));
-                result->foreground.resize(farZones.size()); });
-            for (size_t body = 0; body < farZones.size(); ++body)
-            {
-                const auto &fg = epoch.Foreground()[body];
-                (void)NativeDomainRanks(context, body, fg.mesh);
-                std::optional<MeshReadAccess> meshRead;
-                std::vector<uint8_t> mask;
-                std::shared_ptr<Runtime::CommunicationContext> domain;
-                context->LocalStage([&]
-                                    {
-                    if (fg.mesh)
+                for(size_t body = 0; body < farZones.size(); ++body)
+                {
+                    const auto &fg = epoch.Foreground()[body];
+                    if(fg.mesh)
                     {
+                        std::vector<uint8_t> mask;
                         const auto &capture=epoch.Snapshots()[body];
                         DNDS_check_throw_info(capture && capture->source == fg.mesh->CurrentNativeState() &&
                                               capture->cellSpace.SameOrder(fg.mesh->Entities(EntityKind::Cell)),
@@ -102,19 +81,27 @@ namespace DNDS::Geom::TreeOverset
                             DNDS_check_throw_info(found != activity[body].end(), "native FG cell missing from active overlay");
                             mask.push_back(found->second);
                         }
-                        meshRead.emplace(fg.mesh->AcquireRead(MeshReadRequirements::CellFlux()));
-                        domain=capture->source->PreparationCommunication();
+                        reads[body].emplace(fg.mesh->AcquireRead(MeshReadRequirements::CellFlux()));
+                        const auto domain = capture->source->PreparationCommunication();
+                        auto cells = domain ? capture->cellSpace.WithCommunication(domain) : capture->cellSpace;
+                        slots[body].emplace(ActiveCellFaces::Input{fg.mesh->getMPI().comm, cells,
+                            reads[body]->HostView().CellFaceIncidences(), std::move(mask),
+                            capture->source, epoch.Masks().Publication(), [epoch]{epoch.Validate();}});
                     }
-                    else DNDS_check_throw_info(activity[body].empty(), "absent native domain owns FG overlay cells"); });
-                RunForegroundDomain(context, bool(fg.mesh), [&]
-                                    {
-                                        if (!domain)
-                                            domain = Runtime::CommunicationContext::Duplicate(fg.mesh->mpi.comm);
-                                        result->foreground[body] = ActiveCellFaces::Prepare(domain, epoch.Snapshots()[body]->cellSpace,
-                                                                                            meshRead->HostView().CellFaceIncidences(), std::move(mask), farZones[body],
-                                                                                            epoch.Snapshots()[body]->source, epoch.Masks().Publication(), [epoch]
-                                                                                            { epoch.Validate(); }); }, "another FG domain failed active-face preparation");
-            }
+                    else DNDS_check_throw_info(activity[body].empty(), "absent native domain owns FG overlay cells");
+                }
+                slots.back().emplace(ActiveCellFaces::Input{context->Communicator(),
+                     epoch.BackgroundCells().Cells().WithCommunication(context), backgroundRead.HostView().Incidence(),
+                     std::move(bgActive),epoch.Background().Publication(),epoch.Masks().Publication(),[epoch]{epoch.Validate();}});
+                farZones.emplace_back(); });
+            auto faces = ActiveCellFaces::PrepareBatch(context, std::move(slots), std::move(farZones));
+            std::shared_ptr<State> result;
+            context->LocalStage([&]
+                                {
+                result = std::make_shared<State>(epoch,std::move(*faces.back()),std::move(*backgroundActivity));
+                faces.pop_back();
+                result->foreground = std::move(faces); });
+            reads.clear();
             Runtime::Array<index> nativeRows;
             context->LocalStage([&]
                                 {
@@ -135,6 +122,38 @@ namespace DNDS::Geom::TreeOverset
             auto binding = payload.Bind(nativeRows, result->supportNativeRows);
             binding.Begin().Wait();
             return ActiveAssembly(std::move(result));
+        }
+        /// Reclassify inactive BG neighbors on the numerical communicator.
+        /// The coupling halo already contains authoritative active flags.
+        /// The ordered owner prefix may drop empty ranks, but every owned
+        /// and ghost leaf must keep its row. The zone resolver is local.
+        ActiveCellFaces ProjectBackground(const Cartesian::CartesianCellSpace<dim> &space,
+                                          const InactiveBoundaryPolicy &policy) const
+        {
+            Validate();
+            const auto &mesh = space.Mesh();
+            const auto &cells = space.Cells();
+            space.ValidateFor(mesh);
+            DNDS_check_throw_info(policy.kind == InactiveBoundaryPolicy::Kind::Classified && policy.physicalZone,
+                                  "background projection requires classified interface zones");
+            const auto oldMesh = _state->epoch.Background().AcquireRead();
+            const auto read = mesh.AcquireRead();
+            const auto source = oldMesh.HostView(), target = read.HostView();
+            const auto activity = Background().AcquireRead();
+            const auto flags = activity.HostView();
+            DNDS_check_throw_info(source.ownedCells == target.ownedCells && source.localCells == target.localCells &&
+                                      flags.ownedCells == target.ownedCells && flags.localCells == target.localCells &&
+                                      source.localFaces == target.localFaces && source.periodic.Mask() == target.periodic.Mask(),
+                                  "background projection changed cell closure");
+            std::vector<uint8_t> active(size_t(flags.localCells));
+            for (index cell = 0; cell < flags.localCells; ++cell)
+            {
+                DNDS_check_throw_info(source.CellKey(cell) == target.CellKey(cell), "background SFC or ghost order changed");
+                active[size_t(cell)] = flags.IsActive(cell);
+            }
+            ActiveCellFaces::Input input{mesh.Topology().Context()->Communicator(), cells, target.Incidence(), {}, mesh.Publication(), Publication(), [assembly = *this]
+                                         { assembly.Validate(); }};
+            return ActiveCellFaces::Classify(input, {}, active, policy);
         }
         const Epoch &AssemblyEpoch() const { return _state->epoch; }
         const ActiveCellFaces &Background() const { return _state->background; }

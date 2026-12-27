@@ -25,5 +25,8 @@ namespace DNDS::Cauchy
         index remoteValueBytes = 0;
         /// Inadmissible volume samples replaced by their whole donor mean.
         index meanFallbacks = 0;
+        /// Rank-local lifecycle counters. Bind once per participating field
+        /// and slot. Retirements count completed transfers, including discard.
+        uint64_t bindings = 0, launches = 0, retirements = 0;
     };
 }

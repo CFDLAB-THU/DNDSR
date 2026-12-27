@@ -36,8 +36,8 @@ namespace DNDS::Geom
     {
         auto global = std::make_shared<GlobalOffsetsMapping>();
         global->setMPIAlignBcast(mpi, owned);
-        std::vector<index> empty;
-        auto ghost = std::make_shared<OffsetAscendIndexMapping>((*global)(mpi.rank, 0), owned, empty, *global, mpi);
+        auto ghost = std::make_shared<OffsetAscendIndexMapping>((*global)(mpi.rank, 0), owned,
+                                                                OffsetAscendIndexMapping::OwnedOnly{mpi.size});
         Runtime::VersionTracker versions;
         EntitySpace result(kind, mpi, owned, 0, std::make_shared<const uint8_t>(0),
                            versions.Stamp(), std::move(global), std::move(ghost), versions);
@@ -69,6 +69,18 @@ namespace DNDS::Geom
         CheckNativeSpaceInput(_mpi, _kind, _owned, valid);
         auto ghost = std::make_shared<OffsetAscendIndexMapping>((*_global)(_mpi.rank, 0), _owned,
                                                                 globals, *_global, _mpi);
+        return WithGhostMap(std::move(ghost));
+    }
+
+    EntitySpace EntitySpace::WithoutGhosts() const
+    {
+        Validate();
+        return WithGhostMap(std::make_shared<OffsetAscendIndexMapping>(
+            (*_global)(_mpi.rank, 0), _owned, OffsetAscendIndexMapping::OwnedOnly{_mpi.size}));
+    }
+
+    EntitySpace EntitySpace::WithGhostMap(std::shared_ptr<OffsetAscendIndexMapping> ghost) const
+    {
         const auto count = index(ghost->ghostIndex.size());
         EntitySpace result(_kind, _mpi, _owned, count, _identity, _stamp,
                            _global, std::move(ghost), _versions);
@@ -228,45 +240,51 @@ namespace DNDS::Geom
     Runtime::RowTransferPlan EntitySpace::BuildRowTransferPlan(std::shared_ptr<Runtime::CommunicationContext> context) const
     {
         DNDS_check_throw_info(context, "entity-space row route needs a communication context");
-        std::vector<std::vector<index>> send, receive;
+        Runtime::RowTransferPlan::KnownRows rows;
         context->LocalStage([&]
-                            {
-            DNDS_check_throw_info(Valid(), "cannot build a row route from a stale entity space");
-            int comparison = MPI_UNEQUAL;
-            DNDS_check_throw_info(MPI_Comm_compare(_mpi.comm, context->Communicator(), &comparison) == MPI_SUCCESS &&
-                                      (comparison == MPI_IDENT || comparison == MPI_CONGRUENT),
-                                  "entity-space row route requires identical communicator rank order");
-            // Reuse the ghost map's peer correspondence; no row discovery or
-            // global-sized storage is needed for each payload route.
-            send.resize(size_t(_mpi.size));
-            receive.resize(size_t(_mpi.size));
-            for (int peer = 0; peer < _mpi.size; ++peer)
-            {
-                const auto first = _ghostMap->ghostStart[size_t(peer)];
-                const auto end = _ghostMap->ghostStart[size_t(peer + 1)];
-                receive[size_t(peer)].reserve(size_t(end - first));
-                for (index row = first; row < end; ++row)
-                    receive[size_t(peer)].push_back(row);
-
-                const auto pushFirst = _ghostMap->pushIndexStarts[size_t(peer)];
-                const auto pushEnd = _ghostMap->pushIndexStarts[size_t(peer + 1)];
-                send[size_t(peer)].reserve(size_t(pushEnd - pushFirst));
-                for (index slot = pushFirst; slot < pushEnd; ++slot)
-                {
-                    MPI_int owner = -1;
-                    index local = -1;
-                    const auto global = _ghostMap->pushingIndexGlobal[size_t(slot)];
-                    DNDS_check_throw_info(_global->search(global, owner, local) && owner == _mpi.rank,
-                                          "entity-space peer route contains a row outside the sending rank");
-                    send[size_t(peer)].push_back(local);
-                }
-            } });
+                            { rows = DescribeRowTransfer(*context); });
         // Entity kind is a required protocol choice, independent of safety mode.
         int kindRange[]{int(_kind), -int(_kind)};
         MPI_Allreduce(MPI_IN_PLACE, kindRange, 2, MPI_INT, MPI_MIN, context->Communicator());
         DNDS_check_throw_info(kindRange[0] == -kindRange[1], "row route entity kind differs between ranks");
-        return Runtime::RowTransferPlan::Known(std::move(context), _owned, _ghost,
-                                               std::move(send), std::move(receive), {_stamp});
+        return Runtime::RowTransferPlan::Known(std::move(context), rows.sourceRows, rows.destinationRows,
+                                               std::move(rows.send), std::move(rows.receive), std::move(rows.dependencies));
+    }
+
+    Runtime::RowTransferPlan::KnownRows EntitySpace::DescribeRowTransfer(const Runtime::CommunicationContext &context) const
+    {
+        DNDS_check_throw_info(Valid(), "cannot build a row route from a stale entity space");
+        int comparison = MPI_UNEQUAL;
+        DNDS_check_throw_info(MPI_Comm_compare(_mpi.comm, context.Communicator(), &comparison) == MPI_SUCCESS &&
+                                  (comparison == MPI_IDENT || comparison == MPI_CONGRUENT),
+                              "entity-space row route requires identical communicator rank order");
+        // Retain canonical owner/ghost peer order and the numbering epoch.
+        Runtime::RowTransferPlan::KnownRows rows{_owned, _ghost, {}, {}, {_stamp}};
+        rows.send.resize(size_t(_mpi.size));
+        rows.receive.resize(size_t(_mpi.size));
+        for (int peer = 0; peer < _mpi.size; ++peer)
+        {
+            auto &send = rows.send[size_t(peer)], &receive = rows.receive[size_t(peer)];
+            const auto first = _ghostMap->ghostStart[size_t(peer)];
+            const auto end = _ghostMap->ghostStart[size_t(peer + 1)];
+            receive.reserve(size_t(end - first));
+            for (index row = first; row < end; ++row)
+                receive.push_back(row);
+
+            const auto pushFirst = _ghostMap->pushIndexStarts[size_t(peer)];
+            const auto pushEnd = _ghostMap->pushIndexStarts[size_t(peer + 1)];
+            send.reserve(size_t(pushEnd - pushFirst));
+            for (index slot = pushFirst; slot < pushEnd; ++slot)
+            {
+                MPI_int owner = -1;
+                index local = -1;
+                const auto global = _ghostMap->pushingIndexGlobal[size_t(slot)];
+                DNDS_check_throw_info(_global->search(global, owner, local) && owner == _mpi.rank,
+                                      "entity-space peer route contains a row outside the sending rank");
+                send.push_back(local);
+            }
+        }
+        return rows;
     }
 
     EntitySpace UnstructuredMesh::Entities(EntityKind kind) const

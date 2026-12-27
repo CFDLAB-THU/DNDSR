@@ -51,17 +51,6 @@ namespace CartesianSolidNumericsTest
                     CHECK(actual(cell, c) == doctest::Approx(expected(cell, c)).epsilon(tolerance).scale(1));
             }
     }
-    void CheckMask(const Geometry &g, const F::FiniteVolumePlan &metrics)
-    {
-        const auto read = metrics.AcquireRead();
-        read.VisitTyped([&](const auto &view)
-                        {
-            using View = std::decay_t<decltype(view)>;
-            if constexpr (std::is_same_v<View, F::CartesianFiniteVolumeView<2>> ||
-                          std::is_same_v<View, F::CartesianFiniteVolumeView<3>>)
-                for (I cell = 0; cell < metrics.NumCellProc(); ++cell)
-                    CHECK(view.IsActive(cell) == bool(g.active[size_t(cell)])); });
-    }
     namespace
     {
         int Factorial(int n) { return n < 2 ? 1 : n == 2 ? 2

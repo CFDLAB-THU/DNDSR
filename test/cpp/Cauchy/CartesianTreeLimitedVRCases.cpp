@@ -203,7 +203,7 @@ namespace
         for (const auto order : {T::D::SfcOrdering::Morton, T::D::SfcOrdering::Hilbert})
         {
             T::Fixture<dim> fixture(true, T::Solid::Low, dim - 1, true, order == T::D::SfcOrdering::Hilbert, 2, order);
-            const auto &g = fixture.geometry;
+            const auto g = T::CompactGeometry(fixture.geometry);
             auto settings = LVRSettings(g);
             settings.numerics.cfv.maxOrder = 3;
             const T::C::FiniteVolume host(T::C::PreparedDomainGeometry(fixture.space, fixture.mask), settings,
@@ -241,7 +241,7 @@ namespace
     void FaceSensors()
     {
         T::Fixture<dim> fixture(true, T::Solid::Low, 0, false, false, 2, T::D::SfcOrdering::Hilbert);
-        const auto &g = fixture.geometry;
+        const auto g = T::CompactGeometry(fixture.geometry);
         CHECK(T::Global(g.parentOneWalls) > 0);
         CHECK(T::Global(g.splitWalls) > 0);
         const auto settings = LVRSettings(g, 2);
@@ -277,13 +277,21 @@ namespace
             const double x = std::clamp((value - interval[0]) / (interval[1] - interval[0]), 0., 1.);
             return x * x * (3 - 2 * x);
         };
+        // Independently project raw face parents into the oracle's active order.
+        std::vector<I> leafToCell(fixture.geometry.active.size(), DNDS::UnInitIndex);
+        I next = 0;
+        for (I leaf = 0; leaf < I(fixture.geometry.active.size()); ++leaf)
+            if (fixture.geometry.active[size_t(leaf)])
+                leafToCell[size_t(leaf)] = next++;
         Matrix expected = Matrix::Zero(faces, 4);
         I nonzero[3]{};
         for (I face = 0; face < faces; ++face)
         {
-            const auto pair = raw.FaceCells(face);
-            if (pair[0] == DNDS::UnInitIndex || pair[1] == DNDS::UnInitIndex || !g.active[size_t(pair[0])] || !g.active[size_t(pair[1])])
+            const auto leafPair = raw.FaceCells(face);
+            if (leafPair[0] == DNDS::UnInitIndex || leafPair[1] == DNDS::UnInitIndex ||
+                !fixture.geometry.active[size_t(leafPair[0])] || !fixture.geometry.active[size_t(leafPair[1])])
                 continue;
+            const std::array<I, 2> pair{leafToCell[size_t(leafPair[0])], leafToCell[size_t(leafPair[1])]};
             const auto patch = raw.IntegrationFaceKey(face);
             const T::Point delta = g.physical.centers[size_t(pair[1])] - g.physical.centers[size_t(pair[0])];
             const T::Point axis = g.physical.axes.col(patch.axis);
@@ -332,7 +340,7 @@ namespace
                     T::C::CartesianFiniteVolumeStencilView<dim> stencil;
                     stencil.metric = T::C::CartesianStencilMetricView<dim>::From(metric);
                     stencil.topology.numerical = metric.NumericalTopology();
-                    stencil.stencilFaces = faceRead.template View<T::R::FixedRows<1>>();
+                    stencil.stencilFaces = faceRead.template View<T::R::FixedRows<1, 1>>();
                     auto write = output.Write(context);
                     if (context.device == T::R::Device::Host())
                         CHECK(bool(T::C::CPU::BuildLVRFaceSensors(stencil,
@@ -350,7 +358,7 @@ namespace
                         T::R::Array<DNDS::NumericalStatus> statuses(T::R::RowLayout::Dense(faces, 1), context.device);
                         {
                             auto status = statuses.Write(context);
-                            T::C::CUDA::BuildLVRFaceSensors(context, stencilRead.template View<T::R::FixedRows<1>>(),
+                            T::C::CUDA::BuildLVRFaceSensors(context, stencilRead.template View<T::R::FixedRows<1, 1>>(),
                                 {meanRead.template View<T::R::TableRows>(), ghostMeanRead.template View<T::R::TableRows>()},
                                 {gradientRead.template View<T::R::TableRows>(), ghostGradientRead.template View<T::R::TableRows>()},
                                 {gradientRead.template View<T::R::TableRows>(), ghostGradientRead.template View<T::R::TableRows>()},
@@ -460,7 +468,7 @@ namespace
             T::Fixture<dim> fixture(scenario == 0, scenario == 2 ? T::Solid::All : T::Solid::Low,
                                     0, scenario == 1, false, 2,
                                     scenario == 1 ? T::D::SfcOrdering::Hilbert : T::D::SfcOrdering::Morton);
-            const auto &g = fixture.geometry;
+            const auto g = T::CompactGeometry(fixture.geometry);
             if (!scenario)
             {
                 CHECK(T::Global(g.parentOneWalls) > 0);
@@ -481,7 +489,7 @@ namespace
         // A single active leaf also exercises ranks with no owned rows. GG is
         // intentional: all-extrapolated singleton LS has no admissible rank.
         T::Fixture<dim> small(false, T::Solid::None, 0, false, false, 0);
-        RunLVR(T::C::PreparedDomainGeometry(small.space, small.mask), small.geometry, LVRSettings(small.geometry, 2), 2, true);
+        RunLVR(T::C::PreparedDomainGeometry(small.space, small.mask), T::CompactGeometry(small.geometry), LVRSettings(small.geometry, 2), 2, true);
     }
 
     template <int dim>
@@ -494,7 +502,7 @@ namespace
         const auto other = CartesianTreeP1Test::StoredGeometry(stored, fixture.geometry);
         for (int backend : {0, 2})
         {
-            const auto a = RunLVR(T::C::PreparedDomainGeometry(fixture.space, fixture.mask), fixture.geometry, settings, backend);
+            const auto a = RunLVR(T::C::PreparedDomainGeometry(fixture.space, fixture.mask), T::CompactGeometry(fixture.geometry), settings, backend);
             const auto b = RunLVR(T::C::PreparedDomainGeometry(mesh), other, settings, backend);
             I active = 0;
             for (I cell = 0; cell < fixture.geometry.physical.owned; ++cell)
@@ -502,11 +510,11 @@ namespace
                 {
                     REQUIRE(active < other.physical.owned);
                     CHECK((fixture.geometry.physical.centers[size_t(cell)] - other.physical.centers[size_t(active)]).norm() < 1e-12);
-                    SameRows(a.residual.middleRows(cell, 1), b.residual.middleRows(active, 1));
-                    SameRows(a.alpha.middleRows(cell, 1), b.alpha.middleRows(active, 1));
-                    SameRows(a.history.middleRows(cell, 1), b.history.middleRows(active, 1));
+                    SameRows(a.residual.middleRows(active, 1), b.residual.middleRows(active, 1));
+                    SameRows(a.alpha.middleRows(active, 1), b.alpha.middleRows(active, 1));
+                    SameRows(a.history.middleRows(active, 1), b.history.middleRows(active, 1));
                     // Identity root uses the same scalar modal normalization.
-                    SameRows(a.coefficients.middleRows(cell, 1), b.coefficients.middleRows(active, 1));
+                    SameRows(a.coefficients.middleRows(active, 1), b.coefficients.middleRows(active, 1));
                     ++active;
                 }
             CHECK(active == other.physical.owned);

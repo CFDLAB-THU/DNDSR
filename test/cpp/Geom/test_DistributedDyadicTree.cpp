@@ -1,12 +1,37 @@
 #define DOCTEST_CONFIG_IMPLEMENT
 #include "doctest.h"
 #include "Geom/DyadicTree/DistributedDyadicTree.hpp"
+#include "Geom/DyadicTree/LeafContacts.hpp"
+#include "Geom/Setup/MeshCredits.hpp"
+#include "Geom/DyadicTree/LeafRepartition.hpp"
 #include "DNDS/Runtime/Communication/DynamicRowTransfer.hpp"
 #include <set>
 
 namespace D = DNDS::Geom::DyadicTree;
 namespace R = DNDS::Runtime;
 static DNDS::MPIInfo mpi;
+
+TEST_CASE("Tiny remote tree batches preserve all owner rows and explicit empty-rank service")
+{
+    const auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    const auto tree = D::DistributedDyadicTree<2>::Uniform(context, 12, 3, D::SfcOrdering::Hilbert);
+    std::vector<D::LatticeBox<2>> boxes;
+    if (!mpi.rank)
+        boxes.push_back({{0, 0}, {4096, 4096}});
+    const auto rows = tree.IntersectBoxes(boxes, 48, 40);
+    if (!mpi.rank)
+    {
+        auto read = rows.leaves.Read();
+        const auto hits = read.BorrowRow(0);
+        REQUIRE(hits.size() == 64);
+        for (size_t i = 0; i < hits.size(); ++i)
+            CHECK(tree.Codec().Interval(hits[i].key).begin == (i << 18));
+    }
+    if (mpi.size > 1)
+        CHECK(rows.rounds > 1);
+    CHECK_THROWS(tree.IntersectBoxes(boxes, 48, 39));
+    CHECK_NOTHROW(tree.IntersectBoxes(boxes));
+}
 
 static int UniformOwner(uint64_t ordinal, uint64_t count)
 {
@@ -26,6 +51,28 @@ static void CheckUniformQueries(unsigned level, D::SfcOrdering ordering)
     CHECK(tree.Directory().Cuts().size() == size_t(mpi.size + 1));
     auto alias = tree.OwnedKeys();
     CHECK_THROWS(alias.Write());
+    CHECK(alias.Layout().Stride() == dim + 1);
+
+    // Exercise the host-only external table contract, including empty ranks.
+    // Nonlogical padding must never become a key or change the stored order.
+    R::Array<uint32_t> pitched(R::RowLayout::Dense(tree.OwnedCount(), dim + 1, dim + 3));
+    {
+        auto write = pitched.Write();
+        auto out = write.template View<R::FixedRows<dim + 1, dim + 3>>();
+        for (DNDS::index i = 0; i < tree.OwnedCount(); ++i)
+        {
+            const auto key = tree.OwnedNode(i);
+            for (int d = 0; d < dim; ++d)
+                out(i, d) = key.anchor[d];
+            out(i, dim) = key.level;
+        }
+    }
+    const auto imported = D::DistributedDyadicTree<dim>::FromOwnedArray(context, height, ordering, pitched);
+    CHECK(imported.OwnedKeys().Identity() == pitched.Identity());
+    CHECK_THROWS(pitched.Write());
+    REQUIRE(imported.OwnedCount() == tree.OwnedCount());
+    for (DNDS::index i = 0; i < tree.OwnedCount(); ++i)
+        CHECK(imported.OwnedNode(i) == tree.OwnedNode(i));
 
     std::vector<std::array<uint32_t, dim>> points;
     // Include ranks serving geometry without issuing any local query.
@@ -209,6 +256,46 @@ static void CheckLogicalDepthIndependence(D::SfcOrdering ordering)
                 deepFaces.push_back({deep.OwnedNode(row), axis, upper});
             }
     check(shallow.FaceLeafNeighbors(shallowFaces), deep.FaceLeafNeighbors(deepFaces));
+}
+
+TEST_CASE("Batched tree queries preserve local and remote order and accounting across setup workers")
+{
+    const auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    const auto tree = D::DistributedDyadicTree<2>::Uniform(context, 7, 3, D::SfcOrdering::Hilbert);
+    std::vector<D::LatticeBox<2>> pattern;
+    for (unsigned i = 0; i < 32; ++i)
+    {
+        D::LatticeBox<2> box;
+        box.lower = {i * 4u, 48};
+        box.upper = {i * 4u + 4, 64};
+        pattern.push_back(box);
+    }
+    const auto small = tree.IntersectBoxes(pattern);
+    constexpr size_t copies = 137;
+    std::vector<D::LatticeBox<2>> large;
+    for (size_t i = 0; i < copies; ++i)
+        large.insert(large.end(), pattern.begin(), pattern.end());
+    const auto batch = tree.IntersectBoxes(large);
+    CHECK(batch.localOnly == copies * small.localOnly);
+    CHECK(batch.counters.servedQueries == copies * small.counters.servedQueries);
+    CHECK(batch.counters.localNodeVisits == copies * small.counters.localNodeVisits);
+    CHECK(batch.counters.routeNodeVisits == copies * small.counters.routeNodeVisits);
+    const auto expected = small.leaves.Read(), actual = batch.leaves.Read();
+    for (size_t i = 0; i < large.size(); ++i)
+    {
+        const auto lhs = expected.BorrowRow(i % pattern.size());
+        const auto rhs = actual.BorrowRow(i);
+        REQUIRE(lhs.size() == rhs.size());
+        for (size_t j = 0; j < lhs.size(); ++j)
+        {
+            CHECK(lhs[j].key == rhs[j].key);
+            CHECK(lhs[j].local == rhs[j].local);
+            CHECK(lhs[j].owner == rhs[j].owner);
+        }
+    }
+    if (mpi.rank == 0)
+        large.back().upper[1] = 129;
+    CHECK_THROWS(tree.IntersectBoxes(large));
 }
 
 TEST_CASE("Logical maximum depth does not rasterize sparse tree queries")
@@ -538,6 +625,325 @@ TEST_CASE("Contact balance distinguishes faces edges and corners at arbitrary lo
             CheckContactModes<3>(order, true, height);
             CheckContactModes<3>(order, false, height);
         }
+}
+
+namespace
+{
+    thread_local MPI_Comm leafGroup = MPI_COMM_NULL, secondGroup = MPI_COMM_NULL;
+    thread_local int memberVotes = 0;
+    struct LeafGroupProbe
+    {
+        explicit LeafGroupProbe(MPI_Comm group, MPI_Comm second = MPI_COMM_NULL)
+        {
+            leafGroup = group;
+            secondGroup = second;
+            memberVotes = 0;
+        }
+        ~LeafGroupProbe() { leafGroup = secondGroup = MPI_COMM_NULL; }
+    };
+
+    template <int dim>
+    void CompareRecut(const D::DistributedDyadicTree<dim> &source, const std::vector<uint64_t> &cuts,
+                      const D::LeafRepartition::Output &result)
+    {
+        std::optional<R::RowTransferPlan> route;
+        const auto reference = source.Repartition(cuts, &route);
+        const auto &moved = std::get<D::LeafRepartition::Result<dim>>(result);
+        REQUIRE(route);
+        CHECK(moved.leaves.Context() == source.Context());
+        CHECK(moved.leaves.SendRows() == route->SendRows());
+        CHECK(moved.leaves.ReceiveRows() == route->ReceiveRows());
+        CHECK(moved.tree.Context() == source.Context());
+        CHECK(moved.tree.Generation() == reference.Generation());
+        CHECK(moved.tree.Directory().Cuts() == cuts);
+        for (int r = 0; r < source.Size(); ++r)
+            CHECK(moved.tree.RankLeafCount(r) == reference.RankLeafCount(r));
+        REQUIRE(moved.tree.OwnedCount() == reference.OwnedCount());
+        for (DNDS::index row = 0; row < reference.OwnedCount(); ++row)
+            CHECK(moved.tree.OwnedNode(row) == reference.OwnedNode(row));
+    }
+}
+
+extern "C" int MPI_Allreduce(const void *send, void *receive, int count, MPI_Datatype type, MPI_Op operation, MPI_Comm comm)
+{
+    if (comm == leafGroup || comm == secondGroup)
+        ++memberVotes;
+    return PMPI_Allreduce(send, receive, count, type, operation, comm);
+}
+
+extern "C" int MPI_Alltoall(const void *source, int send, MPI_Datatype sourceType, void *destination, int receive,
+                            MPI_Datatype destinationType, MPI_Comm comm)
+{
+    if (comm == leafGroup || comm == secondGroup)
+        ++memberVotes;
+    return PMPI_Alltoall(source, send, sourceType, destination, receive, destinationType, comm);
+}
+
+template <int dim>
+static void CompareContacts(const D::LeafContacts::Input<dim> &input)
+{
+    D::LeafFaceContacts<dim> expected;
+    D::BalanceCounters stats;
+    input.tree.Balance(input.mode, 0, &stats, false, input.periodicMask, &expected, input.budget);
+    CHECK(input.refine == std::vector<uint8_t>(size_t(input.tree.OwnedCount()), 0));
+    const auto &actual = *input.faces;
+    CHECK(actual.Matches(input.tree, input.periodicMask));
+    REQUIRE(actual.SideCount() == expected.SideCount());
+    for (size_t side = 0; side < expected.SideCount(); ++side)
+    {
+        REQUIRE(actual[side].count == expected[side].count);
+        for (unsigned i = 0; i < expected[side].count; ++i)
+        {
+            const auto &a = actual[side].neighbors[i], &b = expected[side].neighbors[i];
+            CHECK(a.key == b.key);
+            CHECK(a.owner == b.owner);
+            CHECK(a.local == b.local);
+        }
+    }
+    const auto &q = input.counters;
+    CHECK(q.probes == stats.queries.probes);
+    CHECK(q.remoteProbes == stats.queries.remoteProbes);
+    CHECK(q.servedQueries == stats.queries.servedQueries);
+    CHECK(q.peakPending <= input.budget);
+    CHECK(q.peakReceived <= input.budget);
+    // Control packets and envelopes depend on how many slots share
+    // the window. Check the physical traffic bounds and the exact logical
+    // request/reply counts independently of that batching.
+    const auto probes = q.remoteProbes;
+    const auto received = q.servedQueries - (q.probes - probes);
+    uint64_t remoteNeighbors = 0;
+    for (size_t side = 0; side < actual.SideCount(); ++side)
+        for (unsigned i = 0; i < actual[side].count; ++i)
+            remoteNeighbors += actual[side].neighbors[i].owner != input.tree.Rank();
+    CHECK(q.exchange.sentRows >= probes);
+    CHECK(q.exchange.receivedRows >= received);
+    CHECK(q.exchange.sentRows + q.exchange.receivedRows >= probes + received + remoteNeighbors);
+    CHECK(q.exchange.sentBytes >= probes * (dim + 3) * sizeof(DNDS::index));
+    CHECK(q.exchange.receivedBytes >= received * (dim + 3) * sizeof(DNDS::index));
+}
+
+TEST_CASE("Mesh credit pool bounds all-to-one probes, retries and replies across more slots than credits")
+{
+    namespace S = DNDS::Geom::Setup;
+    struct Lane : S::MeshMember
+    {
+        struct Packet
+        {
+            int peer;
+            size_t id;
+        };
+        std::vector<Packet> pending;
+        size_t row = 0, accepted = 0;
+        explicit Lane(DNDS::MPIInfo group) : MeshMember(group) {}
+        std::string Describe() const { return "pooled"; }
+        S::MeshCreditLimit Capacity(bool mixed) const
+        {
+            if (!mixed)
+                return 1;
+            return slot == 1 ? S::MeshCreditLimit{1, 3} : S::MeshCreditLimit{3};
+        }
+        std::optional<Packet> Next(bool)
+        {
+            if (row == 4)
+                return {};
+            return Packet{mpi.size - 1, row++};
+        }
+    };
+    const auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    std::vector<std::optional<DNDS::MPIInfo>> inputs(6, mpi);
+    inputs[2].reset();
+    for (bool mixed : {false, true})
+    {
+        S::MeshGroup<Lane> group(mpi, context, inputs);
+        const size_t budget = mixed ? 3 : 1;
+        uint64_t round = 0;
+        for (;; ++round)
+        {
+            S::MeshCredits<Lane> credits;
+            if (!credits.Prepare(group, round, mixed))
+                break;
+            REQUIRE(round < 20 * uint64_t(mpi.size));
+            uint64_t held = 0, sent = 0;
+            for (Lane &lane : group.members)
+            {
+                const auto limit = lane.Capacity(mixed);
+                CHECK(lane.pending.size() <= limit.rows);
+                held += lane.pending.size() * limit.units;
+                credits.Pack(lane, [&](const auto &packet)
+                             {
+                    CHECK(packet.id == lane.accepted);
+                    ++lane.accepted;
+                    sent += limit.units; });
+            }
+            CHECK(held <= budget);
+            const auto received = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(sent, mpi.comm);
+            CHECK(received > 0);
+            CHECK(received <= budget);
+            // With a one-record pool even the last lane must get a turn.
+            if (!mixed && mpi.size == 1 && round == group.members.size() - 1)
+                for (Lane &lane : group.members)
+                    CHECK(lane.accepted == 1);
+        }
+        for (Lane &lane : group.members)
+        {
+            CHECK(lane.pending.empty());
+            CHECK(lane.accepted == 4);
+        }
+    }
+}
+
+TEST_CASE("Grouped leaf contacts preserve periodic incidences, refinement and bounded traffic on overlapping subsets")
+{
+    using Batch = D::LeafContacts;
+    const auto control = R::CommunicationContext::Duplicate(mpi.comm);
+    std::vector<Batch::Slot> slots(5);
+    CHECK_NOTHROW(Batch::Build(control, slots));
+    // Ranks 1,0 in reversed order and ranks 1,2 in natural order. Rank
+    // three participates only on control. At np=2 both groups are full.
+    MPI_Comm a = MPI_COMM_NULL, b = MPI_COMM_NULL;
+    MPI_Comm_split(mpi.comm, mpi.rank < 2 ? 0 : MPI_UNDEFINED, -mpi.rank, &a);
+    MPI_Comm_split(mpi.comm, mpi.size <= 2 || mpi.rank == 1 || mpi.rank == 2 ? 0 : MPI_UNDEFINED, mpi.rank, &b);
+    std::optional<D::DistributedDyadicTree<2>> plane, unbalanced;
+    std::optional<D::DistributedDyadicTree<3>> volume, root;
+    D::LeafFaceContacts<2> edges;
+    D::LeafFaceContacts<3> faces, rootFaces;
+    std::array<D::TreeQueryCounters, 5> counters;
+    std::array<std::vector<uint8_t>, 5> marks;
+    if (a != MPI_COMM_NULL)
+    {
+        const auto context = R::CommunicationContext::Adopt(a);
+        auto tree = D::DistributedDyadicTree<2>::Uniform(context, 6, 1, D::SfcOrdering::Hilbert);
+        const auto splitCorner = [](const auto &in)
+        {
+            std::vector<uint8_t> split(size_t(in.OwnedCount()));
+            for (DNDS::index i = 0; i < in.OwnedCount(); ++i)
+                split[i] = in.OwnedNode(i).anchor == std::array<uint32_t, 2>{0, 0};
+            return in.RefineOwned(split);
+        };
+        plane.emplace(splitCorner(tree));
+        unbalanced.emplace(splitCorner(*plane));
+        marks[0] = {7};
+        slots[0].emplace(Batch::Input<2>{*plane, D::BalanceMode::Full, 3, 1, counters[0], marks[0], std::ref(edges)});
+        slots[3].emplace(Batch::Input<2>{*unbalanced, D::BalanceMode::Face, 1, 2, counters[3], marks[3]});
+    }
+    if (b != MPI_COMM_NULL)
+    {
+        const auto context = R::CommunicationContext::Adopt(b);
+        volume.emplace(D::DistributedDyadicTree<3>::Uniform(context, 5, 1, D::SfcOrdering::Morton));
+        root.emplace(D::DistributedDyadicTree<3>::Uniform(context, 5, 0, D::SfcOrdering::Hilbert));
+        slots[2].emplace(Batch::Input<3>{*volume, D::BalanceMode::FaceEdge, 5, 8, counters[2], marks[2], std::ref(faces)});
+        slots[4].emplace(Batch::Input<3>{*root, D::BalanceMode::Face, 7, 1, counters[4], marks[4], std::ref(rootFaces)});
+    }
+    auto bad = slots;
+    if (!mpi.rank)
+        std::get<Batch::Input<2>>(*bad[0]).budget = 0;
+    CHECK_THROWS(Batch::Build(control, bad));
+    if (plane)
+        CHECK(marks[0] == std::vector<uint8_t>{7});
+    {
+        const LeafGroupProbe probe(plane ? plane->Context()->Communicator() : MPI_COMM_NULL,
+                                   volume ? volume->Context()->Communicator() : MPI_COMM_NULL);
+        Batch::Build(control, slots);
+        CHECK(memberVotes == 0);
+    }
+    if (plane)
+    {
+        CompareContacts(std::get<Batch::Input<2>>(*slots[0]));
+        // Only the coarse bottom right leaf touches a level-three leaf
+        // across the x seam. This slot has no face reply phase of its own.
+        REQUIRE(marks[3].size() == size_t(unbalanced->OwnedCount()));
+        for (DNDS::index i = 0; i < unbalanced->OwnedCount(); ++i)
+        {
+            const auto anchor = unbalanced->OwnedNode(i).anchor;
+            CHECK(marks[3][i] == uint8_t(anchor[0] == 32 && anchor[1] == 0));
+        }
+        CHECK(counters[3].peakReceived <= 2);
+        CHECK(counters[3].peakPending <= 2);
+    }
+    if (volume)
+    {
+        CompareContacts(std::get<Batch::Input<3>>(*slots[2]));
+        CompareContacts(std::get<Batch::Input<3>>(*slots[4]));
+    }
+    for (const auto &q : counters)
+    {
+        const auto sent = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(q.exchange.sentBytes, mpi.comm);
+        const auto received = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(q.exchange.receivedBytes, mpi.comm);
+        CHECK(sent == received);
+    }
+}
+
+TEST_CASE("Grouped leaf recuts preserve standalone key order on empty and permuted ranks")
+{
+    using Batch = D::LeafRepartition;
+    const auto control = R::CommunicationContext::Duplicate(mpi.comm);
+    std::vector<std::optional<Batch::Input>> inputs(3);
+    const auto empty = Batch::PrepareBatch(mpi, control, inputs);
+    REQUIRE(empty.size() == inputs.size());
+    CHECK_FALSE(empty[0]);
+    if (mpi.size == 1)
+        return;
+
+    // Two dimensions share one reversed communicator, with an idle control
+    // rank when possible. Both changed cuts include empty destinations.
+    const bool member = mpi.size == 2 || mpi.rank + 1 < mpi.size;
+    MPI_Comm comm = MPI_COMM_NULL;
+    MPI_Comm_split(mpi.comm, member ? 0 : MPI_UNDEFINED, -mpi.rank, &comm);
+    std::shared_ptr<R::CommunicationContext> domain;
+    std::optional<D::DistributedDyadicTree<2>> plane;
+    std::optional<D::DistributedDyadicTree<3>> volume;
+    std::vector<uint64_t> first, second;
+    if (member)
+    {
+        domain = R::CommunicationContext::Adopt(comm);
+        const auto grid = D::DistributedDyadicTree<2>::Uniform(domain, 6, 2, D::SfcOrdering::Hilbert);
+        std::vector<uint8_t> flags(size_t(grid.OwnedCount()), 0);
+        if (!grid.Rank())
+            flags.front() = 1;
+        plane.emplace(grid.RefineOwned(flags));
+        volume.emplace(D::DistributedDyadicTree<3>::Uniform(domain, 5, 1, D::SfcOrdering::Morton));
+        first.assign(size_t(grid.Size()) + 1, 0);
+        first.back() = plane->Topology().RootEnd();
+        second.assign(first.size(), volume->Topology().RootEnd());
+        second.front() = 0;
+        inputs[0].emplace(Batch::Request<2>{*plane, first});
+        inputs[2].emplace(Batch::Request<3>{*volume, second});
+    }
+    if (member)
+        first[first.size() - 2] = 1; // Not a leaf edge.
+    CHECK_THROWS(Batch::PrepareBatch(mpi, control, inputs));
+    if (member)
+        first[first.size() - 2] = 0;
+    auto incomplete = inputs;
+    if (mpi.rank == 0)
+        incomplete[2].reset();
+    CHECK_THROWS(Batch::PrepareBatch(mpi, control, incomplete));
+
+    std::vector<std::optional<Batch::Output>> results;
+    {
+        const LeafGroupProbe probe(member ? domain->Communicator() : MPI_COMM_NULL);
+        results = Batch::PrepareBatch(mpi, control, inputs);
+        CHECK(memberVotes == 0);
+    }
+    REQUIRE(results.size() == inputs.size());
+    CHECK_FALSE(results[1]);
+    REQUIRE(bool(results[0]) == member);
+    REQUIRE(bool(results[2]) == member);
+    if (member)
+    {
+        CompareRecut(*plane, first, *results[0]);
+        CompareRecut(*volume, second, *results[2]);
+        // Re-expand from the two single owners. Every interior cut now
+        // splits a sender's row range, and several old ranks have no keys.
+        inputs[0].emplace(Batch::Request<2>{std::get<Batch::Result<2>>(*results[0]).tree, plane->Directory().Cuts()});
+        inputs[2].emplace(Batch::Request<3>{std::get<Batch::Result<3>>(*results[2]).tree, volume->Directory().Cuts()});
+    }
+    const auto restored = Batch::PrepareBatch(mpi, control, inputs);
+    if (member)
+    {
+        CompareRecut(std::get<Batch::Result<2>>(*results[0]).tree, plane->Directory().Cuts(), restored[0].value());
+        CompareRecut(std::get<Batch::Result<3>>(*results[2]).tree, volume->Directory().Cuts(), restored[2].value());
+    }
 }
 
 int main(int argc, char **argv)

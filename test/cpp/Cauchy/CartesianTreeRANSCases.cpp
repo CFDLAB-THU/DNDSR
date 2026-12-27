@@ -73,9 +73,9 @@ namespace
                                                 { return (point - a.physical.centers[size_t(row)]).norm() < 2e-12; });
                 REQUIRE(found != b.physical.centers.begin() + b.physical.owned);
                 const T::I other = T::I(found - b.physical.centers.begin());
-                for (const auto pair : {std::make_pair(&actual.rate, &expected.rate),
-                                        std::make_pair(&actual.derivative, &expected.derivative),
-                                        std::make_pair(&actual.viscosity, &expected.viscosity)})
+                for (const auto &pair : {std::make_pair(&actual.rate, &expected.rate),
+                                         std::make_pair(&actual.derivative, &expected.derivative),
+                                         std::make_pair(&actual.viscosity, &expected.viscosity)})
                     T::Check(pair.first->row(row), pair.second->row(other), 3e-7);
             }
     }
@@ -84,6 +84,7 @@ namespace
     void Paired()
     {
         T::Fixture<dim> fixture(false, T::Solid::Low);
+        const auto g = T::CompactGeometry(fixture.geometry);
         auto mesh = T::ActiveBoxes(fixture);
         // Same represented staircase wall, same nodal scalar sampling policy.
         mesh->BuildNodeWallDist([](auto zone)
@@ -93,7 +94,7 @@ namespace
                 for (bool modal : {false, true})
                 {
                     INFO("dimension=", dim, ", acm=", acm, ", model=", std::string(model), ", modal=", modal);
-                    auto settings = T::Settings(fixture.geometry, acm);
+                    auto settings = T::Settings(g, acm);
                     settings.equation.transport = acm ? "Newtonian" : "NewtonianFourier";
                     settings.equation.viscosity = .002;
                     settings.equation.rans.model = model;
@@ -113,10 +114,10 @@ namespace
                     const auto equation = T::C::EquationSystem::Resolve(settings.equation);
                     const T::C::FiniteVolume tree(T::C::PreparedDomainGeometry(fixture.space, fixture.mask), settings, equation);
                     const T::C::FiniteVolume stored(mesh, settings, equation);
-                    const auto u = CartesianTreeP1Test::StoredGeometry(stored, fixture.geometry);
-                    const auto cpu = Run(tree, fixture.geometry, 0), oracle = Run(stored, u, 0);
-                    Compare(cpu, oracle, fixture.geometry, u);
-                    Compare(Run(tree, fixture.geometry, 1), cpu, fixture.geometry, fixture.geometry);
+                    const auto u = CartesianTreeP1Test::StoredGeometry(stored, g);
+                    const auto cpu = Run(tree, g, 0), oracle = Run(stored, u, 0);
+                    Compare(cpu, oracle, g, u);
+                    Compare(Run(tree, g, 1), cpu, g, g);
                     if (T::TestDevice() != T::R::Device::Host())
                     {
                         if (settings.equation.rans.model == "RealizableKE")
@@ -127,7 +128,7 @@ namespace
                             CHECK_THROWS(stored.Placed(T::TestDevice(), copy));
                             continue;
                         }
-                        Compare(Run(tree, fixture.geometry, 2), cpu, fixture.geometry, fixture.geometry);
+                        Compare(Run(tree, g, 2), cpu, g, g);
                         Compare(Run(stored, u, 2), oracle, u, u);
                         if (modal)
                         {
@@ -135,7 +136,7 @@ namespace
                             staged.execution.kernels.rhsMapping = "ctaSegments";
                             staged.execution.kernels.rhsReduction = "serial";
                             const T::C::FiniteVolume cta(T::C::PreparedDomainGeometry(fixture.space, fixture.mask), staged, equation);
-                            Compare(Run(cta, fixture.geometry, 2), cpu, fixture.geometry, fixture.geometry);
+                            Compare(Run(cta, g, 2), cpu, g, g);
                         }
                     }
                 }
@@ -156,10 +157,11 @@ TEST_CASE("Cartesian RANS wall source residual auxiliary and Jacobian pair unstr
 TEST_CASE("Cartesian CPU reacting mixture and SA use the same worker source path as unstructured cells")
 {
     T::Fixture<2> fixture(false, T::Solid::Low);
+    const auto g = T::CompactGeometry(fixture.geometry);
     auto mesh = T::ActiveBoxes(fixture);
     mesh->BuildNodeWallDist([](auto zone)
                             { return zone == T::WallZone; });
-    auto settings = T::Settings(fixture.geometry, false);
+    auto settings = T::Settings(g, false);
     settings.equation.eos = "idealGasMixture";
     settings.equation.transport = "NewtonianFourier";
     settings.equation.source = "chemical";
@@ -176,7 +178,7 @@ TEST_CASE("Cartesian CPU reacting mixture and SA use the same worker source path
     const auto &equation = resources.equation;
     const T::C::FiniteVolume tree(T::C::PreparedDomainGeometry(fixture.space, fixture.mask), settings, equation);
     const T::C::FiniteVolume stored(mesh, settings, equation);
-    const auto u = CartesianTreeP1Test::StoredGeometry(stored, fixture.geometry);
+    const auto u = CartesianTreeP1Test::StoredGeometry(stored, g);
     const auto execute = [&](const auto &plan, const auto &geometry)
     {
         const int ns = equation.Mixture().SpeciesNumber(), width = int(equation.Schema().LogicalComponents().size());
@@ -239,7 +241,7 @@ TEST_CASE("Cartesian CPU reacting mixture and SA use the same worker source path
                     CHECK(std::isfinite(after(cell, component)));
         return Record{T::Read(rate.CoupledField().Owned()), T::Read(derivative), T::Matrix::Zero(geometry.physical.owned, 1)};
     };
-    const auto actual = execute(tree, fixture.geometry), expected = execute(stored, u);
-    Compare(actual, expected, fixture.geometry, u);
+    const auto actual = execute(tree, g), expected = execute(stored, u);
+    Compare(actual, expected, g, u);
 }
 #endif

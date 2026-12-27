@@ -1,9 +1,11 @@
 #include "CartesianTreeCellFixture.hpp"
+#include "CartesianGeometryCases.hpp"
 #include "../Geom/CartesianPeriodicFixture.hpp"
 
 namespace
 {
     namespace X = CartesianTreeCellTest;
+    namespace G = CartesianGeometryTest;
     namespace P = CartesianPeriodicTest;
     namespace C = DNDS::Cauchy;
     namespace T = DNDS::Geom::Cartesian;
@@ -93,11 +95,30 @@ namespace
         C::DomainExecutionContext execution(settings.execution);
         const auto &lane = execution.ComputeStream();
         C::FiniteVolume plan(source, settings, C::EquationSystem::Resolve(settings.equation));
-        const auto centers = X::Centers(plan);
+        const auto centers = source.IsCartesian() ? G::CompactCenters(plan) : X::Centers(plan);
         if (cuda)
             plan = plan.Placed(X::TestDevice(), lane.Context());
         const I owned = plan.Metrics().NumCell(), width = acm ? 4 : 5;
-        REQUIRE(I(active.size()) == owned);
+        if (source.IsCartesian())
+        {
+            const auto &numbering = plan.PreparedGeometry().CartesianNumbering();
+            REQUIRE(I(active.size()) == numbering.Leaves().NumOwned());
+            I expected = 0;
+            for (I leaf = 0; leaf < I(active.size()); ++leaf)
+            {
+                const auto cell = numbering.LeafToCell(leaf);
+                if (active[size_t(leaf)])
+                {
+                    CHECK(cell == expected);
+                    ++expected;
+                }
+                else
+                    CHECK(cell == DNDS::UnInitIndex);
+            }
+            REQUIRE(owned == expected);
+        }
+        else
+            REQUIRE(I(active.size()) == owned);
         auto state = X::Field(plan, backend), residual = C::EquationDofOperations::NewVector(state);
         auto reconstruction = plan.BuildReconstructionState(state);
         auto workspace = plan.BuildWorkspace(state);
@@ -117,12 +138,7 @@ namespace
                  ", reconstruction=", settings.numerics.reconstruction, ", gradient=", settings.numerics.gradient);
             Matrix values(owned, width);
             for (I row = 0; row < owned; ++row)
-                if (active[size_t(row)])
-                    values.row(row) = Sample(root, centers[size_t(row)], acm, pass, constant).transpose();
-                else
-                    // A finite held state and then a poison test different
-                    // failure modes. Neither may be consumed or overwritten.
-                    values.row(row).setConstant(pass ? X::Poison : -913.25);
+                values.row(row) = Sample(root, centers[size_t(row)], acm, pass, constant).transpose();
             X::Upload(state.CoupledField().Owned(), values, lane.Context());
             X::Upload(state.CoupledField().Ghost(), Matrix::Constant(state.CoupledField().Ghost().RowCount(), width, X::Poison), lane.Context());
             X::Upload(residual.CoupledField().Owned(), Matrix::Constant(owned, width, X::Sentinel), lane.Context());
@@ -136,8 +152,6 @@ namespace
                 {
                     CHECK(std::isfinite(result.back()(row, col)));
                     CHECK(std::memcmp(&retained(row, col), &values(row, col), sizeof(double)) == 0);
-                    if (!active[size_t(row)])
-                        CHECK(result.back()(row, col) == 0);
                 }
         }
         return result;
@@ -307,7 +321,7 @@ namespace
                     const Point normal{sample.normal[0], sample.normal[1], sample.normal[2]};
                     const Point q = Logical(root, point);
                     CHECK(sample.zone == (holeSide == 0 ? 21 : 22));
-                    CHECK(active[size_t(sample.cell)]);
+                    CHECK(active[size_t(plan.PreparedGeometry().CartesianNumbering().CellToLeaf(sample.cell))]);
                     if (std::abs(q[0] - (holeSide == 0 ? 1. : 0.)) < 1e-12)
                     {
                         ++seam;
@@ -322,7 +336,16 @@ namespace
                 CHECK(P::Global(seam) == (I(1) << (2 * (dim - 1))));
                 const auto cpu = Execute(source, root, settings, active, acm, false, 0);
                 for (int pass = 0; pass < 2; ++pass)
-                    X::Check(cpu[size_t(pass)], P0Oracle(fixture, acm, pass, false, holeSide));
+                {
+                    const auto full = P0Oracle(fixture, acm, pass, false, holeSide);
+                    Matrix expected(cpu[size_t(pass)].rows(), full.cols());
+                    I cell = 0;
+                    for (I leaf = 0; leaf < I(active.size()); ++leaf)
+                        if (active[size_t(leaf)])
+                            expected.row(cell++) = full.row(leaf);
+                    REQUIRE(cell == expected.rows());
+                    X::Check(cpu[size_t(pass)], expected);
+                }
                 Compare(Execute(source, root, settings, active, acm, false, 1), cpu);
                 if (X::TestDevice() != R::Device::Host())
                     Compare(Execute(source, root, settings, active, acm, false, 2), cpu, 8e-10);
@@ -343,7 +366,7 @@ TEST_CASE("Cartesian periodic public Execute preserves distinct self and repeate
     SmallAndAdaptive<3>();
 }
 
-TEST_CASE("Cartesian periodic seam holes keep held and poisoned means isolated and sample BCs in the active material frame")
+TEST_CASE("Cartesian periodic seam holes use compact means and sample BCs in the active material frame")
 {
     SeamHoles<2>();
     SeamHoles<3>();

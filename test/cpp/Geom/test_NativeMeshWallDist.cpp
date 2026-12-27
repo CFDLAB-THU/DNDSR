@@ -1,6 +1,7 @@
 #include "doctest.h"
 #include "Geom/Unstructured/UnstructuredMesh.hpp"
 #include "Geom/Unstructured/NativeMeshBuilder.hpp"
+#include "Geom/TreeOverset/MaterialWallDistance.hpp"
 #include "Geom/Connectivity/NativeMeshTopology.hpp"
 #include "DNDS/Runtime/Array/RowBuilder.hpp"
 #include <filesystem>
@@ -242,4 +243,66 @@ TEST_CASE("Wall distance rejects an unpublished mesh collectively")
                                          { return true; }));
     CHECK(stamp.Valid());
     CHECK_FALSE(mesh->HasNativeState());
+}
+
+TEST_CASE("Distributed wall search controls preserve curved volume wall vectors")
+{
+    DNDS::MPIInfo mpi(MPI_COMM_WORLD);
+    auto mesh = Fixture(mpi, true);
+    for (int method : {0, 20, 1})
+    {
+        G::UnstructuredMesh::WallDistOptions options;
+        options.method = method;
+        options.subdivide_quad = 4;
+        options.minWallDist = 0;
+        options.search.backend = "pointQuery";
+        mesh->BuildNodeWallDist([](auto zone)
+                                { return zone == 24; }, options);
+        std::vector<G::tPoint> reference;
+        for (I i = 0; i < mesh->NumNodeProc(); ++i)
+            reference.push_back(mesh->NodeWallDist(i));
+        options.search.backend = "distributedBVH";
+        for (int execution : {0, 1, 2})
+        {
+            options.wallDistExecution = execution;
+            mesh->BuildNodeWallDist([](auto zone)
+                                    { return zone == 24; }, options);
+            for (I i = 0; i < mesh->NumNodeProc(); ++i)
+                CHECK(mesh->NodeWallDist(i).isApprox(reference[size_t(i)], 1e-10));
+        }
+    }
+}
+
+TEST_CASE("Fitted wall fields preserve distances across search controls")
+{
+    namespace O = DNDS::Geom::TreeOverset;
+    DNDS::MPIInfo mpi(MPI_COMM_WORLD);
+    auto mesh = Fixture(mpi);
+    // The extra zone makes the requested sets distinct while the fixture has
+    // one physical wall; the existing archive fixture covers distinct walls.
+    O::WallDistanceInput input{"fixture", {24, 25}, {24}, "", false, 1e-9};
+    input.search.backend = "pointQuery";
+    auto reference = O::MaterialWallDistance::Prepare(*mesh, 2, input);
+    auto expected = reference.nodal.Read();
+    auto expectedVectors = reference.numerical.Read();
+    CHECK(reference.nodal.Layout().Width() == 4);
+    input.search.backend = "distributedBVH";
+    for (int execution : {0, 1, 2})
+    {
+        input.execution = execution;
+        auto field = O::MaterialWallDistance::Prepare(*mesh, 2, input);
+        auto actual = field.nodal.Read();
+        auto vectors = field.numerical.Read();
+        for (I i = 0; i < mesh->NumNode(); ++i)
+        {
+            for (int j : {0, 2})
+                CHECK(actual.View()(i, j) == doctest::Approx(expected.View()(i, j)).epsilon(1e-10));
+            for (int j : {1, 3})
+                CHECK(actual.View()(i, j) >= input.uncertainty);
+            for (int j = 0; j < 3; ++j)
+                CHECK(vectors.View()(i, j) == doctest::Approx(expectedVectors.View()(i, j)).epsilon(1e-10));
+        }
+    }
+    input.competition = {25}; // No matching primitives: a certified result is required.
+    CHECK_THROWS(O::MaterialWallDistance::Prepare(*mesh, 2, input));
 }

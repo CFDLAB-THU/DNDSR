@@ -33,8 +33,8 @@ namespace DNDS::CFV::Detail
     /// neighbors or second activity mask are materialized for this operator.
     struct CartesianLimitedVRStencilView
     {
-        Runtime::ArrayView<const uint8_t> active;
-        Runtime::ArrayView<const Geom::TreeOverset::ActiveFaceIncidence> faces;
+        Geom::GeometryRows<uint8_t, 1> active;
+        Geom::IncidenceRows<Geom::TreeOverset::ActiveFaceIncidence> faces;
         void ValidateDevice(Runtime::Device device) const { Runtime::ValidateViewDevices(device, active, faces); }
         DNDS_DEVICE_CALLABLE index OwnedCells() const { return faces.RowCount(); }
         DNDS_DEVICE_CALLABLE bool IsActive(index cell) const { return active(cell, 0) != 0; }

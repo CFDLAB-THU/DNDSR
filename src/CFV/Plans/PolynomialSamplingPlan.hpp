@@ -82,13 +82,17 @@ namespace DNDS::CFV
         void Seed(const Runtime::Array<index> &source, const Runtime::Array<index> &placed) { SeedImpl(source, placed, _indices); }
     };
 
-    /// Caller-owned point values and physical gradients. Null entries omit an
+    /// Caller-owned point values and physical gradients. Empty entries omit an
     /// output; gradient slots refer to physical Cartesian directions in the
     /// donor frame (world directions for a rotated Cartesian root).
     struct PolynomialSampleOutputs
     {
-        Runtime::Array<real> *values = nullptr;
-        std::array<Runtime::Array<real> *, 3> gradients{};
+        using Output = OptionalRef<Runtime::Array<real>>;
+        Output values;
+        std::array<Output, 3> gradients{};
+
+        /// Match the derivative indices accepted by Evaluate.
+        std::array<Output, 4> InDerivativeOrder() const { return {values, gradients[0], gradients[1], gradients[2]}; }
     };
 
     /// Immutable point-sampling cache: snapshots local cell IDs and direct

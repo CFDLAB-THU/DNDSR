@@ -1,20 +1,26 @@
 # Bare boundary geometry and CGNS ingress
 
-`Geom::BoundaryGeometry` is an immutable boundary snapshot independent of
-`UnstructuredMesh`, Cartesian trees, and solver state. Its owned rows are
-Line2 in two dimensions or Tri3 in three dimensions. The importer accepts
-CGNS bases with `CellDimension = PhysicalDimension - 1`: line-only
-`(1,2)` or shell-only `(2,3)`. This is a native CGNS distinction, including
-shells with nonzero Z; see [the CGNS hierarchy specification](https://cgns.org/standard/SIDS/hierarchy.html).
+`Geom::BoundaryGeometry` retains one immutable native `UnstructuredMesh`
+publication for Line2 cells in 2D or Tri3 and Quad4 cells in 3D. A separate
+primitive index maps every query piece back to that cell. The accepted bare
+CGNS dimensions are (cell, physical) = (1,2) or (2,3). The planar reader
+sets Z to zero. Shells preserve their Z coordinates even for vertical edges.
+See [the CGNS hierarchy specification](https://cgns.org/standard/SIDS/hierarchy.html).
 
-`ReadBoundaryCGNSSerial` is a process-local reader.
-`ReadBoundaryCGNS(mpi, path, options)` is collective. Its designated reader
-parses and validates the entire file, then routes each primitive once through
-`Runtime::SparseBatchExchange`. `Even` assigns contiguous primitive ID ranges;
-`ReaderOwned` deliberately leaves every other rank empty. No volume cells or
-global surface replica are constructed on ordinary ranks. Runtime arrays hold
-the integer records, xyz coordinates, and representation-error values; read
-leases freeze all three for the lifetime of the snapshot.
+`ReadBoundaryCGNSSerial` is process-local. For `ReadBoundaryCGNS` the
+designated reader validates the entire file and selection. The native
+partition graph cuts source elements before the represented pieces are
+published. METIS is the default. `Even` distributes equal source counts
+and `ReaderOwned` preserves the reader layout for explicit diagnostics.
+The compact closure requires only nodes of local cells. Request a larger
+closure explicitly before relying on remote cell incidence. Ghost nodes
+supply coordinates and never add a second owner of a wall primitive.
+
+The six integer `CellLabels()` columns hold the persistent cell ID, first
+primitive ID, source element, section, BC and body. They migrate on the
+same row route as the cells. [Native wall archives](../guides/cartesian_construction.md#wall-ingress)
+persist this association and the validated catalog. Replaying with a
+different rank count uses distributed reads followed by graph partitioning.
 
 Distributed ingress also retains the immutable communicator scope that assigned
 its owned rows. `IsDistributed`, `DistributionContext` and `Publication` expose
@@ -49,10 +55,11 @@ configuration and is not inferred from a CGNS name or `BCWall` type.
 The seven integer record columns are primitive ID, source element ID, section
 label, BC label (`-1` if absent), body ID (`-1` if unselected), original element
 type, and piece index. Section ancestry supplies its original base and zone.
-All pieces retain their source element and BC identity. Geometry access returns
-a borrowed `ElementGeometryView`; it does not imply closest-point or signed
-distance semantics. In particular, `SurfacePointMap` normal projection must
-not be substituted for a nearest-point or inside/outside query.
+All pieces retain their source element and BC identity. `Geometry(row)`
+gathers a small owning simplex from the current cell cone. Retain that
+simplex while using its coordinate reference. `ExchangeCoordinates` packs
+only the rows on the requested route. A normal projection through
+`SurfacePointMap` does not establish a minimum distance or inside status.
 
 The separate [P1 boundary query primitives](P1BoundaryQueries.md) prepare
 exact Line2/Tri3 parity-ray contributions and clamped nearest witnesses from

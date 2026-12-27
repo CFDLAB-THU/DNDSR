@@ -18,7 +18,7 @@ namespace DNDS::Cauchy
     /** @brief Frozen accepted-step or internal-stage archive input, with no live Domain borrow.
      * @details Owns matching field/history/control values, persistent cell IDs,
      * mesh envelope, physics/frame metadata and a shared I/O communicator.
-     * Write preserves the existing v5 domain HDF schema and performs no point
+     * Write preserves the existing v6 domain HDF schema and performs no point
      * physics, reconstruction or source lookup. The controller stages GPU values into pinned host slots on the domain compute stream. A detached
      * image can outlive subsequent solver updates. Background Write requires
      * MPI_THREAD_MULTIPLE, an independent ordering communicator, serialized
@@ -27,7 +27,9 @@ namespace DNDS::Cauchy
     class PreparedCheckpoint
     {
         friend class Domain;
+        friend class CheckpointBatch;
         void AttachStatistics(Json metadata, Runtime::Array<real> values);
+        void SelectRows(const std::vector<index> &rows);
         struct InternalFields
         {
             size_t ownedEquations = 0;

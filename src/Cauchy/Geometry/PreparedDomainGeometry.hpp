@@ -1,9 +1,18 @@
 #pragma once
 
+#include "Geom/Geometry/WallDistanceSampling.hpp"
+
 #include "Geom/Access/MeshFacade.hpp"
 #include "Geom/Cartesian/CartesianSolid.hpp"
+#include "Geom/Cartesian/CartesianCellNumbering.hpp"
+#include "Geom/Cartesian/SourceMotion.hpp"
 #include <optional>
 #include <variant>
+
+namespace DNDS::Geom
+{
+    class PreparedBoundaryQueries;
+}
 
 namespace DNDS::Cauchy
 {
@@ -14,6 +23,7 @@ namespace DNDS::Cauchy
     {
         Geom::Cartesian::CartesianCellSpace<dim> space;
         Geom::Cartesian::CartesianSolidMask<dim> solid;
+        std::shared_ptr<const Geom::Cartesian::CartesianCellNumbering> numbering{};
     };
 
     /// Prepared host geometry retained independently of numerical placement.
@@ -29,8 +39,10 @@ namespace DNDS::Cauchy
         std::shared_ptr<const void> _publication;
         std::shared_ptr<const Geom::TreeOverset::ActiveCellFaces> _active;
         std::optional<Runtime::Array<uint32_t>> _backgroundAge;
+        std::shared_ptr<const Geom::Cartesian::PreparedMeshSizing> _passive;
         std::shared_ptr<const ImmersedWall> _immersed;
-        std::shared_ptr<const std::vector<std::array<real, 9>>> _wallPatches;
+        std::shared_ptr<const Geom::PreparedBoundaryQueries> _importedWall;
+        std::shared_ptr<const Geom::WallDistanceSampling> _wallSampling;
         int _interfaceZone = 0;
         MPI_Comm _communicator = MPI_COMM_NULL;
 
@@ -40,9 +52,12 @@ namespace DNDS::Cauchy
         PreparedDomainGeometry(Geom::Cartesian::CartesianCellSpace<dim> space,
                                Geom::Cartesian::CartesianSolidMask<dim> solid,
                                std::shared_ptr<const ImmersedWall> immersed = {},
-                               std::shared_ptr<const std::vector<std::array<real, 9>>> wallPatches = {})
+                               std::shared_ptr<const Geom::WallDistanceSampling> wallSampling = {},
+                               std::shared_ptr<const Geom::PreparedBoundaryQueries> importedWall = {},
+                               std::shared_ptr<const Geom::Cartesian::PreparedMeshSizing> passive = {})
             : _source(CartesianDomainSource<dim>{space, std::move(solid)}), _publication(space.Mesh().Publication()),
-              _immersed(std::move(immersed)), _wallPatches(std::move(wallPatches)), _communicator(space.Mesh().Topology().Context()->Communicator())
+              _passive(std::move(passive)), _immersed(std::move(immersed)), _importedWall(std::move(importedWall)),
+              _wallSampling(std::move(wallSampling)), _communicator(space.Mesh().Topology().Context()->Communicator())
         {
             Validate();
         }
@@ -50,11 +65,18 @@ namespace DNDS::Cauchy
         /// transfers, searches or synchronization. Source validation callbacks
         /// obey the corresponding Geom pure-local readiness contract.
         bool IsCurrent() const;
+        /// Explicit collective on the domain communicator. Pure geometry
+        /// operations and constructors never create a numerical halo.
+        PreparedDomainGeometry PrepareNumericalSpace() const;
+        PreparedDomainGeometry WithCartesianNumbering(const Geom::Cartesian::CartesianCellNumbering &numbering) const;
+        const Geom::Cartesian::CartesianCellNumbering &CartesianNumbering() const;
         PreparedDomainGeometry WithActivity(Geom::TreeOverset::ActiveCellFaces active, int interfaceZone,
                                             std::optional<Runtime::Array<uint32_t>> age = {}) const;
         const auto &BackgroundAge() const { return _backgroundAge; }
+        const auto &PassiveSizing() const { return _passive; }
         const auto &Immersed() const { return _immersed; }
-        const auto &ExternalWallPatches() const { return _wallPatches; }
+        const auto &ImportedWall() const { return _importedWall; }
+        const auto &ExternalWallSampling() const { return _wallSampling; }
         const auto &Activity() const { return _active; }
         int InterfaceZone() const { return _interfaceZone; }
         /// Exact physical-domain identity, independent of numerical degree,

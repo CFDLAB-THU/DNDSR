@@ -1,9 +1,38 @@
 #define DOCTEST_CONFIG_IMPLEMENT
 #include "doctest.h"
 #include "CartesianReconstructionFixture.hpp"
+#include "CFV/Detail/CartesianOperatorPreparation.hpp"
+#include "CFV/Detail/ReconstructionPreparation.hpp"
+#include "ReconstructionFixture.hpp"
 #include "DNDS/Runtime/Execution/EagerEngine.hpp"
 #include <map>
 #include <limits>
+
+namespace
+{
+    bool countOperatorVotes = false;
+    int operatorVotes = 0, subgroupVotes = 0;
+
+    void CountVote(MPI_Comm comm)
+    {
+        if (countOperatorVotes)
+        {
+            ++operatorVotes;
+            if (comm != MPI_COMM_WORLD)
+                ++subgroupVotes;
+        }
+    }
+}
+extern "C" int MPI_Allreduce(const void *send, void *receive, int count, MPI_Datatype type, MPI_Op operation, MPI_Comm comm)
+{
+    CountVote(comm);
+    return PMPI_Allreduce(send, receive, count, type, operation, comm);
+}
+extern "C" int MPI_Iallreduce(const void *send, void *receive, int count, MPI_Datatype type, MPI_Op operation, MPI_Comm comm, MPI_Request *request)
+{
+    CountVote(comm);
+    return PMPI_Iallreduce(send, receive, count, type, operation, comm, request);
+}
 
 namespace
 {
@@ -179,6 +208,168 @@ TEST_CASE("Cartesian halo-backed Jacobi recovers affine coefficients from zero")
 {
     CheckRecovery<2>();
     CheckRecovery<3>();
+}
+
+TEST_CASE("Cartesian gradient and VR templates admit subset controls and reduce all inverse summaries together")
+{
+    using Batch = F::Detail::CartesianOperatorPreparation;
+    const DNDS::MPIInfo control(MPI_COMM_WORLD);
+    // Reverse a proper subset. At np4 the control root is idle and the
+    // single-cell member group contains one owner with an empty partition.
+    const bool member = control.rank >= control.size - 2;
+    MPI_Comm subset = MPI_COMM_NULL;
+    MPI_Comm_split(control.comm, member ? 0 : MPI_UNDEFINED, -control.rank, &subset);
+    {
+        std::optional<F::FiniteVolumePlan> fine, single;
+        std::vector<std::optional<Batch::Input>> inputs(4);
+        if (member)
+        {
+            const auto mesh = V::T::Space<2>(V::T::D::SfcOrdering::Morton, true, true, 0, subset);
+            const auto root = V::T::Space<3>(V::T::D::SfcOrdering::Hilbert, false, false, 0, subset);
+            fine.emplace(F::FiniteVolumePlan::ConstructMetrics(V::G::MeshFacade(mesh)));
+            single.emplace(F::FiniteVolumePlan::ConstructMetrics(V::G::MeshFacade(root)));
+            auto capabilities = V::Capabilities();
+            capabilities.inverseDiagnostics = true;
+            const Batch::VR vr{V::Settings(), capabilities};
+            inputs[0].emplace(Batch::Input{*fine, F::GradientMethod::LeastSquares, 1e-13, {}, {7, 7}, {}, nullptr, vr});
+            inputs[2].emplace(Batch::Input{*single, F::GradientMethod::GreenGauss, 1e-13, {}, {}, {}, nullptr, vr});
+            inputs[3].emplace(Batch::Input{*fine, F::GradientMethod::GreenGauss, 1e-13, {}, {}, {}});
+        }
+        if (control.size > 1)
+            for (bool gradient : {false, true})
+            {
+                auto invalid = inputs;
+                if (control.rank == control.size - 1)
+                {
+                    if (gradient)
+                        invalid[3]->method = F::GradientMethod::LeastSquares;
+                    else
+                        invalid[2]->vr->settings.jacobiRelax = .5;
+                }
+                CHECK_THROWS(Batch::Build(control, invalid));
+            }
+        int singleVotes = 0;
+        for (bool multiple : {false, true})
+        {
+            auto slots = inputs;
+            if (!multiple)
+                slots.resize(1);
+            operatorVotes = subgroupVotes = 0;
+            countOperatorVotes = true;
+            auto result = Batch::Build(control, slots);
+            countOperatorVotes = false;
+            CHECK(subgroupVotes == 0);
+            if (multiple)
+                CHECK(operatorVotes == singleVotes);
+            else
+                singleVotes = operatorVotes;
+            REQUIRE(result.size() == slots.size());
+            for (size_t i = 0; i < slots.size(); ++i)
+            {
+                REQUIRE(bool(result[i]) == bool(slots[i]));
+                if (!slots[i])
+                    continue;
+                const auto &input = *slots[i];
+                const auto &actual = *result[i];
+                const auto gradient = F::GradientPlan::Prepare(input.metrics, input.method, input.cutoff, {},
+                                                               input.weighting, input.extrapolatedZones);
+                REQUIRE(actual.gradient.NumBoundaryQuadrature() == gradient.NumBoundaryQuadrature());
+                for (I q = 0; q < gradient.NumBoundaryQuadrature(); ++q)
+                {
+                    const auto a = actual.gradient.GetBoundaryQuadrature(q);
+                    const auto b = gradient.GetBoundaryQuadrature(q);
+                    CHECK(a.cell == b.cell);
+                    CHECK(a.face == b.face);
+                    CHECK(a.point == b.point);
+                    CHECK(a.normal == b.normal);
+                }
+                REQUIRE(bool(actual.reconstruction) == bool(input.vr));
+                if (!input.vr)
+                    continue;
+                const auto reference = F::VariationalReconstructionPlan::ConstructRecCoeff(
+                    input.metrics, input.vr->settings, input.vr->capabilities);
+                const auto a = actual.reconstruction->GetInverseDiagnostics();
+                const auto b = reference.GetInverseDiagnostics();
+                CHECK(a.cells == b.cells);
+                CHECK(a.filteredCells == b.filteredCells);
+                CHECK(a.discardedModes == b.discardedModes);
+                CHECK(a.rankZeroCells == b.rankZeroCells);
+                CHECK(a.maxCondition == b.maxCondition);
+                CHECK(a.maxConditionCell == b.maxConditionCell);
+                CHECK(a.rankCounts == b.rankCounts);
+            }
+        }
+    }
+    if (member)
+        MPI_Comm_free(&subset);
+}
+
+TEST_CASE("Gradient and VR admission has one control schedule for Cartesian and unstructured slots")
+{
+    using Batch = F::Detail::ReconstructionPreparation;
+    const DNDS::MPIInfo control(MPI_COMM_WORLD);
+    // Both providers use the same ordered subgroup. A rank outside it
+    // must attend every vote without contributing a mesh or local cells.
+    const bool member = control.rank >= control.size - 2;
+    MPI_Comm subset = MPI_COMM_NULL;
+    MPI_Comm_split(control.comm, member ? 0 : MPI_UNDEFINED, -control.rank, &subset);
+    {
+        std::optional<F::FiniteVolumePlan> tree, fg;
+        auto capabilities = V::Capabilities();
+        capabilities.inverseDiagnostics = true;
+        const auto settings = V::Settings();
+        if (member)
+        {
+            const auto mesh = V::T::Space<2>(V::T::D::SfcOrdering::Morton, true, true, 0, subset);
+            tree.emplace(F::FiniteVolumePlan::ConstructMetrics(V::G::MeshFacade(mesh)));
+            fg.emplace(F::FiniteVolumePlan::ConstructMetrics(CFVTest::CartesianHexes(DNDS::MPIInfo(subset), 2)));
+        }
+
+        int singleVotes = 0;
+        for (int mask : {1, 2, 3})
+        {
+            std::vector<std::optional<Batch::GradientInput>> gradients(2);
+            std::vector<std::optional<Batch::Input>> sweeps(2);
+            if (member && (mask & 1))
+            {
+                gradients[0].emplace(Batch::GradientInput{*fg, F::GradientMethod::LeastSquares, 1e-13, {}, {}, {}});
+                sweeps[0].emplace(Batch::Input{*fg, settings, capabilities, {}});
+            }
+            if (member && (mask & 2))
+            {
+                gradients[1].emplace(Batch::GradientInput{*tree, F::GradientMethod::GreenGauss, 1e-13, {}, {}, {}});
+                gradients[1]->vr.emplace(F::Detail::CartesianOperatorPreparation::VR{settings, capabilities});
+            }
+            if (mask == 3)
+            {
+                auto invalid = gradients;
+                if (control.rank == control.size - 1)
+                    invalid[0]->vr = invalid[1]->vr;
+                CHECK_THROWS(Batch::BuildOperators(control, sweeps, invalid));
+            }
+            operatorVotes = subgroupVotes = 0;
+            countOperatorVotes = true;
+            auto result = Batch::BuildOperators(control, sweeps, gradients);
+            countOperatorVotes = false;
+            CHECK(subgroupVotes == 0);
+            if (mask == 1)
+                singleVotes = operatorVotes;
+            CHECK(operatorVotes == singleVotes);
+            REQUIRE(result.size() == gradients.size());
+            for (size_t i = 0; i < result.size(); ++i)
+            {
+                REQUIRE(bool(result[i].gradient) == bool(gradients[i]));
+                REQUIRE(bool(result[i].reconstruction) == bool(gradients[i]));
+                if (!gradients[i])
+                    continue;
+                CHECK(result[i].gradient->IsCartesian() == (i == 1));
+                const auto summary = result[i].reconstruction->GetInverseDiagnostics();
+                CHECK(summary.cells == (i == 1 ? 10 : 8));
+            }
+        }
+    }
+    if (member)
+        MPI_Comm_free(&subset);
 }
 
 TEST_CASE("Cartesian reconstruction unsupported profiles fail before a valid retry")

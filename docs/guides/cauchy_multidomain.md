@@ -72,9 +72,9 @@ domain, this search misses that wall. Relative motion can also change which
 wall is nearest. Include this limitation when interpreting turbulence sources
 near a moving interface. The moving-disk SA/SST qualification covers wall-free transport.
 
-## TreeOverset on the CPU
+## TreeOverset
 
-Multidomain execution requires CPU kernels on every domain. Supply the
+Supply the
 simulation communicator and give each domain its ordered subset of ranks.
 Use the root `treeOverset` object for one Cartesian BG and one or more P1
 unstructured FGs. A zero `motionInterval` (the default) selects stationary
@@ -89,6 +89,7 @@ refer to two domain names and the FG's physical wall and outer boundary zones.
     "background": "fluid",
     "foreground": [
       {"domain": "collar", "wallZones": [101], "farZones": [102],
+       "wallDistanceSource": "preprocess",
        "solidPoint": [0, 0, 0], "nodalDistanceError": 0}
     ],
     "placement": "weightedSFC",
@@ -102,7 +103,9 @@ Use `retain` for independent, partially shared or disjoint rank lists. Joint
 `weightedSFC` requires identical ordered groups covering the entire supplied
 simulation communicator. It uses the BG ordering,
 active weights and configured load and locality thresholds. `forceCuts`
-applies the proposed initial cuts unconditionally. The final owner map,
+requests an initial cut. Set `forceIntervalCuts` separately to request a
+cut at every new assembly. Both respect hard placement and migration limits.
+A restart restores the accepted placement without a cut. The final owner map,
 holes and entity indices stay fixed until reassembly. A moving interval
 updates point locations and donor addresses at each requested physical stage.
 
@@ -112,13 +115,16 @@ Policy A makes staircase decisions and is limited to stationary assembly.
 optional BG deactivation. Loss of a hole certificate activates a BG cell
 immediately. See the [geometric rules](../architecture/TreeOverset.md).
 
-At an idle accepted boundary, every control rank can call
+On CPU at an idle accepted boundary, every control rank can call
 `Simulation::UpdateTreeOverset` with an `OversetUpdateRequest` from
-`Cauchy/Geometry/TreeOversetRuntime.hpp`. A size update supplies the
-complete physical size field, version and refinement limits. Only joint
+`Cauchy/Geometry/TreeOversetRuntime.hpp`. A size update supplies additional
+caps, version and refinement limits. Use `replaceSizing` for a complete
+native replacement. Only joint
 placement permits new joint partition controls. Distributed refinement
 redistribution requires every rank to participate in the BG. Reacquire
 domain references after publication. The accepted clock does not advance.
+Static CUDA runs support initial assembly and resident updates. A manual
+reassembly request on CUDA is rejected before accepted fields are read.
 
 Old active means are copied on equal cells and volume-weighted on complete
 coarsening pieces. Strict children and activations sample the old accepted
@@ -139,16 +145,41 @@ single-step history and disabled fixed-mesh statistics.
 Use closed, consistently oriented, star-shaped walls with a supplied interior
 point visible from all wall facets. Configure those zones as slip or no-slip
 walls. A single filled interpolation patch can use an empty wall list. With
-multiple foregrounds, all need distance data. Supply the additional nodal
-distance uncertainty in mesh units. The setup also bounds interpolation over
-each P1 cell. Choose overlap and clearance in the same units. Setup rejects
+multiple foregrounds, all need distance data.
+
+Choose `wallDistanceSource` explicitly on each wall-bearing FG, even for
+slip walls. `preprocess` builds the own-body field once on the distributed
+FG before assembly. Its bounded nearest queries use owned wall pieces.
+Set `wallDistanceArchive` to a unique HDF5 output path per body to save the
+preprocessed input. To reuse that file choose `archive` with the same path.
+The loader joins by persistent ID and checks the reference coordinates,
+selected wall facets and zones, body name, dimension and uncertainty.
+Use the same mesh units, rotation and scaling. A generic unkeyed mesh
+distance cannot establish this compatibility. Recreate the sidecar after
+changing the shape, topology, units, wall selection or numerical wall set.
+A missing selection or incompatible sidecar fails before hole creation.
+
+`nodalDistanceError` supplies additional absolute uncertainty in mesh
+length units. Preprocessing retains an allowance for conversion from the
+exact nearest witness and applies no positive floor to wall nodes.
+The competition field uses the P1 interpolation bound on each material
+cell. Use the same units for overlap and clearance. Setup rejects
 an unresolved active BG center in a solid, a missing donor or a mixed
 solid/fluid receiver face. The optional `exposedWallZone` selects a physical
 wall condition for fully exposed solid patches. The default BG receiver zone
 is 10001. Setup assigns interface conditions to receiver zones.
 
+Place the [common implicit controls](../architecture/CauchyImplicit.md#multidomain-correction)
+under `defaults.implicit`. All placements require matching linear methods,
+preconditioners, linear stopping controls, SGS exchange settings and
+polynomial multigrid schedules. A level-specific smoother can differ from
+the fine solver if every domain uses that smoother at that level.
+A mismatch is rejected even with `linearCoupling` set to `auto` or
+`perDomain`. Separate systems retain their own convergence histories
+and can finish on different iterations.
+
 Use the [implicit controls](../architecture/CauchyImplicit.md) for assembled
-ILU, SGS or Jacobi. The default `linearCoupling` value `auto` resolves to
+CPU ILU or SGS, CPU or CUDA block Jacobi, or CUDA AmgX. The default `linearCoupling` value `auto` resolves to
 `rankLocal` for supported implicit interface systems. It adds directed
 receiver-to-donor matrix blocks. Check the resolved root for the selected
 scope. Use explicit `rankLocal` to reject an incompatible setup, or
@@ -186,9 +217,17 @@ since this interface object was created. This is separate from a Riemann
 flux fallback or a whole reassembly retry.
 
 ACM supports SA, Wilcox and SST. Compressible RANS also supports realizable
-k-epsilon. On reassembly the Cartesian wall-distance search incorporates
-posed no-slip facets from the fitted grids. Those background distances stay
-fixed over the interval. Choose the interval with wall travel in mind.
+k-epsilon. Fitted RANS requires the FG no-slip subset separately when it
+differs from the competition walls. The two fields follow native migration.
+At assembly the BG takes the minimum supported P1 interpolant at each
+center, volume quadrature point and face sample using the posed material
+overlay, including inactive collars. The cell-mean distance uses the center
+and the normal halo fills ghost cells. No wall facets are sent to the BG.
+The solver reports global uncovered counts at setup and whenever they
+change. Uncovered sites use the finite far-wall limit and contribute no
+holing votes. There is no distance extension through the BG or back to a
+wall-free FG. These numerical distances stay fixed over the interval.
+Choose the interval with wall travel in mind.
 When DES dissipation is selected, enable it on both sides. The receiver uses
 the donor cell's shielding value at the same query as the flow packet.
 The first predictor uses the shielded RANS limit until gradients exist.
@@ -216,6 +255,7 @@ mesh, rank group, wall conditions and the BG in the usual domain inputs.
     "foregroundPolicy": "B",
     "foreground": [
       {"domain": "collar", "wallZones": [101], "farZones": [102],
+       "wallDistanceSource": "preprocess",
        "solidPoint": [0, 0, 0], "motionRadius": 2, "displacement": 0.006}
     ],
     "overlap": 0.08
@@ -271,7 +311,22 @@ times maxAngularSpeed). The solver rejects contradictory samples.
 Sampling alone cannot prove that a user-supplied bound holds between
 samples. Keep the same law and reference geometry for restart.
 
-For a fitted moving grid, each entry in `treeOverset.foreground` may
+By default, `treeOverset.foregroundSizing` includes every owned foreground
+cell, even a previously inactive one. Use `false` for analytical sizing
+alone. A foreground's `sizeMultiplier` defaults to one. It scales the P1
+vertex diameter, or the shortest vertex chord if `sizeField` is
+`minimumChord`. The latter is a material cell field carried through
+redistribution. It gives radial spacing on a regular annular quadrilateral
+grid with shorter radial edges. It need not equal wall-normal spacing on
+other cells. A cap below the finest permitted side rejects preparation.
+
+The closed bound of the posed vertices grows by the declared displacement
+and `sizePadding` (zero by default). The support must fit inside the root,
+including for periodic grids. The BG owner takes the minimum of the
+applicable caps. Initialization and accepted interval changes use the same
+rule. Fluid retries and stages within an interval reuse the published tree.
+
+Each entry in `treeOverset.foreground` may
 specify `sizeRegions` and `sizingExclusions`. The first uses the same
 region and side-length pairs as the Cartesian background. The second
 is an array of bare region objects. Both use **reference mesh coordinates**
@@ -295,7 +350,7 @@ background base size replaces regional caps only for a fully contained
 box. Balance can still refine such boxes. Exclusions never set a hole or
 impose a wall BC. Initial assembly and each subsequent stationary update
 combine the posed and stationary caps through the same regional sizing
-function. Existing explicit API updates remain caller-controlled.
+function. An exclusion cannot relax a foreground cap or a cell request.
 
 The ordinary C++ application owns the time loop, HTTP steering,
 per-domain history, checkpointing and visualization for all these modes.
@@ -319,6 +374,18 @@ foreground cells whose owner changed, summed over all bodies and ranks.
 These values describe the assembly identified by `overset_epoch`. Count
 each epoch once across domains and physical steps. Epoch zero can include
 the initial partition. A later nonzero count verifies live migration.
+
+On the same rows, `overset_forced` records a request, `overset_changed_cuts`
+compares partition cuts, and `bg_migrated` counts BG rows sent to other
+owners. The `bg_size_*` counters cover all distributed sizing evaluations.
+Divide `local` by `queries` to obtain the fraction with purely local
+lattice routing. `hits` counts accepted incidences, `minima` counts
+reduced remote records, and byte counts are encoded payloads. `tighter`
+counts cap reductions relative to analytical sizing and `extra_votes`
+counts leaves where that reduction requests another split before external
+requests and balancing. Peaks are per-rank maxima. Timings are elapsed
+seconds on the slowest rank. A zero pass count indicates no distributed
+evaluation. Its zero side ratio is an empty measurement.
 
 ### Programmatic motion and update requests
 
@@ -421,22 +488,67 @@ must include all pairwise score uncertainty in distance units. A loose
 bound can keep too much BG active near a wall. The swept-wall safety
 check and the actual old-donor check remain mandatory.
 
-## Single-domain CUDA halo exchanges and reductions
+## Stationary CUDA execution
 
-Each domain selects its halo transport with `execution.communication` and its
-numerical reduction backend with `execution.nonlinearReduction`. Set both to
-`"nccl"` for CUDA halo payloads and device all-reductions through NCCL.
-This setting requires a build with NCCL support. The reduction setting applies
-to residual norms, linear products, positivity statistics and state extrema.
-MPI remains available with `nonlinearReduction: "mpi"`.
+Use the same root, domain lists, mesh settings and boundary definitions as
+for CPU. All numerical domains share one execution backend and provider
+pair. Assign a distinct visible GPU to each participating MPI rank.
+Domains on that rank share the device. A rank outside every domain still
+takes part in control collectives. It needs no GPU for field work.
 
-Numerical operators bind resident results through `NumericalReductions::Bind`
-and submit on the producing stream or a dependent communication stream. The
-NCCL binding reduces device buffers directly. The MPI binding stages CUDA
-operands in pinned host buffers. Host decisions use the same domain interface
-through `Value` and `Reduce`. Mesh and communicator setup, inter-domain
-coordination and output can still call MPI. Transfer preflight and collective
-checks can also issue MPI calls when enabled.
+A static setup with directed patches, fitted coupling or one stationary
+immersed wall can use the following entries under `defaults`.
+
+```json
+{
+  "execution": {
+    "device": "cuda", "deviceOrdinal": 0,
+    "communication": "mpi-direct", "nonlinearReduction": "mpi",
+    "checkAccess": true
+  },
+  "implicit": {
+    "diagonal": "block", "jacobianAction": "assembled",
+    "linear": {"method": "jacobi", "iterations": 2, "stopping": "fixedCount"}
+  }
+}
+```
+
+Expose one device per rank before startup. Use CUDA-aware MPI for
+`mpi-direct`. For the NCCL build set both transport strings to `nccl`.
+Select the coupled AoS FP64 execution profile, caller-side communication
+progress and matching access checks. All ordinary equation, limiter and
+kernel restrictions still apply. Keep geometry fixed. Mesh motion, FAS
+and a mixed device group are unsupported. For AmgX select method
+`amgx` and set `linear.matrixStorage` to
+`{"indices":"int32","amgxStorage":"native"}` or choose `upload`.
+See [multidomain correction](../architecture/CauchyImplicit.md#multidomain-correction)
+for the difference between the physical and aggregation graphs.
+
+Mesh preparation, donor search and partitioning run on the host. The
+participant communicator translates simulation rank addresses once.
+Each refresh samples the current stage on the donor device, checks the
+whole equation state and substitutes the donor mean when a reconstructed
+volume sample is inadmissible. The shielding field uses its own mean
+samples. The receiver maps components and frames after data arrival.
+Input readiness includes the corresponding producer dependencies for
+both local copies and remote packets.
+
+Runtime keeps the address lists and payload buffers across refreshes.
+CUDA-aware MPI posts receives and sends packed device buffers after the
+producer event becomes ready. The calling thread progresses requests and
+unpack work. NCCL uses a common ordered sequence on the participating
+ranks and stream dependencies for readiness and consumption. Host MPI
+startup, validation, progress and final control decisions are still required.
+An MPI implementation may internally stage traffic. Verify transport
+behavior on the target machine before assuming direct network delivery.
+
+`NumericalReductions::Bind` uses NCCL device reductions or a CUDA-aware
+MPI reduce-scatter and reverse publication. For MPI each compact component
+has one owner and its arriving values are combined on device. This handles
+sum, min and max, including in-place operands. Control decisions use
+bounded host observations. Component pressure projection, state and
+interface packets stay on the device during the spatial update. Diagnostics,
+checkpointing and explicit field output have their own observation points.
 
 ## Mesh input and HDF archives
 
@@ -486,8 +598,9 @@ distance vectors to the configured no-slip walls. The archive contains the
 input-frame geometry, including requested elevation and bisection. To solve
 from it, set `mesh.file` to the resulting `.dnds.h5`, disable partition-only
 mode. Elevation and bisection apply on CGNS import only. The solver applies the usual
-scale and rotation once to coordinates and archived vectors. RANS reuses
-saved wall distance and computes it when absent. Rebuild the archive if the
+scale and rotation once to coordinates and archived vectors. Standalone unstructured RANS reuses
+saved wall distance and computes it when absent. Fitted foregrounds
+require the explicit keyed material-field procedure above. Rebuild the archive if the
 set of no-slip zones changes. A matching rank count restores ownership by
 default. Set `mesh.repartition=true` for a new computing partition, including
 when the domain communicator size changes.
@@ -553,3 +666,33 @@ compatible; this is not arbitrary remeshing interpolation. The default solution 
 when moving a restart. Visualization instead writes one `<prefix>_domainN.vtkhdf`
 per domain, in reference coordinates; a renderer applies the recorded rigid pose
 when displaying the ground-frame geometry.
+
+## Python run controller
+
+With the Cauchy Python component installed, launch the same case on the
+configured communicator with `mpirun -np 4 python -m DNDSR.Cauchy case.json`.
+For a Python application, pass a filename or a JSON-compatible mapping.
+All members must enter with matching inputs, even those without local domains.
+
+```python
+from mpi4py import MPI
+from DNDSR import DNDS
+from DNDSR.Cauchy import pyCauchy
+
+control = DNDS.MPIInfo(MPI.COMM_WORLD.handle)
+status = pyCauchy("case.json", mpi=control)
+```
+
+`restart="path/to/checkpoint.h5"` resumes a saved run. Set
+`means_only=True` with that argument to start new numerical history.
+Input paths resolve from the working directory. The Python process owns MPI
+and its signal handlers. Both frontends run the same native controller for
+mesh setup, timestep selection, retries, HTTP steering, output and restart.
+An unexpected solver exception during collective work is fatal to the supplied
+communicator. Keep case submission and steering on the designated MPI thread.
+
+For an existing Python `Simulation` with supplied meshes, call
+`dt, limits = simulation.select_physical_step()` before `simulation.advance(dt)`.
+This returns the stability and positivity bound before snapping to output
+times. The application owns retry decisions in this interactive API. Release
+borrowed views before selecting a new interval and before advancing.

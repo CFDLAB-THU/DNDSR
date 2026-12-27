@@ -207,14 +207,19 @@ namespace DNDS::Cauchy
                 {
                     for (index k = 0; k < columns.RowSize(cell); ++k)
                         w(begin + k, 0) = 0;
+                    if (!s.IsActive(cell))
+                    {
+                        begin += columns.RowSize(cell);
+                        continue;
+                    }
                     const auto faces = s.topology.CellFaces(cell);
                     for (rowsize i = 0; i < faces.size(); ++i)
                     {
                         const index face = faces[i];
                         const auto cells = s.topology.FaceCells(face);
                         const int side = s.topology.CellIsFaceBack(cell, face, i) ? 0 : 1;
-                        const index other = cells[1 - side];
-                        if (other == UnInitIndex || other == cell)
+                        const index other = s.topology.CellFaceOther(cell, face, i);
+                        if (other == UnInitIndex || other == cell || !s.IsActive(other))
                             continue;
                         const index slot = s.columns(face, side);
                         DNDS_check_throw_info(cells[side] == cell && slot >= 0 && slot < columns.RowSize(cell) && columns(cell, slot) == other,
@@ -293,6 +298,9 @@ namespace DNDS::Cauchy
             if (input)
                 checkAlias(*input);
         std::optional<R::Array<real>::ReadLease> incomingFaceRead;
+        std::optional<R::Array<real>::ReadLease> shiftedWallRead;
+        if (_data->shiftedWallCenters)
+            shiftedWallRead.emplace(_data->shiftedWallCenters->Read());
         std::optional<BoundaryInputs> boundaryInputs;
         InterfaceBoundaryRows incomingFace;
         if (HasInterfaces())
@@ -359,9 +367,13 @@ namespace DNDS::Cauchy
                 stencil.VisitTyped([&](auto view)
                                    {
                 for (const auto &rows : JacobianRowBatches(view, owned, _data->settings.execution.overlap))
-                    if (!IterationChecks::CheckHost(checks, IterationPhase::Jacobian, CPU::PrepareACMFluxJacobian(CPU::ACMJacobianPreparationT<decltype(view)>{physics, view, {_data->boundaryConditions.data(), index(_data->boundaryConditions.size())}, layout.View(), tau.View<R::UniformTableRows>(), radius.View<R::UniformTableRows>(), walls ? walls->HostView().cellMean : decltype(WallDistanceView::cellMean){}, diagonal.View<R::UniformTableRows>(), off->ArrayView(), controls.physicalMass, controls.residualScale, active, ResolveEquationPhysicsProfile(_data->equation), controls.scalarBoundaryDerivative, _data->motion.At(time).KernelParameters(), incomingFace, rows, _data->quadrature.source, controls.mapping}),
+                {
+                    auto request = CPU::ACMJacobianPreparationT<decltype(view)>{physics, view, {_data->boundaryConditions.data(), index(_data->boundaryConditions.size())}, layout.View(), tau.View<R::UniformTableRows>(), radius.View<R::UniformTableRows>(), walls ? walls->HostView().cellMean : decltype(WallDistanceView::cellMean){}, diagonal.View<R::UniformTableRows>(), off->ArrayView(), controls.physicalMass, controls.residualScale, active, ResolveEquationPhysicsProfile(_data->equation), controls.scalarBoundaryDerivative, _data->motion.At(time).KernelParameters(), incomingFace, rows, _data->quadrature.source, controls.mapping};
+                    if (shiftedWallRead) request.shiftedWallCenters = shiftedWallRead->View<R::UniformTableRows>();
+                    if (!IterationChecks::CheckHost(checks, IterationPhase::Jacobian, CPU::PrepareACMFluxJacobian(request),
                                                     "assemble ACM Jacobian"))
-                        break; });
+                        break;
+                } });
             }
             catch (...)
             {
@@ -436,6 +448,7 @@ namespace DNDS::Cauchy
         CPU::EquationJacobianPreparationT<Stencil> request{
             *snapshot, stencil, stencil.metric, {_data->boundaryConditions.data(), index(_data->boundaryConditions.size())}, blockMetadata.HostView(), inputValues, radius, tau, incomingFace, d, snapshotWrite->radius.template View<R::TableRows>(), boundaryMeansWrite.View<R::TableRows>(), b, {snapshot->flowFirst, snapshot->speciesFirst, snapshotWrite->derivative.template View<R::TableRows>(), snapshotWrite->pressure.template View<R::TableRows>(), output.HasAssembledOffDiagonal() ? std::nullopt : std::optional(snapshotWrite->means.template View<R::TableRows>())}, wallValues, time, controls.residualScale, controls.physicalMass, owned, all, snapshot->independent, output.DiagonalMode() == DiagonalStorage::Block, chemical && !sourceWorkspace, bool(wallRead)};
         request.linearizeBoundary = controls.scalarBoundaryDerivative;
+        if (shiftedWallRead) request.shiftedWallCenters = shiftedWallRead->View<R::UniformTableRows>();
         request.mapping = controls.mapping;
         request.rowMajorBlocks = output.RowMajorBlocks();
         try

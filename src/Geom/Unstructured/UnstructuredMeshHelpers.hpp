@@ -43,11 +43,40 @@ namespace DNDS::Geom
         bool coreFirst = false; ///< Keep the complete owned node-star core in one physical run.
     };
 
-    inline NativeOwnedMeshData DeriveAndPartitionNativeMeshOwned(
+    struct MeshDerivationInput
+    {
+        MPIInfo mpi;
+        NativeOwnedMeshData owned;
+        PartitionOptions partition;
+        int elevation = 0, bisect = 0;
+    };
+
+    /// Partition before order derivation. Elevation retains the parent cell
+    /// identity and existing O2 input. Bisection uses rank-prefix child IDs.
+    /// Distributed archives already contain the requested derived cells.
+    std::vector<std::optional<NativeOwnedMeshData>> DeriveAndPartitionNativeMeshesOwned(
+        const MPIInfo &control, const std::shared_ptr<Runtime::CommunicationContext> &context,
+        std::vector<std::optional<MeshDerivationInput>> inputs);
+
+    NativeOwnedMeshData DeriveAndPartitionNativeMeshOwned(
         NativeOwnedMeshData owned, const MPIInfo &mpi,
         const PartitionOptions &partOpts, int elevation, int bisect);
 
-    inline std::shared_ptr<const UnstructuredMeshState> PrepareNativeMeshForSolverOwned(
+    struct SolverMeshInput
+    {
+        MPIInfo mpi;
+        NativeOwnedMeshData owned;
+        PrepareMeshOptions options;
+    };
+
+    /// One owned-only pipeline over the common control communicator. Inputs
+    /// are aligned by mesh slot. Nonmembers have an empty input and receive
+    /// a null state. Each present slot keeps its own ghost and worker policy.
+    std::vector<std::shared_ptr<const UnstructuredMeshState>> PrepareNativeMeshesForSolverOwned(
+        const MPIInfo &control, const std::shared_ptr<Runtime::CommunicationContext> &context,
+        std::vector<std::optional<SolverMeshInput>> inputs);
+
+    std::shared_ptr<const UnstructuredMeshState> PrepareNativeMeshForSolverOwned(
         NativeOwnedMeshData owned, const MPIInfo &mpi, const PrepareMeshOptions &opts);
 
     /// Read and partition without publishing an intermediate primary state.
@@ -64,49 +93,6 @@ namespace DNDS::Geom
         const t_FBCName_2_ID &nameMapper, std::optional<NativePeriodicImportOptions> periodic = {},
         int elevation = 0, int bisect = 0, int readerRank = 0,
         MeshAuditOptions audit = {}, std::shared_ptr<Runtime::CommunicationContext> communication = {});
-
-    /// Partition the source before optional order derivation, matching source
-    /// mesh setup. Refinement retains parent ownership without repartitioning;
-    /// all metadata comes from native publications and existing O2 is retained.
-    /// Elevation retains Cell IDs for Euler legacy restart compatibility;
-    /// bisection establishes fresh rank-prefix child IDs as in source setup.
-    inline NativeOwnedMeshData DeriveAndPartitionNativeMeshOwned(
-        NativeOwnedMeshData owned, const MPIInfo &mpi,
-        const PartitionOptions &partOpts, int elevation, int bisect)
-    {
-        Runtime::CommunicationDetail::AgreePolicy(mpi.comm, !owned.communication || owned.communication->ChecksCollectivePreflight());
-        owned.LocalStage(mpi, [&]
-                         { DNDS_check_throw_info((elevation == 0 || elevation == 1) && bisect >= 0 && bisect <= 4,
-                                                 "native mesh setup requires elevation 0/1 and bisection count 0..4"); });
-        std::array<int, 2> derived{elevation, bisect}, expected = derived;
-        MPI_Bcast(expected.data(), int(expected.size()), MPI_INT, 0, mpi.comm);
-        owned.LocalStage(mpi, [&]
-                         { DNDS_check_throw_info(derived == expected, "native mesh derivation options differ across ranks"); });
-        NativePartitionOptions partition{partOpts.metisType, partOpts.metisUfactor, partOpts.metisSeed,
-                                         partOpts.edgeWeightMethod, std::max(partOpts.metisNcuts, 1), 1};
-        owned = NativeMeshPreparation::PartitionOwned(owned, mpi, partition).owned;
-        auto isO2 = [&]
-        {
-            int local = 1;
-            owned.LocalStage(mpi, [&]
-                             {
-                auto info = owned.cellInfo->Read();
-                for (size_t row = 0; row < owned.cellInfo->RowCount(); ++row)
-                    local = local && Elem::Element{info.View()(row, 0).getElemType()}.GetOrder() == 2; });
-            MPI_Allreduce(MPI_IN_PLACE, &local, 1, MPI_INT, MPI_MIN, mpi.comm);
-            return bool(local);
-        };
-        const NativeMeshBuildOptions build{1, true};
-        if (elevation && !isO2())
-            owned = NativeMeshRefinement::ElevateOwned(owned, mpi, build, true).owned;
-        for (int pass = 0; pass < bisect; ++pass)
-        {
-            if (!isO2())
-                owned = NativeMeshRefinement::ElevateOwned(owned, mpi, build, true).owned;
-            owned = NativeMeshRefinement::BisectOwned(owned, mpi, build).owned;
-        }
-        return owned;
-    }
 
     inline std::shared_ptr<const UnstructuredMeshState> DeriveAndPartitionNativeMesh(
         NativeOwnedMeshData owned, const MPIInfo &mpi,
@@ -180,38 +166,6 @@ namespace DNDS::Geom
         return DeriveAndPartitionNativeMeshOwned(std::move(owned), mpi, partOpts, elevation, bisect);
     }
 
-    inline std::shared_ptr<const UnstructuredMeshState> PrepareNativeMeshForSolverOwned(
-        NativeOwnedMeshData owned, const MPIInfo &mpi, const PrepareMeshOptions &opts)
-    {
-        Runtime::CommunicationDetail::AgreePolicy(mpi.comm, !owned.communication || owned.communication->ChecksCollectivePreflight());
-        std::array<int, 7> settings{opts.reorderCells, opts.reorderParts, int(opts.buildSerialOut),
-                                    opts.reorderPartsInner, opts.ghostLayers, int(opts.buildEdges), int(opts.coreFirst)},
-            expected = settings;
-        MPI_Bcast(expected.data(), int(expected.size()), MPI_INT, 0, mpi.comm);
-        owned.LocalStage(mpi, [&]
-                         { DNDS_check_throw_info(settings == expected && opts.ghostLayers > 0 &&
-                                                     (opts.reorderCells == 0 || opts.reorderCells == 1),
-                                                 "native preparation options differ across ranks or invalid depth"); });
-        if (opts.reorderCells == 1)
-        {
-            auto stage = opts.progress.Stage("mesh/reorder");
-            owned = NativeMeshTransition::ReorderOwnedCells(owned, mpi, opts.reorderParts, opts.reorderPartsInner, opts.coreFirst).owned;
-        }
-        {
-            auto stage = opts.progress.Stage("mesh/topology");
-            owned = NativeMeshTopology::Build(std::move(owned), mpi, true, opts.buildEdges);
-        }
-        GhostSpec recipe;
-        owned.LocalStage(mpi, [&]
-                         {
-            recipe = DefaultNativeMeshGhostSpec(owned, opts.ghostLayers, true);
-            if (owned.ghostSpec)
-                recipe.chains.insert(recipe.chains.end(), owned.ghostSpec->chains.begin(), owned.ghostSpec->chains.end());
-            owned.ghostSpec = recipe; });
-        auto stage = opts.progress.Stage("mesh/ghost");
-        return NativeMeshAssembler::Build(mpi, std::move(owned), recipe);
-    }
-
     inline ssp<UnstructuredMesh> ReadNativeMeshFromOpenFOAM(
         const MPIInfo &mpi, const std::string &meshFile, const PartitionOptions &partOpts,
         const std::map<std::string, std::string> &nameMapping,
@@ -225,85 +179,33 @@ namespace DNDS::Geom
                                                                               deferNewFacesUntilPreparation));
     }
 
-    /// Open an existing native or legacy primary archive. Schema detection
-    /// is explicit and collective; legacy decode preserves original IDs but
-    /// creates a new namespace because the old format stores none.
+    struct MeshArchiveInput
+    {
+        MPIInfo mpi;
+        Serializer::SerializerFactory factory;
+        std::string inputPath;
+        bool repartition = false;
+        PartitionOptions partition{};
+        int ghostLayers = 1;
+        bool requireVolume = false, adaptivePartition = false;
+    };
+
+    /// File access stays on the writer groups. Build primary incidence,
+    /// graph support and requested placement across all restored slots.
+    std::vector<std::optional<NativeOwnedMeshData>> ReadMeshArchivesOwned(
+        const MPIInfo &control, const std::shared_ptr<Runtime::CommunicationContext> &context,
+        std::vector<std::optional<MeshArchiveInput>> inputs);
+
+    /// Existing standalone readers use the same phases with one slot.
     inline NativeOwnedMeshData ReadNativeMeshFromArchiveOwned(
         const MPIInfo &mpi, Serializer::SerializerFactory factory, const std::string &inputPath,
-        bool repartition = false, const PartitionOptions &partOpts = {}, int ghostLayers = 1)
+        bool repartition = false, const PartitionOptions &partOpts = {}, int ghostLayers = 1, bool requireVolume = false, bool adaptivePartition = false)
     {
-        std::string signature;
-        FieldTransferDetail::LocalStage(mpi, [&]
-                                        {
-            const Serializer::HDF5Compression compression{factory.hdfDeflateLevel, factory.hdfBitshuffleLZ4, factory.hdfCompression, factory.hdfCompressionLevel};
-            DNDS_check_throw_info(ghostLayers >= 1 && (factory.type == "JSON" || factory.type == "H5") &&
-                                  compression.Valid() && factory.hdfChunkSize >= 0 &&
-                                  (!compression.Enabled() || (factory.type == "H5" && factory.hdfChunkSize > 0)) &&
-                                  factory.jsonBinaryDeflateLevel >= 0 && factory.jsonBinaryDeflateLevel <= 9,
-                                  "native archive serializer configuration invalid");
-            signature = nlohmann::json{{"path", inputPath}, {"type", factory.type}, {"filter", compression.filter}, {"level", compression.level},
-                {"chunk", factory.hdfChunkSize}, {"collectiveData", factory.hdfCollOnData}, {"collectiveMeta", factory.hdfCollOnMeta},
-                {"jsonDeflate", factory.jsonBinaryDeflateLevel}, {"codec", factory.jsonUseCodecOnUInt8}, {"repartition", repartition}, {"ghostLayers", ghostLayers},
-                {"partitionType", partOpts.metisType}, {"ufactor", partOpts.metisUfactor}, {"seed", partOpts.metisSeed},
-                {"weight", partOpts.edgeWeightMethod}, {"cuts", partOpts.metisNcuts}}.dump();
-            DNDS_check_throw_info(signature.size() <= size_t(INT_MAX), "native archive configuration too large"); });
-        int length = mpi.rank == 0 ? int(signature.size()) : 0;
-        MPI_Bcast(&length, 1, MPI_INT, 0, mpi.comm);
-        std::string canonical;
-        FieldTransferDetail::LocalStage(mpi, [&]
-                                        { canonical = mpi.rank == 0 ? signature : std::string(size_t(length), '\0'); });
-        MPI_Bcast(canonical.data(), length, MPI_CHAR, 0, mpi.comm);
-        FieldTransferDetail::LocalStage(mpi, [&]
-                                        { DNDS_check_throw_info(signature == canonical, "native archive reader options differ across ranks"); });
-        Serializer::SerializerBaseSSP serializer;
-        std::string path;
-        FieldTransferDetail::LocalStage(mpi, [&]
-                                        {
-            path = std::get<0>(factory.ModifyFilePath(inputPath, mpi, "part_%d", true));
-            std::ifstream probe(path, std::ios::binary);
-            DNDS_check_throw_info(probe.good(), "native archive input file is not readable"); });
-        // HDF5 serializer construction duplicates a communicator.
-        serializer = factory.BuildSerializer(mpi);
-        struct CloseArchive
-        {
-            Serializer::SerializerBaseSSP serializer;
-            bool opened = false, json = false;
-            ~CloseArchive()
-            {
-                if (opened || json)
-                    try
-                    {
-                        serializer->CloseFile();
-                    }
-                    catch (...)
-                    {
-                        MPI::AbortIfSolverFailure("native mesh derivation failed");
-                    }
-            }
-        } close{serializer, false, factory.type == "JSON"};
-        // JSON opens/parses one independent file per rank. Agree on parse
-        // success before any rank enters the schema collectives: otherwise a
-        // rank-local malformed file can strand peers in schema Bcast while a
-        // coordinated caller proceeds to its failure/cleanup agreement.
-        // HDF5 OpenFile may itself be collective and must not be wrapped in a
-        // recoverable local-stage guard. Solver catches still terminate.
-        if (factory.type == "JSON")
-            FieldTransferDetail::LocalStage(mpi, [&]
-                                            { serializer->OpenFile(path, true); });
-        else
-            serializer->OpenFile(path, true);
-        close.opened = true;
-        const auto partition = repartition && !serializer->IsPerRank() ? Serializer::ArrayGlobalOffset_EvenSplit : Serializer::ArrayGlobalOffset_Unknown;
-        auto owned = ReadCompatibleNativeMeshArchiveOwned(mpi, serializer, "meshPart", partition);
-        serializer->CloseFile();
-        close.opened = close.json = false;
-        if (repartition)
-        {
-            NativePartitionOptions options{partOpts.metisType, partOpts.metisUfactor, partOpts.metisSeed,
-                                           partOpts.edgeWeightMethod, partOpts.metisNcuts, ghostLayers};
-            owned = NativeMeshPreparation::PartitionOwned(owned, mpi, options).owned;
-        }
-        return owned;
+        std::vector<std::optional<MeshArchiveInput>> inputs;
+        MPI::LocalStage(mpi, [&]
+                        { inputs.emplace_back(MeshArchiveInput{mpi, std::move(factory), inputPath, repartition, partOpts, ghostLayers, requireVolume, adaptivePartition}); });
+        auto result = ReadMeshArchivesOwned(mpi, {}, std::move(inputs));
+        return std::move(result.front().value());
     }
 
     /// Open and publish the archive, including its requested ghost closure.
@@ -312,7 +214,7 @@ namespace DNDS::Geom
         bool repartition = false, const PartitionOptions &partOpts = {}, int ghostLayers = 1)
     {
         auto owned = ReadNativeMeshFromArchiveOwned(mpi, std::move(factory), inputPath, repartition, partOpts, ghostLayers);
-        if (repartition && !owned.requirements.faces)
+        if (repartition && owned.dimension > 1 && !owned.requirements.faces)
         {
             owned = NativeMeshTopology::Build(std::move(owned), mpi);
             FieldTransferDetail::LocalStage(mpi, [&]

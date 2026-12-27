@@ -361,7 +361,7 @@ TEST_CASE("3D static reconstruction mask is exchanged and survives GG and VR upd
     for (DNDS::index i = 0; i < mask.Size(); ++i)
         if (mask[i](0))
             selectedCells.push_back(i);
-    const CFV::ReconstructionMaskView reconstructionMask{&mask, &selectedCells};
+    const CFV::ReconstructionMaskView reconstructionMask{std::cref(mask), std::cref(selectedCells)};
     for (DNDS::index i = 0; i < u.Size(); ++i)
     {
         auto p = vr->GetCellBary(i);

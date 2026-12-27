@@ -14,5 +14,5 @@ namespace DNDS::Cauchy
     PreparedDomainGeometry PrepareCartesianDomainGeometry(
         int dimension, const CartesianMeshSettings &settings,
         std::shared_ptr<Runtime::CommunicationContext> communication,
-        Diagnostics::SetupProgress progress = {});
+        Diagnostics::SetupProgress progress = {}, const Geom::Cartesian::SourceMotion &motion = {}, real minimumPassiveCap = 0);
 }

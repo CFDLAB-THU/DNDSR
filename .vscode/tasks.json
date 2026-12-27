@@ -1,0 +1,28 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "DNDSR: check host communication contract",
+            "type": "process",
+            "command": "python3",
+            "args": [
+                "scripts/diagnostics/runtime_check/check_host.py",
+                "--checker", "${workspaceFolder}/workspace/runtime-check/dnds-communication-check",
+                "--database", "${workspaceFolder}/build"
+            ],
+            "options": { "cwd": "${workspaceFolder}" },
+            "group": "test",
+            "problemMatcher": {
+                "owner": "dnds-communication-check",
+                "fileLocation": "absolute",
+                "pattern": {
+                    "regexp": "^(?:EFFECT|UNKNOWN) (.+):([0-9]+):([0-9]+) (.*)$",
+                    "file": 1,
+                    "line": 2,
+                    "column": 3,
+                    "message": 4
+                }
+            }
+        }
+    ]
+}

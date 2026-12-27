@@ -1,6 +1,7 @@
 #pragma once
 
 #include "PeriodicAxes.hpp"
+#include "Geom/Access/GeometryRows.hpp"
 #include "CartesianCellSpace.hpp"
 #include <map>
 #include <set>
@@ -110,9 +111,10 @@ namespace DNDS::Geom::Cartesian
                     Count(result.counters);
                     context->LocalStage([&]
                                         {
-                        const auto rows = result.leaves.Read();
+                        const auto read = result.leaves.Read();
+                        const auto rows = ReadIncidenceRows(read);
                         for (size_t row = 0; row < frontier.size(); ++row)
-                            for (const auto &target : rows.BorrowRow(row))
+                            for (const auto &target : rows[row])
                                 record(row, target, {}, 0); });
                 }
                 // The initial face layer already contains retained seam
@@ -163,9 +165,10 @@ namespace DNDS::Geom::Cartesian
                 binding.Begin().Wait();
                 context->LocalStage([&]
                                     {
-                    const auto ghost = binding.GhostValues().Read();
+                    const auto ghostRead = binding.GhostValues().Read();
+                    const auto ghost = ReadGeometryRows<1>(ghostRead);
                     for (index row = 0; row < _cells.NumGhost(); ++row)
-                        active.push_back(ghost.View()(row, 0)); });
+                        active.push_back(ghost(row, 0)); });
             }
 
             context->LocalStage([&]

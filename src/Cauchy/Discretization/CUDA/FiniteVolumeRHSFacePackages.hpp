@@ -43,8 +43,8 @@ namespace DNDS::Cauchy::CUDA
     };
     struct RHSFacePackageView
     {
-        Runtime::ArrayView<const RHSFacePackage, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> packages;
-        Runtime::ArrayView<const RHSFaceSegment, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> segments;
+        Runtime::ArrayView<const RHSFacePackage, Runtime::AccessBoundsChecks, Runtime::FixedRows<1, 1>> packages;
+        Runtime::ArrayView<const RHSFaceSegment, Runtime::AccessBoundsChecks, Runtime::FixedRows<1, 1>> segments;
         LocalRowSelection selection;
         RHSFaceStageShape shape;
         RHSFaceMapping mapping = RHSFaceMapping::Thread;

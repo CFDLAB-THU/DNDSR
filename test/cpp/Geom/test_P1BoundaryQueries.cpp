@@ -1,8 +1,10 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest.h"
 #include "Geom/Elements/Geometry/P1BoundaryQueries.hpp"
+#include "Geom/Boundary/NearestCandidates.hpp"
 #include "Geom/Spatial/BoundingBoxTree.hpp"
 #include <boost/multiprecision/cpp_int.hpp>
+#include <optional>
 #include <set>
 
 namespace G = DNDS::Geom;
@@ -202,6 +204,71 @@ TEST_CASE("Boundary parity rays preserve polyhedron sign at shared edges vertice
     CheckParity(Cube(0, 1e-200, false), G::tPoint::Constant(5e-201), 3, true, false);
 }
 
+TEST_CASE("Closed finite segments distinguish terminal wall contacts, blockers and coplanar overlap")
+{
+    using Hit = Q::BoundarySegmentContact;
+    const auto point = [](double x, double y, double z = 0.)
+    { return Q::GeometryPoint::FromCoordinates({x, y, z}); };
+    const auto edge = Simplex({{0, 0, 0}, {1, 0, 0}});
+    CHECK(edge.OrientedSide(point(0, -1)) == 1);
+    CHECK(edge.Segment(point(.5, 1), point(.5, 0)) == Hit::End);
+    CHECK(edge.Segment(point(.5, 0), point(.5, -1)) == Hit::Start);
+    CHECK(edge.Segment(point(1, 1), point(1, -1)) == Hit::Interior);
+    CHECK(edge.Segment(point(-1, 0), point(.5, 0)) == Hit::Overlap);
+    CHECK(edge.Segment(point(-1, 0), point(0, 0)) == Hit::End);
+    const auto tri = Simplex({{0, 0, 0}, {1, 0, 0}, {0, 1, 0}});
+    CHECK(tri.OrientedSide(point(-1, 0, 2)) == 1);
+    CHECK(tri.Segment(point(.25, .25, 1), point(.25, .25, -1)) == Hit::Interior);
+    CHECK(tri.Segment(point(.25, .25, 1), point(.25, .25, .01)) == Hit::None);
+    CHECK(tri.Segment(point(.25, .75), point(1, 1)) == Hit::Start);
+    CHECK(tri.Segment(point(1, 0), point(0, 1)) == Hit::Overlap);
+    CHECK(tri.Segment(point(-1, 1), point(1, -1)) == Hit::Interior);
+    CHECK(tri.Segment(point(1, 1, 1), point(1, 1, -1)) == Hit::None);
+}
+
+TEST_CASE("Nearest pruning retains all exact ties and closed radius contacts")
+{
+    auto shell = Cube(-1, 1, false);
+    shell.push_back(Simplex({{2, 0, 0}, {2, 0, 1}}));
+    for (double y : {0., .1, std::nextafter(1., 0.), 1., std::nextafter(1., 2.), 3.})
+        for (double x : {-1.5, -1., -.1, 0., .2, 1., 1.5})
+        {
+            const auto query = Q::GeometryPoint::FromCoordinates({x, y, y});
+            for (double radius : {0., std::nextafter(1., 0.), 1., 4.})
+            {
+                G::NearestCandidates candidates(query, radius);
+                std::set<size_t> expected, actual;
+                std::optional<Q::BoundaryClosestWitness> best;
+                for (size_t i = 0; i < shell.size(); ++i)
+                {
+                    const auto &facet = shell[i];
+                    const auto hit = facet.ClosestPoint(query);
+                    CHECK(facet.SquaredDistanceLower(query.Bounds().Expanded(.01)) <= hit.SquaredDistance().upper);
+                    candidates.Add(DNDS::index(i), facet);
+                    if (!hit.WithinDistance(radius))
+                        continue;
+                    if (!best || hit.CompareDistance(*best) < 0)
+                    {
+                        best = hit;
+                        expected.clear();
+                    }
+                    if (!hit.CompareDistance(*best))
+                        expected.insert(i);
+                }
+                uint64_t tests = 0;
+                for (const auto &entry : candidates.Closest([&](DNDS::index i) -> const auto &
+                                                            { return shell[i]; }, tests))
+                    actual.insert(entry.first);
+                CHECK(actual == expected);
+                if (x == 0. && y == 0. && radius == 4.)
+                {
+                    CHECK(actual.size() == 12);
+                    CHECK(tests == 12);
+                }
+            }
+        }
+}
+
 TEST_CASE("Exact nearest witnesses clamp to line and triangle features")
 {
     const auto point = [](const G::tPoint &value)
@@ -261,6 +328,7 @@ TEST_CASE("Boundary primitives reject unsupported and degenerate geometry withou
     const auto line = Simplex({{0, 0, 0}, {1, 0, 0}});
     CHECK_THROWS(line.RayParity(G::tPoint(0, 1, 0), 3));
     CHECK_THROWS(line.RayParity(G::tPoint(0, 1, 0), 2, 2));
+    CHECK_THROWS(line.RayParity(G::tPoint(0, 1, 0), 2, 0, 0));
     CHECK_THROWS(line.RayParity(G::tPoint(0, 1, 1), 2));
     CHECK_THROWS(Simplex({{0, 0, 1}, {1, 0, 1}}).RayParity(G::tPoint(0, 1, 0), 2));
     CHECK_THROWS(line.ClosestPoint(G::tPoint::Constant(std::numeric_limits<double>::quiet_NaN())));
@@ -269,6 +337,19 @@ TEST_CASE("Boundary primitives reject unsupported and degenerate geometry withou
     const Q::P1GeometryView borrowed(E::Line2, mutableLine.data(), 2);
     mutableLine(0, 0) = std::numeric_limits<double>::quiet_NaN();
     CHECK_THROWS(Q::PreparedBoundarySimplex::Prepare(borrowed));
+}
+
+TEST_CASE("Boundary parity supports both signed ray directions")
+{
+    const auto wall = Simplex({{0, -1, 0}, {0, 1, 0}});
+    CHECK(wall.RayParity(G::tPoint(-1, 0, 0), 2, 0, 1).crosses);
+    CHECK_FALSE(wall.RayParity(G::tPoint(-1, 0, 0), 2, 0, -1).crosses);
+    CHECK(wall.RayParity(G::tPoint(1, 0, 0), 2, 0, -1).crosses);
+    CHECK_FALSE(wall.RayParity(G::tPoint(1, 0, 0), 2, 0, 1).crosses);
+    CHECK(wall.RayParity(G::tPoint(0, 0, 0), 2, 0, -1).originOnSurface);
+    const auto triangle = Simplex({{0, -1, -1}, {0, 1, -1}, {0, 0, 1}});
+    CHECK(triangle.RayParity(G::tPoint(1, 0, 0), 3, 0, -1).crosses);
+    CHECK_FALSE(triangle.RayParity(G::tPoint(1, 0, 0), 3, 0, 1).crosses);
 }
 
 TEST_CASE("Contact-box diameters enclose exact lengths including underflow")

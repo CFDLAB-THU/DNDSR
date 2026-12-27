@@ -25,6 +25,10 @@ __all__ += ["EquationDofs", "FiniteVolumeOperators", "AuxiliaryRequest", "Auxili
             "DofSGSIteration", "NonlinearSolveControl", "NonlinearStageSolver", "NonlinearSession",
             "PolynomialMultigrid", "FASOperation", "EquationOperations"]
 
+from .driver import pyCauchy
+
+__all__.append("pyCauchy")
+
 from .implicit import advance_domain, solve_single_stage, apply_v_cycle
 from .ditr import DITREquations
 from .serialized_equations import BDFEquations, DIRKEquations

@@ -22,31 +22,8 @@ namespace DNDS::Cauchy
                 inputOwned.emplace(R::RowLayout::Dense(owned, components), device, "Cauchy/Jacobian/tiledInput");
                 inputGhost.emplace(R::RowLayout::Dense(all - owned, components), device, "Cauchy/Jacobian/tiledGhost");
             }
-            // Borrow the actual host numerical topology retained by the prepared
-            // domain. The authoritative incidence prefix is the only download:
-            // no metric, coordinate or rotation array is materialized here.
-            const auto offsets = owner->stencil.incidenceOffsets.To(R::Device::Host(), context);
-            const auto offsetRead = offsets.Read();
-            const auto prefix = offsetRead.View<R::FixedRows<1>>();
-            const auto columns = owner->jacobianColumns->CopyColumns();
-            owner->geometry.VisitSource([&](const auto &source)
-                                        {
-                using Source = std::decay_t<decltype(source)>;
-                if constexpr (std::is_same_v<Source, ssp<Geom::UnstructuredMesh>>)
-                {
-                    const auto symbolic = source->AcquireRead(Geom::MeshReadRequirements::CellFlux());
-                    geometry = std::make_shared<JacobianGeometryStorage>(stencil, columns,
-                        symbolic.HostView().CellFaceIncidences(), prefix, !owner->hasRotatedFrames, context);
-                }
-                else
-                {
-                    constexpr int dim = std::is_same_v<Source, CartesianDomainSource<2>> ? 2 : 3;
-                    const auto meshRead = source.space.Mesh().AcquireRead();
-                    const auto activeRead = source.solid.Faces().AcquireRead();
-                    const CartesianStencilTopologyView<dim> numerical{{meshRead.View(), activeRead.View()}};
-                    geometry = std::make_shared<JacobianGeometryStorage>(stencil, columns, numerical,
-                        prefix, !owner->hasRotatedFrames, context);
-                } });
+            geometry = owner->placedJacobian;
+            DNDS_check_throw_info(geometry, "missing placed numerical Jacobian stencil");
             publicationGeometry = std::make_shared<FrozenJacobianOperator::Geometry>(owner->jacobianColumns, geometry, context);
             geometryRead.emplace(geometry->Read({device, nullptr}));
         }

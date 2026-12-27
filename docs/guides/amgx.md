@@ -6,7 +6,8 @@ corrections. The projected reconstruction AMG provider has its own single-rank
 restriction.
 
 The canonical `cfd_externals` package now builds the modified AmgX fork, pinned
-by `dependency_versions.json` (native storage, diagnostics and geometric aggregation API version 1).
+by `dependency_versions.json`. The current package includes the native
+storage, diagnostics, geometric aggregation and wide-offset APIs at version 1.
 CCCL 3.7 headers are supplied by `cfd_externals_headeronlys` v0.3.0, and
 Caliper is built by the binary dependency helper. For a CUDA-enabled local
 package, reuse existing MPI/HDF5/CGNS/Cantera and build only the added libraries:
@@ -90,6 +91,26 @@ the provider mathematics, not validation of this newer copy-free boundary.
 Focused tests exercise native unsorted int32 patterns, separate row-major
 nonsymmetric 5/6/7 blocks and fixed-count solver semantics. No arbitrary
 nonsymmetric-system or all-component RANS convergence guarantee is implied.
+
+## Large native flow matrices
+
+Cauchy's geometric AMG path explicitly requests native attachment when
+the assembled matrix has an eligible values allocation. The adapter checks
+the actual provider capability and registers its wide-offset inverse before
+using the larger range. Version 1 admits single-device dDDI, row-major
+5×5 flow blocks, separate diagonal, geometric strength, SIZE_2 or SIZE_4,
+LOW_DEG, V-cycle, BLOCK_JACOBI and NOSOLVER. It widens scalar offsets and
+byte counts in the values array. Block CSR remains int32. Both the number
+of blocks and 25 times the row count must fit within INT_MAX minus 2^24.
+The fork requires its native block product and the retained numeric
+refresh map. Actual capacity depends on device memory for the complete
+hierarchy as well as the borrowed finest coefficients.
+
+For a general pattern, public upload, other block widths, SIZE_8 or a
+provider without the versioned API, the limit remains INT_MAX scalar
+entries. For width five that is 85,899,345 blocks including the diagonal
+or the inline sentinel. A native-only pattern rejects public upload.
+The build checks the dependency revision and packaged library hash.
 
 ## Flow aggregation and coefficient updates
 

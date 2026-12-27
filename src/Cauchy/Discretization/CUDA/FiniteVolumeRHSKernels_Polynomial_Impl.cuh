@@ -2,7 +2,7 @@
 #include "DNDS/Runtime/Execution/CUDAStream.hpp"
 // Private CUDA implementation: included only by generated one-shape TUs.
 #include "Cauchy/Discretization/CUDA/FiniteVolumeRHSKernels_Shapes.hpp"
-#include "Cauchy/Discretization/CUDA/FiniteVolumeRHSKernels_Staging.hpp"
+#include "Cauchy/Discretization/CUDA/FiniteVolumeRHSKernels_CartesianModal.cuh"
 #include "Cauchy/Discretization/CUDA/FiniteVolumeRHSKernels_Faces.hpp"
 #include "DNDS/Runtime/Execution/KernelArguments.hpp"
 #include <cuda_runtime.h>
@@ -13,16 +13,16 @@ namespace DNDS::Cauchy::CUDA::Detail
     using RHSGeometryView = Runtime::ArrayView<const RHSGeometry, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>;
     using RHSParametersView = Runtime::ArrayView<const RHSKernelParameters, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>;
 
-    /** @brief One CTA-packed face set with runtime launch width.
-     * @details Exactly one kernel is instantiated for each C/M/D tuple. The
-     * 512-thread bound is the maximum supported runtime width, not another
-     * template axis. Shared staging/reduction preserves complete face order.
-     */
-    template <int Components, int Modes, int Dimension, class GeometryView>
-    __global__ __launch_bounds__(512) void PerfectGasFluxCTASegments(
-        GeometryView publication, RHSParametersView parameters, RHSKernelControls controls,
-        RHSShapeFields<Components, Modes, Dimension> fields,
-        RHSFaceOutputsT<Runtime::FixedRows<Components, Components>> output, RHSFacePackageView prepared)
+    template <int Modes>
+    void LaunchModalCTA128(const RHSFaceLaunch &launch);
+
+    /// Shared staging and reduction preserve complete face order.
+    template <int Components, int Modes, int Dimension, int MaxThreads, class GeometryView>
+    __global__ __launch_bounds__(MaxThreads) void PerfectGasFluxCTASegments(
+        const __grid_constant__ GeometryView publication, const __grid_constant__ RHSParametersView parameters,
+        const __grid_constant__ RHSKernelControls controls, const __grid_constant__ RHSShapeFields<Components, Modes, Dimension> fields,
+        const __grid_constant__ RHSFaceOutputsT<Runtime::FixedRows<Components, Components>> output,
+        const __grid_constant__ RHSFacePackageView prepared)
     {
         extern __shared__ real shared[];
         const index stageWords = index(prepared.maximumFaces) * 2 * prepared.shape.width;
@@ -38,7 +38,7 @@ namespace DNDS::Cauchy::CUDA::Detail
         const auto &physics = parameters(0, 0);
         const auto stage = [&](RHSFacePackage package, SpanView<real, false> bank)
         {
-            if constexpr (Dimension == 3 && Modes == 9)
+            if constexpr (Dimension == 3 && (Modes == 9 || (Components == 5 && Modes == 19)))
             {
                 // Reuse each face descriptor for a warp's contiguous staging
                 // words. The existing shared banks and point order are unchanged.
@@ -124,14 +124,24 @@ namespace DNDS::Cauchy::CUDA::Detail
                 }
             }
             const int localLane = ownSlot >= 0 ? int(threadIdx.x) - segment.firstLane : 0;
-            StagedFaceFields<Components, Modes, Dimension> staged;
+            constexpr bool cartesianModal = MaxThreads == 128 && std::is_same_v<std::decay_t<decltype(geometry)>, CartesianRHSGeometry<3>>;
+            using Modal = std::conditional_t<cartesianModal, CartesianModalCTAOperands<Modes>, ModalCTAOperands<Modes>>;
+            using Operands = std::conditional_t<MaxThreads == 128, Modal, StagedFaceFields<Components, Modes, Dimension>>;
+            Operands staged{fields, {}};
             index firstPoint = 0;
             if (ownSlot >= 0)
             {
                 const index face = geometry.stencil.stencilFaces(segment.auxiliaryFace, 0);
                 const auto parents = geometry.stencil.topology.FaceCells(face);
-                staged = BindFaceStage(bank, prepared.shape, ownSlot, parents[0], controls, fields);
+                BindFaceStage(staged, bank, prepared.shape, ownSlot, parents[0], controls);
                 firstPoint = geometry.FaceBegin(face);
+                if constexpr (MaxThreads == 128)
+                {
+                    staged.face = face;
+                    staged.parents = {parents[0], parents[1]};
+                    if constexpr (cartesianModal)
+                        staged.BindGeometry(geometry, controls, segment, package.tiles, firstPoint);
+                }
             }
             std::array<real, Components> total{}, totalLow{};
             index totalFallback = 0;
@@ -146,8 +156,8 @@ namespace DNDS::Cauchy::CUDA::Detail
                 if (ownSlot >= 0 && q < segment.points)
                     failure = physics.physics.rans.Supported() && physics.physics.rans.ComponentNumber() + 5 == Components && physics.physics.dimension == Dimension &&
                                       (!controls.viscous || physics.physics.viscous)
-                                  ? EvaluateFacePoint<Components>(geometry, physics, controls, staged, output,
-                                                                  segment.auxiliaryFace, firstPoint + q, value, valueLow, localFallback)
+                                  ? EvaluateFacePoint<Components, real, real, real>(geometry, physics, controls, staged, output,
+                                                                                    segment.auxiliaryFace, firstPoint + q, value, valueLow, localFallback)
                                   : NumericalStatus{NumericalError::InvalidInput, 1};
                 if (!warpTree)
                     for (int j = 0; j < Components; ++j)
@@ -261,35 +271,48 @@ namespace DNDS::Cauchy::CUDA::Detail
     using NativeThreadRows = Runtime::PairReadView<real, Runtime::AccessBoundsChecks,
                                                    Runtime::FixedRows<(Width ? Width : 1), (Width ? Width : 1)>>;
 
+    // Without row hoisting keep pointers into the grid-constant input.
+    // These never reference a temporary projected field or a per-face copy.
+    template <int Width>
+    struct BorrowedFaceRows
+    {
+        const NativeThreadRows<Width> *pair = nullptr;
+        __device__ __forceinline__ auto operator[](index cell) const { return (*pair)[cell]; }
+        __device__ __forceinline__ real operator()(index cell, index column) const { return (*pair)(cell, column); }
+    };
+
     template <int Width>
     struct BoundFaceRows
     {
         using Row = typename NativeThreadRows<Width>::RowType;
         index own = UnInitIndex;
         Row left, right;
-        __device__ Row operator[](index cell) const { return cell == own ? left : right; }
-        __device__ real operator()(index cell, index column) const { return (*this)[cell][column]; }
+        __device__ __forceinline__ Row operator[](index cell) const { return cell == own ? left : right; }
+        __device__ __forceinline__ real operator()(index cell, index column) const { return (*this)[cell][column]; }
     };
 
     template <int C, int M, int D, bool Bind>
-    __device__ auto ThreadOperands(const RHSShapeFields<C, M, D> &input, const RHSKernelControls &controls,
-                                   const FiniteVolumeDetail::SampleRecord &anchor)
+    __device__ __forceinline__ auto ThreadOperands(const RHSShapeFields<C, M, D> &input, const RHSKernelControls &controls,
+                                                   const FiniteVolumeDetail::SampleRecord &anchor)
     {
-        using Native = StaticFaceOperands<C, M, D, NativeThreadRows>;
-        using Bound = StaticFaceOperands<C, M, D, BoundFaceRows>;
-        std::conditional_t<Bind, Bound, Native> fields{};
-        const auto source = [&](auto pair)
+        // The pitched prepared-mean prefix stays in the launch parameters.
+        using Prepared = const decltype(input.preparedMean) &;
+        using Native = StaticFaceOperands<C, M, D, BorrowedFaceRows, Prepared>;
+        using Bound = StaticFaceOperands<C, M, D, BoundFaceRows, Prepared>;
+        std::conditional_t<Bind, Bound, Native> fields{input, input.preparedMean};
+        const auto source = [&](const auto &pair)
         {
+            using Pair = std::decay_t<decltype(pair)>;
+            constexpr int width = int(Pair::row_width);
             if constexpr (Bind)
             {
-                constexpr int width = int(decltype(pair)::row_width);
-                using Row = typename decltype(pair)::RowType;
+                using Row = typename Pair::RowType;
                 return BoundFaceRows<width>{
                     anchor.cell, pair.RowCount() ? pair[anchor.cell] : Row{},
                     pair.RowCount() && anchor.other != UnInitIndex ? pair[anchor.other] : Row{}};
             }
             else
-                return pair;
+                return BorrowedFaceRows<width>{&pair};
         };
         fields.mean = source(input.mean);
         if constexpr (M == 0)
@@ -308,51 +331,35 @@ namespace DNDS::Cauchy::CUDA::Detail
             fields.primitiveGradients = source(input.viscous.primitive);
         fields.waveJump = source(input.waveJump);
         fields.pressureMinimum = source(input.pressureMinimum);
-        fields.centerViscosity = input.centerViscosity;
-        fields.incoming = input.incoming;
-        fields.hasIncoming = input.hasIncoming;
-        fields.hasWave = input.hasWave;
-        fields.hasPressure = input.hasPressure;
         return fields;
     }
 
-    /// The prepared means are a whole-array local-only prefix whose parent
-    /// pitch may exceed its width. Preserve that borrowed view in both modes.
-    template <class Base, class Prepared>
-    struct ThreadPointOperands : Base
-    {
-        Prepared preparedMean;
-    };
-
     template <bool Bind, int C, int M, int D, class Output, class Geometry>
-    __device__ NumericalStatus EvaluateThreadFace(const Geometry &geometry, const RHSKernelParameters &physics,
-                                                  RHSKernelControls controls, const RHSShapeFields<C, M, D> &input,
-                                                  const Output &output, index face, index &fallbacks)
+    __device__ __forceinline__ NumericalStatus EvaluateThreadFace(const Geometry &geometry, const RHSKernelParameters &physics,
+                                                                  const RHSKernelControls &controls, const RHSShapeFields<C, M, D> &input,
+                                                                  const Output &output, index face, index &fallbacks)
     {
         const auto anchor = geometry.FaceAnchor(face);
-        auto fields = ThreadOperands<C, M, D, Bind>(input, controls, anchor);
-        fields.hasPreparedMean = input.hasPreparedMean;
-        const ThreadPointOperands<decltype(fields), decltype(input.preparedMean)> point{fields, input.preparedMean};
-        return EvaluateFace<C>(geometry, physics, controls, point, output, face, fallbacks);
+        const auto point = ThreadOperands<C, M, D, Bind>(input, controls, anchor);
+        return EvaluateFace<C, real, real, real>(geometry, physics, controls, point, output, face, fallbacks);
     }
 
-    template <int Components, int Modes, int Dimension, ReconstructionForm Form, class GeometryView>
+    template <int Components, int Modes, int Dimension, class GeometryView>
     __global__ void PerfectGasFluxFaceThreads(
-        GeometryView publication, RHSParametersView parameters, RHSKernelControls controls,
-        RHSShapeFields<Components, Modes, Dimension> fields,
-        RHSFaceOutputsT<Runtime::FixedRows<Components, Components>> output, RHSIndices selected)
+        const __grid_constant__ GeometryView publication, const __grid_constant__ RHSParametersView parameters,
+        const __grid_constant__ RHSKernelControls controls, const __grid_constant__ RHSShapeFields<Components, Modes, Dimension> fields,
+        const __grid_constant__ RHSFaceOutputsT<Runtime::FixedRows<Components, Components>> output,
+        const __grid_constant__ RHSIndices selected)
     {
-        controls.direct = Form != ReconstructionForm::Modal;
-        controls.linear = Form == ReconstructionForm::DirectGradient;
-        controls.firstOrder = Form == ReconstructionForm::MeanOnly;
         const auto &geometry = publication(0, 0);
         const auto &physics = parameters(0, 0);
         const index thread = index(blockIdx.x) * blockDim.x + threadIdx.x;
-        selected.Visit([&](auto rowAt)
-                       {
-            for (index row = thread; row < selected.RowCount(); row += index(gridDim.x) * blockDim.x)
+        // Resolve only the index inside Visit. The full numerical body would
+        // otherwise instantiate a large callback frame for each row shape.
+        const auto count = selected.RowCount();
+        for (index row = thread; row < count; row += index(gridDim.x) * blockDim.x)
         {
-            const index face = rowAt(row);
+            const index face = selected.RowAt(row);
             index fallbacks = 0;
             NumericalStatus status{NumericalError::InvalidInput, 1};
             if (physics.physics.rans.Supported() && physics.physics.rans.ComponentNumber() + 5 == Components &&
@@ -364,12 +371,12 @@ namespace DNDS::Cauchy::CUDA::Detail
             }
             output.status(face, 0) = status;
             output.fallbackCounts(face, 0) = fallbacks;
-        } });
+        }
     }
 
     /// Resolve typed operand roles once; numerical work contains no host access,
     /// allocation, lease acquisition or synchronization.
-    template <int Components, int Modes, int Dimension>
+    template <int Components, int Modes, int Dimension, int MaxThreads = 512>
     void LaunchRHSShape(const RHSFaceLaunch &a)
     {
         static_assert(Components >= 5 && Components <= 7 && (Dimension == 2 || Dimension == 3));
@@ -378,34 +385,35 @@ namespace DNDS::Cauchy::CUDA::Detail
                                    (Modes > 0 && !a.controls.direct && !a.controls.firstOrder && a.controls.modes == Modes)) &&
                                   (a.controls.mapping == RHSFaceMapping::CTASegments || a.controls.mapping == RHSFaceMapping::Thread),
                               "CUDA RHS static C/M/D launch does not match the validated profile");
+        if constexpr (MaxThreads == 512 && Components == 5 && Dimension == 3 && (Modes == 9 || Modes == 19))
+            if (a.controls.mapping == RHSFaceMapping::CTASegments && a.controls.blockSize == 128)
+                return LaunchModalCTA128<Modes>(a);
         const auto fields = ProjectRHSShapeFields<Components, Modes, Dimension>(a.controls, a.fields);
         const auto output = ProjectRHSOutputs<Components>(a.output);
         a.geometry.VisitDimensionView<Dimension>([&](auto publication)
                                                  {
-        if (a.controls.mapping == RHSFaceMapping::Thread)
+        if constexpr (MaxThreads == 512)
         {
-            Runtime::CheckKernelArgumentBudget<RHSGeometryView, RHSParametersView, RHSKernelControls,
-                                               decltype(fields), decltype(output), RHSIndices>();
-            const index blocks = std::min<index>((a.selected.RowCount() + a.controls.blockSize - 1) / a.controls.blockSize,
-                                                 a.controls.gridBlocks ? a.controls.gridBlocks : 1024);
-            const auto run = [&](auto form)
+            if (a.controls.mapping == RHSFaceMapping::Thread)
             {
-                PerfectGasFluxFaceThreads<Components, Modes, Dimension, decltype(form)::value>
+                Runtime::CheckKernelArgumentBudget<RHSGeometryView, RHSParametersView, RHSKernelControls,
+                                                   decltype(fields), decltype(output), RHSIndices>();
+                const index blocks = std::min<index>((a.selected.RowCount() + a.controls.blockSize - 1) / a.controls.blockSize,
+                                                     a.controls.gridBlocks ? a.controls.gridBlocks : 1024);
+                const auto form = Modes > 0 ? ReconstructionForm::Modal
+                                            : (!a.controls.firstOrder && a.controls.linear
+                                                   ? ReconstructionForm::DirectGradient
+                                                   : ReconstructionForm::MeanOnly);
+                PerfectGasFluxFaceThreads<Components, Modes, Dimension>
                     <<<unsigned(blocks), a.controls.blockSize, 0, Runtime::CUDAStream(a.context)>>>(
-                        publication, a.parameters, a.controls, fields, output, a.selected);
-            };
-            if constexpr (Modes > 0)
-                run(std::integral_constant<ReconstructionForm, ReconstructionForm::Modal>{});
-            else if (!a.controls.firstOrder && a.controls.linear)
-                run(std::integral_constant<ReconstructionForm, ReconstructionForm::DirectGradient>{});
-            else
-                run(std::integral_constant<ReconstructionForm, ReconstructionForm::MeanOnly>{});
-            return;
+                        publication, a.parameters, a.ThreadControls(form), fields, output, a.selected);
+                return;
+            }
         }
         Runtime::CheckKernelArgumentBudget<RHSGeometryView, RHSParametersView, RHSKernelControls,
                                            decltype(fields), decltype(output), RHSFacePackageView>();
-        PerfectGasFluxCTASegments<Components, Modes, Dimension><<<a.segmentBlocks, a.controls.blockSize, a.packages.sharedBytes,
-                                                                  ::DNDS::Runtime::CUDAStream(a.context)>>>(
-            publication, a.parameters, a.controls, fields, output, a.packages); });
+        PerfectGasFluxCTASegments<Components, Modes, Dimension, MaxThreads>
+            <<<a.segmentBlocks, a.controls.blockSize, a.packages.sharedBytes, Runtime::CUDAStream(a.context)>>>(
+                publication, a.parameters, a.controls, fields, output, a.packages); });
     }
 }

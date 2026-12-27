@@ -341,6 +341,9 @@ def test_coordinated_simulation_python_owners_and_reversed_subgroups(split, tmp_
                            "boundaries": {str(zone): {"kind": "farfield"} for zone in zones}},
               "time": {"method": "bdf2"}}
     simulation = Simulation(meshes, control, json.dumps(config))
+    selected, reports = simulation.select_physical_step()
+    assert selected > 0 and len(reports) == len(meshes)
+    assert simulation.step == 0
     assert simulation.advance(.001).accepted
     assert simulation.advance(.001).accepted
     assert simulation.step == 2
@@ -349,6 +352,14 @@ def test_coordinated_simulation_python_owners_and_reversed_subgroups(split, tmp_
     assert simulation.local(local)
     domain = simulation.domain(local)
     assert domain.time == simulation.time
+    # Both native entry points and the Python policy must fail locally,
+    # before MPI trial admission or the Python solver's fatal error handler.
+    for attempt in (domain.advance, domain.prepare_step, lambda dt: advance_domain(domain, dt)):
+        with pytest.raises(RuntimeError, match="managed implicit"):
+            attempt(.001)
+    with pytest.raises(RuntimeError, match="managed implicit"):
+        domain.commit_step()
+    assert domain.step == simulation.step == 2
 
     # Reverse the relative posting order across ranks. The solver CFL
     # collective and the queued sum must match within their own namespaces.

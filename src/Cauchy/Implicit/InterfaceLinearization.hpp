@@ -3,6 +3,8 @@
 
 namespace DNDS::Cauchy
 {
+    struct InterfacePhysics;
+    struct InterfaceMetric;
     /// One directed, mean-state face sample. All geometry and grid speeds
     /// use the receiver frame. The donor mean and increment use donor axes.
     struct InterfaceLinearization
@@ -11,6 +13,9 @@ namespace DNDS::Cauchy
         real measure;
         Vector3 grid;
         Geom::tGPoint donorToReceiver;
+
+        InterfaceMetric Metric() const;
+        static InterfacePhysics Parameters(const FiniteVolume &, bool roeDissipation);
 
         template <int N>
         struct Blocks

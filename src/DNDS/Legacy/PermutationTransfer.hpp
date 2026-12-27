@@ -62,6 +62,14 @@ namespace DNDS
             const ssp<GlobalOffsetsMapping> &oldGlobalMapping,
             const MPIInfo &mpi);
 
+        /// Pure local finish for a coordinated partition. Totals and inclusive
+        /// sender prefixes are indexed by destination rank. All members must
+        /// supply the same global local-only decision. Row order is sender
+        /// rank, then original local row, within each target bucket.
+        static PermutationTransfer fromPartitionCounts(
+            std::vector<MPI_int> targets, const std::vector<index> &totals,
+            const std::vector<index> &inclusive, int rank, bool localOnly);
+
         /// Build from a local-only permutation vector.
         /// All entities stay on the same rank. targetRanks all == mpi.rank.
         ///
@@ -144,82 +152,64 @@ namespace DNDS
         const MPIInfo &mpi)
     {
         DNDS_assert(oldGlobalMapping);
+        std::vector<index> counts(mpi.size), totals(mpi.size), inclusive(mpi.size);
+        for (auto target : partition)
+        {
+            DNDS_assert(target >= 0 && target < mpi.size);
+            ++counts[target];
+        }
+        MPI_Allreduce(counts.data(), totals.data(), mpi.size, DNDS_MPI_INDEX, MPI_SUM, mpi.comm);
+        MPI_Scan(counts.data(), inclusive.data(), mpi.size, DNDS_MPI_INDEX, MPI_SUM, mpi.comm);
+        const int local = counts[mpi.rank] == index(partition.size());
+        int localOnly = 0;
+        MPI_Allreduce(&local, &localOnly, 1, MPI_INT, MPI_LAND, mpi.comm);
+        auto result = fromPartitionCounts(partition, totals, inclusive, mpi.rank, localOnly != 0);
+        DNDS_assert(!localOnly || result.newGlobalOffsets[mpi.rank] == (*oldGlobalMapping)(mpi.rank, 0));
+        return result;
+    }
+
+    inline PermutationTransfer PermutationTransfer::fromPartitionCounts(
+        std::vector<MPI_int> targets, const std::vector<index> &totals,
+        const std::vector<index> &inclusive, int rank, bool localOnly)
+    {
+        DNDS_check_throw_info(totals.size() == inclusive.size() && rank >= 0 && size_t(rank) < totals.size(),
+                              "invalid partition count extents");
         PermutationTransfer pt;
-        pt.targetRanks = partition;
-        const index nLocal = static_cast<index>(partition.size());
-
-        // --- Push CSR ---
-        std::vector<index> pushSizes(mpi.size, 0);
-        for (auto r : partition)
+        pt.targetRanks = std::move(targets);
+        pt.isLocalOnly = localOnly;
+        const auto n = pt.targetRanks.size();
+        std::vector<index> counts(totals.size());
+        for (auto r : pt.targetRanks)
         {
-            DNDS_assert(r >= 0 && r < mpi.size);
-            pushSizes[r]++;
+            DNDS_check_throw_info(r >= 0 && size_t(r) < totals.size(), "partition target outside group");
+            ++counts[r];
         }
-        AccumulateRowSize(pushSizes, pt.pushStart);
-        pt.pushIndex.resize(pt.pushStart[mpi.size]);
-        pushSizes.assign(mpi.size, 0);
-        for (index i = 0; i < nLocal; i++)
-            pt.pushIndex[pt.pushStart[partition[i]] + (pushSizes[partition[i]]++)] = i;
-
-        // --- New global indices (prefix-sum grouped by target rank) ---
-        // Count how many entities each rank sends to each target:
-        std::vector<index> localCounts(mpi.size, 0);
-        for (auto r : partition)
-            localCounts[r]++;
-
-        // Total entities per target rank (across all senders):
-        std::vector<index> totalCounts(mpi.size);
-        MPI_Allreduce(localCounts.data(), totalCounts.data(), mpi.size,
-                      DNDS_MPI_INDEX, MPI_SUM, mpi.comm);
-
-        // Global offsets per target rank:
-        pt.newGlobalOffsets.resize(mpi.size + 1);
-        pt.newGlobalOffsets[0] = 0;
-        for (int r = 0; r < mpi.size; r++)
-            pt.newGlobalOffsets[r + 1] = pt.newGlobalOffsets[r] + totalCounts[r];
-
-        // Exclusive prefix per target rank (how many entities before mine):
-        std::vector<index> prevCounts(mpi.size);
-        MPI_Scan(localCounts.data(), prevCounts.data(), mpi.size,
-                 DNDS_MPI_INDEX, MPI_SUM, mpi.comm);
-        // MPI_Scan is inclusive, convert to exclusive:
-        for (int r = 0; r < mpi.size; r++)
-            prevCounts[r] -= localCounts[r];
-
-        // Assign new globals: within each target rank bucket, entities are
-        // ordered by (sender rank, local slot within sender).
-        pt.newGlobalIndices.resize(nLocal);
-        std::vector<index> fillCounters(mpi.size, 0);
-        for (index i = 0; i < nLocal; i++)
+        DNDS_check_throw_info(!localOnly || counts[rank] == index(n), "off-rank row in local partition");
+        AccumulateRowSize(counts, pt.pushStart);
+        pt.newGlobalOffsets.resize(totals.size() + 1);
+        std::vector<index> cursor(totals.size());
+        for (size_t r = 0; r < totals.size(); ++r)
         {
-            MPI_int target = partition[i];
-            pt.newGlobalIndices[i] =
-                pt.newGlobalOffsets[target] + prevCounts[target] + fillCounters[target];
-            fillCounters[target]++;
+            DNDS_check_throw_info(counts[r] <= inclusive[r] && inclusive[r] <= totals[r],
+                                  "inconsistent partition prefix");
+            pt.newGlobalOffsets[r + 1] = CheckedSize::Add(pt.newGlobalOffsets[r], totals[r]);
+            cursor[r] = pt.newGlobalOffsets[r] + (inclusive[r] - counts[r]);
         }
-
-        // --- Detect local-only ---
-        int localFlag = 1;
-        for (auto r : partition)
-            if (r != mpi.rank)
-            {
-                localFlag = 0;
-                break;
-            }
-        int globalFlag = 0;
-        MPI_Allreduce(&localFlag, &globalFlag, 1, MPI_INT, MPI_LAND, mpi.comm);
-        pt.isLocalOnly = (globalFlag != 0);
-
-        // --- Build local permutation if local-only ---
-        if (pt.isLocalOnly)
+        pt.newGlobalIndices.resize(n);
+        pt.pushIndex.resize(n);
+        std::fill(counts.begin(), counts.end(), 0);
+        for (size_t i = 0; i < n; ++i)
         {
-            index myOffset = pt.newGlobalOffsets[mpi.rank];
-            DNDS_assert(myOffset == (*oldGlobalMapping)(mpi.rank, 0));
-            pt.localOld2New.resize(nLocal);
-            for (index i = 0; i < nLocal; i++)
-                pt.localOld2New[i] = pt.newGlobalIndices[i] - myOffset;
+            const auto r = pt.targetRanks[i];
+            pt.pushIndex[pt.pushStart[r] + counts[r]++] = index(i);
+            pt.newGlobalIndices[i] = cursor[r]++;
         }
-
+        if (localOnly)
+        {
+            pt.localOld2New.resize(n);
+            for (size_t i = 0; i < n; ++i)
+                pt.localOld2New[i] = pt.newGlobalIndices[i] - pt.newGlobalOffsets[rank];
+        }
         return pt;
     }
 

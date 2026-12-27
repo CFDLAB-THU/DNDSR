@@ -7,6 +7,21 @@
 
 namespace DNDS::Geom::Setup
 {
+    /// One-time host transfer of a typed column on an already agreed row route.
+    template <class T>
+    Runtime::Array<T> Transfer(const Runtime::RowTransferPlan &route, const Runtime::Array<T> &source)
+    {
+        const Runtime::PayloadPlan payload(route, source.Layout(), Runtime::ElementSchema::For<T>());
+        Runtime::Array<T> result;
+        route.Context()->LocalStage([&]
+                                    { result = Runtime::Array<T>(payload.DestinationLayout()); });
+        Runtime::TransferOptions options;
+        options.mode = Runtime::TransferMode::Transient;
+        auto binding = payload.Bind(source, result, Runtime::TransferTransport::Direct, options);
+        binding.Begin().Wait();
+        return result;
+    }
+
     struct ExchangeCounters
     {
         uint64_t issuedRows = 0, sentRows = 0, receivedRows = 0;
@@ -67,18 +82,16 @@ namespace DNDS::Geom::Setup
     template <class T, size_t width>
     ReceivedBatch<T> ExchangeRecords(const std::shared_ptr<Runtime::CommunicationContext> &context,
                                      const std::vector<std::array<T, width>> &records,
-                                     const std::vector<std::vector<index>> &destinations)
+                                     std::vector<std::vector<index>> destinations)
     {
         static_assert(std::is_arithmetic_v<T> && width > 0);
         DNDS_check_throw_info(context, "setup record exchange requires a context");
         const MPIInfo mpi(context->Communicator());
         Runtime::Array<T> source;
-        std::vector<std::vector<index>> sendRows;
         ExchangeCounters counters;
         context->LocalStage([&]
                             {
             DNDS_check_throw_info(destinations.size() == size_t(mpi.size), "setup destination count differs from communicator");
-            sendRows = destinations;
             source = Runtime::BuildArrayRows<T>(records.size(), [](size_t) { return width; },
                 [&](size_t row, auto output) { std::copy_n(records[row].begin(), width, output.begin()); }, width);
             counters.issuedRows = records.size();
@@ -87,7 +100,7 @@ namespace DNDS::Geom::Setup
                     counters.sentRows += destinations[size_t(peer)].size();
             counters.sentBytes = counters.sentRows * width * sizeof(T);
             counters.countMetadataBytes = 2 * uint64_t(mpi.size) * sizeof(index); });
-        const auto route = Runtime::SparseBatchExchange::Build(context, source.RowCount(), std::move(sendRows));
+        const auto route = Runtime::SparseBatchExchange::Build(context, source.RowCount(), std::move(destinations));
         auto received = route.Exchange(source);
         const auto &offsets = route.ReceiveOffsets();
         counters.receivedRows = uint64_t(received.RowCount() - (offsets[size_t(mpi.rank) + 1] - offsets[size_t(mpi.rank)]));

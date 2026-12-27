@@ -358,6 +358,18 @@ namespace DNDS::Geom
                 DNDS_check_throw_info(array, "entity field adapter preparation type mismatch");
                 return std::make_unique<Prepared>(slot, std::move(array->next), state->schema, context, std::move(retained), execution);
             };
+            if (context.device == Runtime::Device::Host() && FieldTransferDetail::JointSchema<T>(state->schema))
+                entry.prepare = FieldTransferDetail::HostPreparation{typeid(T), std::move(entry.prepare),
+                                                                     [slot, state, execution, context, destinationLayout]
+                                                                     {
+                                                                         auto retained = std::make_shared<typename Runtime::Array<T>::ReadLease>(state->values.Read(context));
+                                                                         return FieldTransferDetail::HostRows{state->values.SharedStorage(), destinationLayout,
+                                                                                                              [slot, state, execution, context, retained](Runtime::ArrayStorage::Shared values)
+                                                                                                              {
+                                                                                                                  return std::make_unique<Prepared>(slot, Runtime::Array<T>::FromSharedStorage(std::move(values)),
+                                                                                                                                                    state->schema, context, retained, execution);
+                                                                                                              }};
+                                                                     }};
             entry.requiresEntityBinding = true;
             entry.validateSourceSpace = [slot, state](const EntitySpace &space)
             {

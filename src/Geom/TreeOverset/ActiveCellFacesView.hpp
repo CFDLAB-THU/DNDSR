@@ -1,6 +1,6 @@
 #pragma once
 
-#include "DNDS/Runtime/Array/ArrayView.hpp"
+#include "Geom/Access/GeometryRows.hpp"
 
 namespace DNDS::Geom::TreeOverset
 {
@@ -23,7 +23,7 @@ namespace DNDS::Geom::TreeOverset
         int32_t zone = 0;
         ActiveFaceKind kind = ActiveFaceKind::PhysicalBoundary;
         bool back = false;
-        DNDS_DEVICE_CALLABLE bool IsOverset() const { return kind == ActiveFaceKind::OversetFar || kind == ActiveFaceKind::OversetHole; }
+        DNDS_HD_INLINE bool IsOverset() const { return kind == ActiveFaceKind::OversetFar || kind == ActiveFaceKind::OversetHole; }
     };
 
     struct ActiveFaceReceiver
@@ -38,14 +38,21 @@ namespace DNDS::Geom::TreeOverset
     /// the compact active list and receivers. Retain the owner read scope.
     struct ActiveCellFacesView
     {
-        Runtime::ArrayView<const uint8_t> active;
-        Runtime::ArrayView<const index> owned;
-        Runtime::ArrayView<const ActiveFaceIncidence> faces;
-        Runtime::ArrayView<const ActiveFaceReceiver> receivers;
+        GeometryRows<uint8_t, 1> active;
+        GeometryRows<index, 1> owned;
+        IncidenceRows<ActiveFaceIncidence> faces;
+        GeometryRows<ActiveFaceReceiver, 1> receivers;
         index ownedCells = 0, localCells = 0;
         const void *publicationIdentity = nullptr;
-        DNDS_DEVICE_CALLABLE bool IsActive(index localCell) const { return active(localCell, 0) != 0; }
-        DNDS_DEVICE_CALLABLE auto CellFaces(index ownedCell) const { return faces[ownedCell]; }
+        /// Exact for a complete publication, including ghosts. Narrow views
+        /// can conservatively leave this false. Geometry-only rows are outside
+        /// localCells even when every numerical row is active.
+        bool allLocalActive = false;
+        DNDS_HD_INLINE bool IsActive(index localCell) const
+        {
+            return localCell >= 0 && localCell < localCells && (allLocalActive || active(localCell, 0) != 0);
+        }
+        DNDS_HD_INLINE auto CellFaces(index ownedCell) const { return faces[ownedCell]; }
         void ValidateDevice(Runtime::Device device) const
         {
             Runtime::ValidateViewDevices(device, active, owned, faces, receivers);

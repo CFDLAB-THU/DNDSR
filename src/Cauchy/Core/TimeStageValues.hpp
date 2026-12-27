@@ -18,4 +18,13 @@ namespace DNDS::Cauchy
         index limited = 0;
         std::array<int, 2> safe{1, 1}; // high-order / low-order endpoint
     };
+
+    /// Explicit-stage local result. Counts are additive and all other
+    /// fields use minima. Each domain retains its own global blend.
+    struct ExplicitStageStatistics
+    {
+        ExplicitBlendStatistics blend;
+        index faceFallbacks = 0, reconstructedLimited = 0;
+        real beta = 1;
+    };
 }

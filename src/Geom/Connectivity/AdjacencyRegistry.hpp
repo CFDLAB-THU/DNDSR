@@ -1,11 +1,17 @@
 #pragma once
 
+#include "DNDS/Core/OptionalRef.hpp"
 #include "DNDS/Runtime/Communication/RowTransfer.hpp"
 #include "Geom/Access/RelationAccess.hpp"
 #include "Geom/Connectivity/MeshTopologyTypes.hpp"
 
 namespace DNDS::Geom
 {
+    namespace Setup
+    {
+        struct GhostRows;
+    }
+
     /// Node-parallel periodic metadata, bound to one ordered cone. Bits are
     /// values in the parent's frame, never target indices. Native values and
     /// layouts remain protected by the same retained lease boundary.
@@ -60,7 +66,9 @@ namespace DNDS::Geom
         mutable bool _policyAgreed = false;
         std::unordered_map<AdjacencyDescriptor, std::shared_ptr<MeshAdjacencyRead>, AdjacencyDescriptorHash> _relations;
         std::unordered_map<EntityKind, EntitySpace> _spaces;
-        mutable std::unordered_map<AdjacencyDescriptor, Runtime::Array<index>, AdjacencyDescriptorHash> _fetchValues;
+        struct Inversion;
+        struct Traversal;
+        struct Publication;
         struct FetchedRows
         {
             std::vector<index> globals;
@@ -72,10 +80,8 @@ namespace DNDS::Geom
         // a union or another branch is never assumed to be the same frontier.
         mutable std::unordered_map<AdjacencyDescriptor, FetchedRows, AdjacencyDescriptorHash> _fetchedRows;
         void ValidateCollectively(const std::function<void()> &validate) const;
-        Runtime::Array<index> Fetch(const MeshAdjacencyRead &relation, const std::vector<index> &globals,
-                                    const Runtime::RowTransferPlan *reusedRoute = nullptr,
-                                    std::shared_ptr<Runtime::CommunicationContext> context = {}) const;
-        static EntitySpace MakeSpace(EntityKind kind, index owned, const EntitySpace &anchor);
+        static Runtime::Array<index> GlobalValues(const MeshAdjacencyRead &relation);
+        struct Interpolation;
 
     public:
         explicit AdjacencyRegistry(MPIInfo mpi, std::shared_ptr<Runtime::CommunicationContext> communication = {})
@@ -83,6 +89,17 @@ namespace DNDS::Geom
         /// Native setup mathematics; composition requires the intermediate
         /// support rows to be present. Legacy DSL entry points forward here.
         static MeshAdjacency Inverse(const MeshAdjacencyRead &cone, const MPIInfo &mpi);
+        /// Entries are indexed by a common logical slot. Null denotes a
+        /// nonmember, never an empty participating owner. The caller retains
+        /// the immutable input reads and all group communicators.
+        struct InverseInput
+        {
+            const MeshAdjacencyRead &cone;
+            MPIInfo mpi;
+        };
+        static std::vector<std::optional<MeshAdjacency>> InverseBatch(
+            const MPIInfo &control, const std::shared_ptr<Runtime::CommunicationContext> &context,
+            const std::vector<std::optional<InverseInput>> &inputs);
         static MeshAdjacency Compose(const MeshAdjacencyRead &AB, const MeshAdjacencyRead &BC, bool removeSelf = false);
         static MeshAdjacency ComposeAll(const MeshAdjacencyRead &AB, const MeshAdjacencyRead &BC, bool removeSelf = false);
         static MeshAdjacency ComposeFiltered(const MeshAdjacencyRead &AB, const MeshAdjacencyRead &BC,
@@ -100,6 +117,16 @@ namespace DNDS::Geom
         /// Traversal discovers arbitrary remote rows through native direct
         /// transient routes. Existing target ghosts are not required.
         GhostResult Evaluate(const CompiledGhostTree &tree) const;
+        struct TraversalInput
+        {
+            const AdjacencyRegistry &registry;
+            const CompiledGhostTree &tree;
+        };
+        /// Different meshes may have different depths. Each level is a
+        /// single request and reply round across all ready frontiers.
+        static std::vector<GhostResult> EvaluateBatch(
+            const MPIInfo &control, const std::shared_ptr<Runtime::CommunicationContext> &context,
+            const std::vector<std::optional<TraversalInput>> &inputs);
         /// Collective detached publication: resolve all requested entity maps
         /// before compiling one shared native payload route per source family.
         AdjacencyGhostPublication BuildGhosted(const GhostResult &discovery) const;
@@ -109,6 +136,35 @@ namespace DNDS::Geom
         /// are rejected collectively. An empty selection publishes maps only.
         AdjacencyGhostPublication BuildGhosted(const GhostResult &discovery,
                                                const std::vector<AdjacencyDescriptor> &payloads) const;
+        struct PublicationInput
+        {
+            const AdjacencyRegistry &registry;
+            const GhostResult &discovery;
+            OptionalRef<const std::vector<AdjacencyDescriptor>> selection = {};
+            /// Optional detached push lists for the next payload phase,
+            /// indexed by EntityKind. The caller owns this setup scratch.
+            OptionalRef<std::vector<Setup::GhostRows>> pushLists = {};
+        };
+        /// Materialize spaces and relation values jointly. The standalone
+        /// wrapper additionally exports reusable per-mesh Runtime routes.
+        /// The assembler uses the resolved space maps to batch its companions.
+        static std::vector<AdjacencyGhostPublication> PublishBatch(
+            const MPIInfo &control, const std::shared_ptr<Runtime::CommunicationContext> &context,
+            const std::vector<std::optional<PublicationInput>> &inputs);
+        struct InterpolationInput
+        {
+            const MeshAdjacencyRead &cone;
+            EntityKind kind;
+            const SubEntityQueryPbi &query;
+            const OwnershipResolverMulti &resolver;
+            const RelationPeriodicBits *periodic = nullptr;
+        };
+        /// Parent ghost rows are complete before enumeration. Queries and
+        /// ownership policies are rank-local and live through the call.
+        /// Slots can mix faces, edges, periodic and nonperiodic parents.
+        static std::vector<std::optional<NativeInterpolation>> InterpolateBatch(
+            const MPIInfo &control, const std::shared_ptr<Runtime::CommunicationContext> &context,
+            const std::vector<std::optional<InterpolationInput>> &inputs);
         static NativeInterpolation Interpolate(const MeshAdjacencyRead &parent2node, EntityKind entityKind,
                                                const SubEntityQueryPbi &query, const OwnershipResolverMulti &resolver,
                                                const RelationPeriodicBits *periodic = nullptr);

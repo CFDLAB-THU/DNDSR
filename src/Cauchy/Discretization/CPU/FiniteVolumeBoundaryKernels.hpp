@@ -20,7 +20,7 @@ namespace DNDS::Cauchy::CPU
     struct BoundaryTraceRequestT
     {
         Stencil stencil;
-        Runtime::ArrayView<const BoundaryFaceRange, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> faces;
+        Runtime::ArrayView<const BoundaryFaceRange, Runtime::AccessBoundsChecks, Runtime::FixedRows<1, 1>> faces;
         SpanView<const EquationBlockReadView> means, coefficients;
         SpanView<const EquationBlockArrayView<real>> output;
         SpanView<const index> logicalFirst;
@@ -39,6 +39,8 @@ namespace DNDS::Cauchy::CPU
         WallDistanceView wallDistance;
         RigidFrame frame;
         InterfaceBoundaryRows incoming;
+        /// Optional stationary physical wall sites in this output's row order.
+        Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows> shifted;
         index ransFirst = -1;
         int modes = 0;
         real time = 0;
@@ -89,7 +91,7 @@ namespace DNDS::Cauchy::CPU
     struct PrimitiveBoundaryRequestT
     {
         Stencil stencil;
-        Runtime::ArrayView<const BoundaryFaceRange, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> faces;
+        Runtime::ArrayView<const BoundaryFaceRange, Runtime::AccessBoundsChecks, Runtime::FixedRows<1, 1>> faces;
         SpanView<const EquationBlockReadView> means;
         Runtime::ArrayView<real, Runtime::AccessBoundsChecks,
                            Runtime::UniformTableRows>
@@ -113,13 +115,13 @@ namespace DNDS::Cauchy::CPU
     }
 
     NumericalStatus ValidateInterfacePacketRanges(Algebra::DofComponentView<const real> rows,
-                                                  Runtime::ArrayView<const BoundaryFaceRange, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> ranges,
+                                                  Runtime::ArrayView<const BoundaryFaceRange, Runtime::AccessBoundsChecks, Runtime::FixedRows<1, 1>> ranges,
                                                   bool centers, AdmissibilityView admissibility) noexcept;
     /// Optional caller-owned worker slots enable independent contiguous scans
     /// and an ordered FP sum. Empty slots retain the serial reference path.
     template <class Stencil>
     Vector3 AccumulateBoundaryForce(Stencil stencil,
-                                    Runtime::ArrayView<const BoundaryFaceRange, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> ranges,
+                                    Runtime::ArrayView<const BoundaryFaceRange, Runtime::AccessBoundsChecks, Runtime::FixedRows<1, 1>> ranges,
                                     Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::FixedRows<3>> values,
                                     SpanView<const int> zones, SpanView<Vector3> workerSums = {});
 }

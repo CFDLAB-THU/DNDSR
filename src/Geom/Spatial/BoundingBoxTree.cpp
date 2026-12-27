@@ -1,4 +1,5 @@
 #include "Geom/Spatial/BoundingBoxTree.hpp"
+#include "DNDS/Core/OMP.hpp"
 #include <CGAL/AABB_tree.h>
 #include <CGAL/AABB_traits_3.h>
 #include <CGAL/Simple_cartesian.h>
@@ -86,18 +87,26 @@ namespace DNDS::Geom
             SpatialBox box;
             index left = -1, right = -1, item = -1;
         };
+        struct Subtree
+        {
+            index first, end, node;
+        };
         BoundingBoxBackend backend;
-        index size, used = 0;
+        index size;
         std::vector<Node> nodes;
         std::unique_ptr<const CGALIndex> cgal;
         Data(const std::vector<SpatialBox> &boxes, BoundingBoxBackend selected)
             : backend(selected), size(index(boxes.size()))
         {
             DNDS_check_throw_info(selected == BoundingBoxBackend::Native || selected == BoundingBoxBackend::CGAL, "unknown bounding-box backend");
-            for (const auto &box : boxes)
+            DNDS_check_throw_info(boxes.size() <= size_t(std::numeric_limits<index>::max() / 2), "bounding-box index extent overflows");
+            const int workers = int(std::min(index(OMP::DistributedThreads()), 1 + size / 4096));
+            OMP::ForSetupRowsWithThreads(0, size, workers, [&](index row)
+                                         {
+                const auto &box = boxes[size_t(row)];
                 DNDS_check_throw_info(box.lower.allFinite() && box.upper.allFinite() &&
                                           (box.lower.array() <= box.upper.array()).all(),
-                                      "invalid bounding box");
+                                      "invalid bounding box"); });
             if (selected == BoundingBoxBackend::CGAL)
                 cgal = std::make_unique<const CGALIndex>(boxes);
             else
@@ -105,31 +114,63 @@ namespace DNDS::Geom
                 nodes.resize(boxes.empty() ? 0 : 2 * boxes.size() - 1);
                 std::vector<index> order(boxes.size());
                 std::iota(order.begin(), order.end(), index(0));
-                if (!boxes.empty())
-                    Build(order, 0, size, boxes);
+                if (!boxes.empty() && workers == 1)
+                    Build(order, {0, size, 0}, boxes);
+                else if (!boxes.empty())
+                {
+                    std::vector<Subtree> frontier{{0, size, 0}};
+                    while (frontier.size() < size_t(workers) && size / index(frontier.size()) >= 4096)
+                    {
+                        std::vector<Subtree> next(2 * frontier.size());
+                        OMP::ForSetupRows(0, index(frontier.size()), [&](index i)
+                                          {
+                            const auto [left, right] = Split(order, frontier[size_t(i)], boxes);
+                            next[2 * size_t(i)] = left;
+                            next[2 * size_t(i) + 1] = right; });
+                        frontier = std::move(next);
+                    }
+                    OMP::ForSetupRows(0, index(frontier.size()), [&](index i)
+                                      { Build(order, frontier[size_t(i)], boxes); });
+                }
             }
         }
-        index Build(std::vector<index> &order, index first, index end, const std::vector<SpatialBox> &boxes)
+
+        void Bounds(const std::vector<index> &order, Subtree range, const std::vector<SpatialBox> &boxes)
         {
-            const index node = used++;
-            for (index i = first; i < end; ++i)
-                nodes[node].box.Add(boxes[order[i]]);
-            if (end - first == 1)
-                nodes[node].item = order[first];
-            else
+            for (index i = range.first; i < range.end; ++i)
+                nodes[range.node].box.Add(boxes[order[i]]);
+        }
+
+        std::pair<Subtree, Subtree> Split(std::vector<index> &order, Subtree range, const std::vector<SpatialBox> &boxes)
+        {
+            const auto [first, end, node] = range;
+            Bounds(order, range, boxes);
+            int axis = 0;
+            (nodes[node].box.upper - nodes[node].box.lower).maxCoeff(&axis);
+            const index middle = first + (end - first) / 2;
+            std::nth_element(order.begin() + first, order.begin() + middle, order.begin() + end, [&](index a, index b)
+                             {
+                const real ca = 0.5 * boxes[a].lower[axis] + 0.5 * boxes[a].upper[axis];
+                const real cb = 0.5 * boxes[b].lower[axis] + 0.5 * boxes[b].upper[axis];
+                return ca == cb ? a < b : ca < cb; });
+            // A full subtree with n boxes uses 2n-1 nodes. This preserves
+            // preorder node IDs without a shared allocation counter.
+            nodes[node].left = node + 1;
+            nodes[node].right = node + 2 * (middle - first);
+            return {{first, middle, nodes[node].left}, {middle, end, nodes[node].right}};
+        }
+
+        void Build(std::vector<index> &order, Subtree range, const std::vector<SpatialBox> &boxes)
+        {
+            if (range.end - range.first == 1)
             {
-                int axis = 0;
-                (nodes[node].box.upper - nodes[node].box.lower).maxCoeff(&axis);
-                const index middle = first + (end - first) / 2;
-                std::nth_element(order.begin() + first, order.begin() + middle, order.begin() + end, [&](index a, index b)
-                                 {
-                    const real ca = 0.5 * boxes[a].lower[axis] + 0.5 * boxes[a].upper[axis];
-                    const real cb = 0.5 * boxes[b].lower[axis] + 0.5 * boxes[b].upper[axis];
-                    return ca == cb ? a < b : ca < cb; });
-                nodes[node].left = Build(order, first, middle, boxes);
-                nodes[node].right = Build(order, middle, end, boxes);
+                Bounds(order, range, boxes);
+                nodes[range.node].item = order[range.first];
+                return;
             }
-            return node;
+            const auto [left, right] = Split(order, range, boxes);
+            Build(order, left, boxes);
+            Build(order, right, boxes);
         }
     };
     BoundingBoxTree::BoundingBoxTree(const std::vector<SpatialBox> &boxes, BoundingBoxBackend backend)

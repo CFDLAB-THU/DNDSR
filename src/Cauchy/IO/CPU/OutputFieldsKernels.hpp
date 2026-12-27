@@ -1,4 +1,5 @@
 #pragma once
+#include "Geom/Access/GeometryRows.hpp"
 
 #include "Cauchy/State/EquationViews.hpp"
 #include "Cauchy/Physics/PointProperties.hpp"
@@ -17,5 +18,5 @@ namespace DNDS::Cauchy::CPU
                              Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::TableRows> output,
                              Runtime::ArrayView<NumericalStatus, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> status,
                              SpanView<OutputFieldsWorker> workers,
-                             Runtime::ArrayView<const uint8_t> active = {}) noexcept;
+                             Geom::GeometryRows<uint8_t, 1> active = {}) noexcept;
 }

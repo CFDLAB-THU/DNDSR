@@ -11,7 +11,7 @@ namespace DNDS::CFV::Detail
         const real *mean, *ghostMean, *input, *ghostInput;
         real *output;
         const real *matrix[6], *source[6];
-        Runtime::ArrayView<const Geom::TreeOverset::ActiveFaceIncidence> faces;
+        Geom::IncidenceRows<Geom::TreeOverset::ActiveFaceIncidence> faces;
         const index *selection;
         index owned, count;
         real relaxation;

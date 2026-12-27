@@ -484,7 +484,7 @@ TEST_CASE("Aliased adjacency reads preserve constraints order and independent le
             std::vector<G::AdjacencyDescriptor> keys;
             for (auto item : permutation)
                 keys.push_back(descriptors[item]);
-            auto reads = G::MeshAdjacencyRead::AcquireAliases(keys, cells, cells, state, owned, &ghost);
+            auto reads = G::MeshAdjacencyRead::AcquireAliases(keys, cells, cells, state, owned, std::cref(ghost));
             REQUIRE(reads.size() == keys.size());
             for (I iRead = 0; iRead < I(reads.size()); ++iRead)
             {
@@ -505,7 +505,7 @@ TEST_CASE("Aliased adjacency reads preserve constraints order and independent le
         } while (std::next_permutation(permutation.begin(), permutation.end()));
         // No descriptor in this set proves both constraints: the factory must
         // scan any constraint not implied by the already validated basis.
-        auto independent = G::MeshAdjacencyRead::AcquireAliases({ordered, sorted, self}, cells, cells, state, owned, &ghost);
+        auto independent = G::MeshAdjacencyRead::AcquireAliases({ordered, sorted, self}, cells, cells, state, owned, std::cref(ghost));
         CHECK(independent.size() == 3);
     }
     auto owned = Rows<I>({expected(first), expected(first + 1), expected(first + 2)});
@@ -519,7 +519,7 @@ TEST_CASE("Aliased adjacency reads preserve constraints order and independent le
     // Self-only passes; sorted-only must still scan and reject after weaker
     // scopes have been acquired. Failed acquisition must release every lease.
     CHECK_THROWS(G::MeshAdjacencyRead::AcquireAliases({ordered, sorted, self}, cells, cells,
-                                                      G::Adj_PointToGlobal, malformed, &ghost));
+                                                      G::Adj_PointToGlobal, malformed, std::cref(ghost)));
     CHECK_NOTHROW(malformed.Write());
     {
         auto write = malformed.Write();
@@ -527,25 +527,25 @@ TEST_CASE("Aliased adjacency reads preserve constraints order and independent le
         write.View()(0, 1) = first;
     }
     CHECK_THROWS(G::MeshAdjacencyRead::AcquireAliases({ordered, self}, cells, cells,
-                                                      G::Adj_PointToGlobal, malformed, &ghost));
+                                                      G::Adj_PointToGlobal, malformed, std::cref(ghost)));
     {
         auto write = malformed.Write();
         write.View()(0, 0) = cells.NumGlobal();
     }
     CHECK_THROWS(G::MeshAdjacencyRead::AcquireAliases({ordered}, cells, cells,
-                                                      G::Adj_PointToGlobal, malformed, &ghost));
+                                                      G::Adj_PointToGlobal, malformed, std::cref(ghost)));
     CHECK_NOTHROW(malformed.Write());
     auto wrongFamily = ordered;
     wrongFamily.to = G::EntityKind::Node;
     wrongFamily.path.back() = G::EntityKind::Node;
     CHECK_THROWS(G::MeshAdjacencyRead::AcquireAliases({strict, wrongFamily}, cells, cells,
-                                                      G::Adj_PointToGlobal, owned, &ghost));
+                                                      G::Adj_PointToGlobal, owned, std::cref(ghost)));
     CHECK_NOTHROW(owned.Write());
     if (!ghostIds.empty())
     {
         auto badGhost = Rows<I>({{0, 0}});
         CHECK_THROWS(G::MeshAdjacencyRead::AcquireAliases({ordered, sorted}, cells, cells,
-                                                          G::Adj_PointToGlobal, owned, &badGhost));
+                                                          G::Adj_PointToGlobal, owned, std::cref(badGhost)));
         CHECK_NOTHROW(badGhost.Write());
     }
     CHECK(G::MeshAdjacencyRead::AcquireAliases({}, cells, cells, G::Adj_PointToGlobal, owned).empty());
@@ -621,12 +621,12 @@ TEST_CASE("Adjacency self checks retain ghost-only source numbering on empty own
     key.semanticName = "validation.ghost-only";
     key.semanticVersion = 1;
     REQUIRE_NOTHROW(key.Validate());
-    CHECK_NOTHROW(G::MeshAdjacencyRead(key, cells, cells, G::Adj_PointToGlobal, owned, &ghost));
+    CHECK_NOTHROW(G::MeshAdjacencyRead(key, cells, cells, G::Adj_PointToGlobal, owned, std::cref(ghost)));
     auto &changed = mpi.rank == 0 ? owned : ghost;
     changed.Write().At(0, 0) = 0;
-    CHECK_THROWS(G::MeshAdjacencyRead(key, cells, cells, G::Adj_PointToGlobal, owned, &ghost));
+    CHECK_THROWS(G::MeshAdjacencyRead(key, cells, cells, G::Adj_PointToGlobal, owned, std::cref(ghost)));
     changed.Write().At(0, 0) = 1;
-    CHECK_NOTHROW(G::MeshAdjacencyRead(key, cells, cells, G::Adj_PointToGlobal, owned, &ghost));
+    CHECK_NOTHROW(G::MeshAdjacencyRead(key, cells, cells, G::Adj_PointToGlobal, owned, std::cref(ghost)));
 }
 
 TEST_CASE("Native 3D edge interpolation retains four-parent incidence and empty owners")
@@ -885,6 +885,94 @@ TEST_CASE("Native periodic distributed interpolation preserves owner frames and 
                 write.View()(row, slot) = DNDS::UnInitIndex;
     }
     CHECK(run() == expected);
+}
+
+TEST_CASE("Grouped inversion and unequal ghost frontiers preserve domain ranks and ordered rows")
+{
+    using Registry = G::AdjacencyRegistry;
+    const auto world = MPI();
+    const auto context = R::CommunicationContext::Duplicate(world.comm);
+    MPI_Comm groups[2]{MPI_COMM_NULL, MPI_COMM_NULL};
+    for (int k = 0; k < 2; ++k)
+    {
+        // At four ranks, rank 3 has no mesh and rank 2 only the first.
+        const int size = world.size < 4 ? world.size : world.size - 1 - k;
+        MPI_Comm_split(world.comm, world.rank < size ? 0 : MPI_UNDEFINED,
+                       k == 0 ? -world.rank : world.rank, &groups[k]);
+    }
+    {
+        std::array<std::optional<Registry>, 2> registries;
+        std::array<std::optional<G::MeshAdjacencyRead>, 2> reads;
+        std::array<std::optional<G::CompiledGhostTree>, 2> trees;
+        std::vector<std::optional<Registry::InverseInput>> cones(3);
+        std::vector<std::optional<Registry::TraversalInput>> programs(3);
+        std::vector<std::optional<Registry::PublicationInput>> publish(3);
+        for (int k = 0; k < 2; ++k)
+            if (groups[k] != MPI_COMM_NULL)
+            {
+                const DNDS::MPIInfo mpi(groups[k]);
+                const I next = (mpi.rank + 1) % mpi.size;
+                const auto cells = G::EntitySpace::CreateOwned(G::EntityKind::Cell, mpi, 1);
+                const auto nodes = cells.CreateSibling(G::EntityKind::Node, 2);
+                G::MeshAdjacency neighbors(G::Adj::Cell2Cell, cells, cells, Rows<I>({{next}}));
+                G::MeshAdjacency cone(G::Adj::Cell2Node, cells, nodes, Rows<I>({{2 * mpi.rank + k, 2 * next + 1 - k}}));
+                auto &registry = registries[k].emplace(mpi);
+                registry.Register(neighbors.Read());
+                registry.Register(cone.Read());
+                cones[k].emplace(Registry::InverseInput{reads[k].emplace(cone.Read()), mpi});
+                G::GhostSpec spec;
+                std::vector<G::AdjacencyDescriptor> chain;
+                for (int hop = 0; hop < 2 - k; ++hop)
+                {
+                    chain.push_back(G::Adj::Cell2Cell);
+                    spec.chains.push_back({G::EntityKind::Cell, chain, G::EntityKind::Cell});
+                }
+                chain.push_back(G::Adj::Cell2Node);
+                spec.chains.push_back({G::EntityKind::Cell, chain, G::EntityKind::Node});
+                programs[k].emplace(Registry::TraversalInput{registry, trees[k].emplace(G::CompiledGhostTree::compile(spec))});
+            }
+        auto inverted = Registry::InverseBatch(world, context, cones);
+        auto found = Registry::EvaluateBatch(world, context, programs);
+        for (int k = 0; k < 2; ++k)
+            if (registries[k])
+            {
+                const DNDS::MPIInfo mpi(groups[k]);
+                const auto support = inverted.at(k)->Read();
+                CHECK(support.GlobalRow(k) == std::vector<I>{mpi.rank});
+                CHECK(support.GlobalRow(1 - k) == std::vector<I>{(mpi.rank + mpi.size - 1) % mpi.size});
+                CHECK(found[k].hasGhosts(G::EntityKind::Cell) == (mpi.size > 1));
+                publish[k].emplace(Registry::PublicationInput{*registries[k], found[k]});
+            }
+        // One invalid local request must reject the entire batch. No
+        // unmatched rank may remain in either group's transfer.
+        if (world.rank == 0)
+            found[1].ghostIndices[G::EntityKind::Cell].push_back(0);
+        CHECK_THROWS(Registry::PublishBatch(world, context, publish));
+        if (world.rank == 0)
+            found[1].ghostIndices[G::EntityKind::Cell].pop_back();
+        const auto result = Registry::PublishBatch(world, context, publish);
+        CHECK(result[2].spaces.empty());
+        for (int k = 0; k < 2; ++k)
+        {
+            if (!registries[k])
+            {
+                CHECK_FALSE(inverted[k]);
+                CHECK(result[k].spaces.empty());
+                continue;
+            }
+            const DNDS::MPIInfo mpi(groups[k]);
+            auto rows = result[k].relations.at(G::Adj::Cell2Node).Read();
+            CHECK(rows.Source().NumGhost() == std::min(mpi.size - 1, 2 - k));
+            for (I i = 0; i < rows.RowCount(); ++i)
+            {
+                const auto global = rows.Source().LocalToGlobal(i);
+                CHECK(rows.GlobalRow(i) == std::vector<I>{2 * global + k, 2 * ((global + 1) % mpi.size) + 1 - k});
+            }
+        }
+    }
+    for (auto &comm : groups)
+        if (comm != MPI_COMM_NULL)
+            MPI_Comm_free(&comm);
 }
 
 TEST_CASE("Traversal scratch preserves independent publications and exact rows after tree growth")

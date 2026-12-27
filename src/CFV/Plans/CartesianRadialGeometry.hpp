@@ -24,6 +24,31 @@ namespace DNDS::CFV
         return result;
     }
 
+    /// Geometric patch center relative to the selected cell's barycenter.
+    /// The canonical parent slot distinguishes the two periodic images of
+    /// the same cell. A split side carries +/-h/4 tangential displacements.
+    template <int dim, class Geometry>
+    DNDS_HD_INLINE Geom::tPoint CartesianFaceDisplacement(const Geometry &mesh, index cell, index face,
+                                                          unsigned parentSide, bool axisymmetric)
+    {
+        // Integer-local reference coordinates avoid subtracting translated
+        // world positions near a small leaf.
+        const auto reference = mesh.FaceReferenceInParent(face, parentSide, {});
+        Geom::tPoint result = Geom::tPoint::Zero();
+        const real half = .5 * mesh.CellSide(cell);
+        for (int i = 0; i < dim; ++i)
+            for (int j = 0; j < dim; ++j)
+                result[i] += mesh.root.axes[i][j] * half * reference[j];
+        if (axisymmetric)
+        {
+            const auto center = mesh.CellCenter(cell);
+            const auto bary = CartesianCellBarycenter<dim>(mesh, cell, true);
+            for (int d = 0; d < dim; ++d)
+                result[d] -= bary[d] - center[d];
+        }
+        return result;
+    }
+
     template <int dim, class Geometry>
     DNDS_DEVICE_CALLABLE std::array<real, 3> CartesianRadialDirection(const Geometry &geometry)
     {

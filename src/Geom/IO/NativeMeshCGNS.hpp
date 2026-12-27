@@ -5,6 +5,13 @@
 
 namespace DNDS::Geom
 {
+    enum class CGNSZPolicy
+    {
+        Automatic,
+        ZeroZ,
+        PreserveZ
+    };
+
     /// Explicit BC-zone main/donor transforms and absolute geometric tolerance.
     struct NativePeriodicImportOptions
     {
@@ -61,7 +68,7 @@ namespace DNDS::Geom
         const t_FBCName_2_ID &boundaryId, int readerRank = 0,
         NativeMeshBuildOptions options = {},
         std::optional<NativePeriodicImportOptions> periodic = {},
-        NativeSerialDistribution distribution = NativeSerialDistribution::Even);
+        NativeSerialDistribution distribution = NativeSerialDistribution::Even, CGNSZPolicy zPolicy = CGNSZPolicy::Automatic);
 
     /// Collective native serial ingress. Only readerRank supplies payload rows;
     /// every rank supplies identical options. Optional periodic matching runs
@@ -74,7 +81,7 @@ namespace DNDS::Geom
     /// Local file operation, no MPI collectives. Supports the existing CGNS
     /// multi-zone, mixed-element and boundary PointList/PointRange conventions.
     NativeSerialMeshData ReadNativeCGNSSerial(const std::string &path, int dimension,
-                                              const t_FBCName_2_ID &boundaryId);
+                                              const t_FBCName_2_ID &boundaryId, CGNSZPolicy zPolicy = CGNSZPolicy::Automatic);
 
     /// Collective explicit serial import, native direct row distribution to
     /// even contiguous ownership per family, then native sparse construction.
@@ -88,5 +95,5 @@ namespace DNDS::Geom
         const t_FBCName_2_ID &boundaryId, int readerRank = 0,
         NativeMeshBuildOptions options = {},
         std::optional<NativePeriodicImportOptions> periodic = {},
-        NativeSerialDistribution distribution = NativeSerialDistribution::Even);
+        NativeSerialDistribution distribution = NativeSerialDistribution::Even, CGNSZPolicy zPolicy = CGNSZPolicy::Automatic);
 }

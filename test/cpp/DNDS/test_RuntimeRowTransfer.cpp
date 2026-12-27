@@ -1,7 +1,11 @@
 #define DOCTEST_CONFIG_IMPLEMENT
 #include "doctest.h"
+#include "DNDS/MPI/CollectiveStage.hpp"
 #include "DNDS/Runtime/Communication/RowTransfer.hpp"
+#include "DNDS/Runtime/Communication/FixedBindingBatch.hpp"
 #include "DNDS/Runtime/Communication/CommunicationWorker.hpp"
+#include "DNDS/Runtime/Communication/CommunicationPolicies.hpp"
+#include "DNDS/Runtime/Communication/PreparedContextBatch.hpp"
 #include "DNDS/Runtime/Communication/NCCLTransfer.hpp"
 #include "DNDS/Runtime/Execution/EagerEngine.hpp"
 #include "DNDS/Runtime/Execution/EagerArray.hpp"
@@ -18,23 +22,79 @@ namespace
 {
     std::atomic<bool> countReductions{false};
     std::atomic<int> reductionNumber{0};
+    std::atomic<int> broadcastNumber{0}, subgroupAgreements{0};
+    std::atomic<int> countPosts{0}, countWaits{0}, postsBeforeWait{0};
+    std::atomic<int> contextReleases{0};
+    void CountAgreement(MPI_Comm comm, std::atomic<int> &counter)
+    {
+        if (countReductions)
+        {
+            ++counter;
+            if (comm != MPI_COMM_WORLD)
+                ++subgroupAgreements;
+        }
+    }
     struct CountReductions
     {
         CountReductions()
         {
             reductionNumber = 0;
+            broadcastNumber = subgroupAgreements = 0;
+            countPosts = countWaits = postsBeforeWait = contextReleases = 0;
             countReductions = true;
         }
         ~CountReductions() { countReductions = false; }
     };
 }
 // MPI's profiling interface counts real Runtime/library calls, rather than a
-// test-only policy callback. Only this executable interposes the MPI symbol.
+// test-only policy callback. Only this executable interposes these MPI symbols.
 extern "C" int MPI_Allreduce(const void *send, void *receive, int count, MPI_Datatype type, MPI_Op operation, MPI_Comm comm)
 {
-    if (countReductions)
-        ++reductionNumber;
+    CountAgreement(comm, reductionNumber);
     return PMPI_Allreduce(send, receive, count, type, operation, comm);
+}
+extern "C" int MPI_Iallreduce(const void *send, void *receive, int count, MPI_Datatype type, MPI_Op operation,
+                              MPI_Comm comm, MPI_Request *request)
+{
+    CountAgreement(comm, reductionNumber);
+    return PMPI_Iallreduce(send, receive, count, type, operation, comm, request);
+}
+extern "C" int MPI_Bcast(void *buffer, int count, MPI_Datatype type, int root, MPI_Comm comm)
+{
+    CountAgreement(comm, broadcastNumber);
+    return PMPI_Bcast(buffer, count, type, root, comm);
+}
+extern "C" int MPI_Comm_idup(MPI_Comm comm, MPI_Comm *copy, MPI_Request *request)
+{
+    if (countReductions)
+        ++countPosts;
+    return PMPI_Comm_idup(comm, copy, request);
+}
+extern "C" int MPI_Comm_free(MPI_Comm *comm)
+{
+    if (countReductions)
+        ++contextReleases;
+    return PMPI_Comm_free(comm);
+}
+extern "C" int MPI_Ialltoall(const void *send, int sendCount, MPI_Datatype sendType,
+                             void *receive, int receiveCount, MPI_Datatype receiveType,
+                             MPI_Comm comm, MPI_Request *request)
+{
+    if (countReductions)
+        ++countPosts;
+    return PMPI_Ialltoall(send, sendCount, sendType, receive, receiveCount, receiveType, comm, request);
+}
+extern "C" int MPI_Waitall(int count, MPI_Request requests[], MPI_Status statuses[])
+{
+    if (countReductions && ++countWaits == 1)
+        postsBeforeWait = countPosts.load();
+    return PMPI_Waitall(count, requests, statuses);
+}
+extern "C" int MPI_Wait(MPI_Request *request, MPI_Status *status)
+{
+    if (countReductions && ++countWaits == 1)
+        postsBeforeWait = countPosts.load();
+    return PMPI_Wait(request, status);
 }
 
 int main(int argc, char **argv)
@@ -138,6 +198,68 @@ TEST_CASE("Prepared CPU transfer groups retain separate payloads and perform one
                 // The same retained bindings still support ordinary starts.
                 for (const auto &binding : bindings)
                     binding.Begin().Wait();
+            }
+        }
+}
+
+TEST_CASE("One checked batch spans distinct payload namespaces and releases all fields on rejection")
+{
+    int rank, size;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+    const int participants = std::min(size, 2);
+    const int previous = (rank + participants - 1) % participants;
+    const bool member = rank < participants;
+    for (bool checked : {true, false})
+        for (bool tracking : {true, false})
+        {
+            CAPTURE(checked);
+            CAPTURE(tracking);
+            CommunicationContext control(MPI_COMM_WORLD, checked);
+            EagerEngine engine(tracking ? 1 : 0, tracking ? std::make_shared<AccessTrackingContext>() : nullptr);
+            auto compute = engine.CreateCPUStream(), communication = engine.CreateCPUStream();
+            std::vector<Array<double>> inputs, outputs;
+            std::vector<TransferBinding> bindings;
+            for (int field = 0; field < 3; ++field)
+            {
+                auto routeContext = std::make_shared<CommunicationContext>(MPI_COMM_WORLD);
+                std::vector<RowRequest> requests;
+                if (member)
+                    requests.push_back({previous, 0, 0});
+                RowTransferPlan route(routeContext, member, member, requests);
+                inputs.emplace_back(RowLayout::Dense(member, 1));
+                outputs.emplace_back(RowLayout::Dense(member, 1));
+                PayloadPlan payload(route, inputs.back().Layout(), outputs.back().Layout(), ElementSchema::For<double>());
+                bindings.push_back(payload.Bind(inputs.back(), outputs.back(), field == 1 ? TransferTransport::HostPacked : TransferTransport::Direct));
+            }
+            const std::vector<const TransferBinding *> fields{&bindings[0], &bindings[1], &bindings[2]};
+            if (checked)
+            {
+                const auto before = outputs[0].Version();
+                std::optional<Array<double>::WriteLease> busy;
+                if (!rank)
+                    busy.emplace(inputs.back().Write());
+                CHECK_THROWS(TransferBatch::SubmitAfter(control, engine, communication, compute.Record(), fields));
+                CHECK(outputs.front().Version() == before);
+                busy.reset();
+                CHECK_THROWS(TransferBatch::SubmitAfter(control, engine, communication, compute.Record(), {fields[0], fields[0]}));
+            }
+            for (int iteration = 0; iteration < 2; ++iteration)
+            {
+                if (member)
+                    for (int field = 0; field < 3; ++field)
+                        inputs[field].Write().View()(0, 0) = 100 * iteration + 10 * field + rank;
+                {
+                    CountReductions count;
+                    auto operations = TransferBatch::SubmitAfter(control, engine, communication, compute.Record(), fields);
+                    REQUIRE(operations.size() == fields.size());
+                    MPIProgress::EnqueueWait(compute, operations);
+                    compute.Record().WaitHost();
+                    CHECK(reductionNumber == int(checked));
+                }
+                if (member)
+                    for (int field = 0; field < 3; ++field)
+                        CHECK(outputs[field].Read().View()(0, 0) == 100 * iteration + 10 * field + previous);
             }
         }
 }
@@ -354,6 +476,145 @@ TEST_CASE("Inherited named channels share a communicator and preserve concurrent
     auto independent = payload.Bind(a, y, TransferTransport::Direct, isolated);
     CHECK_THROWS(TransferGroup(context, {independent}));
 }
+TEST_CASE("Prepared duplication posts overlapping groups before waiting and owns unused copies")
+{
+    const DNDS::MPIInfo control(MPI_COMM_WORLD);
+    const bool member = control.size == 1 || control.rank + 1 < control.size;
+    const bool subset = member && control.rank % 2 == 0;
+    MPI_Comm first = MPI_COMM_NULL, second = MPI_COMM_NULL, reversed = MPI_COMM_NULL;
+    MPI_Comm_split(control.comm, member ? 0 : MPI_UNDEFINED, -control.rank, &first);
+    MPI_Comm_split(control.comm, subset ? 0 : MPI_UNDEFINED, control.rank, &second);
+    MPI_Comm_split(control.comm, 0, -control.rank, &reversed);
+    // The caller admits the immutable placement before any idup. One
+    // omitted member or inconsistent rank order must reject everywhere.
+    {
+        CountReductions counts;
+        CHECK_THROWS(DNDS::MPI::LocalStage(control, [&]
+                                           { PreparedContextBatch::CheckMember(first, control.rank ? first : MPI_COMM_NULL); }));
+        if (control.size > 1)
+            CHECK_THROWS(DNDS::MPI::LocalStage(control, [&]
+                                               { PreparedContextBatch::CheckMember(control.comm, control.rank ? control.comm : reversed); }));
+        CHECK(countPosts == 0);
+        CHECK(subgroupAgreements == 0);
+    }
+
+    std::shared_ptr<CommunicationContext> retained;
+    const int expected = 2 * int(member) + int(subset);
+    {
+        CountReductions counts;
+        {
+            PreparedContextBatch batch(control.comm);
+            DNDS::MPI::LocalStage(control, [&]
+                                  { batch.Prepare(4); });
+            batch.Post(0, first);
+            batch.Post(1, second);
+            batch.Post(2, MPI_COMM_NULL);
+            batch.Post(3, first);
+            batch.Wait();
+            CHECK(countPosts == expected);
+            CHECK(countWaits == 2 * int(member));
+            CHECK(postsBeforeWait == int(member) + int(subset));
+            CHECK(subgroupAgreements == 0);
+            CHECK(reductionNumber == 1);
+            // The last duplicate stays with the batch as on a rejected
+            // local classification; earlier adoptions must remain usable.
+            if (member)
+            {
+                retained = batch.Take(0);
+                CHECK_THROWS(batch.Take(0));
+                CHECK(retained->ChecksCollectivePreflight());
+                CHECK_NOTHROW(PreparedContextBatch::CheckMember(first, retained->Communicator()));
+                int relation = MPI_UNEQUAL;
+                MPI_Comm_compare(first, retained->Communicator(), &relation);
+                CHECK(relation == MPI_CONGRUENT);
+            }
+            if (subset)
+                CHECK(batch.Take(1)->ChecksCollectivePreflight());
+            CHECK(subgroupAgreements == 0);
+            contextReleases = 0;
+        }
+        CHECK(contextReleases == int(member));
+    }
+
+    if (subset)
+        MPI_Comm_free(&second);
+    if (member)
+    {
+        MPI_Comm_free(&first);
+        const DNDS::MPIInfo duplicate(retained->Communicator());
+        const auto sum = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(1, duplicate.comm);
+        CHECK(sum == duplicate.size);
+    }
+    MPI_Comm_free(&reversed);
+}
+
+TEST_CASE("Prepared duplication posts independent parents even after a repeated slot")
+{
+    const DNDS::MPIInfo control(MPI_COMM_WORLD);
+    // Three overlapping edges of a triangle. Ranks beyond the third are
+    // idle. Distinct singleton communicators also remain independent.
+    MPI_Comm parents[3];
+    for (int edge = 0; edge < 3; ++edge)
+    {
+        const bool member = control.size == 1 || control.rank == edge || control.rank == (edge + 1) % 3;
+        MPI_Comm_split(control.comm, member ? 0 : MPI_UNDEFINED, -control.rank, &parents[edge]);
+    }
+    constexpr int order[] = {0, 0, 1, 2, 1, 0, 2, 0};
+    const int distinct = (parents[0] != MPI_COMM_NULL) + (parents[1] != MPI_COMM_NULL) + (parents[2] != MPI_COMM_NULL);
+    const int depth = parents[0] != MPI_COMM_NULL ? 4 : distinct ? 2
+                                                                 : 0;
+    PreparedContextBatch batch(control.comm);
+    batch.Prepare(std::size(order));
+    {
+        CountReductions counts;
+        for (size_t i = 0; i < std::size(order); ++i)
+            batch.Post(i, parents[order[i]]);
+        CHECK(countPosts == distinct);
+        CHECK(countWaits == 0);
+        batch.Wait();
+        CHECK(postsBeforeWait == distinct);
+        CHECK(countWaits == depth);
+        CHECK(countPosts == 2 * distinct + 2 * int(parents[0] != MPI_COMM_NULL));
+        CHECK(reductionNumber == 0);
+    }
+    for (size_t i = 0; i < std::size(order); ++i)
+        if (const auto parent = parents[order[i]]; parent != MPI_COMM_NULL)
+        {
+            const auto owner = batch.Take(i);
+            const DNDS::MPIInfo group(owner->Communicator());
+            int relation = MPI_UNEQUAL;
+            MPI_Comm_compare(parent, group.comm, &relation);
+            CHECK(relation == MPI_CONGRUENT);
+            const auto total = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(int(i + 1), group.comm);
+            CHECK(total == group.size * int(i + 1));
+        }
+    for (auto &parent : parents)
+        if (parent != MPI_COMM_NULL)
+            MPI_Comm_free(&parent);
+}
+
+TEST_CASE("Prepared group adoption does not vote inside local classification")
+{
+    MPI_Comm first = MPI_COMM_NULL, second = MPI_COMM_NULL;
+    MPI_Comm_dup(MPI_COMM_WORLD, &first);
+    MPI_Comm_dup(MPI_COMM_WORLD, &second);
+    CountReductions counts;
+    const auto a = CommunicationContext::AdoptPreparedChecked(first);
+    const auto b = CommunicationContext::AdoptPreparedChecked(second);
+    CHECK(first == MPI_COMM_NULL);
+    CHECK(second == MPI_COMM_NULL);
+    CHECK(a->ChecksCollectivePreflight());
+    CHECK(b->ChecksCollectivePreflight());
+    CHECK_FALSE(a->SharesResource(*b));
+    CHECK(reductionNumber.load() == 0);
+    CHECK(broadcastNumber.load() == 0);
+    CHECK_THROWS(CommunicationContext::AdoptPreparedChecked(first));
+    // A caller-selected policy must still agree, even for a shared alias.
+    auto local = b->WithPreflight(false);
+    CHECK_FALSE(local->ChecksCollectivePreflight());
+    CHECK(reductionNumber.load() == 1);
+}
+
 TEST_CASE("Communication context adoption and policy aliases retain one resource and tag namespace")
 {
     MPI_Comm raw = MPI_COMM_NULL;
@@ -377,6 +638,297 @@ TEST_CASE("Communication context adoption and policy aliases retain one resource
     CHECK(sum == size);
     reservation.reset();
     CHECK_NOTHROW(alias->Reserve(71));
+}
+
+TEST_CASE("Group policy agreement has constant collective count and retains each tag namespace")
+{
+    const DNDS::MPIInfo control(MPI_COMM_WORLD);
+    const auto full = CommunicationContext::Duplicate(control.comm);
+    MPI_Comm split = MPI_COMM_NULL;
+    const int parity = control.rank % 2;
+    MPI_Comm_split(control.comm, parity, control.size - control.rank, &split);
+    const auto part = CommunicationContext::Adopt(split);
+    std::vector<CommunicationPolicies::Setting> inputs(4);
+    inputs[0] = {full, false};
+    const size_t k = size_t(1 + parity);
+    inputs[k] = {part, true};
+    if (control.size > 1)
+    {
+        inputs[0].collectivePreflight = control.rank == 0;
+        CHECK_THROWS(CommunicationPolicies::Prepare(control, inputs));
+        inputs[0].collectivePreflight = false;
+    }
+    int one = 0;
+    {
+        CountReductions count;
+        auto aliases = CommunicationPolicies::Prepare(control, {{full, false}});
+        one = reductionNumber.load();
+        REQUIRE(aliases.size() == 1);
+    }
+    CountReductions count;
+    const auto aliases = CommunicationPolicies::Prepare(control, inputs);
+    CHECK(reductionNumber.load() == one);
+    REQUIRE(aliases[0]);
+    REQUIRE(aliases[k]);
+    CHECK_FALSE(aliases[3 - k]);
+    CHECK_FALSE(aliases[3]);
+    CHECK_FALSE(aliases[0]->ChecksCollectivePreflight());
+    CHECK(aliases[k]->ChecksCollectivePreflight());
+    CHECK(full->ChecksCollectivePreflight());
+    CHECK(part->SharesResource(*aliases[k]));
+    const auto lease = full->Reserve(73);
+    CHECK_THROWS(aliases[0]->Reserve(73));
+    CHECK_NOTHROW(aliases[k]->Reserve(73));
+}
+
+TEST_CASE("Group policy agreement admits raw fallbacks before duplicating any communicator")
+{
+    const DNDS::MPIInfo control(MPI_COMM_WORLD);
+    const auto full = CommunicationContext::Duplicate(control.comm);
+    std::vector<CommunicationPolicies::Setting> inputs{
+        {full, false}, {nullptr, true, control.comm, "first"}, {}, {nullptr, false, control.comm, "second"}};
+    if (control.size > 1)
+    {
+        CountReductions count;
+        auto invalid = inputs;
+        if (control.rank == 0)
+            invalid[3].protocol = "different";
+        CHECK_THROWS(CommunicationPolicies::Prepare(control, invalid));
+        CHECK(countPosts == 0);
+        invalid = inputs;
+        if (control.rank == 0)
+            invalid[3].duplicate = full->Communicator();
+        CHECK_THROWS(CommunicationPolicies::Prepare(control, invalid));
+        CHECK(countPosts == 0);
+    }
+    CountReductions count;
+    const auto contexts = CommunicationPolicies::Prepare(control, inputs);
+    CHECK(countPosts == 2);
+    CHECK(postsBeforeWait == 1);
+    CHECK(countWaits == 2);
+    CHECK(subgroupAgreements == 0);
+    CHECK(contexts[0]->SharesResource(*full));
+    CHECK_FALSE(contexts[2]);
+    CHECK(contexts[1]->ChecksCollectivePreflight());
+    CHECK_FALSE(contexts[3]->ChecksCollectivePreflight());
+    int relation = MPI_UNEQUAL;
+    MPI_Comm_compare(contexts[1]->Communicator(), contexts[3]->Communicator(), &relation);
+    CHECK(relation == MPI_CONGRUENT);
+}
+
+TEST_CASE("Fixed binding preparation agrees all mesh channels together and retains independent payloads")
+{
+    const DNDS::MPIInfo control(MPI_COMM_WORLD);
+    const int active = control.size > 2 ? control.size - 1 : control.size;
+    const bool member = control.rank < active;
+    const int peer = (control.rank + 1) % active;
+    const auto group = CommunicationContext::Duplicate(control.comm);
+    const auto alias = group->WithPreflight(true);
+    // The last rank at np >= 3 is an empty BG owner and a nonmember of both FGs.
+    const std::vector<RowRequest> rows = member ? std::vector<RowRequest>{{peer, 1, 0}, {peer, 0, 1}}
+                                                : std::vector<RowRequest>{};
+    RowTransferPlan bg(group, rows.size(), rows.size(), rows);
+    RowTransferPlan second(alias, rows.size(), rows.size(), rows);
+    const auto layout = RowLayout::Dense(rows.size(), 2, 3 + control.rank % 2);
+    Array<double> a(layout), b(layout), c(layout), x(RowLayout::ColMajor(rows.size(), 2)), y(layout), z(layout);
+
+    MPI_Comm raw = MPI_COMM_NULL;
+    const int parity = control.rank % 2;
+    MPI_Comm_split(control.comm, member ? parity : MPI_UNDEFINED, -control.rank, &raw);
+    std::optional<RowTransferPlan> fg;
+    Array<int64_t> u(RowLayout::Dense(member, 3, 5)), v(RowLayout::Dense(member, 3));
+    int local = -1, remote = -1;
+    if (member)
+    {
+        const DNDS::MPIInfo part(raw);
+        local = part.rank;
+        remote = (local + 1) % part.size;
+        fg.emplace(CommunicationContext::Adopt(raw), 1, 1, std::vector<RowRequest>{{remote, 0, 0}});
+    }
+
+    // Existing bindings may retire at different times on different ranks.
+    // Reserve one tag only on rank zero before both count measurements.
+    std::shared_ptr<const int> held;
+    if (!control.rank)
+        held = group->Reserve(1);
+    FixedBindingBatch::Requests requests(5);
+    requests[0].emplace_back(bg, a, x);
+    int votes = 0, broadcasts = 0;
+    {
+        CountReductions count;
+        auto single = FixedBindingBatch::Prepare(control, {requests[0]});
+        REQUIRE(single.size() == 1);
+        votes = reductionNumber.load();
+        broadcasts = broadcastNumber.load();
+        CHECK(votes > 0);
+        CHECK(subgroupAgreements == 0);
+    }
+
+    TransferOptions transient;
+    transient.mode = TransferMode::Transient;
+    requests[0].emplace_back(bg, b, y, TransferTransport::Direct, transient);
+    requests[1].emplace_back(second, c, z);
+    const size_t body = 2 + parity;
+    if (fg)
+        requests[body].emplace_back(*fg, u, v);
+    auto bound = [&]
+    {
+        CountReductions count;
+        auto result = FixedBindingBatch::Prepare(control, requests);
+        CHECK(reductionNumber == votes);
+        CHECK(broadcastNumber == broadcasts);
+        CHECK(subgroupAgreements == 0);
+        return result;
+    }();
+    REQUIRE(bound.size() == requests.size());
+    for (size_t slot = 0; slot < requests.size(); ++slot)
+        REQUIRE(bound[slot].size() == requests[slot].size());
+    requests.clear();
+    CHECK(bound[0][0].Matches(bg, a, x));
+    CHECK_FALSE(bound[0][0].Matches(bg.Reverse(), a, x));
+    CHECK_FALSE(bound[0][0].Matches(second, a, x));
+    CHECK_FALSE(bound[0][0].Matches(bg, b, x));
+    CHECK_FALSE(bound[0][0].Matches(bg, a, y));
+    if (held)
+        CHECK_THROWS(alias->Reserve(1));
+
+    std::vector<const TransferBinding *> order;
+    for (const auto &fields : bound)
+        for (const auto &field : fields)
+            order.push_back(&field);
+    if (parity)
+        std::reverse(order.begin(), order.end());
+    EagerEngine engine(2, std::make_shared<AccessTrackingContext>());
+    const auto compute = engine.CreateCPUStream(), exchange = engine.CreateCPUStream();
+    for (int step = 1; step <= 2; ++step)
+    {
+        if (member)
+        {
+            auto aw = a.Write(), bw = b.Write(), cw = c.Write();
+            auto uw = u.Write();
+            for (int row = 0; row < 2; ++row)
+                for (int j = 0; j < 2; ++j)
+                {
+                    const int value = 10000 * step + 100 * control.rank + 10 * row + j;
+                    aw.At(row, j) = value;
+                    bw.At(row, j) = -value;
+                    cw.At(row, j) = 2 * value;
+                }
+            for (int j = 0; j < 3; ++j)
+                uw.At(0, j) = 1000 * step + 10 * local + j;
+        }
+        auto operations = TransferBatch::SubmitAfter(*group, engine, exchange, compute.Record(), order);
+        for (auto &op : operations)
+            op.EnqueueWait(compute);
+        compute.Record().WaitHost();
+        if (member)
+        {
+            const auto xr = x.Read(), yr = y.Read(), zr = z.Read();
+            const auto vr = v.Read();
+            for (int row = 0; row < 2; ++row)
+                for (int j = 0; j < 2; ++j)
+                {
+                    const int expected = 10000 * step + 100 * peer + 10 * (1 - row) + j;
+                    CHECK(xr.At(row, j) == expected);
+                    CHECK(yr.At(row, j) == -expected);
+                    CHECK(zr.At(row, j) == 2 * expected);
+                }
+            for (int j = 0; j < 3; ++j)
+                CHECK(vr.At(0, j) == 1000 * step + 10 * remote + j);
+        }
+    }
+    engine.Synchronize();
+    bound.clear();
+    held.reset();
+    for (int tag = 1; tag <= 4; ++tag)
+        CHECK_NOTHROW(group->Reserve(tag));
+}
+
+TEST_CASE("Fixed binding admission rejects a malformed field collectively and releases the entire batch")
+{
+    const DNDS::MPIInfo control(MPI_COMM_WORLD);
+    const auto group = CommunicationContext::Duplicate(control.comm);
+    const auto other = CommunicationContext::Duplicate(control.comm);
+    const std::vector<RowRequest> rows{{(control.rank + 1) % control.size, 0, 0}};
+    VersionTracker versions;
+    RowTransferPlan route(group, 1, 1, rows, {versions.Stamp()}), distinct(other, 1, 1, rows);
+    const auto layout = RowLayout::Dense(1, 2);
+    Array<double> a(layout), x(layout), b(layout), y(layout);
+    using Batch = FixedBindingBatch;
+    const Batch::Requests requests{{{route, a, x}}, {{route, b, y}}};
+    CHECK_THROWS(Batch::Prepare(DNDS::MPIInfo{}, requests));
+    auto malformed = control;
+    if (!control.rank)
+        malformed.rank = control.size;
+    CHECK_THROWS(Batch::Prepare(malformed, requests));
+    CHECK_THROWS(Batch::Prepare(malformed, {}));
+    const auto reject = [&](const Batch::Request &fault)
+    {
+        auto invalid = requests;
+        if (!control.rank)
+            invalid.back().front() = fault;
+        CHECK_THROWS(Batch::Prepare(control, invalid));
+    };
+    if (control.size > 1)
+    {
+        auto shortBatch = requests;
+        if (!control.rank)
+            shortBatch.clear();
+        CHECK_THROWS(Batch::Prepare(control, shortBatch));
+        auto absent = requests;
+        if (!control.rank)
+            absent.back().clear();
+        CHECK_THROWS(Batch::Prepare(control, absent));
+
+        // Each alternate is valid alone. One member changing field type,
+        // logical width, channel, transfer mode or namespace must be detected.
+        Array<int64_t> integers(layout), copy(layout);
+        reject({route, integers, copy});
+        Array<double> wide(RowLayout::Dense(1, 3)), wideCopy(wide.Layout());
+        reject({route, wide, wideCopy});
+        TransferOptions options;
+        options.channel.back() = 'R';
+        reject({route, b, y, TransferTransport::Direct, options});
+        options = {};
+        options.mode = TransferMode::Transient;
+        reject({route, b, y, TransferTransport::Direct, options});
+        reject({distinct, b, y});
+    }
+
+    Array<double> editing(layout);
+    std::optional<ExclusiveRows> editor;
+    if (!control.rank)
+        editor.emplace(editing.EditRows());
+    reject({route, b, editing});
+    if (editor)
+        editor->Commit();
+
+    // The second field aliases its own input on rank zero. A first
+    // successful local reservation must be retired before the retry.
+    reject({route, b, b});
+    CHECK(a.Storage().IsIdle());
+    CHECK(x.Storage().IsIdle());
+    CHECK_NOTHROW(group->Reserve(1));
+    CHECK_NOTHROW(group->Reserve(2));
+    // Fill one whole selection window on just one rank. Everyone must
+    // search another window and retain the same field-to-tag assignment.
+    std::vector<std::shared_ptr<const int>> outstanding;
+    if (!control.rank)
+        for (int tag = 1; tag <= 1024; ++tag)
+            outstanding.push_back(group->Reserve(tag));
+    auto recovered = Batch::Prepare(control, requests);
+    REQUIRE(recovered.size() == 2);
+    REQUIRE(recovered[1].size() == 1);
+    b.Write().At(0, 1) = 30 + control.rank;
+    recovered[1][0].Begin().Wait();
+    CHECK(y.Read().At(0, 1) == 30 + (control.rank + 1) % control.size);
+    if (!control.rank)
+    {
+        auto mutation = versions.BeginMutation(Change::Distribution);
+        mutation.Commit();
+        CHECK_FALSE(recovered[1][0].Matches(route, b, y));
+    }
+    CHECK_THROWS(Batch::Prepare(control, requests));
 }
 
 TEST_CASE("Communication context agrees its immutable safety policy before preparing routes")
@@ -554,6 +1106,222 @@ TEST_CASE("Typed binding rejects same-size arithmetic schema confusion")
                                           { a += b; }, int64_t(0)));
     CHECK(source.Storage().IsIdle());
     CHECK(destination.Storage().IsIdle());
+}
+
+TEST_CASE("Known route batches validate each slot even when aggregate counts agree")
+{
+    int size = 0, rank = 0;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+    const auto context = std::make_shared<CommunicationContext>(MPI_COMM_WORLD);
+    using Rows = RowTransferPlan::KnownRows;
+    std::vector<Rows> batch(3);
+    for (auto &lane : batch)
+    {
+        lane.sourceRows = lane.destinationRows = 2;
+        lane.send.resize(size);
+        lane.receive.resize(size);
+    }
+    const auto source = (rank + size - 1) % size;
+    const auto target = (rank + 1) % size;
+    batch[0].send[target] = {1, 0};
+    batch[0].receive[source] = {1, 1};
+    batch[2].send[target] = {0};
+    batch[2].receive[source] = {1};
+    const auto plans = RowTransferPlan::KnownBatch(context, batch);
+    REQUIRE(plans.size() == 3);
+    CHECK(plans[0].HasCollisions());
+    CHECK_FALSE(plans[0].Reverse().HasCollisions());
+    CHECK(plans[1].SendRows()[target].empty());
+    CHECK(plans[2].ReceiveRows()[source] == batch[2].receive[source]);
+    if (rank == 0)
+        std::swap(batch[0].receive, batch[2].receive);
+    CHECK_THROWS(RowTransferPlan::KnownBatch(context, batch));
+    if (size > 1)
+    {
+        if (rank == 0)
+            batch.pop_back();
+        CHECK_THROWS(RowTransferPlan::KnownBatch(context, batch));
+    }
+    CHECK(RowTransferPlan::KnownBatch(context, {}).empty());
+}
+
+TEST_CASE("Known route groups post every member before waiting and retain local peer numbering")
+{
+    const DNDS::MPIInfo control(MPI_COMM_WORLD);
+    const auto full = CommunicationContext::Duplicate(control.comm);
+    const auto alias = full->WithPreflight(false);
+    MPI_Comm split = MPI_COMM_NULL;
+    const int parity = control.rank % 2;
+    MPI_Comm_split(control.comm, parity, -control.rank, &split);
+    const DNDS::MPIInfo part(split);
+    const auto subset = CommunicationContext::Adopt(split);
+    const auto empty = [](int peers)
+    {
+        RowTransferPlan::KnownRows rows;
+        rows.send.resize(peers);
+        rows.receive.resize(peers);
+        return rows;
+    };
+    auto local = empty(control.size);
+    if (control.rank + 1 < control.size)
+    {
+        local.sourceRows = local.destinationRows = 1;
+        local.send[control.rank] = local.receive[control.rank] = {0};
+    }
+    VersionTracker epoch;
+    auto ring = empty(part.size);
+    ring.sourceRows = ring.destinationRows = 2;
+    ring.dependencies = {epoch.Stamp(Change::Distribution)};
+    ring.send[(part.rank + 1) % part.size] = {1, 0};
+    ring.receive[(part.rank + part.size - 1) % part.size] = {0, 1};
+    auto fanIn = ring;
+    fanIn.receive[(part.rank + part.size - 1) % part.size] = {1, 1};
+
+    std::vector<RowTransferPlan::KnownGroup> slots(6);
+    slots[0] = {full, {local}};
+    const size_t k = 1 + parity;
+    slots[k] = {subset, {ring, empty(part.size), fanIn}};
+    slots[3] = {alias, {empty(control.size)}};
+    slots[4] = {full, {}};
+    int votes = 0;
+    {
+        CountReductions trace;
+        auto one = RowTransferPlan::KnownGroups(control, {slots[0]});
+        votes = reductionNumber.load();
+        CHECK(votes > 0);
+        CHECK(countPosts == 1);
+    }
+    std::vector<std::vector<RowTransferPlan>> plans;
+    {
+        CountReductions trace;
+        plans = RowTransferPlan::KnownGroups(control, slots);
+        CHECK(reductionNumber == votes);
+        CHECK(subgroupAgreements == 0);
+        CHECK(countPosts == 3);
+        CHECK(countWaits == 1);
+        CHECK(postsBeforeWait == 3);
+    }
+    REQUIRE(plans.size() == slots.size());
+    REQUIRE(plans[0].size() == 1);
+    REQUIRE(plans[k].size() == 3);
+    REQUIRE(plans[3].size() == 1);
+    CHECK(plans[3 - k].empty());
+    CHECK(plans[4].empty());
+    CHECK(plans[5].empty());
+    CHECK(plans[0][0].SourceRows() == local.sourceRows);
+    CHECK(plans[0][0].Context() == full);
+    CHECK(plans[3][0].Context() == alias);
+    CHECK(plans[k][1].SourceRows() == 0);
+    CHECK(plans[k][2].HasCollisions());
+    CHECK_FALSE(plans[k][2].Reverse().HasCollisions());
+    const auto &plan = plans[k][0];
+    CHECK(plan.Context() == subset);
+    CHECK(plan.SendRows() == ring.send);
+    CHECK(plan.ReceiveRows() == ring.receive);
+    Array<int64_t> input(RowLayout::Dense(2, 1)), output(input.Layout());
+    {
+        auto write = input.Write();
+        write.View()(0, 0) = control.rank * 10;
+        write.View()(1, 0) = control.rank * 10 + 1;
+    }
+    PayloadPlan(plan, input.Layout(), output.Layout(), ElementSchema::Arithmetic<int64_t>()).Bind(input, output).Begin().Wait();
+    // In a decreasing parity group, the preceding peer is two control
+    // ranks higher, wrapping to the smallest member.
+    const int sender = control.rank + 2 < control.size ? control.rank + 2 : parity;
+    const auto read = output.Read();
+    CHECK(read.View()(0, 0) == sender * 10 + 1);
+    CHECK(read.View()(1, 0) == sender * 10);
+
+    // The odd control ranks have no member work in this round. They must
+    // still observe a count mismatch detected only on control rank zero.
+    auto even = slots[1];
+    if (!control.rank)
+        even.rows[0].receive[(part.rank + part.size - 1) % part.size].pop_back();
+    {
+        CountReductions trace;
+        CHECK_THROWS(RowTransferPlan::KnownGroups(control, {even}));
+        CHECK(countPosts == (parity ? 0 : 1));
+        CHECK(countWaits == (parity ? 0 : 1));
+    }
+    epoch.BeginMutation(Change::Distribution).Commit();
+    CHECK_FALSE(plan.Valid());
+    CHECK_FALSE(plan.Reverse().Valid());
+    CHECK(plans[k][1].Valid());
+    CHECK_THROWS(RowTransferPlan::KnownGroups(control, slots));
+    CHECK(RowTransferPlan::KnownGroups(control, {}).empty());
+}
+
+TEST_CASE("Known route groups reject inconsistent membership and drain all count exchanges on rejection")
+{
+    const DNDS::MPIInfo control(MPI_COMM_WORLD);
+    const auto full = CommunicationContext::Duplicate(control.comm);
+    const auto distinct = CommunicationContext::Duplicate(control.comm);
+    const auto unchecked = full->WithPreflight(false);
+    auto rows = RowTransferPlan::KnownRows{};
+    rows.sourceRows = rows.destinationRows = 2;
+    rows.send.resize(control.size);
+    rows.receive.resize(control.size);
+    rows.send[(control.rank + 1) % control.size] = {1, 0};
+    rows.receive[(control.rank + control.size - 1) % control.size] = {0, 1};
+    auto second = rows;
+    second.send[(control.rank + 1) % control.size].pop_back();
+    second.receive[(control.rank + control.size - 1) % control.size].pop_back();
+    using Group = RowTransferPlan::KnownGroup;
+    const std::vector<Group> slots{{full, {rows}}, {unchecked, {rows, second}}, {}};
+    const auto reject = [&](auto corrupt)
+    {
+        auto invalid = slots;
+        if (!control.rank)
+            corrupt(invalid);
+        CountReductions trace;
+        CHECK_THROWS(RowTransferPlan::KnownGroups(control, std::move(invalid)));
+        CHECK(countPosts == 0);
+        CHECK(subgroupAgreements == 0);
+    };
+    reject([](auto &bad)
+           { bad[0].context.reset(); });
+    reject([](auto &bad)
+           { bad[1].rows[0].receive.pop_back(); });
+    reject([](auto &bad)
+           { bad[1].rows[0].send[0].push_back(2); });
+    if (control.size > 1)
+    {
+        reject([](auto &bad)
+               { bad.pop_back(); });
+        reject([](auto &bad)
+               { bad[0] = {}; });
+        reject([](auto &bad)
+               { bad[1].rows.pop_back(); });
+        reject([&](auto &bad)
+               { bad[1].context = full; });
+        reject([&](auto &bad)
+               { bad[0].context = distinct; });
+        if (control.size > 2)
+        {
+            MPI_Comm swapped = MPI_COMM_NULL;
+            // Keep the same leader. A size/leader check alone cannot
+            // detect a different permutation of nonleader ranks.
+            MPI_Comm_split(control.comm, 0, control.rank == 0 ? 0 : control.size - control.rank, &swapped);
+            const auto reordered = CommunicationContext::Adopt(swapped);
+            const auto local = reordered->WithPreflight(false);
+            reject([&](auto &bad)
+                   {
+                       bad[0].context = reordered;
+                       bad[1].context = local; });
+        }
+    }
+    auto invalid = slots;
+    if (!control.rank)
+        std::swap(invalid[1].rows[0].receive, invalid[1].rows[1].receive);
+    {
+        CountReductions trace;
+        CHECK_THROWS(RowTransferPlan::KnownGroups(control, std::move(invalid)));
+        CHECK(postsBeforeWait == 2);
+        CHECK(countWaits == 1);
+        CHECK(subgroupAgreements == 0);
+    }
+    CHECK_NOTHROW(RowTransferPlan::KnownGroups(control, slots));
 }
 
 TEST_CASE("Sender ordering derives a checked route without changing peer row correspondence")
@@ -1507,6 +2275,69 @@ TEST_CASE("Strided receive collisions use scalar contribution groups for builtin
             CHECK(pod.View()(0, iComp).value == 2 * size * iComp + size * (size - 1));
         }
     }
+}
+
+TEST_CASE("A shared MPI worker posts the full admitted batch before waiting in opposite field orders")
+{
+    int provided = 0, rank = 0, size = 0;
+    MPI_Query_thread(&provided);
+    if (provided != MPI_THREAD_MULTIPLE)
+        return;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+    const auto worker = std::make_shared<CommunicationWorker>();
+    const auto control = CommunicationContext::Duplicate(MPI_COMM_WORLD);
+    const int active = std::min(2, size);
+    const bool member = rank < active;
+    const int peer = (rank + 1) % active;
+    EagerEngine engine(2, std::make_shared<AccessTrackingContext>());
+    auto compute = engine.CreateCPUStream(), communication = engine.CreateCPUStream();
+    std::vector<RowRequest> requests;
+    if (member)
+        requests.push_back({peer, 0, 0});
+    RowTransferPlan route(control, member, member, requests);
+    const auto layout = RowLayout::Dense(member, 1);
+    PayloadPlan payload(route, layout, layout, ElementSchema::For<double>());
+    std::vector<Array<double>> source, destination;
+    std::vector<TransferBinding> fields;
+    for (int k = 0; k < 3; ++k)
+    {
+        source.emplace_back(layout);
+        destination.emplace_back(layout);
+        TransferOptions options;
+        options.mode = k == 1 ? TransferMode::Transient : TransferMode::Persistent;
+        options.communicationWorker = worker;
+        options.channel = "worker-batch-" + std::to_string(k);
+        fields.push_back(payload.Bind(source.back(), destination.back(),
+                                      k == 1 ? TransferTransport::HostPacked : TransferTransport::Direct, options));
+    }
+    std::vector<const TransferBinding *> order{&fields[0], &fields[1], &fields[2]};
+    if (rank % 2)
+        std::reverse(order.begin(), order.end());
+
+    // A failure in the last local reservation must never post the first.
+    std::optional<Array<double>::WriteLease> busy;
+    if (!rank)
+        busy.emplace(source.back().Write());
+    const auto version = destination.front().Version();
+    CHECK_THROWS(TransferBatch::SubmitAfter(*control, engine, communication, compute.Record(), order));
+    CHECK(destination.front().Version() == version);
+    busy.reset();
+    for (int step = 0; step < 3; ++step)
+    {
+        if (member)
+            for (int k = 0; k < 3; ++k)
+                source[k].Write().View()(0, 0) = step * 100 + 10 * k + rank;
+        auto pending = TransferBatch::SubmitAfter(*control, engine, communication, compute.Record(), order);
+        for (auto &operation : pending)
+            operation.EnqueueWait(compute);
+        pending.clear();
+        compute.Record().WaitHost();
+        if (member)
+            for (int k = 0; k < 3; ++k)
+                CHECK(destination[k].Read().View()(0, 0) == step * 100 + 10 * k + peer);
+    }
+    engine.Synchronize();
 }
 
 TEST_CASE("Communication worker preserves repeated packed and direct sparse transfers")

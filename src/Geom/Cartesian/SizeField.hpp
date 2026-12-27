@@ -78,6 +78,12 @@ namespace DNDS::Geom::Cartesian
         return Sizing::MinimumSizeField<dim>(std::move(providers), version);
     }
 
+    enum class SizingRoute : uint8_t
+    {
+        Source,
+        BackgroundOwner
+    };
+
     struct SizeUpdateSettings
     {
         double minimumSide = 0;
@@ -89,6 +95,8 @@ namespace DNDS::Geom::Cartesian
         unsigned balanceRoundLimit = 0;
         bool redistributeRefinement = false;
         DyadicTree::BalanceMode balanceMode = DyadicTree::BalanceMode::Face;
+        DyadicTree::ConstructionPolicy construction;
+        SizingRoute sizingRoute = SizingRoute::BackgroundOwner;
     };
 
     struct SizeUpdateCounters
@@ -102,6 +110,7 @@ namespace DNDS::Geom::Cartesian
         uint64_t preparationBatches = 0, preparedKeys = 0;
         uint64_t localWorldBoxes = 0, localConstantEvaluations = 0;
         double repartitionSeconds = 0, balanceSeconds = 0;
+        std::vector<DyadicTree::ConstructionRound> constructionRounds;
     };
 
     namespace SizeDetail
@@ -183,19 +192,22 @@ namespace DNDS::Geom::Cartesian
 
         /// Collective if redistribution is enabled. Count both peak populations.
         template <int dim>
-        void AfterRefinement(DyadicTree::DistributedDyadicTree<dim> &tree, const SizeUpdateSettings &settings,
-                             SizeUpdateCounters &measured)
+        auto Split(const DyadicTree::DistributedDyadicTree<dim> &tree, const std::vector<uint8_t> &marks,
+                   const SizeUpdateSettings &settings, SizeUpdateCounters &measured)
         {
-            measured.peakLocalLeaves = std::max(measured.peakLocalLeaves, uint64_t(tree.OwnedCount()));
-            if (!settings.redistributeRefinement)
-                return;
-            const auto start = std::chrono::steady_clock::now();
-            std::vector<double> weights;
-            tree.Context()->LocalStage([&]
-                                       { weights.assign(size_t(tree.OwnedCount()), 1.); });
-            tree = tree.Repartition(tree.WeightedCuts(weights), nullptr, &measured.migration);
-            measured.repartitionSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-            measured.peakLocalLeaves = std::max(measured.peakLocalLeaves, uint64_t(tree.OwnedCount()));
+            auto next = settings.redistributeRefinement ? DyadicTree::ConstructionSplit(tree, marks, settings.construction, measured.migration, measured.constructionRounds) : tree.RefineOwned(marks);
+            if (next.Generation() != tree.Generation())
+            {
+                measured.peakLocalLeaves = std::max(measured.peakLocalLeaves, uint64_t(next.OwnedCount()));
+                if (settings.redistributeRefinement)
+                {
+                    const auto &round = measured.constructionRounds.back();
+                    if (!round.precut)
+                        measured.peakLocalLeaves = std::max(measured.peakLocalLeaves, round.peak);
+                    measured.repartitionSeconds += round.migrationSeconds;
+                }
+            }
+            return next;
         }
 
         /// Collective. Preserve the coarsening admission queries in the totals.
@@ -205,7 +217,10 @@ namespace DNDS::Geom::Cartesian
                            DyadicTree::LeafFaceContacts<dim> *faces = nullptr)
         {
             const auto admission = measured.balance.queries;
-            tree = periodic.Balance(std::move(tree), settings.balanceMode, settings.balanceRoundLimit, &measured.balance, settings.redistributeRefinement, faces);
+            tree = tree.Balance(settings.balanceMode, settings.balanceRoundLimit, &measured.balance, settings.redistributeRefinement,
+                                periodic.Mask(), faces, 65536, settings.construction);
+            measured.constructionRounds.insert(measured.constructionRounds.end(), measured.balance.constructionRounds.begin(),
+                                               measured.balance.constructionRounds.end());
             Accumulate(measured.balance.queries, admission);
             measured.migration += measured.balance.migration;
             measured.peakLocalLeaves = std::max(measured.peakLocalLeaves, measured.balance.peakLocalLeaves);
@@ -385,12 +400,11 @@ namespace DNDS::Geom::Cartesian
                         refine[size_t(rows[query])] = 1;
                     }
                 } });
-            auto next = tree.RefineOwned(refine);
+            auto next = SizeDetail::Split(tree, refine, settings, measured);
             if (next.Generation() == tree.Generation())
                 break;
             ++measured.refinementRounds;
             tree = std::move(next);
-            SizeDetail::AfterRefinement(tree, settings, measured);
         }
         const auto balanceStart = std::chrono::steady_clock::now();
         DyadicTree::LeafFaceContacts<dim> completedFaces;
@@ -426,10 +440,8 @@ namespace DNDS::Geom::Cartesian
         return tree;
     }
 
-    /// Distributed initialization from a single root. Repartition after every
-    /// refinement/balance round, so no rank first constructs the entire final
-    /// tree. With unit leaf weights, an expansion has at most 2^dim times the
-    /// previous ceil(N/P) leaves per rank (plus initial constant-sized root).
+    /// Distributed initialization from one root. Re-evaluate the construction
+    /// policy after each split, including balance repairs.
     /// The callback must already cover every visited query on its current
     /// owner. The initial analytic primitives meet this contract. A static
     /// partition-local FG cache alone does not: it needs a collective support

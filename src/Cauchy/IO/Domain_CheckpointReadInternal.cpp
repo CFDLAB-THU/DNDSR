@@ -21,7 +21,11 @@ namespace DNDS::Cauchy
         auto serializer = std::make_shared<Serializer::SerializerH5>(mpi);
         serializer->OpenFile(path, true);
         int format = 0;
+        index acceptedStep = 0;
+        real acceptedTime = 0;
         serializer->ReadInt("cauchy_internal_format", format);
+        serializer->ReadIndex("accepted_step", acceptedStep);
+        serializer->ReadReal("accepted_time", acceptedTime);
         std::string serializedMetadata, serializedConfig;
         serializer->ReadString("metadata_json", serializedMetadata);
         serializer->ReadString("resolved_config", serializedConfig);
@@ -46,7 +50,11 @@ namespace DNDS::Cauchy
         const Serializer::ArrayGlobalOffset shard{range.second - range.first, range.first};
         auto ids = Runtime::ReadArray<index, Runtime::FixedRows<1>>(serializer, "cell_ids", mpi, shard);
         auto context = std::make_shared<Runtime::CommunicationContext>(mpi.comm);
-        const auto route = Runtime::BuildRowTransferById(context, ids, CellIds(*this), true);
+        const bool cartesian = _problem.finiteVolume.Metrics().IsCartesian();
+        const auto rowFormat = metadata.value("cartesian_field_rows", std::string{});
+        DNDS_check_throw_info(!cartesian || rowFormat.empty() || rowFormat == "compact_morton_v1",
+                              "unsupported Cartesian checkpoint field row format");
+        const auto route = Runtime::BuildRowTransferById(context, ids, CellIds(*this), !(cartesian && rowFormat.empty()));
         const auto transfer = [&](const auto &source, auto &destination)
         {
             using T = typename std::decay_t<decltype(source)>::value_type;
@@ -176,25 +184,49 @@ namespace DNDS::Cauchy
         result->trialDt = metadata.at("trial_dt").get<real>();
         result->progressTime = metadata.at("progress_time").get<real>();
         serializer->CloseFile();
-        size_t trialIndex = 0;
+        // This is the single exact-file provider. Admit every detached
+        // stage here, before the accepted state can be reserved. Simulation
+        // agrees the provider result with idle control ranks as well. This
+        // agreement is mandatory even with numerical preflights disabled.
         MPI::LocalStage(mpi, [&]
                         {
-            DNDS_check_throw_info(result->trialEpoch.trial > 0 && std::isfinite(result->trialDt) &&
-                                      result->trialDt >= 0 && std::isfinite(result->progressTime),
+            const auto &cursor = result->time;
+            DNDS_check_throw_info(result->trialEpoch.trial > 0 && acceptedStep >= 0 &&
+                                      result->trialEpoch.acceptedStep == uint64_t(acceptedStep) &&
+                                      cursor.startTime == acceptedTime && cursor.pendingSteady == _steady &&
+                                      std::isfinite(result->trialDt) && cursor.pendingDt == result->trialDt &&
+                                      (_steady ? result->trialDt == 0 : result->trialDt > 0) &&
+                                      (!result->ditr || (cursor.ditrDt == result->trialDt && cursor.ditrTime == acceptedTime)) &&
+                                      std::isfinite(result->progressTime),
                                   "invalid exact internal checkpoint cursor");
-            const auto found = std::find(result->time.names.begin(), result->time.names.end(), "trial");
-            DNDS_check_throw_info(found != result->time.names.end(), "exact internal checkpoint lacks trial field");
-            trialIndex = size_t(found - result->time.names.begin()); });
-        // Admissible() is collective across the domain communicator; run it
-        // outside LocalStage after all ranks have agreed on trialIndex.
-        const bool admissible = Admissible(result->time.fields[trialIndex]);
-        MPI::LocalStage(mpi, [&]
-                        {
-            DNDS_check_throw_info(admissible, "exact internal checkpoint trial is inadmissible");
+            if (result->ditr)
+                DNDS_check_throw_info(result->nonlinear.convergenceComponents == _implicitControls.residualComponents,
+                                      "exact DITR convergence components differ from the solver");
+            else
+                _execution.implicit->ValidateRestoreState(result->nonlinear);
+            const auto found = std::find(cursor.names.begin(), cursor.names.end(), "trial");
+            DNDS_check_throw_info(found != cursor.names.end() && LocalAdmissible(cursor.fields[size_t(found - cursor.names.begin())]),
+                                  "exact internal checkpoint trial is missing or inadmissible");
+            if (polynomial)
+            {
+                // Both stages share the FV plan and layout. The replacement
+                // midpoint is still detached, so check its inputs against
+                // the endpoint schema without taking any live write leases.
+                const auto validate = [&](const auto &warm, const auto &finalized, const auto &history)
+                {
+                    _problem.finiteVolume.ValidateLocalReconstructionState(
+                        *_state.reconstruction, *warm, *finalized,
+                        history ? OptionalRef<const Runtime::Array<real>>(*history) : OptionalRef<const Runtime::Array<real>>{},
+                        _execution.ComputeStream());
+                };
+                validate(result->endpointWarm, result->endpointFinal, result->endpointHistory);
+                if (result->ditr)
+                    validate(result->middleWarm, result->middleFinal, result->middleHistory);
+            }
             auto validationTrial = EquationDofOperations::NewVector(_state.trial);
             auto validationStepper = _state.timeStepper->Fresh();
-            validationStepper->RestoreActive(result->time, validationTrial);
-            _execution.Synchronize(); });
+            validationStepper->RestoreActive(cursor, validationTrial);
+            _execution.ComputeStream().Record().WaitHost(); }, "another rank rejected the exact checkpoint cursor");
         return result;
     }
 }

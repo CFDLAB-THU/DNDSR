@@ -1631,10 +1631,10 @@ namespace DNDS::Geom
                 accept(cellNames, name); description["cell_byte"].push_back(name);
                 DNDS_check_throw_info(values.size() == outputCellCount, "VTKHDF byte field row count differs");
             }
-            for (const auto *list : {&extra.cellArrays, &extra.pointArrays})
-                for (const auto &[name, values] : *list)
+            const auto describe = [&](const VTKHDFArrayList &arrays, bool cell)
+            {
+                for (const auto &[name, values] : arrays)
                 {
-                    const bool cell = list == &extra.cellArrays;
                     accept(cell ? cellNames : pointNames, name);
                     DNDS_check_throw_info(values.GetDevice() == Runtime::Device::Host() && !values.Layout().IsVariable() &&
                         values.Layout().Width() > 0 && values.Layout().Width() <= INT_MAX,
@@ -1644,6 +1644,9 @@ namespace DNDS::Geom
                         DNDS_check_throw_info(row >= 0 && row < values.RowCount(), "VTKHDF point array rows differ");
                     description[cell ? "cell_arrays" : "point_arrays"].push_back({name, values.Layout().Width()});
                 }
+            };
+            describe(extra.cellArrays, true);
+            describe(extra.pointArrays, false);
             for (const auto &[name, values] : extra.fieldIntegers) { accept(fieldNames, name); description["field_int"].push_back({name, values}); }
             for (const auto &[name, values] : extra.fieldStrings) { accept(fieldNames, name); description["field_string"].push_back({name, values}); }
             for (const auto &[name, values] : extra.fieldReals)

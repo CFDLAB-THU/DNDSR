@@ -48,15 +48,29 @@ namespace
                     REQUIRE(problem.geometry.parentOneWalls > 0);
                     REQUIRE(problem.geometry.splitWalls > 0);
                 }
-                REQUIRE(std::count(problem.geometry.active.begin(), problem.geometry.active.end(), uint8_t(0)) > 0);
+                REQUIRE(std::count(problem.geometry.leafActive.begin(), problem.geometry.leafActive.end(), uint8_t(0)) > 0);
+                CHECK(problem.metrics.NumCell() < problem.geometry.leafPhysical.owned);
+                REQUIRE(std::count(problem.geometry.active.begin(), problem.geometry.active.end(), uint8_t(0)) == 0);
                 REQUIRE(std::count(problem.geometry.active.begin(), problem.geometry.active.end(), uint8_t(1)) > 0);
                 Exercise(problem);
+                auto unionProblem = T::Solid<dim>(degree, degree == 2 ? T::W::Profile::Power : T::W::Profile::Manual,
+                                                  true, rotated, T::S::SolidCase::Low, order, true, MPI_COMM_SELF, true);
+                REQUIRE(std::count(unionProblem.geometry.active.begin(), unionProblem.geometry.active.end(), uint8_t(0)) > 0);
+                REQUIRE(std::count(unionProblem.geometry.active.begin(), unionProblem.geometry.active.end(), uint8_t(1)) > 0);
+                CHECK(unionProblem.metrics.NumCell() == unionProblem.geometry.leafPhysical.owned);
+                Exercise(unionProblem);
             }
         auto allHole = T::Solid<dim>(3, T::W::Profile::Manual, false, false, T::S::SolidCase::All,
                                      T::P::D::SfcOrdering::Morton);
         REQUIRE(std::count(allHole.geometry.active.begin(), allHole.geometry.active.end(), uint8_t(1)) == 0);
+        CHECK(allHole.metrics.NumCell() == 0);
         REQUIRE(allHole.plan.NumBoundaryQuadrature() == 0);
         Exercise(allHole);
+        auto allHoleUnion = T::Solid<dim>(3, T::W::Profile::Manual, false, false, T::S::SolidCase::All,
+                                          T::P::D::SfcOrdering::Morton, true, MPI_COMM_SELF, true);
+        REQUIRE(allHoleUnion.metrics.NumCell() > 0);
+        REQUIRE(std::count(allHoleUnion.geometry.active.begin(), allHoleUnion.geometry.active.end(), uint8_t(1)) == 0);
+        Exercise(allHoleUnion);
     }
 
     template <int dim>

@@ -6,6 +6,16 @@
 
 namespace DNDS::Cauchy::ACM
 {
+    namespace BoundaryDetail
+    {
+        // Dynamic row views are validated by their callers. Fixed mechanical
+        // states may omit one or both turbulence components.
+        template <class Row>
+        inline constexpr int BoundaryCapacity = 6;
+        template <class T, size_t N>
+        inline constexpr int BoundaryCapacity<std::array<T, N>> = int(N);
+    }
+
     /// Reference mechanical boundary data in solver units, uploaded once
     /// during placement and shared by spatial and implicit device kernels.
     struct BoundaryParameters
@@ -24,6 +34,9 @@ namespace DNDS::Cauchy::ACM
                                               const Prescribed &prescribed, const Wall &wall, const Normal &normal,
                                               Output &out, int width, real wallOmega = 0, real gridNormal = 0) noexcept
     {
+        if (width < 4 || width > 6 || width > BoundaryDetail::BoundaryCapacity<State> ||
+            width > BoundaryDetail::BoundaryCapacity<Prescribed> || width > BoundaryDetail::BoundaryCapacity<Output>)
+            return false;
         const real un = NormalSpeed(inside, normal);
         for (int j = 0; j < width; ++j)
             out[j] = inside[j];

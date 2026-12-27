@@ -112,7 +112,50 @@ TEST_CASE("Field GMRES restarts nonnormal systems across layouts with empty loca
         CHECK(report.usable);
         CHECK(report.restarts > 0);
         CHECK(report.trueResidual < 3e-12);
+        // The second system caps immediately, while the first restarts.
+        L::FieldGMRES nested(rhs, 2), shortSolve(rhs, 2);
+        using Request = L::FieldGMRES::Operation;
+        auto longRun = nested.Begin(rhs, {120, 1e-12, 1e-13}, &guess);
+        auto capped = shortSolve.Begin(rhs, {0, 1e-12, 1e-13});
+        CHECK_THROWS(longRun->Report());
+        CHECK_THROWS(longRun->Advance());
+        CHECK_THROWS(nested.Begin(rhs));
+        while (longRun->Next() != Request::Complete || capped->Next() != Request::Complete)
+            for (auto *cursor : {longRun.get(), capped.get()})
+                switch (cursor->Next())
+                {
+                case Request::Apply:
+                    op(cursor->OperatorInput(), cursor->Output());
+                    cursor->Advance();
+                    break;
+                case Request::Precondition:
+                    pc(cursor->Input(), cursor->Output());
+                    cursor->Advance();
+                    break;
+                case Request::Products:
+                    cursor->Advance(Products(cursor->Input(), cursor->Probes()));
+                    break;
+                case Request::Complete:
+                    break;
+                }
+        CHECK(capped->Report().stop == L::LinearStop::IterationLimit);
+        CHECK(capped->Report().iterations == 0);
+        CHECK_THROWS(capped->Advance());
+        CHECK(longRun->Report().iterations == report.iterations);
+        CHECK(longRun->Report().restarts == report.restarts);
+        CHECK(longRun->Report().innerProductBatches == report.innerProductBatches);
+        CHECK(longRun->Report().trueResidual == report.trueResidual);
+        longRun.reset();
         const auto read = solver.Solution().Owned().Read();
+        {
+            const auto interleaved = nested.Solution().Owned().Read();
+            for (DNDS::index row = 0; row < DNDS::index(space.OwnedRows()); ++row)
+                for (int c = 0; c < 2; ++c)
+                    CHECK(interleaved.View<R::UniformTableRows>()(row, c) == read.View<R::UniformTableRows>()(row, c));
+        }
+        auto invalid = nested.Begin(rhs);
+        invalid->Advance({std::numeric_limits<double>::quiet_NaN()});
+        CHECK(invalid->Report().stop == L::LinearStop::NonFinite);
         for (DNDS::index iRow = 0; iRow < DNDS::index(space.OwnedRows()); ++iRow)
             for (int j = 0; j < 2; ++j)
                 CHECK(read.View<R::UniformTableRows>()(iRow, j) == doctest::Approx(exact[2 * iRow + j]).epsilon(2e-11));

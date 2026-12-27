@@ -3,6 +3,8 @@
 #include "Geom/TreeOverset/Assembly.hpp"
 #include "Geom/TreeOverset/MotionInterval.hpp"
 #include "Geom/TreeOverset/SharedDistanceField.hpp"
+#include "Geom/Setup/UniqueRowLookup.hpp"
+#include "Geom/Setup/RecordBatch.hpp"
 #include <numeric>
 #include <boost/multiprecision/cpp_int.hpp>
 
@@ -12,6 +14,31 @@ namespace D = DNDS::Geom::DyadicTree;
 namespace C = DNDS::Geom::Cartesian;
 namespace R = DNDS::Runtime;
 static DNDS::MPIInfo mpi;
+
+TEST_CASE("Unique row fetch serves repeated and sparse requests collectively")
+{
+    const auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    G::Setup::UniqueRowLookup lookup;
+    context->LocalStage([&]
+                        {
+        if (mpi.rank == 0)
+        {
+            const auto a = lookup.Add(mpi.size - 1, 0);
+            const auto b = lookup.Add(mpi.size - 1, 0);
+            CHECK(a.second);
+            CHECK_FALSE(b.second);
+            CHECK(a.first == b.first);
+        } });
+    const auto source = R::BuildArrayRows<int>(1, [](size_t)
+                                               { return 1; }, [&](size_t, auto row)
+                                               { row[0] = mpi.rank + 10; }, 1);
+    const auto route = lookup.Route(context, 1);
+    const auto received = G::Setup::Transfer(route, source);
+    const auto read = received.Read();
+    CHECK(received.RowCount() == (mpi.rank == 0 ? 1 : 0));
+    if (mpi.rank == 0)
+        CHECK(read.View()(0, 0) == mpi.size - 1 + 10);
+}
 
 static O::MaterialCell Triangle(uint32_t body, DNDS::index id, O::MaterialRole role,
                                 const G::tPoint &a, const G::tPoint &b, const G::tPoint &c)
@@ -232,6 +259,17 @@ TEST_CASE("Competition suppression prevents foreign-only takeover across FG migr
         O::HandoffCounters counts;
         O::HandoffSettings observe;
         observe.mode = Mode::Observe;
+        CHECK_NOTHROW(O::HandoffDetail::ValidateIdentities(ctx, old.Owned()));
+        auto duplicate = old.Owned();
+        if (mpi.rank == mpi.size - 1)
+            duplicate.push_back(material.front());
+        CHECK_THROWS(O::HandoffDetail::ValidateIdentities(ctx, duplicate));
+        auto changed = next.Owned();
+        for (auto &cell : changed)
+            if (cell.body == 0 && cell.persistentId == 0)
+                cell.persistentId = INT64_MAX;
+        const auto invalid = O::SpatialOverlay<2>::Build(nextTree, {}, std::move(changed), {0, 0}, 3);
+        CHECK_THROWS(O::FilterForegroundGains(old, inactive, unavailable, invalid, gains, observe, counts));
         auto held = O::FilterForegroundGains(old, inactive, unavailable, next, gains, observe, counts,
                                              O::ForegroundDeferralHistory{prior, repeated});
         CHECK(Sum(held.size()) == 144);
@@ -1093,6 +1131,45 @@ TEST_CASE("Original warped Hex8 collar assembles across curved faces on distribu
             CHECK_THROWS(O::Assembly<3>::Prepare(incomplete, margins));
             CHECK(Sum(assembly.Counters().activeBackground) == 504);
         }
+}
+
+TEST_CASE("Fitted setup rejects asymmetric metadata beyond the first body and permits retry")
+{
+    if (mpi.size < 2)
+        return;
+    const auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    const bool last = mpi.rank == mpi.size - 1;
+    // Both concatenations spell abc. Record boundaries must still match.
+    G::Setup::ControlRecord lengths;
+    lengths.Append(std::string(last ? "a" : "ab"));
+    lengths.Append(std::string(last ? "bc" : "c"));
+    CHECK_THROWS(lengths.Agree(context));
+    const auto tree = D::DistributedDyadicTree<2>::Uniform(context, 8, 3, D::SfcOrdering::Morton);
+    const auto cell = Triangle(0, 0, O::MaterialRole::Foreground, {.25, .5, 0}, {.75, .5, 0}, {.5, .75, 0});
+    const O::AssemblyMargins margins{{1. / 128, 1. / 128}, 1. / 256, 1. / 64, 4096};
+    const std::vector<DNDS::real> pads{margins.SupportRadius(0), margins.SupportRadius(1)};
+    auto different = pads;
+    if (last)
+        different.back() = std::nextafter(pads.back(), 1.);
+    CHECK_THROWS(O::SpatialOverlay<2>::Build(tree, {}, Owned({cell}, true), different, 1));
+    const auto overlay = O::SpatialOverlay<2>::Build(tree, {}, Owned({cell}, true), pads, 1);
+    auto altered = margins;
+    if (last)
+        altered.displacement.back() /= 2;
+    CHECK_THROWS(O::Assembly<2>::Prepare(overlay, altered));
+    const auto assembly = O::Assembly<2>::Prepare(overlay, margins);
+    O::BodyMotion body;
+    body.path.dimension = 2;
+    body.path.center = {.5, .5, 0};
+    body.referenceRadius = .25;
+    auto second = body;
+    if (last)
+        second.revision = 1;
+    CHECK_THROWS(O::MotionInterval<2>::Admit(assembly, {body, second}, 0, 1));
+    if (last)
+        second.path.dimension = 3;
+    CHECK_THROWS(O::MotionInterval<2>::Admit(assembly, {body, second}, 0, 1));
+    CHECK_NOTHROW(O::MotionInterval<2>::Admit(assembly, {body, body}, 0, 1));
 }
 
 TEST_CASE("Motion admission falls back to exact vertices when a box protrudes beyond the ball")

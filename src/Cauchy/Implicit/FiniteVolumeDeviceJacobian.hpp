@@ -43,6 +43,8 @@ namespace DNDS::Cauchy
         std::vector<std::shared_ptr<Slot>> slots;
         Runtime::Array<NumericalStatus> meansStatus, rowsStatus, assemblyStatus, partial, result;
         Runtime::Array<real> waveJump, pressureMinimum;
+        /// Cell-order mass/source input to the final compact-row writer.
+        Runtime::Array<real> localDiagonal;
         std::optional<Algebra::ArrayInputCache> inputOwned, inputGhost;
         index components;
 

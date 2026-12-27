@@ -55,8 +55,9 @@ namespace DNDS::Geom::Cartesian
         context->LocalStage([&]
                             {
                 const auto read = candidates.leaves.Read();
+                const auto rows = ReadIncidenceRows(read);
                 for (size_t row = 0; row < boxes.size(); ++row)
-                    for (const auto &leaf : read.BorrowRow(row))
+                    for (const auto &leaf : rows[row])
                     {
                         const auto bounds = tree.Bounds(leaf.key);
                         unsigned codim = 0;

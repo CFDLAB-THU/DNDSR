@@ -113,7 +113,7 @@ namespace DNDS::Cauchy::CUDA
         {
             return request.geometry;
         }
-        DNDS_DEVICE_CALLABLE inline LegacyVolumeSourceGeometry SourceGeometry(const SourceRequest &request)
+        DNDS_HD_INLINE LegacyVolumeSourceGeometryRef SourceGeometry(const SourceRequest &request)
         {
             return {request.cells, request.offsets, request.weights, request.basis};
         }

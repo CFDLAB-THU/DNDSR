@@ -56,12 +56,47 @@ namespace DNDS::Cauchy::WallModel
         bool converged = false;
     };
 
+#ifdef __CUDACC__
+    template <int Intervals, int SharedThreads>
+    __device__ inline double &SharedColumnValue(int slot, int interval)
+    {
+        constexpr int count = 5 * Intervals * SharedThreads * sizeof(double) <= 48 * 1024 ? 5 : 1;
+        // A single allocation also avoids holes between static symbols
+        // when the device linker sees other shared-memory kernels.
+        __shared__ double tile[count][Intervals][SharedThreads];
+        return tile[slot][interval][threadIdx.x];
+    }
+#endif
+
+    /// Slot 0 is temperature. A narrow launch also fits four work arrays
+    /// in the static shared-memory budget. Equilibrium and forced solves
+    /// are sequential, so the same slots serve both, including retries.
+    /// A thread owns its column throughout. No block barrier is needed.
+    template <int Intervals, int SharedThreads, int Slot = 0>
+    struct ColumnScratch
+    {
+        static_assert(Slot >= 0 && Slot < 5);
+        std::array<double, Intervals> local;
+        DNDS_WALL_COLUMN_CALLABLE double &operator[](int i)
+        {
+#ifdef __CUDA_ARCH__
+            constexpr int tileBytes = Intervals * SharedThreads * sizeof(double);
+            if constexpr (SharedThreads > 0 && (Slot == 0 || 5 * tileBytes <= 48 * 1024))
+            {
+                static_assert(tileBytes <= 48 * 1024);
+                return SharedColumnValue<Intervals, SharedThreads>(Slot, i);
+            }
+#endif
+            return local[i];
+        }
+    };
+
     /// The column is at constant pressure and a stationary isothermal wall.
     /// tau = (mu + mu_t) U' and q = k_eff T' + tau U are constant.
     /// Given lagged transport coefficients, integrate the two resistances and
     /// solve both matching constraints directly. The Picard iteration only
     /// updates temperature-dependent properties and the mixing-length closure.
-    template <int Intervals>
+    template <int Intervals, int SharedThreads = 0>
     DNDS_WALL_COLUMN_CALLABLE ColumnFlux SolveColumnPicard(const GasProperties &gas, const ColumnOptions &options, const ColumnInput &input, double relaxation, int limit)
     {
         static_assert(Intervals >= 8);
@@ -77,7 +112,11 @@ namespace DNDS::Cauchy::WallModel
               std::isfinite(options.vonKarman) && options.vonKarman >= 0))
             return {};
 
-        std::array<double, Intervals> y, dy, temperature, momentumMid, thermalResistance;
+        ColumnScratch<Intervals, SharedThreads> temperature;
+        ColumnScratch<Intervals, SharedThreads, 1> y;
+        ColumnScratch<Intervals, SharedThreads, 2> dy;
+        ColumnScratch<Intervals, SharedThreads, 3> momentumMid;
+        ColumnScratch<Intervals, SharedThreads, 4> thermalResistance;
         const double stretch = 6, logExtent = std::expm1(stretch);
         double previous = 0;
         for (int i = 0; i < Intervals; ++i)
@@ -142,15 +181,15 @@ namespace DNDS::Cauchy::WallModel
         return {};
     }
 
-    template <int Intervals = 48>
+    template <int Intervals = 48, int SharedThreads = 0>
     DNDS_WALL_COLUMN_CALLABLE ColumnFlux SolveColumn(const GasProperties &gas, const ColumnOptions &options, const ColumnInput &input)
     {
         // Start from the molecular estimate each time. A failed full Picard
         // update retries with the original underrelaxation and iteration cap.
-        const auto fast = SolveColumnPicard<Intervals>(gas, options, input, 1., 50);
+        const auto fast = SolveColumnPicard<Intervals, SharedThreads>(gas, options, input, 1., 50);
         if (fast.converged)
             return fast;
-        return SolveColumnPicard<Intervals>(gas, options, input, .65, 100);
+        return SolveColumnPicard<Intervals, SharedThreads>(gas, options, input, .65, 100);
     }
 }
 

@@ -26,6 +26,15 @@ namespace DNDS::Geom::ElementsGeometry
     };
     BoundaryQueryCapabilities BoundaryCapabilities(Elem::ElemType type);
 
+    enum class BoundarySegmentContact : uint8_t
+    {
+        None,
+        Start,
+        End,
+        Interior,
+        Overlap
+    };
+
     struct BoundaryRayContribution
     {
         /// Exact contact of the UNPERTURBED origin with this closed simplex.
@@ -78,6 +87,15 @@ namespace DNDS::Geom::ElementsGeometry
         static PreparedBoundarySimplex Prepare(const P1GeometryView &face);
         Elem::ElemType Type() const;
         QueryBox Bounds() const;
+        /// Exact signed side of the oriented supporting plane (right side
+        /// of a directed Line2 in XY). Positive is exterior for outward input.
+        int OrientedSide(const GeometryPoint &point) const;
+        /// Exact finite visibility test. A positive-length coplanar contact
+        /// remains distinct from an isolated touch at either endpoint.
+        BoundarySegmentContact Segment(const GeometryPoint &from, const GeometryPoint &to) const;
+        /// Certified lower bound for squared distance, also for an interval
+        /// enclosing an exact query. Zero is always a valid filter fallback.
+        real SquaredDistanceLower(const QueryBox &query) const;
         BoundaryClosestWitness ClosestPoint(const GeometryPoint &point) const;
         BoundaryClosestWitness ClosestPoint(const tPoint &point) const
         {
@@ -90,10 +108,10 @@ namespace DNDS::Geom::ElementsGeometry
         /// +epsilon^2. Exact lexicographic signs select shared-edge/vertex
         /// ownership without numerical displacement or random retries. The
         /// same axis must be used for every primitive in one parity sum.
-        BoundaryRayContribution RayParity(const GeometryPoint &point, int dimension, unsigned axis = 0) const;
-        BoundaryRayContribution RayParity(const tPoint &point, int dimension, unsigned axis = 0) const
+        BoundaryRayContribution RayParity(const GeometryPoint &point, int dimension, unsigned axis = 0, int direction = 1) const;
+        BoundaryRayContribution RayParity(const tPoint &point, int dimension, unsigned axis = 0, int direction = 1) const
         {
-            return RayParity(GeometryPoint::FromCoordinates(point), dimension, axis);
+            return RayParity(GeometryPoint::FromCoordinates(point), dimension, axis, direction);
         }
     };
 }

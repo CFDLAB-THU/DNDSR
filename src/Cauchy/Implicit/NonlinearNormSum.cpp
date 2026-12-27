@@ -4,13 +4,11 @@
 namespace DNDS::Cauchy
 {
     namespace R = Runtime;
-    NonlinearNormSum::NonlinearNormSum(index count, const NumericalReductions &reductions, int ranks, const R::ExecutionStream &compute, const R::ExecutionStream &communication)
-        : _lane(communication)
+    LocalNorm::LocalNorm(index count, R::Device computeDevice)
     {
-        const auto computeDevice = compute.Context().device;
         const auto layout = R::RowLayout::Dense(1, count);
-        _local = R::Array<real>(layout, computeDevice);
-        _local.SetName("nonlinear/norm/local", DNDS_ALLOCATION_SITE());
+        _partial = R::Array<real>(layout, computeDevice);
+        _partial.SetName("nonlinear/norm/local", DNDS_ALLOCATION_SITE());
 #ifdef DNDS_USE_CUDA
         if (computeDevice.space == R::MemorySpace::CUDA)
         {
@@ -18,12 +16,16 @@ namespace DNDS::Cauchy
             deviceSummary.SetName("nonlinear/norm/deviceSummary", DNDS_ALLOCATION_SITE());
         }
 #endif
-        _sum = _local;
+    }
+    NonlinearNormSum::NonlinearNormSum(index count, const NumericalReductions &reductions, int ranks, const R::ExecutionStream &compute, const R::ExecutionStream &communication)
+        : _part(std::make_shared<LocalNorm>(count, compute.Context().device)), _lane(communication)
+    {
+        _sum = _part->Local();
         if (ranks > 1)
         {
-            _sum = R::Array<real>(layout, _local.GetDevice());
+            _sum = R::Array<real>(_part->Local().Layout(), _part->Local().GetDevice());
             _sum.SetName("nonlinear/norm/global", DNDS_ALLOCATION_SITE());
-            _binding = reductions.Bind(_local, _sum, R::Reduction::Sum);
+            _binding = reductions.Bind(_part->Local(), _sum, R::Reduction::Sum);
         }
     }
     void NonlinearNormSum::Submit(R::EagerEngine &engine, const R::ExecutionStream &producer)
@@ -43,12 +45,12 @@ namespace DNDS::Cauchy
             consumer.WaitFor(_completion);
         return _sum;
     }
-    std::vector<real> NonlinearNormSum::Observe() const
+    void NonlinearNormSum::Publish() const
     {
         _completion.WaitHost();
         const auto host = _sum.GetDevice() == R::Device::Host() ? _sum : _sum.To(R::Device::Host());
         const auto read = host.Read();
         const auto *row = read.BorrowData(0);
-        return {row, row + _sum.Layout().Width()};
+        _part->Publish({row, _sum.Layout().Width()});
     }
 }

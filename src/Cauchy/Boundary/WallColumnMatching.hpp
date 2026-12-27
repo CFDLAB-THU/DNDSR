@@ -33,7 +33,7 @@ namespace DNDS::Cauchy::WallModel
         return left[0] * right[0] + left[1] * right[1] + left[2] * right[2];
     }
 
-    template <bool checkTangency = true>
+    template <bool checkTangency = true, int SharedThreads = 0>
     DNDS_WM_CALLABLE inline StationFlux MatchStation(const GasProperties &gas, WallReference wall,
                                                      const CellState &state, double pressure, double height,
                                                      const ColumnOptions &options = {})
@@ -54,7 +54,7 @@ namespace DNDS::Cauchy::WallModel
         else
             velocity = {};
         const double temperature = pressure / (state[0] * gas.gasConstant);
-        const auto flux = SolveColumn(gas, options, {height, pressure, wall.temperature, temperature, speed});
+        const auto flux = SolveColumn<48, SharedThreads>(gas, options, {height, pressure, wall.temperature, temperature, speed});
         return flux.converged ? StationFlux{height, flux.shear, flux.heatIntoWall, velocity} : StationFlux{};
     }
 

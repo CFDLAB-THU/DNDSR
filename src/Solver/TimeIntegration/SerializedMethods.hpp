@@ -86,10 +86,9 @@ namespace DNDS::ODE
             _history = previous != nullptr;
             _previousDt = previous ? previousDt : 0;
         }
-        /// Direct owner-to-owner transfer at a quiescent iteration boundary.
-        /// copy remaps owned rows into preallocated destination storage.
+        /// Enumerate preallocated storage without publishing history.
         template <class Copy>
-        void TransferFrom(const BDFMethod &source, bool active, Copy &&copy)
+        void CollectTransfer(const BDFMethod &source, bool active, Copy &&copy)
         {
             DNDS_check_throw_info(_order == source._order, "BDF migration changed method order");
             if (active)
@@ -99,8 +98,17 @@ namespace DNDS::ODE
             }
             if (source._history)
                 copy(_previous, source._previous);
+        }
+        void PublishTransfer(const BDFMethod &source)
+        {
             _history = source._history;
             _previousDt = source._previousDt;
+        }
+        template <class Copy>
+        void TransferFrom(const BDFMethod &source, bool active, Copy &&copy)
+        {
+            CollectTransfer(source, active, copy);
+            PublishTransfer(source);
         }
     };
 
@@ -164,8 +172,10 @@ namespace DNDS::ODE
             for (index stage = 0; stage < index(rates.size()); ++stage)
                 _operations.Copy(_rates[size_t(stage)], rates[size_t(stage)].get());
         }
+        /// The enclosing stepper publishes the DIRK cursor. This method
+        /// owns only storage, including the completed prefix of stage rates.
         template <class Copy>
-        void TransferFrom(const DIRKMethod &source, bool active, int completedRates, Copy &&copy)
+        void CollectTransfer(const DIRKMethod &source, bool active, int completedRates, Copy &&copy)
         {
             DNDS_check_throw_info(_rates.size() == source._rates.size() && completedRates >= 0 &&
                                       completedRates <= int(_rates.size()),
@@ -177,6 +187,11 @@ namespace DNDS::ODE
                 for (int stage = 0; stage < completedRates; ++stage)
                     copy(_rates[stage], source._rates[stage]);
             }
+        }
+        template <class Copy>
+        void TransferFrom(const DIRKMethod &source, bool active, int completedRates, Copy &&copy)
+        {
+            CollectTransfer(source, active, completedRates, copy);
         }
     };
 }

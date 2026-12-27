@@ -1,5 +1,7 @@
 #pragma once
 
+#include "DNDS/Core/OptionalRef.hpp"
+
 #include "Cauchy/Config/SimulationConfig.hpp"
 #include "Cauchy/Physics/PerfectGas.hpp"
 #include "Cauchy/Physics/EquationSchema.hpp"
@@ -45,7 +47,7 @@ namespace DNDS::Cauchy
                         _terms.front().components.push_back(i);
             }
         }
-        void Observe(const Norms &residual, const Norms *precedingStageMax = nullptr)
+        void Observe(const Norms &residual, OptionalRef<const Norms> precedingStageMax = {})
         {
             DNDS_check_throw_info(residual.size() == _initial.size(), "residual component count changed");
             for (auto value : residual)

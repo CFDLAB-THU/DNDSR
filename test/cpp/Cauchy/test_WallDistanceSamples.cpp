@@ -8,11 +8,75 @@
 #include "DNDS/Runtime/Communication/RowTransfer.hpp"
 #include "../CFV/ReconstructionFixture.hpp"
 #include <limits>
+#include <fstream>
+#include <filesystem>
+#include <unistd.h>
+#include <tuple>
 
 namespace C = DNDS::Cauchy;
 namespace G = DNDS::Geom;
 using I = DNDS::index;
 static DNDS::MPIInfo mpi;
+
+namespace
+{
+    // Only the final KnownGroups admission may touch member communicators.
+    // Trace both the mesh and its metric plan in case their namespaces differ.
+    struct WallTrace
+    {
+        std::vector<MPI_Comm> groups;
+        int members = 0, blocking = 0, posts = 0, earlyWaits = 0;
+        bool Member(MPI_Comm group) const
+        {
+            return std::find(groups.begin(), groups.end(), group) != groups.end();
+        }
+    };
+    thread_local WallTrace wallTrace;
+
+    struct TraceWallSetup
+    {
+        explicit TraceWallSetup(const std::vector<std::optional<C::WallModel::WallRayInput>> &inputs)
+        {
+            for (const auto &input : inputs)
+                if (input)
+                {
+                    wallTrace.groups.push_back(input->mesh.getMPI().comm);
+                    wallTrace.groups.push_back(input->metrics.Communication()->Communicator());
+                    ++wallTrace.members;
+                }
+        }
+        ~TraceWallSetup() { wallTrace = {}; }
+    };
+}
+
+extern "C" int MPI_Allreduce(const void *send, void *receive, int count, MPI_Datatype type, MPI_Op op, MPI_Comm comm)
+{
+    if (wallTrace.Member(comm))
+        ++wallTrace.blocking;
+    return PMPI_Allreduce(send, receive, count, type, op, comm);
+}
+
+extern "C" int MPI_Alltoall(const void *send, int sc, MPI_Datatype st, void *receive, int rc, MPI_Datatype rt, MPI_Comm comm)
+{
+    if (wallTrace.Member(comm))
+        ++wallTrace.blocking;
+    return PMPI_Alltoall(send, sc, st, receive, rc, rt, comm);
+}
+
+extern "C" int MPI_Ialltoall(const void *send, int sc, MPI_Datatype st, void *receive, int rc, MPI_Datatype rt,
+                             MPI_Comm comm, MPI_Request *request)
+{
+    if (wallTrace.Member(comm))
+        ++wallTrace.posts;
+    return PMPI_Ialltoall(send, sc, st, receive, rc, rt, comm, request);
+}
+
+extern "C" int MPI_Waitall(int count, MPI_Request requests[], MPI_Status statuses[])
+{
+    if (wallTrace.posts && wallTrace.posts < wallTrace.members)
+        ++wallTrace.earlyWaits;
+    return PMPI_Waitall(count, requests, statuses);
+}
 
 TEST_CASE("Nodal wall sampling retains P1 and P2 shapes on distributed cells and faces")
 {
@@ -296,6 +360,213 @@ TEST_CASE("Native wall rays retain the same oriented donor cells and stations ac
         CHECK(globalLocal + globalRemote == 6 * n * n);
         if (mpi.size > 1 && mode == 0)
             CHECK(globalRemote > 0);
+    }
+}
+
+namespace
+{
+    void CheckWallTables(const C::WallModel::WallTables &actual, const C::WallModel::WallTables &expected)
+    {
+        CHECK(actual.sparse == expected.sparse);
+        REQUIRE(actual.route);
+        REQUIRE(expected.route);
+        CHECK(actual.route->Context() == expected.route->Context());
+        CHECK(actual.route->SourceRows() == expected.route->SourceRows());
+        CHECK(actual.route->DestinationRows() == expected.route->DestinationRows());
+        CHECK(actual.route->ReceiveRows() == expected.route->ReceiveRows());
+        CHECK(actual.route->SendRows() == expected.route->SendRows());
+        const auto compare = [](const auto &a, const auto &b, const auto &key)
+        {
+            REQUIRE(a.RowCount() == b.RowCount());
+            const auto x = a.Read(), y = b.Read();
+            for (I row = 0; row < I(a.RowCount()); ++row)
+                CHECK(key(x.View()(row, 0)) == key(y.View()(row, 0)));
+        };
+        const auto ray = [](const auto &r)
+        { return std::tie(r.parent, r.zone, r.begin, r.end, r.face); };
+        const auto reference = [](const auto &r)
+        { return std::tie(r.normal, r.temperature); };
+        const auto station = [](const auto &s)
+        { return std::tie(s.slot, s.adjacent, s.height); };
+        compare(actual.local, expected.local, ray);
+        compare(actual.exchanged, expected.exchanged, ray);
+        compare(actual.localReference, expected.localReference, reference);
+        compare(actual.exchangedReference, expected.exchangedReference, reference);
+        compare(actual.points, expected.points, station);
+        compare(actual.cells, expected.cells, station);
+        compare(actual.tasks, expected.tasks, [](const auto &t)
+                { return std::tie(t.begin, t.end, t.wall.normal, t.wall.temperature); });
+    }
+}
+
+TEST_CASE("Station routes admit native rays and rank archives together and recover from rejected inputs")
+{
+    namespace W = C::WallModel;
+    namespace F = DNDS::CFV;
+    const auto mesh = CFVTest::CartesianHexes(mpi, 2);
+    const auto metrics = F::FiniteVolumePlan::ConstructMetrics(mesh);
+    C::BoundarySettings wall;
+    wall.kind = "noSlipWall";
+    wall.thermal = "isothermal";
+    wall.temperature = 300;
+    const C::BoundarySystem boundary({{"7", wall}});
+    C::WallRaySearchSettings search;
+    search.zones = {7};
+    search.maxHeight = 1.1;
+    search.stations = 0;
+    const auto root = std::filesystem::temp_directory_path() /
+                      ("dnds-wm1-" + std::to_string(getpid()) + "-" + std::to_string(mpi.rank));
+    REQUIRE(std::filesystem::create_directory(root));
+    const auto file = root / ("rank-" + std::to_string(mpi.rank) + ".wm1");
+    const I count = mesh->NumCell() > 0 ? 1 : 0;
+    auto write = [&](I mode)
+    {
+        std::ofstream out(file, std::ios::binary);
+        const auto record = [&](const auto &row)
+        { out.write(reinterpret_cast<const char *>(&row), sizeof(row)); };
+        out.write("DNDSWMP1", 8);
+        record(std::array<I, 13>{mpi.size, mpi.rank, mode, 2, mesh->NumCell(), count, 0, count, 0, 0, 0, 0, 0});
+        if (count)
+        {
+            const auto ids = mesh->CurrentNativeState()->ReadOriginalEntityIds(DNDS::Geom::EntityKind::Cell);
+            const I key = ids->View()(0, 0);
+            record(std::array<I, 4>{key, 7, 0, 1});
+            record(W::WallReference{{0, 0, 1}, wall.temperature});
+            record(std::array<I, 2>{key, -1});
+            record(double(.25));
+        }
+        for (int peer = 0; peer < 2 * mpi.size; ++peer)
+            record(I{0});
+        out.close();
+        REQUIRE(out.good());
+    };
+    auto archiveSearch = search;
+    std::vector<std::optional<W::WallRayInput>> inputs(3);
+    inputs[0].emplace(W::WallRayInput{*mesh, metrics, boundary, search, 1});
+    inputs[2].emplace(W::WallRayInput{*mesh, metrics, boundary, archiveSearch, 1, {}, root});
+    if (mpi.rank != 0)
+        write(5);
+    CHECK_THROWS(W::BuildWallRayBatch(mpi, inputs));
+    if (mpi.size > 1)
+    {
+        if (!mpi.rank)
+            write(6);
+        CHECK_THROWS(W::BuildWallRayBatch(mpi, inputs));
+    }
+    write(6);
+    // Both routes now have valid inputs. Reject fixed heights independently
+    // so a native-ray error cannot mask an archive silently ignoring them.
+    search.sampling = "fixedRay";
+    search.heights = {.25};
+    CHECK_THROWS_WITH(W::BuildWallRayBatch(mpi, inputs), doctest::Contains("fitted wall rays require cell-center sampling"));
+    search = archiveSearch;
+    archiveSearch.sampling = "fixedReconstruction";
+    archiveSearch.heights = {.25};
+    CHECK_THROWS_WITH(W::BuildWallRayBatch(mpi, inputs), doctest::Contains("fitted wall rays require cell-center sampling"));
+    archiveSearch = search;
+    if (!mpi.rank)
+        archiveSearch.heights = {.25};
+    CHECK_THROWS(W::BuildWallRayBatch(mpi, inputs));
+    archiveSearch = search;
+    const auto tables = W::BuildWallRayBatch(mpi, inputs);
+    REQUIRE(tables[0]);
+    CHECK_FALSE(tables[1]);
+    REQUIRE(tables[2]);
+    CHECK_FALSE(tables[0]->sparse);
+    CHECK(tables[2]->sparse);
+    REQUIRE(tables[2]->route);
+    CHECK(tables[2]->route->SourceRows() == 0);
+    CHECK(tables[2]->route->DestinationRows() == 0);
+    REQUIRE(tables[2]->local.RowCount() == count);
+    if (count)
+    {
+        const auto local = tables[2]->local.Read();
+        const auto points = tables[2]->points.Read();
+        CHECK(local.BorrowElement(0, 0).parent == 0);
+        CHECK(points.BorrowElement(0, 0).slot == 0);
+        CHECK(points.BorrowElement(0, 0).height == .25);
+    }
+    std::filesystem::remove(file);
+    std::filesystem::remove(root);
+}
+
+TEST_CASE("Grouped wall rays preserve scalar station order on overlapping and disjoint memberships after retry")
+{
+    namespace W = C::WallModel;
+    using FV = DNDS::CFV::FiniteVolumePlan;
+    // Reverse every group. The first four ranks join the common mesh
+    // and one disjoint mesh. Additional ranks participate only on control.
+    const bool member = mpi.rank < 4;
+    MPI_Comm common = MPI_COMM_NULL, split = MPI_COMM_NULL;
+    MPI_Comm_split(mpi.comm, member ? 0 : MPI_UNDEFINED, -mpi.rank, &common);
+    MPI_Comm_split(mpi.comm, member ? mpi.rank % 2 : MPI_UNDEFINED, -mpi.rank, &split);
+    {
+        C::BoundarySettings wall;
+        wall.kind = "noSlipWall";
+        wall.thermal = "isothermal";
+        wall.temperature = 300;
+        const C::BoundarySystem boundary({{"7", wall}, {"8", wall}});
+        std::array<C::WallRaySearchSettings, 4> search;
+        std::array<std::optional<FV>, 4> metrics;
+        std::vector<std::optional<W::WallRayInput>> slots(5);
+        const auto prepare = [&](int i, MPI_Comm comm, I n, int budget)
+        {
+            auto mesh = CFVTest::CartesianHexes(DNDS::MPIInfo(comm), n);
+            auto &plan = metrics[i].emplace(FV::ConstructMetrics(mesh, 1));
+            search[i].zones = {7};
+            search[i].maxHeight = 1.1;
+            search[i].stations = budget;
+            slots[i].emplace(W::WallRayInput{*mesh, plan, boundary, search[i], 1.});
+        };
+        if (member)
+        {
+            prepare(0, common, 4, 0);
+            prepare(1 + mpi.rank % 2, split, 3, 2);
+            prepare(3, common, 1, 1); // empty owners still need a route
+        }
+        // One local error, then a well-formed slot with no matching
+        // wall. The latter rejects after other slots have crossed ranks.
+        if (mpi.rank == 0)
+            slots[0]->length = -1;
+        CHECK_THROWS(W::BuildWallRayBatch(mpi, slots));
+        if (mpi.rank == 0)
+            slots[0]->length = 1;
+        if (mpi.size > 1)
+        {
+            if (!mpi.rank)
+                search[0].stations = 1;
+            CHECK_THROWS(W::BuildWallRayBatch(mpi, slots));
+            search[0].stations = 0;
+        }
+        search[1].zones = {8};
+        CHECK_THROWS(W::BuildWallRayBatch(mpi, slots));
+        search[1].zones = {7};
+
+        const auto result = [&]
+        {
+            const TraceWallSetup probe(slots);
+            auto tables = W::BuildWallRayBatch(mpi, slots);
+            CHECK(wallTrace.blocking == 0);
+            CHECK(wallTrace.posts == wallTrace.members);
+            CHECK(wallTrace.earlyWaits == 0);
+            return tables;
+        }();
+        REQUIRE(result.size() == slots.size());
+        for (size_t i = 0; i < slots.size(); ++i)
+        {
+            REQUIRE(bool(result[i]) == bool(slots[i]));
+            if (slots[i])
+            {
+                const auto &in = *slots[i];
+                const auto expected = W::BuildWallRayTables(in.mesh, in.metrics, in.boundary, in.search, in.length);
+                CheckWallTables(*result[i], expected);
+            }
+        }
+    }
+    if (member)
+    {
+        MPI_Comm_free(&common);
+        MPI_Comm_free(&split);
     }
 }
 

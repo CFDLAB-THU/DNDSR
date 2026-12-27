@@ -11,14 +11,18 @@ namespace DNDS::Cauchy::CUDA
 
     namespace
     {
+        constexpr int WallThreads = 64;
+        // Five 48-point FP64 tiles at 21 lanes leave room for four blocks
+        // on SM80. Keep the wider launch for temperature-only scratch.
+        constexpr int MixedWallThreads = 21;
         __device__ real Dot(const Vector3 &a, const Vector3 &b)
         {
             return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
         }
 
         template <class Select>
-        __device__ void ApplyOnFace(const RHSGeometry &g, WallModel::RayRow ray,
-                                    RHSFaceOutputs output, bool produceLow, Select select)
+        __device__ void ApplyOnFace(const RHSGeometry &g, const WallModel::RayRow &ray,
+                                    const RHSFaceOutputs &output, bool produceLow, Select select)
         {
             index face = ray.face;
             if (face < 0)
@@ -35,7 +39,7 @@ namespace DNDS::Cauchy::CUDA
                 }
             }
             DNDS_HD_assert(face != UnInitIndex);
-            const auto route = g.stencil.routing(face, 0);
+            const auto &route = g.stencil.routing(face, 0);
             const auto &condition = g.conditions(route.zoneSlot, 0);
             const index row = route.auxiliaryFace;
             const auto first = g.faceOffsets(face, 0);
@@ -99,24 +103,24 @@ namespace DNDS::Cauchy::CUDA
         }
 
         template <bool EquilibriumOnly>
-        __global__ void WallDonors(WallModel::MixedControls controls, Rows<WallModel::DonorRow> tasks,
+        __global__ void WallDonors(const __grid_constant__ WallModel::MixedControls controls, Rows<WallModel::DonorRow> tasks,
                                    Rows<WallModel::PointRow> points, Rows<RHSKernelParameters> physics, Means means,
                                    Means gradient, WMWriteRows output)
         {
             const auto i = index(blockIdx.x) * blockDim.x + threadIdx.x;
             if (i >= tasks.RowCount())
                 return;
-            const auto task = tasks(i, 0);
+            const auto &task = tasks(i, 0);
             const auto &gas = physics(0, 0).physics.gas;
             if constexpr (EquilibriumOnly)
-                WallModel::WriteStation(output, i, 0, ReduceEquilibrium(gas, task.wall, task.begin, task.end, points, means));
+                WallModel::WriteStation(output, i, 0, WallModel::ReduceEquilibrium<WallThreads>(gas, task.wall, task.begin, task.end, points, means));
             else
-                WallModel::WriteMixed(output, i, ReduceMixed(controls, gas, task.wall, task.begin, task.end, points, means, gradient));
+                WallModel::WriteMixed(output, i, WallModel::ReduceMixed<MixedWallThreads>(controls, gas, task.wall, task.begin, task.end, points, means, gradient));
         }
 
         template <bool EquilibriumOnly>
-        __global__ void ApplyWall(Rows<RHSGeometry> geometry, Rows<RHSKernelParameters> physics, WallModel::MixedControls controls,
-                                  WallModel::WallRows rows, Means means, Means gradient, Means received, RHSFaceOutputs output,
+        __global__ void ApplyWall(Rows<RHSGeometry> geometry, Rows<RHSKernelParameters> physics, const __grid_constant__ WallModel::MixedControls controls,
+                                  const __grid_constant__ WallModel::WallRows rows, Means means, Means gradient, Means received, const __grid_constant__ RHSFaceOutputs output,
                                   bool produceLow)
         {
             const auto i = index(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -124,8 +128,8 @@ namespace DNDS::Cauchy::CUDA
                 return;
             const bool local = i < rows.local.RowCount();
             const auto row = local ? i : i - rows.local.RowCount();
-            const auto ray = local ? rows.local(row, 0) : rows.exchanged(row, 0);
-            const auto wall = local ? rows.localReference(row, 0) : rows.exchangedReference(row, 0);
+            const auto &ray = local ? rows.local(row, 0) : rows.exchanged(row, 0);
+            const auto &wall = local ? rows.localReference(row, 0) : rows.exchangedReference(row, 0);
             const auto &g = geometry(0, 0);
             const auto &gas = physics(0, 0).physics.gas;
             ApplyOnFace(g, ray, output, produceLow, [&](Vector3 normal, real temperature, const Vector3 &point)
@@ -134,7 +138,7 @@ namespace DNDS::Cauchy::CUDA
                 real height = 0;
                 for (int d = 0; d < 3; ++d)
                     height += (g.cellBary(ray.parent, d) - point[d]) * wall.normal[d];
-                return WallModel::SelectWallFlux<EquilibriumOnly>(gas, controls, wall, ray, local, height,
+                return WallModel::SelectWallFlux<EquilibriumOnly, EquilibriumOnly ? WallThreads : MixedWallThreads>(gas, controls, wall, ray, local, height,
                                                                    rows.points, means, gradient, received); });
         }
     }
@@ -143,7 +147,9 @@ namespace DNDS::Cauchy::CUDA
                             Rows<WallModel::PointRow> points, Rows<RHSKernelParameters> physics, Means means,
                             Means gradient, WMWriteRows output)
     {
-        constexpr int block = 64;
+        const int block = controls.PureEquilibrium() ? WallThreads : MixedWallThreads;
+        if (!tasks.RowCount())
+            return;
         const auto grid = (tasks.RowCount() + block - 1) / block;
         if (controls.PureEquilibrium())
             WallDonors<true><<<grid, block, 0, R::CUDAStream(context)>>>(controls, tasks, points, physics, means, {}, output);
@@ -156,7 +162,7 @@ namespace DNDS::Cauchy::CUDA
                         Rows<RHSKernelParameters> physics, WallModel::WallRows rows, Means means, Means gradient, Means received,
                         RHSFaceOutputs output, bool produceLow)
     {
-        constexpr int block = 64;
+        const int block = controls.PureEquilibrium() ? WallThreads : MixedWallThreads;
         const auto count = rows.local.RowCount() + rows.exchanged.RowCount();
         if (!count)
             return;

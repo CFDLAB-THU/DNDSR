@@ -1,5 +1,7 @@
 #include "Cauchy/Discretization/BoundaryFluxInput.hpp"
 #include "Cauchy/Discretization/FiniteVolume.hpp"
+#include "Cauchy/Discretization/SpatialPreparation.hpp"
+#include "Cauchy/Discretization/PublicationPin.hpp"
 #include "Cauchy/Core/NumericalFailure.hpp"
 #include "Cauchy/Core/OperatorSchedule.hpp"
 #include "Cauchy/Core/TimeStageOperators.hpp"
@@ -19,67 +21,94 @@ namespace DNDS::Cauchy
     using AuxiliaryDetail::EquationAuxiliaryArrays;
     MeanGradients FiniteVolume::BuildMeanGradients(EquationDofs &state) const
     {
-        return BuildMeanGradientsImpl(state, {});
+        const MPIInfo control(Metrics().Communicator());
+        MeanGradients result;
+        std::vector<std::vector<SpatialPreparation::Halo>> slots(1);
+        MPI::LocalStage(control, [&]
+                        { SpatialPreparation::CollectMeanHalos(*this, state, result, slots.front()); });
+        auto bindings = SpatialPreparation::BindHalos(control, slots);
+        MPI::LocalStage(control, [&]
+                        { SpatialPreparation::InstallMeanHalos(result, std::move(bindings.front())); });
+        return result;
     }
+
+    void SpatialPreparation::CollectMeanHalos(const FiniteVolume &plan, EquationDofs &state, MeanGradients &gradients,
+                                              std::vector<Halo> &slots)
+    {
+        gradients = plan.BuildMeanGradientsImpl(state, {});
+        for (index i = 0; i < state.PhysicalFieldNumber(); ++i)
+            slots.push_back({plan, state.PhysicalField(i)});
+        for (auto &field : gradients.fields)
+            slots.push_back({plan, field});
+    }
+
+    void SpatialPreparation::InstallMeanHalos(MeanGradients &gradients, std::vector<R::TransferBinding> bindings)
+    {
+        const auto count = gradients.fields.size();
+        DNDS_check_throw_info(gradients._data && bindings.size() == 2 * count, "standalone mean gradient binding count differs");
+        auto &work = *gradients._data;
+        work.meanHalo.reserve(count);
+        work.gradientHalo.reserve(count);
+        for (size_t i = 0; i < count; ++i)
+        {
+            work.meanHalo.push_back(std::move(bindings[i]));
+            work.gradientHalo.push_back(std::move(bindings[count + i]));
+        }
+    }
+
+    // Only allocate and alias local storage here. Workspaces borrow the
+    // enclosing reconstruction's mean halo, while standalone preparations
+    // request both sets of routes in CollectMeanHalos.
     MeanGradients FiniteVolume::BuildMeanGradientsImpl(EquationDofs &state, OptionalRef<Workspace> workspace) const
     {
         MeanGradients result;
-        Metrics().Communication()->LocalStage([&]
-                                              {
-            state.RequireSchema(_data->equation.Schema());
-            DNDS_check_throw_info(state.Space().Same(Metrics().Space()) && state.Device() == Device(), "mean gradient state space/backend differs");
-            result._data = std::make_shared<MeanGradients::Data>(_data);
-            auto &work = *result._data;
-            if (!workspace)
-                work.stateBinding.emplace(state);
-            for (index iField = 0; iField < state.PhysicalFieldNumber(); ++iField)
-            {
-                const auto &field = state.PhysicalField(iField);
-                if (workspace && workspace->fields[iField].gradient)
-                    result.fields.push_back(*workspace->fields[iField].gradient);
-                else
-                    result.fields.push_back(Metrics().BuildField(FiniteVolumeDetail::FieldLayout(field.Owned().Layout(), Metrics().NumCell(), field.Width() * Metrics().Dimension()), Device()));
-                work.boundary.push_back(_data->gradient.BuildBoundaryValues(field.Width()));
-                const auto name = "Cauchy/gradient/mean/" + state.Fields().Name(iField);
-                result.fields.back().Owned().SetName(name + "/owned", DNDS_ALLOCATION_SITE());
-                result.fields.back().Ghost().SetName(name + "/ghost", DNDS_ALLOCATION_SITE());
-                work.boundary.back().SetName(name + "/boundaryValues", DNDS_ALLOCATION_SITE());
-                work.vectors.emplace_back();
-                for (index iBlock = 0; iBlock < state.BlockNumber(); ++iBlock)
-                {
-                    const auto location = state.LocateBlock(iBlock);
-                    if (location.physicalField == iField)
-                        for (auto first : state.Schema().blocks[iBlock].vectorStarts)
-                            work.vectors.back().push_back(location.firstComponent + first);
-                }
-                if (workspace && workspace->fields[iField].gradientExecution)
-                    work.execution.push_back(*workspace->fields[iField].gradientExecution);
-                else
-                    work.execution.push_back(_data->gradient.BuildWorkspace(field.Width(), work.vectors.back()));
-            }
-            work.fields = result.fields;
-            if (Device().space == R::MemorySpace::CUDA && _data->BoundaryFaces().RowCount())
-            {
-#ifdef DNDS_USE_CUDA
-                const index rows = _data->BoundaryFaces().RowCount();
-                work.deviceBoundaryStatus.emplace(MeanGradients::Data::DeviceBoundaryStatus{
-                    R::Array<NumericalStatus>(R::RowLayout::Dense(rows, 1), Device()),
-                    R::Array<NumericalStatus>(R::RowLayout::Dense(CUDA::StateReductionScratchRows(rows), 1), Device()),
-                    R::Array<NumericalStatus>(R::RowLayout::Dense(1, 1), Device()),
-                    R::Array<NumericalStatus>(R::RowLayout::Dense(0, 1), Device())});
-                work.deviceBoundaryStatus->rows.SetName("Cauchy/meanGradientBoundaryStatus", DNDS_ALLOCATION_SITE());
-                work.deviceBoundaryStatus->partial.SetName("Cauchy/meanGradientBoundaryStatusPartials", DNDS_ALLOCATION_SITE());
-                work.deviceBoundaryStatus->result.SetName("Cauchy/meanGradientBoundaryStatusResult", DNDS_ALLOCATION_SITE());
-#else
-                DNDS_check_throw_info(false, "CUDA mean gradients are not built");
-#endif
-            } });
+        state.RequireSchema(_data->equation.Schema());
+        DNDS_check_throw_info(state.Space().Same(Metrics().Space()) && state.Device() == Device(), "mean gradient state space/backend differs");
+        result._data = std::make_shared<MeanGradients::Data>(_data);
+        auto &work = *result._data;
+        if (!workspace)
+            work.stateBinding.emplace(state);
         for (index iField = 0; iField < state.PhysicalFieldNumber(); ++iField)
         {
-            if (!workspace)
-                result._data->meanHalo.push_back(BindHalo(state.PhysicalField(iField)));
-            if (!workspace || _data->fluxPolicy.UsesDESDissipation() || (_data->equation.HasRANS() && _data->equation.RANS().ComponentNumber() == 2))
-                result._data->gradientHalo.push_back(BindHalo(result.fields[iField]));
+            const auto &field = state.PhysicalField(iField);
+            if (workspace && workspace->fields[iField].gradient)
+                result.fields.push_back(*workspace->fields[iField].gradient);
+            else
+                result.fields.push_back(Metrics().BuildField(FiniteVolumeDetail::FieldLayout(field.Owned().Layout(), Metrics().NumCell(), field.Width() * Metrics().Dimension()), Device()));
+            work.boundary.push_back(_data->gradient.BuildBoundaryValues(field.Width()));
+            const auto name = "Cauchy/gradient/mean/" + state.Fields().Name(iField);
+            result.fields.back().Owned().SetName(name + "/owned", DNDS_ALLOCATION_SITE());
+            result.fields.back().Ghost().SetName(name + "/ghost", DNDS_ALLOCATION_SITE());
+            work.boundary.back().SetName(name + "/boundaryValues", DNDS_ALLOCATION_SITE());
+            work.vectors.emplace_back();
+            for (index iBlock = 0; iBlock < state.BlockNumber(); ++iBlock)
+            {
+                const auto location = state.LocateBlock(iBlock);
+                if (location.physicalField == iField)
+                    for (auto first : state.Schema().blocks[iBlock].vectorStarts)
+                        work.vectors.back().push_back(location.firstComponent + first);
+            }
+            if (workspace && workspace->fields[iField].gradientExecution)
+                work.execution.push_back(*workspace->fields[iField].gradientExecution);
+            else
+                work.execution.push_back(_data->gradient.BuildWorkspace(field.Width(), work.vectors.back()));
+        }
+        work.fields = result.fields;
+        if (Device().space == R::MemorySpace::CUDA && _data->BoundaryFaces().RowCount())
+        {
+#ifdef DNDS_USE_CUDA
+            const index rows = _data->BoundaryFaces().RowCount();
+            work.deviceBoundaryStatus.emplace(MeanGradients::Data::DeviceBoundaryStatus{
+                R::Array<NumericalStatus>(R::RowLayout::Dense(rows, 1), Device()),
+                R::Array<NumericalStatus>(R::RowLayout::Dense(CUDA::StateReductionScratchRows(rows), 1), Device()),
+                R::Array<NumericalStatus>(R::RowLayout::Dense(1, 1), Device()),
+                R::Array<NumericalStatus>(R::RowLayout::Dense(0, 1), Device())});
+            work.deviceBoundaryStatus->rows.SetName("Cauchy/meanGradientBoundaryStatus", DNDS_ALLOCATION_SITE());
+            work.deviceBoundaryStatus->partial.SetName("Cauchy/meanGradientBoundaryStatusPartials", DNDS_ALLOCATION_SITE());
+            work.deviceBoundaryStatus->result.SetName("Cauchy/meanGradientBoundaryStatusResult", DNDS_ALLOCATION_SITE());
+#else
+            DNDS_check_throw_info(false, "CUDA mean gradients are not built");
+#endif
         }
         return result;
     }
@@ -134,6 +163,58 @@ namespace DNDS::Cauchy
             schedule.Join();
             FinishMeanGradientAuxValues(state, output, gradients, *preparation); });
     }
+    OptionalRef<const R::Array<real>> FiniteVolume::CheckGradientInputs(
+        const EquationDofs &state, MeanGradients &gradients, real time, const AuxiliaryInputs &inputs, bool exchangeMeans) const
+    {
+        OptionalRef<const R::Array<real>> incoming;
+        DNDS_check_throw_info(gradients._data && gradients._data->owner.lock() == _data,
+                              "foreign mean gradient workspace");
+        if (exchangeMeans)
+            DNDS_check_throw_info(gradients._data->stateBinding, "standalone mean-gradient preparation needs a bound mean halo");
+        if (gradients._data->stateBinding)
+            gradients._data->stateBinding->Check(state);
+        state.RequireSchema(_data->equation.Schema());
+        DNDS_check_throw_info(gradients.fields.size() == gradients._data->fields.size(), "mean gradient fields replaced");
+        for (index iField = 0; iField < state.PhysicalFieldNumber(); ++iField)
+        {
+            const auto &a = gradients.fields[iField], &b = gradients._data->fields[iField];
+            Metrics().ValidateField(a, state.PhysicalField(iField).Width() * Metrics().Dimension());
+            DNDS_check_throw_info(a.Owned().SharedStorage() == b.Owned().SharedStorage() && a.Ghost().SharedStorage() == b.Ghost().SharedStorage(), "mean gradient binding changed");
+        }
+        DNDS_check_throw_info(!HasInterfaces() || inputs.boundary,
+                              "mean-gradient preparation needs an incoming interface packet");
+        if (inputs.boundary)
+        {
+            if (inputs.deferBoundary)
+                ValidateBoundaryLayout(*inputs.boundary);
+            else
+                ValidateBoundaryInputs(*inputs.boundary, time);
+            incoming.Emplace(inputs.boundary->FaceCenterValues().CoupledField().Owned());
+        }
+        gradients._data->origin.reset();
+        gradients._data->ghostsReady = false;
+        return incoming;
+    }
+
+    FiniteVolume::AuxiliaryPreparation FiniteVolume::PrepareGradientProperties(
+        EquationDofs &state, AuxiliaryValues &output, MeanGradients &gradients, real time,
+        std::optional<Physics::Chemistry::ChemicalWorkerPool> workers, AuxiliaryInputs inputs) const
+    {
+        gradients._data->RecordQueued(state, time, false);
+        DNDS_check_throw_info(!inputs.meanGradients, "mean gradient input is owned by this preparation call");
+        inputs.meanGradients.Emplace(gradients);
+        const auto boundary = inputs.boundary;
+        if (inputs.deferBoundary)
+            inputs.boundary = {};
+        auto preparation = BeginAuxValues(state, output, time, workers, inputs);
+        if (inputs.deferBoundary)
+        {
+            DNDS_check_throw_info(boundary, "deferred gradient preparation needs a boundary descriptor");
+            preparation.BindBoundary(*boundary);
+        }
+        return preparation;
+    }
+
     FiniteVolume::AuxiliaryPreparation FiniteVolume::QueueMeanGradientAuxValues(
         EquationDofs &state, AuxiliaryValues &output, MeanGradients &gradients,
         R::EagerEngine &engine, const R::ExecutionStream &stream, const R::ExecutionStream &communication,
@@ -142,46 +223,14 @@ namespace DNDS::Cauchy
     {
         using namespace EquationFVDetail;
         const bool overlap = _data->settings.execution.overlap;
-        const auto stage = [&](auto &&action)
-        {
-            Metrics().Communication()->LocalStage(std::forward<decltype(action)>(action));
-        };
-        std::optional<BoundaryInputs> boundary;
         OptionalRef<const R::Array<real>> incoming;
-        // This entry preflight follows the same optional validation policy as
-        // the later rank-local stages. Halo launches keep their own contract;
-        // unchecked failures must reach the application's fail-fast boundary.
-        stage([&]
-              {
-            DNDS_check_throw_info(gradients._data && gradients._data->owner.lock() == _data &&
-                                      engine.Owns(stream) && engine.Owns(communication) &&
-                                      stream.Context().device == Device() && communication.Context().device == Device(),
-                                  "foreign mean gradient workspace or execution streams");
-            if (exchangeMeans)
-                DNDS_check_throw_info(gradients._data->stateBinding, "standalone mean-gradient preparation needs a bound mean halo");
-            if (gradients._data->stateBinding)
-                gradients._data->stateBinding->Check(state);
-            state.RequireSchema(_data->equation.Schema());
-            DNDS_check_throw_info(gradients.fields.size() == gradients._data->fields.size(), "mean gradient fields replaced");
-            for (index iField = 0; iField < state.PhysicalFieldNumber(); ++iField)
-            {
-                const auto &a = gradients.fields[iField], &b = gradients._data->fields[iField];
-                Metrics().ValidateField(a, state.PhysicalField(iField).Width() * Metrics().Dimension());
-                DNDS_check_throw_info(a.Owned().SharedStorage() == b.Owned().SharedStorage() && a.Ghost().SharedStorage() == b.Ghost().SharedStorage(), "mean gradient binding changed");
-            }
-            DNDS_check_throw_info(!HasInterfaces() || inputs.boundary,
-                                  "mean-gradient preparation needs an incoming interface packet");
-            if (inputs.boundary)
-            {
-                boundary = *inputs.boundary;
-                if (inputs.deferBoundary) ValidateBoundaryLayout(*boundary);
-                else ValidateBoundaryInputs(*boundary, time);
-                incoming.Emplace(boundary->FaceCenterValues().CoupledField().Owned());
-                inputs.boundary.Emplace(*boundary);
-            } });
+        Metrics().Communication()->LocalStage([&]
+                                              {
+            DNDS_check_throw_info(engine.Owns(stream) && engine.Owns(communication) &&
+                                  stream.Context().device == Device() && communication.Context().device == Device(),
+                                  "foreign mean gradient execution streams");
+            incoming=CheckGradientInputs(state,gradients,time,inputs,exchangeMeans); });
         auto &work = *gradients._data;
-        work.origin.reset();
-        work.ghostsReady = false;
         const auto gradient = [&](CFV::ReconstructionRegion region)
         {
             SubmitMeanGradientRows(engine, stream, state, gradients, region, barthOutput);
@@ -200,15 +249,7 @@ namespace DNDS::Cauchy
                 gradient(CFV::ReconstructionRegion::Core);
             schedule.Await(means);
             gradient(schedule.DependentRegion());
-            work.RecordQueued(state, time, false);
-            DNDS_check_throw_info(!inputs.meanGradients, "mean gradient input is owned by this preparation call");
-            inputs.meanGradients.Emplace(gradients);
-            const bool pending = inputs.deferBoundary;
-            if (pending)
-                inputs.boundary = {};
-            preparation.emplace(BeginAuxValues(state, output, time, workers, inputs));
-            if (pending)
-                preparation->BindBoundary(*boundary);
+            preparation.emplace(PrepareGradientProperties(state, output, gradients, time, workers, inputs));
             auto halos = schedule.BeginAfterCompute(work.gradientHalo);
             work.RecordQueued(state, time, true);
             if (overlap)
@@ -228,11 +269,7 @@ namespace DNDS::Cauchy
             {
                 MPI::AbortIfSolverFailure("Cauchy equation auxiliary preparation failed");
             }
-            work.origin.reset();
-            work.ghostsReady = false;
-            work.queuedSource.reset();
-            work.queuedOwned.clear();
-            work.queuedGhost.clear();
+            work.DiscardQueued();
             throw;
         }
     }
@@ -271,7 +308,7 @@ namespace DNDS::Cauchy
             else DNDS_check_throw_info(false, "CUDA stable-step selection is not compiled");
 #endif
             const TimeStageOperators operation(Metrics(), stream.Context());
-            dt = operation.MinimumStableStep(engine, stream, values.cellSpectralSum->Owned(), cfl); });
+            dt = operation.MinimumStableStep({engine, stream}, values.cellSpectralSum->Owned(), cfl); });
         dt = Reductions().Value<Runtime::Reduction::Min>(dt);
         return dt;
     }
@@ -390,7 +427,8 @@ namespace DNDS::Cauchy
         DNDS_check_throw_info(state.Space().Same(Metrics().Space()) && values._equationOrigin,
                               "equation auxiliary publication is missing or belongs to another path");
         const R::ExecutionContext context{state.Device(), nullptr};
-        const auto read = state.ReadWithGhost(context);
+        const auto unused = R::Completion::FromExternalCompletion(context);
+        const Detail::PublicationPin read(state.ReadWithGhost(context), unused);
         const auto &origin = *values._equationOrigin;
         DNDS_check_throw_info(origin.owner.lock().get() == _data.get() && origin.time == time, "equation auxiliary plan/time is stale");
         if (origin.boundary)
@@ -400,7 +438,7 @@ namespace DNDS::Cauchy
         origin.source.Check(state, true);
         for (index k = 0; k < index(origin.gradientInputs.size()); ++k)
         {
-            const auto read = origin.gradientInputs[k].Read(context);
+            const Detail::PublicationPin gradientRead(origin.gradientInputs[k].Read(context), unused);
             DNDS_check_throw_info(origin.gradientInputs[k].Version() == origin.gradientVersions[k][0] &&
                                       origin.gradientInputs[k].ShapeVersion() == origin.gradientVersions[k][1],
                                   "equation auxiliary gradient input changed");
@@ -414,7 +452,7 @@ namespace DNDS::Cauchy
             DNDS_check_throw_info(bool(stamp.storage) == bool(arrays[k]), "equation auxiliary selection changed");
             if (arrays[k])
             {
-                const auto pin = arrays[k]->Read(context);
+                const Detail::PublicationPin pin(arrays[k]->Read(context), unused);
                 DNDS_check_throw_info(stamp.storage == arrays[k]->SharedStorage() && stamp.version == arrays[k]->Version() && stamp.shape == arrays[k]->ShapeVersion(), "equation auxiliary output changed");
             }
         }

@@ -9,7 +9,7 @@ namespace DNDS::Cauchy::CUDA::Detail
 {
     namespace R = Runtime;
     template <int dim>
-    using Geometry = R::ArrayView<const CartesianRHSGeometry<dim>, R::AccessBoundsChecks, R::FixedRows<1>>;
+    using Geometry = Geom::GeometryRows<CartesianRHSGeometry<dim>, 1>;
     using StatusInput = R::ArrayView<const NumericalStatus, R::AccessBoundsChecks, R::FixedRows<1>>;
 
     template <int dim>

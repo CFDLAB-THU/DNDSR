@@ -102,10 +102,12 @@ to only a facet's logical preimage can incorrectly discard such admitted
 contacts. The world-box policy preserves them and may widen refinement near
 rotated boundaries.
 
-`PreparedCartesianWall` reuses the same credited contact pass. It retains its
-existing component classification, masks, face-zone preparation and probe
-semantics. Adaptation does not build a Cartesian face mesh or run sign/nearest
-queries every round. The final mesh's solid and face data are prepared afterward
+Initial construction and `PreparedCartesianWall` use
+[WallContactBatch](../../src/Geom/Cartesian/WallContactBatch.cpp) for
+current leaves across memberships. The independent adaptation API retains
+its candidate-parent traversal. Both use the closed contact predicate and
+per-receiver limits. Adaptation does not build a Cartesian face mesh or run
+sign/nearest queries every round. The final mesh's solid and face data are prepared afterward
 with [prepared wall certificates](PreparedCartesianWall.md).
 
 ## Cost and diagnostics

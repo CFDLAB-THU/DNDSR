@@ -1,6 +1,7 @@
 #pragma once
 #include "Cauchy/Implicit/JacobianAssemblyMap.hpp"
 #include "Cauchy/Boundary/ACMBoundary.hpp"
+#include "Cauchy/Boundary/ShiftedWall.hpp"
 #include "Cauchy/Discretization/FiniteVolumeStencil.hpp"
 #include "DNDS/Algebra/BlockMatrixStorage.hpp"
 #include "Physics/RANS/PointKernels.hpp"
@@ -109,30 +110,32 @@ namespace DNDS::Cauchy::ACM
     /// disjoint destination blocks. CPU rows and CUDA threads share the math.
     /// Whole-cell holes get identity before state/tau/source reads; component
     /// selection remains a separate projection of active physical rows.
-    template <int C, bool ScalarColumns = false, class Request, class Stencil>
-    DNDS_DEVICE_CALLABLE NumericalStatus AssembleRow(const Request &request, const Stencil &stencil, index cell, JacobianAssemblyMap mapping = {})
+    /// A compact layout overrides only the state and matrix rows. Keep
+    /// the common physics, frame and boundary descriptors in the request.
+    template <int C, bool ScalarColumns, class Request, class Layout, class Stencil>
+    DNDS_DEVICE_CALLABLE NumericalStatus AssembleRowWithLayout(const Request &request, const Layout &layout, const Stencil &stencil, index cell, const JacobianAssemblyMap &mapping)
     {
         using State = std::array<real, C>;
         const auto &metric = stencil.metric;
         const index target = mapping.Row(cell);
         if (target < 0)
             return {};
-        auto diagonal = DenseBlock<C>(request.diagonal[target], request.offDiagonal.rowMajorBlocks);
+        auto diagonal = DenseBlock<C>(layout.diagonal[target], layout.offDiagonal.rowMajorBlocks);
         if (!stencil.IsActive(cell))
         {
             for (int j = 0; j < C; ++j)
                 for (int i = 0; i < C; ++i)
                     diagonal(i, j) = real(i == j);
-            for (index slot = 0; slot < request.offDiagonal.BlockNumber(target); ++slot)
+            for (index slot = 0; slot < layout.offDiagonal.BlockNumber(target); ++slot)
                 for (int k = 0; k < C * C; ++k)
-                    request.offDiagonal(target, slot)[k] = 0;
+                    layout.offDiagonal(target, slot)[k] = 0;
             return {};
         }
         const auto read = [&](index row)
         {
             State state{};
             for (int j = 0; j < C; ++j)
-                state[j] = request.input(row, j);
+                state[j] = layout.input(row, j);
             return state;
         };
         const real volume = metric.GetCellVol(cell), tau = request.tau(cell, 0);
@@ -154,13 +157,14 @@ namespace DNDS::Cauchy::ACM
                 for (int j = 0; j < 3; ++j)
                     diagonal(i, j) += request.residualScale * volume * negativeDerivative[i + 1 + 5 * (j + 1)];
         }
-        for (index slot = 0; slot < request.offDiagonal.BlockNumber(target); ++slot)
+        for (index slot = 0; slot < layout.offDiagonal.BlockNumber(target); ++slot)
             for (int k = 0; k < C * C; ++k)
-                request.offDiagonal(target, slot)[k] = 0;
+                layout.offDiagonal(target, slot)[k] = 0;
         for (index entry = stencil.jacobianOffsets(cell, 0); entry < stencil.jacobianOffsets(cell + 1, 0); ++entry)
         {
             const auto sample = stencil.JacobianSample(cell, entry);
             const auto &bc = request.conditions[sample.zoneSlot];
+            const auto wallNormal = ShiftedWall::PhysicalNormal(request.shiftedWallCenters, sample.boundaryPoint, sample.normal);
             const bool boundary = sample.other == UnInitIndex;
             if (boundary && mapping && bc.kind == BoundaryKind::Interface)
                 continue;
@@ -201,7 +205,7 @@ namespace DNDS::Cauchy::ACM
                         for (int j = 0; j < C; ++j)
                             right[j] = request.incoming(sample.boundaryPoint, j);
                     }
-                    else if (!ACM::ExteriorAt(request.physics, bc.kind, left, bc, sample.normal, sample.ownPoint, request.frame,
+                    else if (!ACM::ExteriorAt(request.physics, bc.kind, left, bc, wallNormal, sample.ownPoint, request.frame,
                                               right, C, wallOmega))
                         return {NumericalError::UnsupportedRequest};
                 }
@@ -235,7 +239,7 @@ namespace DNDS::Cauchy::ACM
                 {
                     if (sample.jacobianColumn < 0)
                         return NumericalStatus{NumericalError::InvalidInput}.At(cell, sample.face);
-                    auto block = DenseBlock<C>(request.offDiagonal(target, mapping.Slot(cell, sample.jacobianColumn)), request.offDiagonal.rowMajorBlocks);
+                    auto block = DenseBlock<C>(layout.offDiagonal(target, mapping.Slot(cell, sample.jacobianColumn)), layout.offDiagonal.rowMajorBlocks);
                     const auto rightFlux = [&](const State &q, State &out)
                     { return flux(own, q, out); };
                     if (const auto st = AddACMFluxDerivative<C, 4>(own, weight, leftFlux, diagonal); !st)
@@ -265,7 +269,7 @@ namespace DNDS::Cauchy::ACM
             {
                 if (sample.jacobianColumn < 0)
                     return NumericalStatus{NumericalError::InvalidInput}.At(cell, sample.face);
-                auto block = DenseBlock<C>(request.offDiagonal(target, mapping.Slot(cell, sample.jacobianColumn)), request.offDiagonal.rowMajorBlocks);
+                auto block = DenseBlock<C>(layout.offDiagonal(target, mapping.Slot(cell, sample.jacobianColumn)), layout.offDiagonal.rowMajorBlocks);
                 if (const auto status = AddACMFluxDerivative<C>(remote, weight, rightFlux, block); !status)
                     return status.At(cell, sample.face);
             }
@@ -279,12 +283,18 @@ namespace DNDS::Cauchy::ACM
                 if (!request.active[i] || !request.active[j])
                 {
                     diagonal(i, j) = real(i == j);
-                    for (index slot = 0; slot < request.offDiagonal.BlockNumber(target); ++slot)
-                        request.offDiagonal.Element(target, slot, i, j) = 0;
+                    for (index slot = 0; slot < layout.offDiagonal.BlockNumber(target); ++slot)
+                        layout.offDiagonal.Element(target, slot, i, j) = 0;
                 }
         for (int j = 0; j < C * C; ++j)
-            if (!std::isfinite(request.diagonal(target, j)))
+            if (!std::isfinite(layout.diagonal(target, j)))
                 return NumericalStatus{NumericalError::InvalidState}.At(cell);
         return {};
+    }
+
+    template <int C, bool ScalarColumns = false, class Request, class Stencil>
+    DNDS_HD_INLINE NumericalStatus AssembleRow(const Request &request, const Stencil &stencil, index cell, const JacobianAssemblyMap &mapping = {})
+    {
+        return AssembleRowWithLayout<C, ScalarColumns>(request, request, stencil, cell, mapping);
     }
 }

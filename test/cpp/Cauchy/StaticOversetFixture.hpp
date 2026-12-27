@@ -160,10 +160,35 @@ namespace StaticOversetTest
             const std::string name = i ? "right" : "left";
             input["domains"].push_back({{"name", name}, {"ranks", fg}, {"overrides", {{"boundaries", {{"101", {{"kind", "slipWall"}}}}}}}});
             settings.foreground.push_back({name, {101}, {102}, {i ? 1.65 : -1.65, 0, 0}});
+            settings.foreground.back().wallDistanceSource = "preprocess";
         }
         input["treeOverset"] = settings;
         input["time"]["method"] = "ssprk3";
         input["defaults"] = {{"initialPrimitive", {1., .05, 0., 0., 1.}}, {"mesh", {{"dimension", 2}}}, {"numerics", {{"reconstruction", reconstruction}, {"flux", "rusanov"}, {"limiter", "none"}, {"positivity", false}}}};
+        return input;
+    }
+
+    inline C::Json ShellInput(int ranks)
+    {
+        auto input = Input(ranks, false, false);
+        input["domains"].erase(2);
+        input["treeOverset"]["foreground"].erase(1);
+        input["treeOverset"]["foreground"][0]["solidPoint"] = {0, 0, 0};
+        input["defaults"]["mesh"]["dimension"] = 3;
+        C::CartesianMeshSettings mesh;
+        mesh.origin = {-4, -4, -4};
+        mesh.side = 8;
+        mesh.baseSize = 1;
+        mesh.height = 7;
+        mesh.maximumLevel = 4;
+        mesh.periodicAxes = {true, true, true};
+        mesh.balance = "faceEdge";
+        C::CartesianSizeRegionSettings local;
+        local.region.center = {2., 0., 0.};
+        local.region.radius = .7;
+        local.size = .5;
+        mesh.sizeRegions.push_back(local);
+        input["domains"][0]["overrides"]["mesh"] = {{"kind", "cartesian"}, {"dimension", 3}, {"cartesian", mesh}};
         return input;
     }
 

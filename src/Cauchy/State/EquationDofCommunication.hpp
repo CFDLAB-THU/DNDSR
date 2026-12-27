@@ -4,6 +4,9 @@
 
 namespace DNDS::Cauchy
 {
+    /// Local, exact protocol description. Row counts and local physical
+    /// pitches deliberately do not constrain peer placement.
+    std::string EquationBindingDescriptor(const EquationDofs &state, const std::string &operationControls = {});
     /// Collective setup check before binding a sequence of physical fields.
     /// Logical meaning, physical field order/width and block offsets must agree
     /// exactly across ranks. Local row counts and physical layouts may differ.

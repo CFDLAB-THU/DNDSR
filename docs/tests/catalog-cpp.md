@@ -2698,7 +2698,7 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 - Auxiliary reductions count both incidences of a self-periodic face
 - Auxiliary transaction retains input output and geometry when original handles expire
 - Auxiliary provenance includes DOF row identity when payload buffers are unchanged
-- Synchronous residual completes its queued core before dependent rejection unwinds leases
+- Synchronous residual coordinates submission rejection and retires its prefix before retry
 - FV uses the same queued halo dependency sequence with inline and worker launchers
 
 ## `dnds_test_cauchy_cartesian_geometry`

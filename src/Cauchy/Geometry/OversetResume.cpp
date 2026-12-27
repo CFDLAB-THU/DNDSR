@@ -1,5 +1,6 @@
 #include "OversetResume.hpp"
-#include "DNDS/Runtime/Communication/IdRowTransfer.hpp"
+#include "Geom/Setup/IdRowBatch.hpp"
+#include "DNDS/Runtime/Communication/FixedBindingBatch.hpp"
 
 namespace DNDS::Cauchy
 {
@@ -36,50 +37,104 @@ namespace DNDS::Cauchy
         const auto &tree = overlay.Tree();
         const auto &context = tree.Context();
         const auto &owned = overlay.Owned();
+        const MPIInfo control(context->Communicator());
         typename O::Assembly<dim>::AcceptedMask result;
-        result.foreground.resize(owned.size());
-        result.background.resize(tree.OwnedCount());
-        if (age)
-            result.age.resize(tree.OwnedCount());
-        std::vector<std::vector<size_t>> slots(ids.size() - 1);
-        for (size_t i = 0; i < owned.size(); ++i)
-            if (owned[i].role != O::MaterialRole::Solid)
-                slots.at(owned[i].body).push_back(i);
-        const Geom::DyadicTree::SfcCodec<dim> morton(tree.Topology().Height(), Geom::DyadicTree::SfcOrdering::Morton);
-        for (size_t d = 0; d < ids.size(); ++d)
+        std::vector<std::vector<size_t>> slots;
+        std::vector<Shard> targets;
+        Shard empty;
+        const auto source = [&](size_t d) -> const Shard &
         {
             const auto &shard = domains.at(ids[d]);
-            const bool bg = d + 1 == ids.size();
-            const index n = bg ? tree.OwnedCount() : index(slots[d].size());
-            R::Array<index> targets(R::RowLayout::Dense(n, 1)), received(R::RowLayout::Dense(n, 2));
-            context->LocalStage([&]
-                                {
-                auto write=targets.Write();
-                for (index row=0;row<n;++row)
-                    write.View()(row,0)=bg ? index(morton.Interval(tree.OwnedNode(row)).begin)
-                                          : owned[slots[d][row]].persistentId; });
-            const R::Array<index> sourceIds = shard ? shard->ids : R::Array<index>(R::RowLayout::Dense(0, 1));
-            const R::Array<index> flags = shard ? shard->flags : R::Array<index>(R::RowLayout::Dense(0, 2));
-            const auto route = R::BuildRowTransferById(context, sourceIds, targets, true);
-            R::PayloadPlan(route, flags.Layout(), received.Layout(), R::ElementSchema::For<index>())
-                .Bind(flags, received, R::TransferTransport::Direct, {R::TransferMode::Transient, context, 0})
-                .Begin()
-                .Wait();
-            context->LocalStage([&]
-                                {
-                const auto read=received.Read();
-                for (index row=0;row<n;++row)
+            return shard ? *shard : empty;
+        };
+
+        // The material overlay owns one namespace, including ranks with no
+        // archive shard. Keep the domain slot distinct from the full ID.
+        std::vector<std::optional<Geom::Setup::IdRowInput>> inputs;
+        MPI::LocalStage(control, [&]
+                        {
+            DNDS_check_throw_info(!ids.empty(), "overset replay requires a background slot");
+            std::vector<bool> seen(domains.size());
+            for (auto id : ids)
+            {
+                DNDS_check_throw_info(id >= 0 && size_t(id) < domains.size() && !seen[id],
+                                      "invalid or repeated overset replay domain");
+                seen[id] = true;
+            }
+            slots.resize(ids.size() - 1);
+            for (size_t i = 0; i < owned.size(); ++i)
+                if (owned[i].role != O::MaterialRole::Solid)
+                    slots.at(owned[i].body).push_back(i);
+
+            const Geom::DyadicTree::SfcCodec<dim> morton(tree.Topology().Height(), Geom::DyadicTree::SfcOrdering::Morton);
+            empty = {R::Array<index>(R::RowLayout::Dense(0, 1)), R::Array<index>(R::RowLayout::Dense(0, 2))};
+            targets.resize(ids.size());
+            inputs.resize(ids.size());
+            for (size_t d = 0; d < ids.size(); ++d)
+            {
+                const bool bg = d + 1 == ids.size();
+                const index n = bg ? tree.OwnedCount() : index(slots[d].size());
+                auto &target = targets[d];
+                target.ids = R::Array<index>(R::RowLayout::Dense(n, 1));
+                target.flags = R::Array<index>(R::RowLayout::Dense(n, 2));
+                auto write = target.ids.Write();
+                const auto view = write.View<R::FixedRows<1, 1>>();
+                for (index row = 0; row < n; ++row)
+                    view(row, 0) = bg ? index(morton.Interval(tree.OwnedNode(row)).begin)
+                                      : owned[slots[d][row]].persistentId;
+                inputs[d].emplace(Geom::Setup::IdRowInput{context, source(d).ids, target.ids, true});
+            } });
+
+        const auto routes = Geom::Setup::BuildIdRows(control, context, inputs);
+        R::FixedBindingBatch::Requests requests;
+        MPI::LocalStage(control, [&]
+                        {
+            auto &fields = requests.emplace_back();
+            fields.reserve(routes.size());
+            for (size_t d = 0; d < routes.size(); ++d)
+            {
+                R::TransferOptions options;
+                options.channel = "overset-restore/" + std::to_string(ids[d]) + (age ? "/age" : "/mask");
+                fields.emplace_back(routes[d].value(), source(d).flags, targets[d].flags,
+                                    R::TransferTransport::Direct, std::move(options));
+            } });
+        auto bindings = R::FixedBindingBatch::Prepare(control, requests);
+        auto pending = R::TransferGroup(context, std::move(bindings.front())).Begin();
+        for (auto &operation : pending)
+            operation.Wait();
+
+        // Assembly checks the configured lifetime and physical certificate.
+        // Reject malformed archive values before narrowing to the mask types.
+        MPI::LocalStage(control, [&]
+                        {
+            result.foreground.resize(owned.size());
+            result.background.resize(tree.OwnedCount());
+            if (age)
+                result.age.resize(tree.OwnedCount());
+            for (size_t d = 0; d < targets.size(); ++d)
+            {
+                const bool bg = d + 1 == targets.size();
+                const auto read = targets[d].flags.Read();
+                const auto values = read.View<R::FixedRows<2, 2>>();
+                for (index row = 0; row < targets[d].flags.RowCount(); ++row)
                 {
-                    const auto value=read.View()(row,0);
-                    DNDS_check_throw_info(value==0 || value==1,"invalid restored activity value");
+                    const auto value = values(row, 0);
+                    DNDS_check_throw_info(value == 0 || value == 1, "invalid restored activity value");
                     if (bg)
                     {
-                        result.background[row]=uint8_t(value);
-                        if (age) result.age[row]=uint32_t(read.View()(row,1));
+                        result.background[row] = uint8_t(value);
+                        if (age)
+                        {
+                            const auto elapsed = values(row, 1);
+                            DNDS_check_throw_info(elapsed >= 0 && elapsed <= UINT32_MAX && bool(elapsed) == bool(value),
+                                                  "invalid restored background lifetime");
+                            result.age[row] = uint32_t(elapsed);
+                        }
                     }
-                    else result.foreground[slots[d][row]]=uint8_t(value);
-                } });
-        }
+                    else
+                        result.foreground[slots[d][row]] = uint8_t(value);
+                }
+            } });
         return result;
     }
 

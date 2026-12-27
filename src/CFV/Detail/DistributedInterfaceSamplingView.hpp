@@ -1,6 +1,7 @@
 #pragma once
 #include "DNDS/Runtime/Array/Array.hpp"
 #include "DNDS/Config/IndexWidths.hpp"
+#include "Geom/Access/GeometryRows.hpp"
 
 namespace DNDS::CFV::Detail
 {
@@ -13,8 +14,10 @@ namespace DNDS::CFV::Detail
      */
     struct DirectDonorSamplingView
     {
-        Runtime::ArrayView<const LocalIndex, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> cells;
-        Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows> means, points, gradients;
+        Geom::GeometryRows<LocalIndex, 1> cells;
+        Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows> means;
+        Geom::GeometryRows<real, 3> points;
+        Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows> gradients;
         Runtime::ArrayView<const real, false, Runtime::FixedRows<3>> cellBary;
         Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows> output;
         int dimension = 0;

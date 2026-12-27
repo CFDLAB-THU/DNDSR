@@ -20,14 +20,14 @@ namespace DNDS::CFV
             DNDS_check_throw_info(ownedCells >= 0 && ownedCells <= volume.RowCount(),
                                   "invalid stored FV cell projection");
         }
-        DNDS_DEVICE_CALLABLE index NumCell() const { return ownedCells; }
-        DNDS_DEVICE_CALLABLE index NumCellProc() const { return volume.RowCount(); }
-        DNDS_DEVICE_CALLABLE bool IsActive(index cell) const
+        DNDS_HD_INLINE index NumCell() const { return ownedCells; }
+        DNDS_HD_INLINE index NumCellProc() const { return volume.RowCount(); }
+        DNDS_HD_INLINE bool IsActive(index cell) const
         {
             DNDS_HD_assert(cell >= 0 && cell < NumCellProc());
             return !active || active[cell] != 0;
         }
-        DNDS_DEVICE_CALLABLE real GetCellVol(index cell) const { return volume(cell, 0); }
+        DNDS_HD_INLINE real GetCellVol(index cell) const { return volume(cell, 0); }
     };
 
     /// Arithmetic Cartesian cell measure and the existing solid activity.
@@ -37,7 +37,7 @@ namespace DNDS::CFV
     struct CartesianFiniteVolumeCellView
     {
         CartesianCellGeometryView<dim> geometry;
-        Runtime::ArrayView<const uint8_t> active;
+        Geom::GeometryRows<uint8_t, 1> active;
 
         void ValidateDevice(Runtime::Device device) const
         {
@@ -46,14 +46,14 @@ namespace DNDS::CFV
             DNDS_check_throw_info(active.RowCount() == geometry.localCells && active.Width() == 1,
                                   "Cartesian FV cell activity differs from geometry");
         }
-        DNDS_DEVICE_CALLABLE index NumCell() const { return geometry.ownedCells; }
-        DNDS_DEVICE_CALLABLE index NumCellProc() const { return geometry.localCells; }
-        DNDS_DEVICE_CALLABLE bool IsActive(index cell) const
+        DNDS_HD_INLINE index NumCell() const { return geometry.ownedCells; }
+        DNDS_HD_INLINE index NumCellProc() const { return geometry.localCells; }
+        DNDS_HD_INLINE bool IsActive(index cell) const
         {
             DNDS_HD_assert(cell >= 0 && cell < NumCellProc());
             return active(cell, 0) != 0;
         }
-        DNDS_DEVICE_CALLABLE real GetCellVol(index cell) const { return geometry.CellVolume(cell); }
+        DNDS_HD_INLINE real GetCellVol(index cell) const { return geometry.CellVolume(cell); }
     };
 
     static_assert(std::is_trivially_copyable_v<StoredFiniteVolumeCellView> &&

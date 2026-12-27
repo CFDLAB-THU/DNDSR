@@ -21,8 +21,21 @@ namespace DNDS::Cauchy::WallModel
         int status = -1;
     };
 
-    template <int N>
-    DNDS_WM_FORCED_CALLABLE ForcedColumnFlux SolveForcedColumnPicard(const GasProperties &gas, const double *options, const double *input, int power, double relaxation, int limit)
+    /// One scratch column shared by successive solves. Keep the integrated
+    /// shape on the host. On the device it can be recovered from y and h
+    /// without reserving a sixth shared tile.
+    template <int N, int SharedThreads = 0>
+    struct ForcedColumnWorkspace
+    {
+        ColumnScratch<N, SharedThreads, 1> y;
+        ColumnScratch<N, SharedThreads, 2> dy;
+        ColumnScratch<N, SharedThreads, 3> momentum;
+        ColumnScratch<N, SharedThreads, 4> thermal;
+        std::array<double, N> shape;
+    };
+
+    template <int N, int SharedThreads = 0>
+    DNDS_WM_FORCED_CALLABLE ForcedColumnFlux SolveForcedColumnPicard(ForcedColumnWorkspace<N, SharedThreads> &workspace, const GasProperties &gas, const double *options, const double *input, int power, double relaxation, int limit)
     {
         const double h = input[0], p = input[1], tw = input[2], th = input[3];
         if (!(h > 0 && p > 0 && tw > 0 && th > 0 &&
@@ -32,8 +45,20 @@ namespace DNDS::Cauchy::WallModel
             if (!std::isfinite(input[k]))
                 return {};
 
-        std::array<double, N> y, dy, temperature, momentum, thermal, energySource, energyWork;
-        std::array<ForcedVector, N> stressSource;
+        auto &[y, dy, momentum, thermal, shape] = workspace;
+        ColumnScratch<N, SharedThreads> temperature;
+        const auto integral = [&](int i)
+        {
+            const double fraction = workspace.y[i] / h;
+            return workspace.y[i] * (power == 1 ? fraction : fraction * fraction) / (power + 1);
+        };
+        const auto source = [&](int i)
+        {
+            if constexpr (SharedThreads > 0)
+                return integral(i);
+            else
+                return workspace.shape[i];
+        };
         double previous = 0;
         for (int i = 0; i < N; ++i)
         {
@@ -41,11 +66,9 @@ namespace DNDS::Cauchy::WallModel
             dy[i] = next - previous;
             y[i] = 0.5 * (previous + next);
             const double fraction = y[i] / h;
-            const double integratedShape = y[i] * (power == 1 ? fraction : fraction * fraction) / (power + 1);
             temperature[i] = tw + (th - tw) * fraction;
-            for (int k = 0; k < 3; ++k)
-                stressSource[i][k] = y[i] * input[7 + k] + integratedShape * input[10 + k];
-            energySource[i] = integratedShape * input[13];
+            if constexpr (SharedThreads == 0)
+                shape[i] = integral(i);
             previous = next;
         }
 
@@ -74,7 +97,7 @@ namespace DNDS::Cauchy::WallModel
                 sumMomentum += momentum[i];
                 sumThermal += thermal[i];
                 for (int k = 0; k < 3; ++k)
-                    forcedMomentum[k] += stressSource[i][k] * momentum[i];
+                    forcedMomentum[k] += (y[i] * input[7 + k] + source(i) * input[10 + k]) * momentum[i];
             }
 
             ForcedVector nextShear{}, speed{};
@@ -83,21 +106,24 @@ namespace DNDS::Cauchy::WallModel
             double workIntegral = 0;
             for (int i = 0; i < N; ++i)
             {
-                energyWork[i] = 0;
+                double work = 0;
                 for (int k = 0; k < 3; ++k)
                 {
-                    const double stress = nextShear[k] + stressSource[i][k];
+                    const double stress = nextShear[k] + (y[i] * input[7 + k] + source(i) * input[10 + k]);
                     const double increment = stress * momentum[i];
-                    energyWork[i] += stress * (speed[k] + 0.5 * increment);
+                    work += stress * (speed[k] + 0.5 * increment);
                     speed[k] += increment;
                 }
-                workIntegral += (energyWork[i] - energySource[i]) * thermal[i];
+                // The momentum resistance has had its last use for this
+                // iteration. Keep the work for the temperature update.
+                momentum[i] = work;
+                workIntegral += (work - (source(i) * input[13])) * thermal[i];
             }
             const double heat = (th - tw + workIntegral) / sumThermal;
             double edgeTemperature = tw, error = 0;
             for (int i = 0; i < N; ++i)
             {
-                const double increment = (heat + energySource[i] - energyWork[i]) * thermal[i];
+                const double increment = (heat + (source(i) * input[13]) - momentum[i]) * thermal[i];
                 const double midpoint = edgeTemperature + 0.5 * increment;
                 edgeTemperature += increment;
                 if (!(midpoint > 0 && edgeTemperature > 0 && std::isfinite(midpoint) && std::isfinite(edgeTemperature)))
@@ -120,15 +146,22 @@ namespace DNDS::Cauchy::WallModel
         return {{}, 0, -2};
     }
 
-    template <int N>
-    DNDS_WM_FORCED_CALLABLE ForcedColumnFlux SolveForcedColumn(const GasProperties &gas, const double *options, const double *input, int power)
+    template <int N, int SharedThreads = 0>
+    DNDS_WM_FORCED_CALLABLE ForcedColumnFlux SolveForcedColumn(ForcedColumnWorkspace<N, SharedThreads> &workspace, const GasProperties &gas, const double *options, const double *input, int power)
     {
         // Start from the molecular estimate each time. A failed full Picard
         // update retries with the original underrelaxation and iteration cap.
-        const auto fast = SolveForcedColumnPicard<N>(gas, options, input, power, 1., 80);
+        const auto fast = SolveForcedColumnPicard<N, SharedThreads>(workspace, gas, options, input, power, 1., 80);
         if (fast.status > 0)
             return fast;
-        return SolveForcedColumnPicard<N>(gas, options, input, power, .65, 160);
+        return SolveForcedColumnPicard<N, SharedThreads>(workspace, gas, options, input, power, .65, 160);
+    }
+
+    template <int N>
+    DNDS_WM_FORCED_CALLABLE ForcedColumnFlux SolveForcedColumn(const GasProperties &gas, const double *options, const double *input, int power)
+    {
+        ForcedColumnWorkspace<N> workspace;
+        return SolveForcedColumn<N>(workspace, gas, options, input, power);
     }
 }
 

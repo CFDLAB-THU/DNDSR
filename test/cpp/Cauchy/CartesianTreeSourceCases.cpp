@@ -65,7 +65,7 @@ namespace
             // source-side cell selection is used by this oracle.
             result[size_t(cell)] = intersects;
         }
-        return result;
+        return T::CompactOwned(g, result);
     }
     T::C::DomainSettings Settings(const T::Geometry &g, bool acm, int path, bool enabled, bool record)
     {
@@ -316,7 +316,7 @@ namespace
     {
         T::Fixture<dim> fixture(true, T::Solid::Low, dim - 1, true, false, 2,
                                 dim == 2 ? T::D::SfcOrdering::Morton : T::D::SfcOrdering::Hilbert);
-        const auto &g = fixture.geometry;
+        const auto g = T::CompactGeometry(fixture.geometry);
         T::CheckTwoActiveSizes(fixture);
         const auto band = Band(fixture, T::Solid::Low, dim - 1);
         CHECK(T::Global(std::count(band.begin(), band.end(), uint8_t(1))) > 0);
@@ -345,7 +345,7 @@ namespace
                                 dim == 2 ? T::D::SfcOrdering::Hilbert : T::D::SfcOrdering::Morton);
         CHECK(T::Global(fixture.geometry.parentOneWalls) > 0);
         CHECK(T::Global(fixture.geometry.splitWalls) > 0);
-        const auto &g = fixture.geometry;
+        const auto g = T::CompactGeometry(fixture.geometry);
         const auto band = Band(fixture, T::Solid::Low, 0);
         const T::C::PreparedDomainGeometry source(fixture.space, fixture.mask);
         for (bool acm : {false, true})
@@ -409,14 +409,14 @@ namespace
             const auto kind = scenario == 0 ? T::Solid::Low : scenario == 1 ? T::Solid::None
                                                                             : T::Solid::All;
             T::Fixture<dim> fixture(false, kind, 0, false, false, scenario ? 0 : 2);
-            const auto &g = fixture.geometry;
+            const auto g = T::CompactGeometry(fixture.geometry);
             const auto band = Band(fixture, kind, 0);
             if (mpi.size > 1)
             {
                 if (!scenario)
                     CHECK(T::Global(g.ownedHoleGhostActive) > 0);
                 else
-                    CHECK(T::Global(g.physical.owned == 0) > 0);
+                    CHECK(T::Global(fixture.geometry.physical.owned == 0) > 0);
             }
             const bool acm = scenario == 1;
             const T::C::PreparedDomainGeometry source(fixture.space, fixture.mask);

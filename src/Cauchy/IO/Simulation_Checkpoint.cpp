@@ -1,7 +1,15 @@
 #include "Cauchy/Core/Simulation.hpp"
+#include "Cauchy/Core/HistoryBatch.hpp"
+#include "Cauchy/IO/PreparedVisualization.hpp"
 #include "Cauchy/Geometry/TreeOversetRuntime.hpp"
 #include "Cauchy/Core/ConnectedPressureGauge.hpp"
+#include "Cauchy/Core/RankExecution.hpp"
+#include "Cauchy/Discretization/SpatialBatch.hpp"
+#include "Cauchy/Discretization/SpatialPreparation.hpp"
 #include "Cauchy/IO/CheckpointMetadata.hpp"
+#include "Cauchy/IO/CheckpointBatch.hpp"
+#include "Cauchy/IO/OutputStaging.hpp"
+#include "Geom/Setup/PreparationBatch.hpp"
 #include "Cauchy/IO/OutputMeasurement.hpp"
 #include "DNDS/MPI/Failure.hpp"
 #include "Cauchy/Interface/InterfaceCoupling.hpp"
@@ -15,29 +23,14 @@ namespace DNDS::Cauchy
 {
     namespace
     {
-        // Actions may perform collective I/O. Do not catch and continue to a
-        // control agreement: peers may not have left the failing domain action.
+        // A local visit has no agreement semantics. A provider that can
+        // return a coordinated child failure needs a separate group boundary.
         template <class Action>
         void LocalDomains(const DomainPlacement &placement, Action &&action)
         {
             for (index iDomain = 0; iDomain < placement.DomainNumber(); ++iDomain)
                 if (placement.DomainRank(iDomain) >= 0)
                     action(iDomain);
-        }
-        void AgreePath(const MPIInfo &mpi, const std::string &path)
-        {
-            std::string reference;
-            int length = 0;
-            MPI::LocalStage(mpi, [&]
-                            {
-                DNDS_check_throw_info(!path.empty() && path.size() <= size_t(INT_MAX), "invalid Cauchy archive path");
-                if (mpi.rank == 0) length = int(path.size()); });
-            MPI_Bcast(&length, 1, MPI_INT, 0, mpi.comm);
-            MPI::LocalStage(mpi, [&]
-                            { reference = mpi.rank == 0 ? path : std::string(size_t(length), '\0'); });
-            MPI_Bcast(reference.data(), length, MPI_CHAR, 0, mpi.comm);
-            MPI::LocalStage(mpi, [&]
-                            { DNDS_check_throw_info(path == reference, "Cauchy archive paths differ between control ranks"); });
         }
         void AgreeJson(const MPIInfo &mpi, const Json &value)
         {
@@ -76,8 +69,14 @@ namespace DNDS::Cauchy
     void Simulation::WriteCheckpoint(const std::string &path, bool includeReconstruction,
                                      Json outputController) const
     {
+        WriteResolvedCheckpoint(path, includeReconstruction, outputController, _config.Root());
+    }
+
+    void Simulation::WriteResolvedCheckpoint(const std::string &path, bool includeReconstruction,
+                                             const Json &outputController, const Json &resolved) const
+    {
         const MPIInfo control(_placement.Control());
-        AgreePath(control, path);
+        CheckpointMetadata::AgreePath(control, path);
         AgreeJson(control, outputController);
         const auto history = OversetCheckpoint();
         int flags[]{int(includeReconstruction), -int(includeReconstruction)};
@@ -91,9 +90,13 @@ namespace DNDS::Cauchy
                                                   "domain was advanced outside its Simulation before checkpoint"); });
         if (DirectArchive(_placement))
         {
-            GetDomain(0).WriteCheckpoint(path, _config.Root(), includeReconstruction, outputController);
+            GetDomain(0).WriteCheckpoint(path, resolved, includeReconstruction, outputController);
             return;
         }
+        // Admit and retain every image before opening any child or creating
+        // its generation. Live CPU leases span the whole provider round.
+        OutputStaging staging;
+        const auto images = CheckpointBatch::Capture(*this, {includeReconstruction, false}, staging);
         // Never overwrite children referenced by a previously published
         // manifest. Retain older generations; cleanup is an explicit user task.
         const std::filesystem::path manifest(path);
@@ -109,13 +112,20 @@ namespace DNDS::Cauchy
                 std::filesystem::create_directories(manifest.parent_path() / generation);
             } });
         Json domains = Json::array();
+        std::vector<std::string> children;
         MPI::LocalStage(control, [&]
                         {
             for (index iDomain = 0; iDomain < _placement.DomainNumber(); ++iDomain)
-                domains.push_back({{"name", _placement.Group(iDomain).name}, {"file", (generation / ("domain" + std::to_string(iDomain) + ".h5")).generic_string()}}); });
-        LocalDomains(_placement, [&](index iDomain)
-                     { GetDomain(iDomain).WriteCheckpoint((manifest.parent_path() / domains[iDomain]["file"].get<std::string>()).string(),
-                                                          _config.Root(), includeReconstruction); });
+            {
+                const auto child=generation / ("domain" + std::to_string(iDomain) + ".h5");
+                domains.push_back({{"name", _placement.Group(iDomain).name}, {"file", child.generic_string()}});
+                children.emplace_back((manifest.parent_path()/child).string());
+            } });
+        // Each child provider owns its collective I/O. Only publish the
+        // manifest after every group has reported success, including groups
+        // which have no ranks in common with the manifest writer.
+        Geom::Setup::PrepareGroups(control, _spatialBatch->LocalSlots(), [&](index id)
+                                   { images[id]->Write(children[id], resolved); }, "another domain failed to write a checkpoint");
         const auto temporary = manifest.parent_path() / generation / "manifest.h5";
         Serializer::SerializerH5 serializer(control);
         serializer.OpenFile(temporary.string(), false);
@@ -134,7 +144,7 @@ namespace DNDS::Cauchy
     SimulationConfig Simulation::ResolveRestartConfiguration(const SimulationConfig &config, const std::string &path, MPI_Comm comm)
     {
         const MPIInfo mpi(comm);
-        AgreePath(mpi, path);
+        CheckpointMetadata::AgreePath(mpi, path);
         std::string file = path, text;
         for (int depth = 0; depth < 2; ++depth)
         {
@@ -163,11 +173,114 @@ namespace DNDS::Cauchy
         AgreeJson(mpi, result->Root());
         return std::move(*result);
     }
+    void Simulation::RestoreCheckpointDonors(std::vector<std::optional<Domain::CheckpointCandidate>> &checkpoints,
+                                             real time, uint64_t step)
+    {
+        const auto checked = _placement.ControlContext();
+        const MPIInfo control(checked->Communicator());
+        const auto &members = _spatialBatch->LocalSlots();
+        const int sweeps = AcceptedTraceSweeps();
+        std::vector<InterfaceDomainInput> ports;
+        std::vector<std::vector<SpatialPreparation::Halo>> halos;
+        std::vector<std::optional<SpatialPreparation::Reconstruction>> traceRequests;
+        MPI::LocalStage(control, [&]
+                        {
+            ports.resize(_domains.size());
+            halos.resize(_domains.size());
+            if (sweeps)
+                traceRequests.resize(_domains.size());
+            for (auto id : members)
+            {
+                auto &domain = GetDomain(id);
+                auto &trial = domain._state.trial;
+                auto &guess = domain.CheckpointInput(*checkpoints[id]).equationGuess;
+                const auto &fv = domain.Discretization();
+                DNDS_check_throw_info(bool(guess) == bool(fv.PolynomialReconstruction()) &&
+                                          (!guess || guess->PhysicalFieldNumber() == trial.PhysicalFieldNumber()),
+                                      "incompatible variational checkpoint donor fields");
+                for (index field = 0; field < trial.PhysicalFieldNumber(); ++field)
+                {
+                    halos[id].push_back({fv, trial.PhysicalField(field)});
+                    if (guess)
+                        halos[id].push_back({fv, guess->PhysicalField(field)});
+                }
+                if (sweeps)
+                    traceRequests[id].emplace(SpatialPreparation::Reconstruction{fv, trial});
+            } });
+        _spatialBatch->ExchangeRestoredFields(*checked, SpatialPreparation::BindHalos(control, halos));
+
+        // The predictor samples the archived warm polynomial, or just the
+        // means on direct P1. It never samples the previous accepted state.
+        StateEpoch epoch;
+        epoch.acceptedStep = step;
+        const auto refresh = [&]
+        {
+            _interfaces->Refresh(ports, time, epoch);
+            MPI::LocalStage(control, [&]
+                            {
+                for (auto id : members)
+                    if (const auto input = _interfaces->Inputs(id))
+                        GetDomain(id).BindInterfaceInputs(*input); });
+        };
+        MPI::LocalStage(control, [&]
+                        {
+            for (auto id : members)
+            {
+                auto &domain = GetDomain(id);
+                auto &trial = domain._state.trial;
+                const auto &guess = domain.CheckpointInput(*checkpoints[id]).equationGuess;
+                const auto &fv = domain.Discretization();
+                ports[id].values = guess ? fv.PublishVariationalInterfaceDonor(trial, *guess)
+                                         : fv.PublishInterfaceDonor(trial, *domain._state.reconstruction, *domain._execution.workspace, false);
+            } });
+        refresh();
+        if (!sweeps)
+            return;
+
+        // DITR and moving fitted handoff need accepted-time traces. The
+        // detached state survives all sweeps, leaving both the checkpoint
+        // candidate and the live warm start untouched if reservation fails.
+        const auto traces = SpatialPreparation::Reconstruct(control, traceRequests);
+        std::vector<SpatialInput> inputs;
+        MPI::LocalStage(control, [&]
+                        {
+            inputs.reserve(members.size());
+            for (auto id : members)
+            {
+                auto &domain = GetDomain(id);
+                const auto &candidate = domain.CheckpointInput(*checkpoints[id]);
+                const auto &fv = domain.Discretization();
+                if (candidate.equationGuess)
+                {
+                    const auto &history = candidate.limitedVRHistory;
+                    auto restore = fv.ReserveReconstructionRestore(
+                        traces[id], *candidate.equationGuess,
+                        history ? OptionalRef<const Runtime::Array<real>>(*history) : OptionalRef<const Runtime::Array<real>>{},
+                        false, _rank->Compute());
+                    restore.Commit();
+                }
+                inputs.push_back({fv, domain._state.trial, *traces[id], *domain._execution.workspace, time});
+            } });
+        for (int sweep = 0; sweep < sweeps; ++sweep)
+        {
+            ++epoch.couplingIteration;
+            _spatialBatch->PrepareRestoredDonors(*checked, inputs);
+            MPI::LocalStage(control, [&]
+                            {
+                for (size_t row = 0; row < inputs.size(); ++row)
+                {
+                    const auto &in = inputs[row];
+                    ports[members[row]].values = in.plan.PublishInterfaceDonor(in.state, in.reconstruction, in.work, true);
+                } });
+            refresh();
+        }
+    }
+
     void Simulation::ReadCheckpoint(const std::string &path, CheckpointLoadMode mode)
     {
         const OutputMeasurement reading("checkpoint_read");
         const MPIInfo control(_placement.Control());
-        AgreePath(control, path);
+        CheckpointMetadata::AgreePath(control, path);
         CheckpointMetadata::AgreeLoadMode(control, mode);
         const bool resume = mode == CheckpointLoadMode::Resume;
         const std::filesystem::path manifest(path);
@@ -177,6 +290,7 @@ namespace DNDS::Cauchy
                         { DNDS_check_throw_info(std::filesystem::is_regular_file(manifest), "Cauchy checkpoint does not exist: " + path); });
         std::vector<std::string> paths;
         std::optional<Json> outputController;
+        std::optional<real> resumedTrialDt;
         real time = 0;
         index step = 0;
         bool direct = false;
@@ -191,9 +305,10 @@ namespace DNDS::Cauchy
                                                 "incomplete Cauchy simulation archive metadata"); });
         if (direct)
         {
-            DNDS_check_throw_info(DirectArchive(_placement), "a single-domain checkpoint cannot restore a multi-domain simulation");
-            DNDS_check_throw_info(!internal || _placement.DomainNumber() == 1,
-                                  "exact internal checkpoint currently requires one simulation domain");
+            // Internal snapshots are direct domain files even if some
+            // control ranks own no domain. DirectArchive chooses the write
+            // layout for accepted snapshots, not the reader's membership.
+            DNDS_check_throw_info(_placement.DomainNumber() == 1, "a single-domain checkpoint cannot restore a multi-domain simulation");
             serializer.ReadReal("accepted_time", time);
             serializer.ReadIndex("accepted_step", step);
             if (resume && keys.count("output_controller_json"))
@@ -207,6 +322,7 @@ namespace DNDS::Cauchy
         }
         else
         {
+            DNDS_check_throw_info(!internal, "exact internal checkpoints require a direct domain archive");
             int version = 0;
             std::string text;
             serializer.ReadInt("cauchy_simulation_format", version);
@@ -239,8 +355,10 @@ namespace DNDS::Cauchy
         serializer.CloseFile();
         MPI::LocalStage(control, [&]
                         {
-            if (_config.Domains().front().settings.immersedWall.enabled)
-                DNDS_check_throw_info(_awaitingImmersedRestart && resume && _time == time, "prepare the immersed checkpoint geometry at the accepted time before resuming");
+            const auto &immersed = _config.Domains().front().settings.immersedWall;
+            if (immersed.enabled)
+                DNDS_check_throw_info(_awaitingImmersedRestart && (resume || immersed.Stationary()) && _time == time,
+                                      "prepare the immersed checkpoint geometry at the accepted time before resuming");
             DNDS_check_throw_info(!_awaitingOversetRestart || !history.empty(),"missing overset restart history");
             if (!history.empty())
             {
@@ -250,58 +368,56 @@ namespace DNDS::Cauchy
             }
             else DNDS_check_throw_info(!_tree || !_config.TreeOverset()->motionInterval,
                                         "moving restart lacks the admitted assembly"); });
-        std::vector<std::optional<Domain::CheckpointCandidate>> checkpoints;
+        std::vector<Domain *> domains;
         std::optional<Domain::InternalCheckpointCandidate> internalCheckpoint;
         MPI::LocalStage(control, [&]
                         {
             DNDS_check_throw_info(std::isfinite(time) && time >= 0 && step >= 0, "invalid Cauchy simulation archive clock");
-            checkpoints.resize(_domains.size()); });
-        LocalDomains(_placement, [&](index iDomain)
-                     {
-            MPI::LocalStage(MPIInfo(_placement.Context(iDomain)->Communicator()), [&]
-                            { DNDS_check_throw_info(std::filesystem::is_regular_file(paths[iDomain]), "missing Cauchy domain checkpoint"); });
-            checkpoints[iDomain].emplace(GetDomain(iDomain).PrepareCheckpoint(paths[iDomain], _config.Root(), mode));
-            MPI::LocalStage(MPIInfo(_placement.Context(iDomain)->Communicator()), [&]
-                            { DNDS_check_throw_info(checkpoints[iDomain]->Time() == time && checkpoints[iDomain]->Epoch().acceptedStep == uint64_t(step),
-                                                    "domain checkpoint clock differs from its simulation manifest"); }); });
+            domains.resize(_domains.size());
+            for (auto id : _spatialBatch->LocalSlots())
+            {
+                DNDS_check_throw_info(std::filesystem::is_regular_file(paths[id]), "missing Cauchy domain checkpoint: " + paths[id]);
+                domains[id] = &GetDomain(id);
+            } });
+
+        auto checkpoints = CheckpointBatch::Prepare(_placement.ControlContext(), *_rank, domains, paths, _config.Root(), mode);
+        MPI::LocalStage(control, [&]
+                        {
+            for (auto id : _spatialBatch->LocalSlots())
+                DNDS_check_throw_info(checkpoints[id]->Time() == time && checkpoints[id]->Epoch().acceptedStep == uint64_t(step),
+                                      "domain checkpoint clock differs from its simulation manifest"); });
         if (internal && resume)
         {
-            internalCheckpoint.emplace(GetDomain(0).PrepareInternalCheckpoint(path, _config.Root()));
-            MPI::LocalStage(control, [&]
-                            { DNDS_check_throw_info(internalCheckpoint->TrialEpoch().acceptedStep == uint64_t(step),
-                                                    "internal checkpoint trial belongs to another accepted step"); });
+            // Only members read the trial on their file communicator.
+            // Admit the cursor on control, including ranks without a trial,
+            // before reserving any accepted-state writer.
+            Geom::Setup::PrepareGroups(control, _spatialBatch->LocalSlots(), [&](index id)
+                                       {
+                internalCheckpoint.emplace(domains[id]->PrepareInternalCheckpoint(path, _config.Root()));
+                DNDS_check_throw_info(internalCheckpoint->TrialEpoch().acceptedStep == uint64_t(step),
+                                      "internal checkpoint trial belongs to another accepted step"); }, "another rank rejected the internal checkpoint");
+            if (!_config.Time().steady)
+            {
+                // A saved step can be shorter than the configured step after
+                // a retry. Ranks outside the file group still drive the clock.
+                const real absent = std::numeric_limits<real>::infinity();
+                std::array<real, 2> limits{absent, absent};
+                if (internalCheckpoint)
+                    limits = {internalCheckpoint->TrialDt(), -internalCheckpoint->TrialDt()};
+                MPI::AllreduceInPlace<MPI::Reduction::Min>(limits, control.comm);
+                DNDS_check_throw_info(limits[0] == -limits[1] && limits[0] > 0 &&
+                                          std::isfinite(time + limits[0]) && time + limits[0] > time,
+                                      "invalid or inconsistent internal trial duration");
+                resumedTrialDt = limits[0];
+            }
         }
         std::unique_ptr<ConnectedPressureGauge> restoredGauge;
         if (_interfaces)
-        {
             restoredGauge = _pressureGauge->PrepareRestart(checkpoints, resume);
-            // Complete the restored donor halos on the domain communicator. The
-            // exchange is collective and must propagate failure directly.
-            std::vector<InterfaceDomainInput> ports;
-            MPI::LocalStage(control, [&]
-                            { ports.resize(_domains.size()); });
-            StateEpoch epoch;
-            epoch.acceptedStep = uint64_t(step);
-            const auto publish = [&](bool reconstructed)
-            {
-                LocalDomains(_placement, [&](index iDomain)
-                             {
-                    auto &domain = GetDomain(iDomain);
-                    auto &candidate = *checkpoints[iDomain];
-                    ports[iDomain] = {domain.PrepareCheckpointInterfaceDonor(candidate, reconstructed)}; });
-                _interfaces->Refresh(ports, time, epoch);
-                LocalDomains(_placement, [&](index iDomain)
-                             { if (const auto input = _interfaces->Inputs(iDomain)) GetDomain(iDomain).BindInterfaceInputs(*input); });
-            };
-            publish(false);
-            for (int sweep = 0; sweep < AcceptedTraceSweeps(); ++sweep)
-            {
-                ++epoch.couplingIteration;
-                publish(true);
-            }
-        }
         try
         {
+            if (_interfaces)
+                RestoreCheckpointDonors(checkpoints, time, uint64_t(step));
             // All reservation work is local, including reconstruction writers.
             // This one control preflight prevents any domain from publishing if
             // another domain cannot reserve, without catching collective I/O.
@@ -311,7 +427,7 @@ namespace DNDS::Cauchy
         }
         catch (...)
         {
-            MPI::AbortIfSolverFailure("Cauchy checkpoint reservation failed");
+            MPI::AbortIfSolverFailure("Cauchy checkpoint donor preparation or reservation failed");
             // Reserved writers cancel without changing their generations.
             checkpoints.clear();
             if (_interfaces)
@@ -327,8 +443,9 @@ namespace DNDS::Cauchy
         for (index iDomain = 0; iDomain < index(_domains.size()); ++iDomain)
             if (_domains[iDomain])
                 _domains[iDomain]->CommitCheckpoint(*checkpoints[iDomain]);
-        if (internalCheckpoint)
-            GetDomain(0).CommitInternalCheckpoint(*internalCheckpoint);
+        if (internal && resume)
+            Geom::Setup::PrepareGroups(control, _spatialBatch->LocalSlots(), [&](index id)
+                                       { domains[id]->CommitInternalCheckpoint(*internalCheckpoint); }, "another rank could not restore the internal checkpoint");
         if (_interfaces)
         {
             _interfaces->Commit();
@@ -338,11 +455,30 @@ namespace DNDS::Cauchy
         _step = uint64_t(step);
         _awaitingOversetRestart = _awaitingImmersedRestart = false;
         _restoredOutputController = std::move(outputController);
+        _resumedTrialDt = resumedTrialDt;
     }
     void Simulation::WriteVisualization(const std::string &prefix, int hdfDeflateLevel)
     {
-        AgreePath(MPIInfo(_placement.Control()), prefix);
-        LocalDomains(_placement, [&](index iDomain)
-                     { GetDomain(iDomain).WriteVisualization(prefix + (_domains.size() == 1 ? "" : "_domain" + std::to_string(iDomain)), hdfDeflateLevel); });
+        const MPIInfo control(_placement.Control());
+        CheckpointMetadata::AgreePath(control, prefix);
+        const int level = hdfDeflateLevel >= 0 && hdfDeflateLevel <= 9 ? hdfDeflateLevel : -1;
+        std::array<int, 2> levels{level, -level};
+        MPI::AllreduceInPlace<MPI::Reduction::Min>(levels, control.comm);
+        DNDS_check_throw_info(levels[0] >= 0 && levels[0] == -levels[1],
+                              "visualization needs the same compression level in [0,9] on every control rank");
+        const auto &members = _spatialBatch->LocalSlots();
+        std::vector<std::string> prefixes;
+        MPI::LocalStage(control, [&]
+                        {
+            prefixes.resize(_domains.size());
+            for (auto id : members)
+                prefixes[id] = prefix + (_domains.size() == 1 ? "" : "_domain" + std::to_string(id)); });
+
+        // Match scheduled output. Prepare all accepted endpoints before any
+        // file provider can block a later overlapping membership.
+        HistoryBatch::PrepareVisualization(*this);
+        OutputStaging staging;
+        auto images = HistoryBatch::CaptureVisualization(*this, hdfDeflateLevel, staging);
+        PreparedVisualization::WriteBatch(_placement, images, prefixes);
     }
 }

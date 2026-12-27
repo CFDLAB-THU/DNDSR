@@ -30,7 +30,7 @@ namespace
         const auto mesh = read.HostView();
         G::Elem::Element element{dim == 2 ? G::Elem::Quad4 : G::Elem::Hex8};
         for (I cell = 0; cell < mesh.ownedCells; ++cell)
-            if (fixture.geometry.active[size_t(cell)])
+            if (fixture.geometry.leafActive[size_t(cell)])
             {
                 const auto key = mesh.CellKey(cell);
                 REQUIRE(key.level == 2);
@@ -49,7 +49,7 @@ namespace
                                         { return grid(id)[size_t(axis)] == grid(face[0])[size_t(axis)]; }))
                             boxSide = 2 * axis + (grid(face[0])[size_t(axis)] != std::array<I, 3>{x, y, z}[size_t(axis)]);
                     REQUIRE(boxSide >= 0);
-                    const auto &expectedFaces = fixture.geometry.physical.cells[size_t(cell)];
+                    const auto &expectedFaces = fixture.geometry.leafPhysical.cells[size_t(cell)];
                     const auto expected = std::find_if(expectedFaces.begin(), expectedFaces.end(), [&](const auto &value)
                                                        { return value.side == boxSide; });
                     REQUIRE(expected != expectedFaces.end());

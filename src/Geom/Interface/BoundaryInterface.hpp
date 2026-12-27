@@ -125,6 +125,19 @@ namespace DNDS::Geom
                                                   std::optional<BoundaryPatch> donor, const Runtime::Array<real> &points,
                                                   const Runtime::Array<index> &queryIds, InterfaceRoutingMode mode = InterfaceRoutingMode::CoarseBoxes,
                                                   InterfaceSearchSettings settings = {});
+        struct Input
+        {
+            std::optional<BoundaryPatch> donor;
+            Runtime::Array<real> points;
+            Runtime::Array<index> queryIds;
+            InterfaceRoutingMode mode = InterfaceRoutingMode::CoarseBoxes;
+            InterfaceSearchSettings settings = {};
+        };
+        /// All coupling ranks supply the same ordered slots. Query IDs are
+        /// local to a slot and origin. Nonmembers supply no donor and empty
+        /// query arrays. Retain input order in the maps and within each map.
+        static std::vector<DistributedInterfacePointMap> MatchBatch(
+            const std::shared_ptr<Runtime::CommunicationContext> &coupling, std::vector<Input> inputs);
         void Validate() const;
         index Size() const;
         DistributedInterfaceMatch Get(index iQuery) const;

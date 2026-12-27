@@ -121,22 +121,17 @@ namespace DNDS::Cauchy::CUDA
                             normalized(iCell, i + n * j) = i == j ? 1 : 0;
             }
         }
-        struct SmallMatrix
+        template <int N>
+        struct SingularValues
         {
-            real values[49];
-            DNDS_DEVICE_CALLABLE real &operator()(int i, int j) { return values[i + 7 * j]; }
-            DNDS_DEVICE_CALLABLE real operator()(int i, int j) const { return values[i + 7 * j]; }
+            real values[N];
+            DNDS_DEVICE_CALLABLE real operator()(int k) const { return values[k]; }
         };
-        struct SingularRow
-        {
-            DiagonalRead values;
-            index row;
-            DNDS_DEVICE_CALLABLE real operator()(int k) const { return values(row, k); }
-        };
-        template <bool Refine>
+        template <int N, bool Refine>
         __global__ void Complete(DiagonalRead diagonal, DiagonalRead singular, DiagonalRead left, DiagonalRead right, DiagonalRead scales,
-                                 DiagonalInfo info, DiagonalWrite inverse, DiagonalStatus status, DiagonalModes truncated, int n, int steps, bool rowMajor)
+                                 DiagonalInfo info, DiagonalWrite inverse, DiagonalStatus status, DiagonalModes truncated, int steps, bool rowMajor)
         {
+            using SmallMatrix = Direct::SmallDenseMatrix<N>;
             for (index iCell = index(blockIdx.x) * blockDim.x + threadIdx.x; iCell < inverse.RowCount(); iCell += index(gridDim.x) * blockDim.x)
             {
                 truncated(iCell, 0) = 0;
@@ -147,11 +142,13 @@ namespace DNDS::Cauchy::CUDA
                     status(iCell, 0) = NumericalStatus{NumericalError::NoConvergence, info(iCell, 0), iCell};
                     continue;
                 }
+                SingularValues<N> sigma;
                 real maximum = 0;
                 bool valid = true;
-                for (int k = 0; k < n; ++k)
+                for (int k = 0; k < N; ++k)
                 {
                     const real value = singular(iCell, k);
+                    sigma.values[k] = value;
                     valid = valid && isfinite(value) && value >= 0;
                     maximum = fmax(maximum, value);
                 }
@@ -161,45 +158,66 @@ namespace DNDS::Cauchy::CUDA
                     continue;
                 }
                 const real cutoff = std::numeric_limits<real>::epsilon() * maximum;
-                for (int k = 0; k < n; ++k)
-                    truncated(iCell, 0) += singular(iCell, k) <= cutoff;
-                for (int j = 0; j < n; ++j)
-                    for (int i = 0; i < n; ++i)
+                int discarded = 0;
+                for (int k = 0; k < N; ++k)
+                    discarded += sigma.values[k] <= cutoff;
+                truncated(iCell, 0) = discarded;
+                // Stage each factor once. Every inverse column reuses V,
+                // and a filtered correction needs both original factors.
+                SmallMatrix u, v, x;
+                for (int k = 0; k < N; ++k)
+                    for (int i = 0; i < N; ++i)
                     {
-                        real value = 0;
-                        for (int k = 0; k < n; ++k)
-                            if (singular(iCell, k) > cutoff)
-                                value += right(iCell, i + n * k) * (left(iCell, j + n * k) / singular(iCell, k));
-                        if constexpr (!Refine)
-                            value *= scales(iCell, j);
-                        valid = valid && isfinite(value);
-                        inverse(iCell, Entry(i, j, n, rowMajor)) = value;
+                        u(i, k) = left(iCell, i + N * k);
+                        v(i, k) = right(iCell, i + N * k);
                     }
+                for (int j = 0; j < N; ++j)
+                {
+                    // Form V * diag(1/sigma) * U^T in the original k order.
+                    // Share one quotient across all entries in this column.
+                    real column[N]{};
+                    for (int k = 0; k < N; ++k)
+                        if (sigma.values[k] > cutoff)
+                        {
+                            const real weight = u(j, k) / sigma.values[k];
+                            for (int i = 0; i < N; ++i)
+                                column[i] += v(i, k) * weight;
+                        }
+                    for (int i = 0; i < N; ++i)
+                    {
+                        const real value = column[i];
+                        if constexpr (Refine)
+                        {
+                            x(i, j) = value;
+                            valid = valid && isfinite(value);
+                        }
+                        else
+                        {
+                            const real scaled = value * scales(iCell, j);
+                            inverse(iCell, Entry(i, j, N, rowMajor)) = scaled;
+                            valid = valid && isfinite(scaled);
+                        }
+                    }
+                }
                 if constexpr (Refine)
                 {
-                    // Separate specialization keeps refinement scratch out of
-                    // the default kernel. Rebuild B from the original block:
-                    // cuSOLVER overwrites its input workspace during SVD.
                     if (valid)
                     {
-                        SmallMatrix a, u, v, x, c, z, residual, trial;
-                        for (int i = 0; i < n; ++i)
-                            for (int j = 0; j < n; ++j)
-                            {
-                                a(i, j) = diagonal(iCell, Entry(i, j, n, rowMajor)) * scales(iCell, i);
-                                u(i, j) = left(iCell, i + n * j);
-                                v(i, j) = right(iCell, i + n * j);
-                                x(i, j) = inverse(iCell, Entry(i, j, n, rowMajor));
-                            }
-                        Direct::RefineSVDInverse(a, u, v, SingularRow{singular, iCell}, x, c, z, residual, trial, n, steps);
-                        for (int i = 0; i < n; ++i)
-                            for (int j = 0; j < n; ++j)
-                            {
-                                const real value = x(i, j) * scales(iCell, j);
-                                valid = valid && isfinite(value);
-                                inverse(iCell, Entry(i, j, n, rowMajor)) = value;
-                            }
+                        SmallMatrix a, c, z, residual, trial;
+                        for (int i = 0; i < N; ++i)
+                            for (int j = 0; j < N; ++j)
+                                a(i, j) = diagonal(iCell, Entry(i, j, N, rowMajor)) * scales(iCell, i);
+                        Direct::RefineSVDInverse(a, u, v, sigma, x, c, z, residual, trial, N, steps);
                     }
+                    // Publish only once. A rejected correction leaves x intact.
+                    const bool applyScale = valid;
+                    for (int i = 0; i < N; ++i)
+                        for (int j = 0; j < N; ++j)
+                        {
+                            const real value = applyScale ? x(i, j) * scales(iCell, j) : x(i, j);
+                            valid = valid && isfinite(value);
+                            inverse(iCell, Entry(i, j, N, rowMajor)) = value;
+                        }
                 }
                 if (!valid)
                     status(iCell, 0) = NumericalStatus{NumericalError::InvalidState, 3, iCell};
@@ -234,6 +252,20 @@ namespace DNDS::Cauchy::CUDA
             DNDS_check_throw_info(context.device.space == R::MemorySpace::CUDA && n >= 4 && n <= 7,
                                   "CUDA inverse requires CUDA and 4 through 7 components");
         }
+        // CheckContext has already validated the supported block widths.
+        template <class Launch>
+        void DispatchBlockWidth(int n, Launch launch)
+        {
+            if (n == 4)
+                launch(std::integral_constant<int, 4>{});
+            else if (n == 5)
+                launch(std::integral_constant<int, 5>{});
+            else if (n == 6)
+                launch(std::integral_constant<int, 6>{});
+            else
+                launch(std::integral_constant<int, 7>{});
+        }
+
         void CheckLaunch() { DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "CUDA diagonal inverse kernel launch failed"); }
     }
     void InvertSmallBlocks(R::ExecutionContext context, DiagonalRead diagonal,
@@ -263,14 +295,8 @@ namespace DNDS::Cauchy::CUDA
             };
             const auto dispatch = [&](auto refine)
             {
-                if (n == 4)
-                    launch(std::integral_constant<int, 4>{}, refine);
-                else if (n == 5)
-                    launch(std::integral_constant<int, 5>{}, refine);
-                else if (n == 6)
-                    launch(std::integral_constant<int, 6>{}, refine);
-                else
-                    launch(std::integral_constant<int, 7>{}, refine);
+                DispatchBlockWidth(n, [&](auto size)
+                                   { launch(size, refine); });
             };
             if (refinementSteps)
                 dispatch(std::true_type{});
@@ -314,13 +340,19 @@ namespace DNDS::Cauchy::CUDA
         Table(truncated, context.device, rows, 1);
         DNDS_check_throw_info(!rows || (inverse.data != diagonal.data && inverse.data != singular.data && inverse.data != left.data && inverse.data != right.data && inverse.data != scales.data),
                               "CUDA SVD inverse aliases an input");
-        R::CheckKernelArgumentBudget<DiagonalRead, DiagonalRead, DiagonalRead, DiagonalRead, DiagonalRead, DiagonalInfo, DiagonalWrite, DiagonalStatus, DiagonalModes, int, int, bool>();
+        R::CheckKernelArgumentBudget<DiagonalRead, DiagonalRead, DiagonalRead, DiagonalRead, DiagonalRead, DiagonalInfo, DiagonalWrite, DiagonalStatus, DiagonalModes, int, bool>();
         if (!rows)
             return;
-        if (refinementSteps)
-            Complete<true><<<Blocks(rows), 128, 0, ::DNDS::Runtime::CUDAStream(context)>>>(diagonal, singular, left, right, scales, info, inverse, status, truncated, n, refinementSteps, rowMajor);
-        else
-            Complete<false><<<Blocks(rows), 128, 0, ::DNDS::Runtime::CUDAStream(context)>>>(diagonal, singular, left, right, scales, info, inverse, status, truncated, n, 0, rowMajor);
+        const auto stream = ::DNDS::Runtime::CUDAStream(context);
+        const auto launch = [&](auto size)
+        {
+            constexpr int N = decltype(size)::value;
+            if (refinementSteps)
+                Complete<N, true><<<Blocks(rows), 128, 0, stream>>>(diagonal, singular, left, right, scales, info, inverse, status, truncated, refinementSteps, rowMajor);
+            else
+                Complete<N, false><<<Blocks(rows), 128, 0, stream>>>(diagonal, singular, left, right, scales, info, inverse, status, truncated, 0, rowMajor);
+        };
+        DispatchBlockWidth(n, launch);
         CheckLaunch();
     }
     void InvertDiagonalEntries(R::ExecutionContext context, DiagonalRead diagonal, DiagonalWrite inverse, DiagonalStatus status, int n)

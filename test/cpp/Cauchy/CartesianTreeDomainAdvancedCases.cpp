@@ -92,7 +92,8 @@ namespace
     X::Matrix PhysicalRows(const C::Domain &domain, int width)
     {
         const auto values = X::Read(domain.Dofs().CoupledField().Owned());
-        const auto centers = X::Centers(domain.Discretization());
+        const auto &fv = domain.Discretization();
+        const auto centers = fv.PreparedGeometry().IsCartesian() ? G::CompactCenters(fv) : X::Centers(fv);
         X::Matrix local = X::Matrix::Zero(width * width, values.cols());
         std::vector<int> counts(size_t(width * width), 0);
         for (I row = 0; row < values.rows(); ++row)
@@ -109,14 +110,50 @@ namespace
         }
         MPI_Allreduce(MPI_IN_PLACE, counts.data(), int(counts.size()), MPI_INT, MPI_SUM, MPI_COMM_WORLD);
         MPI_Allreduce(MPI_IN_PLACE, local.data(), int(local.size()), MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-        for (int count : counts)
-            CHECK(count == 1);
+        if (fv.PreparedGeometry().IsCartesian())
+        {
+            // Independently enumerate all physical leaves and their solid
+            // records. Each box must exist once; only active boxes have DOFs.
+            std::vector<int> leafCounts(size_t(width * width), 0), activeCounts(size_t(width * width), 0);
+            const auto read = fv.PreparedGeometry().MeshFacade().AcquireRead();
+            const auto mesh = read.HostView();
+            fv.PreparedGeometry().VisitSource([&](const auto &source)
+                                              {
+                if constexpr (!std::is_same_v<std::decay_t<decltype(source)>, DNDS::ssp<DNDS::Geom::UnstructuredMesh>>)
+                {
+                    const auto solid = source.solid.AcquireRead();
+                    for (I leaf = 0; leaf < source.space.Cells().NumOwned(); ++leaf)
+                    {
+                        const DNDS::Geom::Elem::Quadrature rule(DNDS::Geom::Elem::Element{mesh.CellType(leaf)}, 1);
+                        const auto point = mesh.CellMap(leaf, std::get<0>(rule.GetQuadraturePointInfo(0))).point;
+                        const int x = int(std::floor(point[0] * width)), y = int(std::floor(point[1] * width));
+                        REQUIRE(x >= 0);
+                        REQUIRE(x < width);
+                        REQUIRE(y >= 0);
+                        REQUIRE(y < width);
+                        const size_t index = size_t(x + width * y);
+                        ++leafCounts[index];
+                        activeCounts[index] += solid.HostView().IsActive(leaf);
+                    }
+                } });
+            MPI_Allreduce(MPI_IN_PLACE, leafCounts.data(), int(leafCounts.size()), MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+            MPI_Allreduce(MPI_IN_PLACE, activeCounts.data(), int(activeCounts.size()), MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+            for (size_t i = 0; i < counts.size(); ++i)
+            {
+                CHECK(leafCounts[i] == 1);
+                CHECK(counts[i] == activeCounts[i]);
+            }
+        }
+        else
+            for (int count : counts)
+                CHECK(count == 1);
         return local;
     }
     void SeedPeriodic(C::Domain &domain, bool acm)
     {
         auto values = X::Read(domain.Dofs().CoupledField().Owned());
-        const auto centers = X::Centers(domain.Discretization());
+        const auto &fv = domain.Discretization();
+        const auto centers = fv.PreparedGeometry().IsCartesian() ? G::CompactCenters(fv) : X::Centers(fv);
         const double pi = std::acos(-1.);
         for (I row = 0; row < values.rows(); ++row)
         {

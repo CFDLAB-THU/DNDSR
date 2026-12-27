@@ -14,8 +14,9 @@ namespace DNDS::CFV::Detail
                 if (!CharacteristicPairValid(transform.forward, transform.inverse, iFace, transform.count))
                     atomicExch(&status(0, 0), 1);
         }
+        template <size_t Width>
         __global__ void ValidateCartesianCharacteristics(DeviceCharacteristicView transform,
-                                                         CartesianCharacteristicFacesView selection, R::ArrayView<int> status)
+                                                         CartesianCharacteristicFacesView<Width> selection, R::ArrayView<int> status)
         {
             for (index cell = index(blockIdx.x) * blockDim.x + threadIdx.x; cell < selection.faces.RowCount(); cell += index(gridDim.x) * blockDim.x)
                 if (selection.FirstInvalidFace(transform, cell) != UnInitIndex)
@@ -39,8 +40,9 @@ namespace DNDS::CFV::Detail
                                   ::DNDS::Runtime::CUDAStream(context)>>>(transform, status);
         DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "queued characteristic validation launch failed");
     }
+    template <size_t Width>
     void LaunchValidateCharacteristics(R::ExecutionContext context, DeviceCharacteristicView transform,
-                                       CartesianCharacteristicFacesView selection, R::ArrayView<int> status)
+                                       CartesianCharacteristicFacesView<Width> selection, R::ArrayView<int> status)
     {
         DNDS_check_throw_info(context.device.space == R::MemorySpace::CUDA, "queued characteristic validation requires CUDA");
         if (!transform.count)
@@ -51,11 +53,13 @@ namespace DNDS::CFV::Detail
                                   transform.forward.Width() == transform.count * transform.count &&
                                   transform.inverse.Width() == transform.forward.Width() && status.RowCount() == 1 && status.Width() == 1,
                               "queued Cartesian characteristic validation shape mismatch");
-        R::CheckKernelArgumentBudget<DeviceCharacteristicView, CartesianCharacteristicFacesView, R::ArrayView<int>>();
+        R::CheckKernelArgumentBudget<DeviceCharacteristicView, CartesianCharacteristicFacesView<Width>, R::ArrayView<int>>();
         if (!selection.faces.RowCount())
             return;
         ValidateCartesianCharacteristics<<<unsigned(std::min<index>(256, (selection.faces.RowCount() + 127) / 128)), 128, 0,
                                            R::CUDAStream(context)>>>(transform, selection, status);
         DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "queued Cartesian characteristic validation launch failed");
     }
+    template void LaunchValidateCharacteristics(R::ExecutionContext, DeviceCharacteristicView, CartesianCharacteristicFacesView<2>, R::ArrayView<int>);
+    template void LaunchValidateCharacteristics(R::ExecutionContext, DeviceCharacteristicView, CartesianCharacteristicFacesView<3>, R::ArrayView<int>);
 }

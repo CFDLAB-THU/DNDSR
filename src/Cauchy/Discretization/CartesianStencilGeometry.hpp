@@ -11,20 +11,18 @@ namespace DNDS::Cauchy
     {
         CFV::CartesianNumericalTopologyView<dim> numerical;
         void ValidateDevice(Runtime::Device device) const { numerical.ValidateDevice(device); }
-        DNDS_DEVICE_CALLABLE bool IsActive(index cell) const { return numerical.IsActive(cell); }
-        DNDS_DEVICE_CALLABLE auto CellFaces(index cell) const { return numerical.Faces(cell); }
-        DNDS_DEVICE_CALLABLE auto RawFaceCells(index face) const { return numerical.mesh.FaceCells(face); }
-        DNDS_DEVICE_CALLABLE std::array<index, 2> FaceCells(index face) const
+        DNDS_HD_INLINE bool IsActive(index cell) const { return numerical.IsActive(cell); }
+        DNDS_HD_INLINE auto CellFaces(index cell) const { return numerical.Faces(cell); }
+        DNDS_HD_INLINE auto RawFaceCells(index face) const { return numerical.mesh.FaceCells(face); }
+        DNDS_HD_INLINE std::array<index, 2> FaceCells(index face) const
         {
-            const auto raw = RawFaceCells(face);
-            return {raw[0] == UnInitIndex || !IsActive(raw[0]) ? UnInitIndex : raw[0],
-                    raw[1] == UnInitIndex || !IsActive(raw[1]) ? UnInitIndex : raw[1]};
+            return numerical.FaceCells(face);
         }
-        DNDS_DEVICE_CALLABLE auto Incidence(index cell, rowsize slot) const { return numerical.FaceInfo(cell, slot); }
-        DNDS_DEVICE_CALLABLE index CellFaceOther(index cell, index face, rowsize slot) const { return numerical.Other(cell, face, slot); }
-        DNDS_DEVICE_CALLABLE bool CellIsFaceBack(index cell, index face, rowsize slot) const { return numerical.Back(cell, face, slot); }
-        DNDS_DEVICE_CALLABLE int GetFaceZone(index face) const { return numerical.mesh.Incidence().GetFaceZone(face); }
-        DNDS_DEVICE_CALLABLE bool IsPeriodic() const { return numerical.mesh.periodic.Mask() != 0; }
+        DNDS_HD_INLINE auto Incidence(index cell, rowsize slot) const { return numerical.FaceInfo(cell, slot); }
+        DNDS_HD_INLINE index CellFaceOther(index cell, index face, rowsize slot) const { return numerical.Other(cell, face, slot); }
+        DNDS_HD_INLINE bool CellIsFaceBack(index cell, index face, rowsize slot) const { return numerical.Back(cell, face, slot); }
+        DNDS_HD_INLINE int GetFaceZone(index face) const { return numerical.mesh.GetFaceZone(face); }
+        DNDS_HD_INLINE bool IsPeriodic() const { return numerical.mesh.periodic.Mask() != 0; }
     };
 
     template <int dim>
@@ -34,28 +32,35 @@ namespace DNDS::Cauchy
         CFV::CartesianPeriodicFrame<dim> periodic;
         real worldExtentFactor = 1;
         void ValidateDevice(Runtime::Device device) const { geometry.ValidateDevice(device); }
-        DNDS_DEVICE_CALLABLE const CFV::CartesianFiniteVolumeView<dim> &Geometry() const { return geometry; }
-        DNDS_DEVICE_CALLABLE auto NumericalTopology() const { return geometry.NumericalTopology(); }
-        DNDS_DEVICE_CALLABLE bool IsActive(index cell) const { return geometry.IsActive(cell); }
-        DNDS_DEVICE_CALLABLE index NumCellProc() const { return geometry.NumCellProc(); }
-        DNDS_DEVICE_CALLABLE real GetCellVol(index cell) const { return geometry.GetCellVol(cell); }
-        DNDS_DEVICE_CALLABLE Geom::tPoint GetCellCent(index cell) const { return geometry.GetCellCent(cell); }
-        DNDS_DEVICE_CALLABLE Geom::tPoint GetCellBary(index cell) const { return geometry.GetCellBary(cell); }
-        DNDS_DEVICE_CALLABLE real GetCellScale(index cell) const { return geometry.GetCellScale(cell); }
-        DNDS_DEVICE_CALLABLE real GetCellMaxLenScale(index cell) const { return worldExtentFactor * geometry.GetCellMaxLenScale(cell); }
-        DNDS_DEVICE_CALLABLE index FaceQuadratureBegin(index face) const { return geometry.FaceQuadratureBegin(face); }
-        DNDS_DEVICE_CALLABLE index FaceQuadratureEnd(index face) const { return geometry.FaceQuadratureEnd(face); }
-        DNDS_DEVICE_CALLABLE Geom::tPoint GetFacePoint(index point) const { return geometry.GetFacePoint(point); }
-        DNDS_DEVICE_CALLABLE Geom::tPoint GetFaceNorm(index point) const { return geometry.GetFaceNorm(point); }
-        DNDS_DEVICE_CALLABLE real GetFaceWeight(index point) const { return geometry.GetFaceWeight(point); }
-        DNDS_DEVICE_CALLABLE Geom::tPoint GetFaceCent(index face) const { return geometry.GetFaceCent(face); }
-        DNDS_DEVICE_CALLABLE Geom::tPoint GetFaceMeanNorm(index face) const { return geometry.GetFaceMeanNorm(face); }
-        DNDS_DEVICE_CALLABLE real GetFaceArea(index face) const { return geometry.GetFaceArea(face); }
-        DNDS_DEVICE_CALLABLE real GetFacePenaltyDistance(index face, index point) const { return geometry.GetFacePenaltyDistance(face, point); }
-        DNDS_DEVICE_CALLABLE index CellQuadratureBegin(index cell) const { return geometry.CellQuadratureBegin(cell); }
-        DNDS_DEVICE_CALLABLE index CellQuadratureEnd(index cell) const { return geometry.CellQuadratureEnd(cell); }
-        DNDS_DEVICE_CALLABLE Geom::tPoint GetCellPoint(index point) const { return geometry.GetCellPoint(point); }
-        DNDS_DEVICE_CALLABLE real GetCellWeight(index point) const { return geometry.GetCellWeight(point); }
+        DNDS_HD_INLINE const CFV::CartesianFiniteVolumeView<dim> &Geometry() const { return geometry; }
+        DNDS_HD_INLINE auto NumericalTopology() const { return geometry.NumericalTopology(); }
+        DNDS_HD_INLINE bool IsActive(index cell) const { return geometry.IsActive(cell); }
+        DNDS_HD_INLINE index NumCellProc() const { return geometry.NumCellProc(); }
+        DNDS_HD_INLINE real GetCellVol(index cell) const { return geometry.GetCellVol(cell); }
+        DNDS_HD_INLINE Geom::tPoint GetCellCent(index cell) const { return geometry.GetCellCent(cell); }
+        DNDS_HD_INLINE Geom::tPoint GetCellBary(index cell) const { return geometry.GetCellBary(cell); }
+        DNDS_HD_INLINE real GetCellScale(index cell) const { return geometry.GetCellScale(cell); }
+        DNDS_HD_INLINE real GetCellMaxLenScale(index cell) const { return worldExtentFactor * geometry.GetCellMaxLenScale(cell); }
+        DNDS_HD_INLINE Geom::tPoint FaceDisplacement(index cell, index face, int side) const
+        {
+            return CFV::CartesianFaceDisplacement<dim>(geometry.mesh, cell, face, unsigned(side), geometry.Axisymmetric());
+        }
+        DNDS_HD_INLINE index FaceQuadratureBegin(index face) const { return geometry.FaceQuadratureBegin(face); }
+        DNDS_HD_INLINE index FaceQuadratureEnd(index face) const { return geometry.FaceQuadratureEnd(face); }
+        DNDS_HD_INLINE Geom::tPoint GetFacePoint(index face, index point) const { return geometry.GetFacePoint(face, point); }
+        DNDS_HD_INLINE Geom::tPoint GetFaceNorm(index face, index) const { return geometry.GetFaceMeanNorm(face); }
+        DNDS_HD_INLINE real GetFaceWeight(index face, index point) const { return geometry.GetFaceWeight(face, point); }
+        DNDS_HD_INLINE Geom::tPoint GetFacePoint(index point) const { return geometry.GetFacePoint(point); }
+        DNDS_HD_INLINE Geom::tPoint GetFaceNorm(index point) const { return geometry.GetFaceNorm(point); }
+        DNDS_HD_INLINE real GetFaceWeight(index point) const { return geometry.GetFaceWeight(point); }
+        DNDS_HD_INLINE Geom::tPoint GetFaceCent(index face) const { return geometry.GetFaceCent(face); }
+        DNDS_HD_INLINE Geom::tPoint GetFaceMeanNorm(index face) const { return geometry.GetFaceMeanNorm(face); }
+        DNDS_HD_INLINE real GetFaceArea(index face) const { return geometry.GetFaceArea(face); }
+        DNDS_HD_INLINE real GetFacePenaltyDistance(index face, index point) const { return geometry.GetFacePenaltyDistance(face, point); }
+        DNDS_HD_INLINE index CellQuadratureBegin(index cell) const { return geometry.CellQuadratureBegin(cell); }
+        DNDS_HD_INLINE index CellQuadratureEnd(index cell) const { return geometry.CellQuadratureEnd(cell); }
+        DNDS_HD_INLINE Geom::tPoint GetCellPoint(index point) const { return geometry.GetCellPoint(point); }
+        DNDS_HD_INLINE real GetCellWeight(index point) const { return geometry.GetCellWeight(point); }
         static CartesianStencilMetricView From(const CFV::CartesianFiniteVolumeView<dim> &view)
         {
             CartesianStencilMetricView result;

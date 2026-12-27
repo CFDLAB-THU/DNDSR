@@ -1,6 +1,7 @@
 #include "Cauchy/Bindings/Operators_bind.hpp"
 #include "Cauchy/Bindings/OperatorsBindInternal.hpp"
 #include "Cauchy/Core/Domain.hpp"
+#include "Cauchy/State/EquationDofAlgebra.hpp"
 #include "Cauchy/Implicit/LinearSolver.hpp"
 #include "Cauchy/Multigrid/PolynomialMultigrid.hpp"
 #include "DNDS/Runtime/Interop/Array_bind.hpp"
@@ -52,6 +53,12 @@ namespace DNDS::Cauchy::Bindings
         {
             auto writable = sourceDerivative ? std::optional(sourceDerivative->AsArray<real>()) : std::nullopt;
             py::gil_scoped_release release;
+            // Reject aliased Python handles collectively before entering
+            // the solver's optional fatal transfer preflight.
+            MPI::LocalStage(MPIInfo(op.fv.Metrics().Communicator()), [&]
+            {
+                EquationDofOperations::RequireDistinct(u, r);
+            });
             op.fv.Evaluate(u, r, *w.reconstruction, *w.value, e, s, t,
                            writable ? OptionalRef<R::Array<real>>(*writable) : OptionalRef<R::Array<real>>{});
         },

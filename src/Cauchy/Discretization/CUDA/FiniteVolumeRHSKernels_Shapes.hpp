@@ -17,5 +17,20 @@ namespace DNDS::Cauchy::CUDA::Detail
         RHSIndices selected;
         RHSFacePackageView packages;
         unsigned segmentBlocks = 0;
+
+        // Normalize the selected reconstruction on the host. Taking the
+        // address of mutable by-value controls in the face kernel would
+        // materialize a private copy in every CUDA thread.
+        RHSKernelControls ThreadControls(ReconstructionForm form) const
+        {
+            auto result = controls;
+            if (form != ReconstructionForm::Generic)
+            {
+                result.direct = form != ReconstructionForm::Modal;
+                result.linear = form == ReconstructionForm::DirectGradient;
+                result.firstOrder = form == ReconstructionForm::MeanOnly;
+            }
+            return result;
+        }
     };
 }

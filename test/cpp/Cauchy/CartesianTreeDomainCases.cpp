@@ -1,4 +1,5 @@
 #include "CartesianTreeCellFixture.hpp"
+#include "CartesianGeometryCases.hpp"
 #include "Cauchy/Core/Domain.hpp"
 #include "Cauchy/Core/Simulation.hpp"
 #include "Cauchy/Input/StateInput.hpp"
@@ -14,6 +15,7 @@
 namespace
 {
     namespace X = CartesianTreeCellTest;
+    namespace G = CartesianGeometryTest;
     namespace C = DNDS::Cauchy;
     namespace T = DNDS::Geom::Cartesian;
     namespace D = DNDS::Geom::DyadicTree;
@@ -130,9 +132,16 @@ namespace
                 time.method = acm ? "bdf2" : "ssprk3";
                 C::Domain domain("cartesian", C::PreparedDomainGeometry(fixture.space, fixture.mask), settings, time);
                 auto means = X::Read(domain.Dofs().CoupledField().Owned());
+                const auto &numbering = domain.Discretization().PreparedGeometry().CartesianNumbering();
+                CHECK(means.rows() == X::ActiveCount(fixture.geometry));
                 for (I cell = 0; cell < means.rows(); ++cell)
-                    if (!fixture.geometry.active[size_t(cell)])
-                        means.row(cell).setConstant(X::Poison);
+                {
+                    const I leaf = numbering.CellToLeaf(cell);
+                    CHECK(fixture.geometry.active[size_t(leaf)]);
+                    CHECK(numbering.LeafToCell(leaf) == cell);
+                }
+                for (I leaf = 0; leaf < fixture.geometry.physical.owned; ++leaf)
+                    CHECK((numbering.LeafToCell(leaf) != DNDS::UnInitIndex) == bool(fixture.geometry.active[size_t(leaf)]));
                 X::Upload(domain.Dofs().CoupledField().Owned(), means, {domain.Discretization().Device(), nullptr});
                 CHECK(domain.StableStep(.2) > 0);
                 if (acm)
@@ -146,16 +155,11 @@ namespace
                 CHECK(stats.cellNames.at(1) == (acm ? "mean_u" : "favre_u"));
                 const auto cells = stats.cells.Read();
                 for (I cell = 0; cell < means.rows(); ++cell)
-                    if (fixture.geometry.active[size_t(cell)])
-                        CHECK(cells.View()(cell, 1) == doctest::Approx(acm ? means(cell, 0) : means(cell, 1) / means(cell, 0)).scale(1));
-                    else
-                        CHECK(std::isnan(cells.View()(cell, 1)));
-                X::CheckHoleCopy(fixture.geometry, domain.Dofs().CoupledField().Owned(), means);
+                    CHECK(cells.View()(cell, 1) == doctest::Approx(acm ? means(cell, 0) : means(cell, 1) / means(cell, 0)).scale(1));
                 const auto after = X::Read(domain.Dofs().CoupledField().Owned());
                 for (I cell = 0; cell < after.rows(); ++cell)
-                    if (fixture.geometry.active[size_t(cell)])
-                        for (I col = 0; col < after.cols(); ++col)
-                            CHECK(after(cell, col) == doctest::Approx(means(cell, col)).epsilon(3e-11).scale(1));
+                    for (I col = 0; col < after.cols(); ++col)
+                        CHECK(after(cell, col) == doctest::Approx(means(cell, col)).epsilon(3e-11).scale(1));
             }
         }
     }
@@ -176,16 +180,13 @@ namespace
             time.method = "bdf2";
             C::Domain direct("restart", C::PreparedDomainGeometry(fixture.space, fixture.mask), settings, time);
             auto values = X::Read(direct.Dofs().CoupledField().Owned());
-            const auto centers = X::Centers(direct.Discretization());
+            const auto centers = G::CompactCenters(direct.Discretization());
             for (I row = 0; row < values.rows(); ++row)
-                if (fixture.geometry.active[size_t(row)])
-                {
-                    // A nonconstant, zero-velocity pressure wave exercises
-                    // accepted BDF history rather than only file roundtrip.
-                    values.row(row) = X::State(centers[size_t(row)], acm, 0, false, true).transpose();
-                }
-                else
-                    values.row(row).setConstant(X::Poison);
+            {
+                // A nonconstant, zero-velocity pressure wave exercises
+                // accepted BDF history rather than only file roundtrip.
+                values.row(row) = X::State(centers[size_t(row)], acm, 0, false, true).transpose();
+            }
             X::Upload(direct.Dofs().CoupledField().Owned(), values, {direct.Discretization().Device(), nullptr});
             REQUIRE(direct.Advance(.00001).accepted);
             REQUIRE(direct.Advance(.000015).accepted);
@@ -238,7 +239,7 @@ namespace
     }
 }
 
-TEST_CASE("Cartesian Domain admits empty local ranks and holds poisoned holes through accepted time steps")
+TEST_CASE("Cartesian Domain admits empty local ranks and stores only active cells through accepted time steps")
 {
     StaticDomain<2>();
     StaticDomain<3>();
@@ -281,14 +282,14 @@ TEST_CASE("Cartesian checkpoint identity ignores SFC ownership order but binds l
     CHECK(hashA == hashB);
     const auto path = ArchivePath("cartesian-sfc-restart-");
     auto values = X::Read(a.Dofs().CoupledField().Owned());
-    const auto centers = X::Centers(a.Discretization());
+    const auto centers = G::CompactCenters(a.Discretization());
     for (I row = 0; row < values.rows(); ++row)
         values.row(row) = X::State(centers[size_t(row)], false, 1).transpose();
     X::Upload(a.Dofs().CoupledField().Owned(), values, {a.Discretization().Device(), nullptr});
     a.WriteCheckpoint(path, C::Json::object());
     b.ReadCheckpoint(path, C::Json::object());
     const auto restored = X::Read(b.Dofs().CoupledField().Owned());
-    const auto targetCenters = X::Centers(b.Discretization());
+    const auto targetCenters = G::CompactCenters(b.Discretization());
     for (I row = 0; row < restored.rows(); ++row)
     {
         const Eigen::VectorXd expected = X::State(targetCenters[size_t(row)], false, 1);

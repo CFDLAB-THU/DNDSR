@@ -100,7 +100,7 @@ namespace DNDS::Cauchy
                 { Algebra::ApplyHostRows(Algebra::PointwiseOperation::Copy, y, x, EquationBlockedView<const real>{}); }, target, source);
             else
                 Algebra::ApplyRowViews(context, Algebra::PointwiseOperation::Copy, wholeOutput.DynamicView(), wholeInput.DynamicView()); });
-        engine.Synchronize();
+        stream.Record().WaitHost();
         const auto completed = R::Completion::FromExternalCompletion(stream.Context());
         write.Complete(completed);
         read.Complete(completed);
