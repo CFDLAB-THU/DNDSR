@@ -95,12 +95,23 @@ def check_group_callbacks(args, commands):
     return int(bool(effects))
 
 
-def check_phase_order(lines, providers, joins):
-    """Require the specified direct calls in every visible definition, including overloads."""
+def check_phase_order(lines, providers, joins, *, in_flight=None):
+    """Check ordered calls and reject extra waits while independent work is pending.
+
+    Each guarded start maps to (end, permitted blocking providers). An end
+    of None protects the rest of a submitter that returns outstanding work.
+    PHASE-WAIT follows helpers across the parsed translation units. An
+    individual start can itself contain admission checks before posting.
+    """
+    in_flight = in_flight or {}
+    for name, windows in in_flight.items():
+        if name not in providers or not windows.keys() <= set(providers[name][1]):
+            raise ValueError(f'unknown guarded phase or start in {name}')
     seen = set()
     owner = None
     calls = []
-    for line in lines:
+    pending = None
+    for i, line in enumerate(lines):
         if line.startswith('PHASE-UNMATCHED '):
             raise ValueError(line)
         if line.startswith(('PHASE-OWNER ', 'PHASE-SUMMARY ')):
@@ -108,8 +119,11 @@ def check_phase_order(lines, providers, joins):
                 expected = providers[owner][1]
                 if calls != expected:
                     raise ValueError(f'missing or reordered calls for {owner}: {calls}, expected {expected}')
+                if pending and pending[0] is not None:
+                    raise ValueError(f'missing completion in {owner}: {pending[0]}')
                 seen.add(owner)
                 owner = None
+                pending = None
             if line.startswith('PHASE-SUMMARY '):
                 break
             _, site, owner = line.split(' ', 2)
@@ -119,9 +133,20 @@ def check_phase_order(lines, providers, joins):
                 raise ValueError(f'wrong definition for {owner} at {site}')
             calls = []
         elif owner is not None and line.startswith('PHASE-CALL '):
-            target = line.split(' ', 2)[2]
+            _, site, target = line.split(' ', 2)
             if target in providers[owner][1] or target in joins:
                 calls.append(target)
+            if pending and target == pending[0]:
+                pending = None
+            # reportPhases emits any wait witness immediately after the
+            # call. Calls sharing a macro expansion can have the same site.
+            if pending and target not in pending[1] and i + 1 < len(lines) and lines[i + 1].startswith('PHASE-WAIT '):
+                raise ValueError(f'unexpected wait through {target} in {owner} at {site}')
+            guard = in_flight.get(owner, {}).get(target)
+            if guard:
+                if pending:
+                    raise ValueError(f'invalid submission interval in {owner}: {target}')
+                pending = guard
     else:
         raise ValueError('missing phase summary')
     if seen != providers.keys():
@@ -249,7 +274,26 @@ def check_migrations(args, commands):
     # expected sequence has no completion at all.
     joins = {keys + 'Wait', payload + 'Wait', placement + 'WaitCounts', placement + 'WaitPayload',
              'DNDS::Runtime::TransferOperation::Wait', 'MPI_Wait', 'MPI_Waitall'}
-    check_phase_order(lines, providers, joins)
+    # The foreground batch may communicate while the independent BG
+    # payload is outstanding. Its two Publish sites wrap the alternative
+    # PrepareBatch calls. Check each submission helper up to its return.
+    in_flight = {
+        g + 'Cartesian::PrepareRecuts': {
+            tree + 'SubmitLeaves': (tree + 'AssembleSpaces', {step, tree + 'Number'})},
+        tree + 'SubmitLeaves': {keys + 'Submit': (None, set())},
+        keys + 'Submit': {payload + 'Submit': (None, set())},
+        payload + 'Submit': {payload + 'Begin': (None, set())},
+        payload + 'Begin': {begin: (None, set())},
+        placement + 'PostCounts': {'MPI_Ialltoall': (None, set())},
+        placement + 'Submit': {begin: (None, set())},
+    }
+    for owner in providers:
+        if owner.startswith(g + 'TreeOverset::UnifiedMigration'):
+            in_flight[owner] = {
+                placement + 'PostCounts': (placement + 'WaitCounts', {migration + 'ForegroundPlan::Prepare'}),
+                placement + 'Submit': (placement + 'WaitPayload', {step, migration + 'ForegroundPlan::Publish'}),
+            }
+    check_phase_order(lines, providers, joins, in_flight=in_flight)
     roots = [line for line in lines if line.startswith('ROOT ')]
     for path, names in local.items():
         for name in names:

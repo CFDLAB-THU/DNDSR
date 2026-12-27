@@ -177,6 +177,31 @@ for broken in (lines[:start] + lines[start + 1:],
         continue
     raise AssertionError('broken phase sequence passed')
 
+# The call list itself is still correct when an extra helper joins a
+# request early. Follow its wait into b.cpp even outside any loop.
+def check_window(owner, expected, end, allowed, reject):
+    owner = 'Setup::' + owner
+    result = check_sequence('--phase-owner=' + owner, '--phase-calls')
+    assert result.returncode == 0, result.stderr
+    providers = {owner: (pathlib.Path(sequence), expected)}
+    windows = {owner: {'MPI_Iallreduce': (end, allowed)}}
+    rows = result.stdout.splitlines()
+    check_phase_order(rows, providers, set())
+    try:
+        check_phase_order(rows, providers, set(), in_flight=windows)
+    except ValueError as exc:
+        assert reject and 'unexpected wait through Setup::hidden_join' in str(exc), exc
+        assert 'via ' + b + ':2:' in result.stdout
+    else:
+        assert not reject, result.stdout
+
+
+submit = ['Setup::tree', 'MPI_Iallreduce']
+check_window('submit_and_return', submit, None, set(), False)
+check_window('submit_and_block', submit, None, set(), True)
+check_window('split_batches', submit + ['Setup::volume', 'Setup::tree'], 'Setup::tree', {'Setup::volume'}, False)
+check_window('serialized', ['MPI_Iallreduce', 'Setup::volume', 'Setup::tree'], 'Setup::tree', {'Setup::volume'}, True)
+
 # Looking inside an actual system header is opt-in. An effect inside a
 # definition and a declaration without a body must still fail strict mode.
 include = pathlib.Path(root) / 'include'

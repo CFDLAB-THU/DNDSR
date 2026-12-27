@@ -384,12 +384,15 @@ exist in the resulting graph. The two paths have different dependencies.
    count submission and completion. Require both alternative foreground
    transition calls between payload submission and completion.
 
-Moving a join above the independent work can fail this check even when
-there is no enclosing loop. Only direct, selected calls on separate
-statements establish the expected order. A new wrapper, another virtual
-implementation or a change to control flow needs review. A new blocking
-helper outside a guarded loop can escape this check. Review the phase
-witnesses and use the [PMPI test](../../../test/cpp/Cauchy/CartesianTreeMigrationCases.cpp)
+The check also rejects extra calls with a reachable wait between each
+guarded post and completion. This includes a helper that hides an early
+wait outside a loop. The FG batch can communicate during the BG transfer.
+Submission helpers must return after their post without a further wait.
+The checks use direct calls on separate statements for the order and
+Clang's transitive wait witnesses for intervening calls. A change inside
+an allowed provider, an opaque call, another virtual implementation or a
+change to control flow needs review. Inspect the phase witnesses and use
+the [PMPI test](../../../test/cpp/Cauchy/CartesianTreeMigrationCases.cpp)
 to check actual starts, waits, failed preparation and retry.
 
 Direct calls, constructors and local-object destructors are traversed, including template instances and
