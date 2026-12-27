@@ -409,7 +409,8 @@ jobs:
       # Install after solver tests to keep LLVM out of solver configuration.
       - name: Check communication and host pointer contracts
         if: needs.resolve.outputs.install-sys-deps == 'true' && needs.resolve.outputs.test-level == '2'
-        timeout-minutes: 15
+        # Includes package installation, the LibTooling build and both scans.
+        timeout-minutes: 30
         run: |
           sudo apt-get install -y --no-install-recommends clang-19 llvm-19-dev libclang-19-dev libomp-19-dev
           tools="$RUNNER_TEMP/communication-check"
