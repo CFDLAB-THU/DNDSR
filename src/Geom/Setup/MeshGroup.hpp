@@ -43,7 +43,7 @@ namespace DNDS::Geom::Setup
             std::array<int, 4> extent{n, -n, policy, -policy};
             MPI::AllreduceInPlace<MPI::Reduction::Min>(extent, control.comm);
             DNDS_check_throw_info(extent[0] >= 0 && extent[0] == -extent[1], "mesh slot counts differ");
-            DNDS_check_throw_info(extent[2] == -extent[3], "mesh batch context policy differs");
+            DNDS_check_throw_info(extent[2] == -extent[3], "mesh batch context or preflight policy differs between ranks");
             std::vector<MPI::GroupDescription> descriptions;
             MPI::LocalStage(control, [&]
                             {

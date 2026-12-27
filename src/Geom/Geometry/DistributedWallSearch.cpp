@@ -472,7 +472,7 @@ namespace DNDS::Geom
                     return leaves.empty() ? Done : Patches;
                 }
 
-                DNDS_LOCAL_OPERATOR void BeginPull(int next)
+                DNDS_LOCAL_OPERATOR void BeginPull(int next, size_t allowance)
                 {
                     phase = next;
                     cursor = count = 0;
@@ -490,7 +490,7 @@ namespace DNDS::Geom
                     }
                     else
                     {
-                        count = std::min(capacity, leaves.size());
+                        count = std::min(allowance, leaves.size());
                         acquired.reserve(count);
                         maxWords = patchWords;
                     }
@@ -588,7 +588,7 @@ namespace DNDS::Geom
                     ++stats.acquiredFacets;
                 }
 
-                DNDS_LOCAL_OPERATOR void EndPull()
+                DNDS_LOCAL_OPERATOR void EndPull(bool shareCache)
                 {
                     DNDS_check_throw_info(cursor == count, "incomplete wall request sequence");
                     if (phase == Done || phase == Descend)
@@ -604,7 +604,10 @@ namespace DNDS::Geom
                     stats.peakCachedBytes = std::max(stats.peakCachedBytes, cached + remote.Size() * sizeof(Node) +
                                                                                 acquired.size() * (sizeof(WallPatch) + sizeof(Simplex)));
                     Evaluate(remote, acquired, exact);
-                    acquired.clear();
+                    if (shareCache)
+                        std::vector<WallPatch>().swap(acquired);
+                    else
+                        acquired.clear();
                 }
 
                 DNDS_LOCAL_OPERATOR void Finish()
@@ -643,20 +646,54 @@ namespace DNDS::Geom
                 return MPI::AllreduceValue<MPI::Reduction::Max>(epochs, batch.control.comm);
             }
 
+            // Streaming clients retain acquired patches until EndPull.
+            // Divide one local patch window between ready selections. The
+            // control decision still includes owners with no local queries.
+            DNDS_LOCAL_OPERATOR std::vector<size_t> PatchWindows(const std::vector<std::reference_wrapper<Selection>> &members,
+                                                                 const std::vector<int> &phases, size_t turn)
+            {
+                std::vector<size_t> limits(phases.size());
+                std::vector<std::reference_wrapper<const Selection>> ready;
+                size_t budget = 0;
+                for (const Selection &item : members)
+                {
+                    const int phase = phases.at(item.slot);
+                    if (phase != Selection::Flush && phase != Selection::Patches)
+                        continue;
+                    if (!item.input.pointBatchSize)
+                        limits[item.slot] = item.capacity;
+                    else if (!item.leaves.empty())
+                    {
+                        ready.emplace_back(item);
+                        budget = std::max(budget, item.capacity);
+                    }
+                }
+                for (size_t i = 0; i < ready.size(); ++i)
+                {
+                    const Selection &item = ready[(turn + i) % ready.size()];
+                    const size_t slot = item.slot;
+                    const size_t n = ready.size() - i;
+                    limits[slot] = std::min({item.capacity, item.leaves.size(), budget / n + size_t(budget % n != 0)});
+                    budget -= limits[slot];
+                }
+                return limits;
+            }
+
             // Each membership chooses descent or primitive fetch independently.
             // Multiplex one common sparse route. Sender and receiver each see at
             // most the smallest active credit count, so even a round entirely
             // addressed to one slot fits its own byte budgets. Execute enforces
             // the tighter per-selection limit on an individual response.
-            void Pull(Batch &batch, const std::vector<int> &phases, Setup::RoundCounters &traffic)
+            void Pull(Batch &batch, const std::vector<int> &phases, Setup::RoundCounters &traffic, size_t turn)
             {
                 std::vector<std::reference_wrapper<Selection>> ready;
                 std::array<index, 2> limits{0, -INT_MAX};
                 MPI::LocalStage(batch.control, [&]
                                 {
+                    const auto windows = PatchWindows(batch.members, phases, turn);
                     for (Selection &item : batch.members)
                     {
-                        item.BeginPull(phases.at(item.slot));
+                        item.BeginPull(phases.at(item.slot),windows[item.slot]);
                         if (item.phase == Selection::Done) continue;
                         const size_t credits = item.Credits();
                         DNDS_check_throw_info(credits && credits <= size_t(INT_MAX), "invalid wall query credit count");
@@ -691,7 +728,7 @@ namespace DNDS::Geom
                                    { decode(request[0]).Execute(request[0] / width, out, traffic.rounds); }, [&](int peer, const auto &request, auto row)
                                    { decode(request[0]).Consume(peer, request[0] / width, {row.data(), row.size()}, traffic.rounds); }, traffic);
                 MPI::LocalStage(batch.control, [&]
-                                { for (Selection &item : batch.members) item.EndPull(); });
+                                { for (Selection &item : batch.members) item.EndPull(batch.members.size() > 1); });
             }
         }
 
@@ -707,6 +744,7 @@ namespace DNDS::Geom
                             { results.resize(sources.size()); });
             const auto epochs = Prepare(batch);
             Setup::RoundCounters traffic;
+            size_t turn = 0;
             for (size_t epoch = 0; epoch < epochs; ++epoch)
             {
                 MPI::LocalStage(mpi, [&]
@@ -718,7 +756,7 @@ namespace DNDS::Geom
                     if (std::none_of(phases.begin(), phases.end(), [](int phase)
                                      { return phase != Selection::Done; }))
                         break;
-                    Pull(batch, phases, traffic);
+                    Pull(batch, phases, traffic, turn++);
                 }
                 MPI::LocalStage(mpi, [&]
                                 { for (Selection &item : batch.members) item.Finish(); });

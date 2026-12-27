@@ -1,5 +1,5 @@
 #include "LeafContacts.hpp"
-#include "Geom/Setup/MeshRecords.hpp"
+#include "Geom/Setup/MeshCredits.hpp"
 #include "DNDS/Core/CommunicationAnnotations.hpp"
 #include <chrono>
 #include <tuple>
@@ -89,15 +89,6 @@ namespace DNDS::Geom::DyadicTree
             unsigned direction;
         };
 
-        struct Credit
-        {
-            int peer;
-            index count;
-            static constexpr int width = 1;
-            void Pack(SpanView<index> row) const { row[0] = count; }
-            static Credit Unpack(int peer, SpanView<const index> row) { return {peer, row[0]}; }
-        };
-
         using Packets = std::vector<std::vector<index>>;
 
         /// A candidate publication. Geometry and rank numbers here always
@@ -182,13 +173,13 @@ namespace DNDS::Geom::DyadicTree
                 return row;
             }
 
-            void Enumerate(std::vector<Pending> &pending, size_t capacity, TreeQueryCounters &counters)
+            std::optional<Pending> Next(TreeQueryCounters &counters)
             {
-                while (nextRow < tree.OwnedCount() && pending.size() < capacity)
+                while (nextRow < tree.OwnedCount())
                 {
                     const auto source = tree.OwnedNode(nextRow);
                     const auto box = tree.Bounds(source);
-                    while (nextDirection < directions.size() && pending.size() < capacity)
+                    while (nextDirection < directions.size())
                     {
                         const unsigned id = nextDirection++;
                         const auto &direction = directions[id];
@@ -207,8 +198,8 @@ namespace DNDS::Geom::DyadicTree
                         }
                         else
                         {
-                            pending.push_back({owner, nextRow, id});
                             ++counters.remoteProbes;
+                            return Pending{owner, nextRow, id};
                         }
                     }
                     if (nextDirection == directions.size())
@@ -217,7 +208,7 @@ namespace DNDS::Geom::DyadicTree
                         ++nextRow;
                     }
                 }
-                counters.peakPending = std::max(counters.peakPending, uint64_t(pending.size()));
+                return {};
             }
 
             static void Pack(std::vector<index> &packet, index row, unsigned tag, const Key &key)
@@ -280,8 +271,6 @@ namespace DNDS::Geom::DyadicTree
         TreeQueryCounters counters;
         size_t capacity;
         std::vector<Pending> pending;
-        std::vector<Credit> outgoing, received;
-        std::vector<index> proposals, grants;
         Packets outbox, inbox;
 
         explicit Member(const Slot::value_type &request)
@@ -305,53 +294,12 @@ namespace DNDS::Geom::DyadicTree
                        std::to_string(r.budget) + "/" + std::to_string(bool(r.faces)); }, scan);
         }
 
-        // Credit records include the mesh slot on the wire. The dense
-        // count exchange belongs to the whole batch and is charged once.
-        void SendCredits(const std::vector<index> &counts)
-        {
-            for (int peer = 0; peer < mpi.size; ++peer)
-                if (counts[peer])
-                    outgoing.push_back({peer, counts[peer]});
-            counters.exchange.issuedRows += outgoing.size();
-            counters.exchange.sentRows += outgoing.size();
-            counters.exchange.sentBytes += 2 * sizeof(index) * outgoing.size();
-        }
+        size_t Capacity() const { return capacity; }
 
-        void ReadCredits()
+        DNDS_LOCAL_OPERATOR std::optional<Pending> Next()
         {
-            grants.assign(size_t(mpi.size), 0);
-            for (const auto &entry : received)
-            {
-                DNDS_check_throw_info(entry.count > 0 && !grants.at(entry.peer), "invalid or duplicate contact credit");
-                grants[entry.peer] = entry.count;
-            }
-            counters.exchange.receivedRows += received.size();
-            counters.exchange.receivedBytes += 2 * sizeof(index) * received.size();
-            received.clear();
-        }
-
-        DNDS_LOCAL_OPERATOR void Offer()
-        {
-            std::visit([&](auto &s)
-                       { s.Enumerate(pending, capacity, counters); }, scan);
-            proposals.assign(size_t(mpi.size), 0);
-            for (const auto &item : pending)
-                ++proposals[item.peer];
-            SendCredits(proposals);
-        }
-
-        /// Rotate in tree rank order even if the control ranks are permuted.
-        DNDS_LOCAL_OPERATOR void Grant(uint64_t round)
-        {
-            ReadCredits();
-            index remaining = index(capacity);
-            for (size_t i = 0; i < grants.size(); ++i)
-            {
-                auto &grant = grants[(round % grants.size() + i) % grants.size()];
-                grant = std::min(grant, remaining);
-                remaining -= grant;
-            }
-            SendCredits(grants);
+            return std::visit([&](auto &s)
+                              { return s.Next(counters); }, scan);
         }
 
         // One ragged packet per nonempty peer. Keep probe rows distinct
@@ -392,27 +340,16 @@ namespace DNDS::Geom::DyadicTree
             return count;
         }
 
-        DNDS_LOCAL_OPERATOR void Request(uint64_t)
+        DNDS_LOCAL_OPERATOR void Request(Setup::MeshCredits<Member> &credits)
         {
-            ReadCredits();
-            for (int peer = 0; peer < mpi.size; ++peer)
-                DNDS_check_throw_info(grants[peer] <= proposals[peer], "receiver granted unproposed contacts");
+            counters.peakPending = std::max(counters.peakPending, uint64_t(pending.size()));
+            counters.exchange += credits.Traffic(*this);
             outbox.assign(mpi.size, {});
             std::visit([&](const auto &s)
                        {
-                size_t waiting = 0;
-                for (const auto &item : pending)
-                {
-                    auto &remaining = grants[item.peer];
-                    if (!remaining)
-                        pending[waiting++] = item;
-                    else
-                    {
-                        --remaining;
-                        s.Pack(outbox[item.peer], item.row, item.direction, s.tree.OwnedNode(item.row));
-                    }
-                }
-                pending.resize(waiting);
+                credits.Pack(*this, [&](const Pending &item) {
+                    s.Pack(outbox[item.peer], item.row, item.direction, s.tree.OwnedNode(item.row));
+                });
                 Sent(s.input.dimension + 3); }, scan);
         }
 
@@ -441,12 +378,11 @@ namespace DNDS::Geom::DyadicTree
                        { s.Publish(counters); }, scan);
         }
 
-        template <class Record>
         struct Exchange
         {
             static auto Submit(Setup::MeshGroup<Member> &batch)
             {
-                auto round = Setup::MeshRecords<Member, Record>::Submit(batch);
+                auto round = Setup::MeshRecords<Member, Setup::PeerMessage>::Submit(batch);
                 if (round.HasPayload() && !batch.members.empty())
                     batch.members.front().get().counters.exchange.countMetadataBytes += 2 * uint64_t(batch.control.size) * sizeof(index);
                 return round;
@@ -464,21 +400,17 @@ namespace DNDS::Geom::DyadicTree
         if (inputs.empty())
             return;
 
-        using Credits = Member::Exchange<Member::Credit>;
-        using Messages = Member::Exchange<Setup::PeerMessage>;
-        using Grants = Setup::MeshPhase<&Member::Grant, Credits>;
-        using Requests = Setup::MeshPhase<&Member::Request, Messages>;
-        using Replies = Setup::MeshPhase<&Member::Answer, Messages, &Member::Consume>;
+        using Replies = Setup::MeshPhase<&Member::Answer, Member::Exchange, &Member::Consume>;
         for (uint64_t round = 0;; ++round)
         {
-            MPI::LocalStage(mpi, [&]
-                            {
-                for (Member &member : batch.members) member.Offer(); });
-            auto offers = Credits::Submit(batch);
-            if (!offers.HasPayload())
+            Setup::MeshCredits<Member> credits;
+            if (!credits.Prepare(batch, round))
                 break;
-            offers.Wait();
-            Setup::RunMeshPhases<Grants, Requests, Replies>(batch, round);
+            MPI::LocalStage(mpi, [&]
+                            { for (Member &member : batch.members) member.Request(credits); });
+            auto requests = Member::Exchange::Submit(batch);
+            requests.Wait();
+            Setup::RunMeshPhases<Replies>(batch, round);
         }
 
         const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();

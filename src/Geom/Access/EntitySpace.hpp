@@ -29,6 +29,8 @@ namespace DNDS::Geom
     class EntitySpace
     {
         friend struct UnstructuredMesh;
+        friend struct BoundaryExtractionBatch;
+        friend class NativeMeshExtraction;
         friend class LegacyFieldBridge;
         friend class MeshAdjacencyRead;
         template <class T>

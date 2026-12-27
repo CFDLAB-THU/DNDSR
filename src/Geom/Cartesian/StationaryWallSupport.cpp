@@ -642,7 +642,9 @@ namespace DNDS::Geom::Cartesian
             auto exchange = Setup::MeshRecords<Lane, SupportRecord>::Submit(batch);
             exchange.Wait();
             MPI::LocalStage(mpi, [&]
-                            { for (Lane &lane : batch.members) lane.Consume(); });
+                            {
+                for (Lane &lane : batch.members) lane.Consume();
+                Setup::MeshCredits<Lane>::ReleaseRecords(batch); });
         }
         Setup::MeshCounts<1> counts(batch, [](const Lane &lane)
                                     { return std::array<index, 1>{index(lane.data->quadrature.size())}; });

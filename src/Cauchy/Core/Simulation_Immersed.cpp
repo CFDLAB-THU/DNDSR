@@ -1,4 +1,5 @@
 #include "Cauchy/Core/DomainInitialization.hpp"
+#include "Cauchy/Core/StageCoordinator.hpp"
 #include "Cauchy/Core/HistoryBatch.hpp"
 #include "Cauchy/Discretization/ImmersedLoadBatch.hpp"
 #include "Simulation.hpp"
@@ -95,7 +96,9 @@ namespace DNDS::Cauchy
             prepare();
             auto rate = EquationDofOperations::NewVector(old.Dofs());
             exec.implicit->StoreSpatialRate(*residual, rate);
-            admission = old.ValidateAlgebraicRate(rate, "accepted state before immersed transfer");
+            StageCoordinator stages(_domains, _spatialBatch, _controlReductions,
+                                    _placement.Control(), _placement.SimulationRank(0, 0), _config.Time());
+            admission = stages.CheckBeforeTransfer(rate);
             return rate.CoupledField().Owned();
         };
         const auto sample = [&](const Geom::DistributedDonorPointRoute &route)
@@ -135,7 +138,8 @@ namespace DNDS::Cauchy
                 next->_immersed->initialRate = std::move(*change->initialRate);
                 next->_immersed->stages = std::move(change->stages);
             } });
-        DNDS_check_throw_info(next->Admissible(next->Dofs()), "inadmissible immersed history");
+        _controlReductions.LocalStage([&]
+                                      { DNDS_check_throw_info(next->LocalAdmissible(next->Dofs()), "inadmissible immersed history"); }, "inadmissible immersed history on a peer");
         EquationDofOperations::Copy(execution.Engine(), execution.ComputeStream(), next->_state.trial, next->Dofs());
         execution.Synchronize();
         next.swap(_domains.front());

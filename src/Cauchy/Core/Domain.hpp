@@ -57,6 +57,7 @@ namespace DNDS::Cauchy
         /// A warm-only restart can lack finalized coefficients. The isolated
         /// endpoint trace remains reusable while this warm publication holds.
         std::vector<uint64_t> _observedWarmEpochs;
+        void InvalidateAcceptedObservation();
         void PublishFluxOrigin(bool fromTrial);
         bool EndpointTraceCurrent() const;
         /// Rank-local reporting. The optional profile requests the density
@@ -84,11 +85,9 @@ namespace DNDS::Cauchy
         /// time method needs no independent multistage constraint check.
         index _algebraicRateComponent = -1;
         std::array<real, 2> _coupledAlgebraicRateRMS{};
-        real AlgebraicRateRMS(const EquationDofs &rate, int stage = -1) const;
         real AlgebraicRateRatio(real rms, int stage) const;
         StepResult CheckRateRMS(real rms, const char *point, int stage) const;
         bool AcceptsCappedRate() const;
-        StepResult ValidateAlgebraicRate(const EquationDofs &rate, const char *point, int stage = -1) const;
         std::shared_ptr<ImmersedExecution> _immersed;
         NonlinearSolver &StageSolver(int stage) const;
         std::optional<DomainCoupledStageOperator> _coupledMiddle;
@@ -105,7 +104,7 @@ namespace DNDS::Cauchy
         StepResult ApplyExplicit(const ExplicitStageCoefficients &, real time, const ExplicitStageStatistics &);
         bool LocalAdmissible(const EquationDofs &) const;
         int StepAdmission(real dt) const;
-        EquationDofs *BeginTrialState(real dt);
+        OptionalRef<EquationDofs> BeginTrialState(real dt);
         StepResult FinishStageState();
         void ChemicalHalfStep(const EquationDofs &input, EquationDofs &output, real dt);
         [[nodiscard]] StepResult FinishChemicalStep();
@@ -121,7 +120,6 @@ namespace DNDS::Cauchy
         void CopyImmersedInitialRate(EquationDofs &rate, real time);
         bool RecordImplicitStage(NonlinearIterationReport report);
         Json UpdatePolicyMetadata() const;
-        bool Admissible(const EquationDofs &state) const;
         // Only the assembly controller can hold a domain before its
         // pressure reference, initial-state admission and implicit bindings.
         struct PendingSetup;

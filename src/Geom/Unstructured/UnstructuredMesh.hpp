@@ -52,6 +52,8 @@ namespace DNDS::Geom
         mutable std::mutex _cacheMutex;
         friend class UnstructuredMeshState;
         friend class MeshEdit;
+        friend struct CoordinateEditBatch;
+        friend struct BoundaryExtractionBatch;
         friend class PreparedMeshTransition;
         std::shared_ptr<const UnstructuredMeshState> RequireNative() const
         {

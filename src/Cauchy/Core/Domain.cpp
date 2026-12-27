@@ -2,7 +2,8 @@
 #include "Cauchy/Core/Domain.hpp"
 #include "Cauchy/Core/HistoryBatch.hpp"
 #include "Cauchy/Core/NumericalFailure.hpp"
-#include "DNDS/MPI/Failure.hpp"
+#include "DNDS/Core/CommunicationAnnotations.hpp"
+#include "Cauchy/Core/StageCoordinator.hpp"
 #include "Cauchy/Core/StepResult.hpp"
 #include "Cauchy/Core/OperatorSchedule.hpp"
 #include "Cauchy/State/CPU/FieldKernels.hpp"
@@ -24,7 +25,7 @@ namespace DNDS::Cauchy
                    Diagnostics::SetupProgress progress)
         : Domain(std::move(name), PrepareUnstructuredDomainGeometry(mesh, mesh ? mesh->getMPI().comm : MPI_COMM_NULL, settings.implicit.collectiveChecks),
                  settings, time, std::move(progress)) {}
-    bool Domain::LocalAdmissible(const EquationDofs &state) const
+    DNDS_LOCAL_OPERATOR bool Domain::LocalAdmissible(const EquationDofs &state) const
     {
         DNDS_assert(_problem.admissibility);
         if (!_execution.meanCheck)
@@ -32,21 +33,6 @@ namespace DNDS::Cauchy
         return bool(_execution.meanCheck->Evaluate({_execution.Engine(), _execution.ComputeStream()}, state));
     }
 
-    bool Domain::Admissible(const EquationDofs &state) const
-    {
-        try
-        {
-            int valid = 0;
-            _problem.finiteVolume.Reductions().LocalStage([&]
-                                                          { valid = LocalAdmissible(state); });
-            return _problem.finiteVolume.Reductions().Value<Runtime::Reduction::Min>(valid);
-        }
-        catch (...)
-        {
-            MPI::AbortIfSolverFailure("Cauchy domain operation failed");
-            throw;
-        }
-    }
     bool Domain::RefreshDerived(DerivedFields &fields, bool onlyIfStale) const
     {
         fields.ValidateFor(_problem.finiteVolume.Metrics());
@@ -54,7 +40,7 @@ namespace DNDS::Cauchy
         return workers ? RefreshDerivedFields(_state.accepted, _problem.equation, fields, workers->Acquire(), onlyIfStale)
                        : RefreshDerivedFields(_state.accepted, _problem.equation, fields, onlyIfStale);
     }
-    int Domain::StepAdmission(real dt) const
+    DNDS_LOCAL_OPERATOR int Domain::StepAdmission(real dt) const
     {
         if (_state.internalResume)
             return _state.timeStepper && (_steady || dt == _state.trialDt);
@@ -65,10 +51,15 @@ namespace DNDS::Cauchy
         return LocalAdmissible(_state.accepted) ? 1 : -2;
     }
 
-    void Domain::BeginTrial(real dt)
+    void Domain::InvalidateAcceptedObservation()
     {
         _acceptedFlux.reset();
         _problem.finiteVolume.InvalidateSpatialObservation(*_execution.workspace);
+    }
+
+    void Domain::BeginTrial(real dt)
+    {
+        InvalidateAcceptedObservation();
         _state.separateInitial = _sourceStrang || _problem.finiteVolume.HasRANSWallFunctionTargets();
         // Owned read scopes may coexist with a retained accepted-state reader.
         // Observe the admitted compute prefix and queue both copies on that lane.
@@ -161,13 +152,13 @@ namespace DNDS::Cauchy
     {
         PrepareInterfaceReceiver(coupledStage)(RetainInterfaceInput(input, coupledStage));
     }
-    EquationDofs *Domain::BeginTrialState(real dt)
+    OptionalRef<EquationDofs> Domain::BeginTrialState(real dt)
     {
         // An exact restart already owns the restored trial. Keep ownership
         // continuously, including between groups and after PrepareStep.
         auto claim = _state.internalResume ? _stepClaim : _trialSlot.Acquire();
         DNDS_check_throw_info(claim && !_state.coordinatedPrepared, "domain step already in progress");
-        EquationDofs *result = nullptr;
+        OptionalRef<EquationDofs> result;
         _execution.Context().ClearEvaluationDependency();
         if (_state.internalResume)
         {
@@ -181,7 +172,8 @@ namespace DNDS::Cauchy
             _problem.finiteVolume.BeginLimitedVRStage(*_state.reconstruction);
             _state.coordinatedStage = 0;
             if (_state.timeStepper)
-                result = _state.timeStepper->PrepareBeginStep(_state.initial, _state.trial, _state.time, dt, _steady);
+                if (auto *rate = _state.timeStepper->PrepareBeginStep(_state.initial, _state.trial, _state.time, dt, _steady))
+                    result.Emplace(*rate);
         }
         _lastImplicit.clear();
         _lastCoupledIterations = 0;
@@ -392,27 +384,13 @@ namespace DNDS::Cauchy
     }
     const EquationDofs &Domain::Residual()
     {
-        const auto claim = _trialSlot.Acquire();
-        DNDS_check_throw_info(Admissible(_state.accepted), "accepted Cauchy mean is inadmissible");
-        _acceptedFlux.reset();
-        _problem.finiteVolume.InvalidateSpatialObservation(*_execution.workspace);
-        _problem.finiteVolume.Reductions().LocalStage([&]
-                                                      {
-            _execution.Synchronize();
-            EquationDofOperations::Copy(_execution.Engine(), _execution.ComputeStream(), _state.trial, _state.accepted);
-            _execution.Synchronize(); });
-        _problem.finiteVolume.Execute(_state.trial, *_state.reconstruction, *_execution.workspace, _execution.Context(),
-                                      FiniteVolumeEvaluation::Spatial(_state.residual, _state.time));
-        _lastFallbacks = _problem.finiteVolume.LastFaceFallbacks(*_execution.workspace);
-        _lastCharacteristicFallbacks = _problem.finiteVolume.LastCharacteristicFallbacks(*_execution.workspace);
-        PublishFluxOrigin(false);
-        return _state.residual;
+        return StageCoordinator::ResidualSingle(*this);
     }
     void Domain::PrepareStateBounds()
     {
         if (!_execution.stateDiagnostics)
             _execution.stateDiagnostics.emplace(_problem.finiteVolume.Metrics(), _problem.equation,
-                                                _execution.ComputeStream().Context(), _execution.ChemicalWorkers(), _problem.finiteVolume.Reductions());
+                                                _execution.ComputeStream().Context(), _execution.ChemicalWorkers());
         _execution.stateDiagnostics->PrepareBounds();
     }
     void Domain::SampleHistory(HistorySample &row, bool bounds, OptionalRef<const DomainSettings> profile)
@@ -425,7 +403,7 @@ namespace DNDS::Cauchy
         const auto rhs = fv.LastSpatialResidual(*exec.workspace);
         if (!exec.stateDiagnostics)
             exec.stateDiagnostics.emplace(fv.Metrics(), _problem.equation, exec.ComputeStream().Context(),
-                                          exec.ChemicalWorkers(), fv.Reductions());
+                                          exec.ChemicalWorkers());
         auto &v = row.diagnostics;
         v = exec.stateDiagnostics->Evaluate({exec.Engine(), exec.ComputeStream()}, state, rhs ? *rhs : state);
         row.residualAvailable = bool(rhs);
@@ -452,7 +430,7 @@ namespace DNDS::Cauchy
         {
             const auto &fv = _immersed->alternate->volume;
             StateDiagnostics diagnostics(fv.Metrics(), _problem.equation, _execution.ComputeStream().Context(),
-                                         _execution.ChemicalWorkers(), fv.Reductions());
+                                         _execution.ChemicalWorkers());
             diagnostics.PrepareBounds();
             return diagnostics.LocalBounds({_execution.Engine(), _execution.ComputeStream()}, _state.trial);
         }
@@ -462,14 +440,7 @@ namespace DNDS::Cauchy
 
     std::vector<real> Domain::MeasureStateBounds(bool trial)
     {
-        std::vector<real> result;
-        const auto &reductions = Discretization().Reductions();
-        reductions.LocalStage([&]
-                              { result = LocalStateBounds(trial); });
-        reductions.Reduce<R::Reduction::Max>(SpanView<real>{result.data(), index(result.size())});
-        for (size_t j = 0; j < result.size(); j += 2)
-            result[j] = -result[j];
-        return result;
+        return HistoryBatch::BoundsSingle(*this, trial);
     }
     std::vector<BoundaryFluxIntegral> Domain::LocalBoundaryFluxes(const std::vector<int> &zones)
     {
@@ -483,14 +454,7 @@ namespace DNDS::Cauchy
 
     std::vector<BoundaryFluxIntegral> Domain::MeasureBoundaryFluxes(const std::vector<int> &zones)
     {
-        if (zones.empty())
-            return {};
-        if (!_stepClaim)
-            EnsureEndpointFlux();
-        _execution.ComputeStream().Record().WaitHost();
-        if (_immersed && _immersed->alternate && _state.stageGroup && _state.stageGroup->coupledStages == 1)
-            return _immersed->alternate->volume.LastBoundaryFluxIntegrals(*_immersed->alternate->workspace, zones, _execution.ComputeStream());
-        return _problem.finiteVolume.LastBoundaryFluxIntegrals(*_execution.workspace, zones, _execution.ComputeStream());
+        return HistoryBatch::FluxesSingle(*this, zones);
     }
 
     std::array<real, 14> Domain::Diagnostics(const DomainSettings &settings, const std::vector<int> &forceZones)

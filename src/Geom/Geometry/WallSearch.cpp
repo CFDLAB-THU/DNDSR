@@ -205,6 +205,104 @@ namespace DNDS::Geom
         }
     }
 
+    namespace
+    {
+        /// All declared selections, including identical selections, have
+        /// their own name and position. Merge only globally identical pieces.
+        struct WallCatalog
+        {
+            std::vector<MPI::GroupDescription> descriptions;
+            std::vector<int> equal;
+            std::vector<size_t> owner;
+            std::vector<std::optional<WallSearchDetail::PointSource>> replicas;
+            std::array<std::vector<std::optional<WallSearchDetail::PointSource>>, 2> pointsByDimension;
+            std::vector<std::optional<WallSearchDetail::DistributedSource>> trees;
+
+            DNDS_LOCAL_OPERATOR void Describe(int members, bool leader, const std::vector<WallSelection> &selections,
+                                              const std::vector<tPoint> &points)
+            {
+                for (const auto &point : points)
+                    DNDS_check_throw_info(point.allFinite(), "nonfinite wall query coordinate");
+                for (size_t i = 0; i < selections.size(); ++i)
+                {
+                    const auto &source = selections[i];
+                    DNDS_check_throw_info(source.vertices == 2 || source.vertices == 3, "invalid wall patch dimension");
+                    descriptions.push_back({members, leader, std::to_string(source.vertices) + "/" + source.name});
+                    for (size_t j = 0; j < i; ++j)
+                        equal.push_back(WallSearchDetail::SamePatches(source, selections[j]));
+                }
+            }
+
+            DNDS_LOCAL_OPERATOR void Select(size_t n)
+            {
+                size_t offset = 0;
+                for (size_t i = 0; i < n; ++i)
+                {
+                    size_t j = 0;
+                    while (j < i && !equal[offset + j])
+                        ++j;
+                    offset += i;
+                    owner.push_back(j);
+                }
+            }
+
+            // Bind only the agreed representatives to transport slots.
+            void Bind(const MPIInfo &mpi, const std::vector<WallSelection> &selections,
+                      const std::vector<tPoint> &points, const WallSearchOptions &search,
+                      int execution, index pointBatchSize)
+            {
+                const size_t n = selections.size();
+                for (size_t i = 0; i < n; ++i)
+                {
+                    if (owner[i] != i)
+                        continue;
+                    const auto &wall = selections[i];
+                    if (search.backend == "distributedBVH")
+                    {
+                        trees.resize(n);
+                        trees[i].emplace(WallSearchDetail::DistributedSource{mpi, wall, points, search, execution, pointBatchSize});
+                    }
+                    else
+                    {
+                        auto &slots = search.backend == "pointQuery" ? pointsByDimension[wall.vertices - 2] : replicas;
+                        slots.resize(n);
+                        slots[i].emplace(WallSearchDetail::PointSource{mpi, wall, points, execution});
+                    }
+                }
+            }
+
+            DNDS_LOCAL_OPERATOR void Reuse(const std::vector<WallSelection> &selections,
+                                           std::vector<NodalWallResult> &results) const
+            {
+                for (size_t i = 0; i < owner.size(); ++i)
+                    if (owner[i] != i)
+                    {
+                        results[i].name = selections[i].name;
+                        results[i].owned = results[owner[i]].owned;
+                    }
+            }
+        };
+
+        // The point provider uses a single dimension per spatial index.
+        // Charge joint traffic once, to the first distinct selection.
+        void SearchPoints(const WallSearchDetail::Context &context, int dimension,
+                          const std::vector<std::optional<WallSearchDetail::PointSource>> &sources,
+                          std::vector<NodalWallResult> &results)
+        {
+            if (sources.empty())
+                return;
+            WallSearchCounters joint;
+            auto values = WallSearchDetail::PointQueryBatch(context, dimension, sources, joint);
+            for (size_t i = 0; i < sources.size(); ++i)
+                if (sources[i])
+                {
+                    results[i] = std::move(values[i]);
+                    results[i].counters = joint;
+                    joint = {};
+                }
+        }
+    }
+
     std::vector<NodalWallResult> SearchWallDistance(const std::shared_ptr<Runtime::CommunicationContext> &context,
                                                     const std::vector<WallSelection> &selections,
                                                     const std::vector<tPoint> &points,
@@ -217,40 +315,36 @@ namespace DNDS::Geom
                                (search.backend == "automatic" || search.backend == "legacyReplicated" ||
                                 search.backend == "pointQuery" || search.backend == "distributedBVH"),
                            "invalid wall search settings");
-        std::vector<NodalWallResult> results;
+        WallCatalog catalog;
         context->LocalStage([&]
-                            {
-            for (const auto &point : points)
-                DNDS_check_throw_info(point.allFinite(), "nonfinite wall query coordinate");
-            results.reserve(selections.size()); });
-        for (size_t i = 0; i < selections.size(); ++i)
+                            { catalog.Describe(mpi.size, mpi.rank == 0, selections, points); });
+        if (selections.empty())
+            return {};
+        MPI::AgreeGroupDescriptions(mpi, catalog.descriptions);
+        if (!catalog.equal.empty())
+            MPI::AllreduceInPlace<MPI::Reduction::Min>(MPI::ContiguousView<int>{catalog.equal.data(), catalog.equal.size()}, mpi.comm);
+        context->LocalStage([&]
+                            { catalog.Select(selections.size()); catalog.Bind(mpi,selections,points,search,execution,pointBatchSize); });
+
+        std::vector<NodalWallResult> results;
+        if (!catalog.trees.empty())
         {
-            const auto &source = selections[i];
-            Setup::AgreeControl(context, source.name);
-            Setup::AgreeControl(context, std::array<uint64_t, 1>{uint64_t(source.vertices)});
-            context->Preflight(source.vertices == 2 || source.vertices == 3, "invalid wall patch dimension");
-            // Within this call frame, units, representation and generation are
-            // fixed. Share only identical persistent sources on every rank.
-            bool reused = false;
-            for (size_t j = 0; j < i; ++j)
-            {
-                const auto equal = WallSearchDetail::SamePatches(source, selections[j]);
-                if (!MPI::AllreduceValue<MPI::Reduction::Min>(int(equal), mpi.comm))
-                    continue;
-                context->LocalStage([&]
-                                    {results.push_back(results[j]);results.back().name=source.name;results.back().counters={}; });
-                reused = true;
-                break;
-            }
-            if (reused)
-                continue;
-            if (search.backend == "distributedBVH")
-                results.push_back(WallSearchDetail::Distributed(context, source, points, search, execution, pointBatchSize));
-            else if (search.backend == "pointQuery")
-                results.push_back(WallSearchDetail::PointQuery(context, source, points, execution));
-            else
-                results.push_back(WallSearchDetail::Replicated(context, source, points, execution));
+            WallSearchCounters joint;
+            results = WallSearchDetail::DistributedBatch(context, catalog.trees, joint);
+            results.front().counters.rounds = joint.rounds;
+            results.front().counters.controlBytes = joint.controlBytes;
         }
+        else if (!catalog.replicas.empty())
+            results = WallSearchDetail::ReplicatedBatch(context, catalog.replicas);
+        else
+        {
+            context->LocalStage([&]
+                                { results.resize(selections.size()); });
+            SearchPoints(context, 2, catalog.pointsByDimension[0], results);
+            SearchPoints(context, 3, catalog.pointsByDimension[1], results);
+        }
+        context->LocalStage([&]
+                            { catalog.Reuse(selections, results); });
         return results;
     }
 

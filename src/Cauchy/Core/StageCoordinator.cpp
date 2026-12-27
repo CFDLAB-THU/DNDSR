@@ -6,6 +6,7 @@
 #include "Cauchy/Core/ImmersedStageRate.hpp"
 #include "Cauchy/Implicit/NonlinearSolve.hpp"
 #include "Cauchy/Geometry/PreparedDomainGeometry.hpp"
+#include "Cauchy/State/EquationDofAlgebra.hpp"
 
 namespace DNDS::Cauchy
 {
@@ -141,7 +142,7 @@ namespace DNDS::Cauchy
         DNDS_check_throw_info(valid != -2, "accepted Cauchy mean is inadmissible");
         DNDS_check_throw_info(valid >= 0, "statistics require a fixed mesh and hole mask");
         DNDS_check_throw_info(valid, "invalid Cauchy physical timestep or internal resume");
-        std::vector<EquationDofs *> rates(Size());
+        Rates rates(Size());
         // Exact rollback can restore a warm guess on just a subset of
         // domains. Only the controller can agree the result on all ranks.
         Spatial().AdmitLocal([&]
@@ -151,7 +152,7 @@ namespace DNDS::Cauchy
         if (!Spatial().DITR())
             return {};
         EvaluateRates(rates, true);
-        if (auto status = CheckRates(rates, true); !status)
+        if (auto status = CheckRates(rates, RatePoint::Initial); !status)
             return status;
         Visit([&](size_t i, Domain &d)
               {
@@ -160,7 +161,7 @@ namespace DNDS::Cauchy
         return {};
     }
 
-    void StageCoordinator::EvaluateRates(const std::vector<EquationDofs *> &rates, bool initial)
+    void StageCoordinator::EvaluateRates(const Rates &rates, bool initial)
     {
         // Mapped IBM has a checked old-support rate. Exact resume already
         // owns the initial rate. Neither may repeat a spatial evaluation.
@@ -180,11 +181,19 @@ namespace DNDS::Cauchy
         Spatial().EvaluateResiduals(rows);
         Visit([&](size_t i, Domain &d)
               {
+            if (!rates[i] || d._immersed) return;
             const real time = initial ? d._state.time : d._state.stageGroup->times[0];
             d._execution.implicit->FinishSpatialRows(holds[i],d._state.trial,time,*rates[i]); });
     }
 
-    StepResult StageCoordinator::CheckRates(const std::vector<EquationDofs *> &rates, bool initial)
+    StepResult StageCoordinator::CheckBeforeTransfer(EquationDofs &rate)
+    {
+        DNDS_check_throw_info(Size() == 1 && At(0) && Spatial().HasAlgebraicRates(),
+                              "immersed rate admission requires one ACM domain");
+        return CheckRates({std::ref(rate)}, RatePoint::BeforeTransfer);
+    }
+
+    StepResult StageCoordinator::CheckRates(const Rates &rates, RatePoint point)
     {
         if (!Spatial().HasAlgebraicRates())
             return {};
@@ -207,7 +216,9 @@ namespace DNDS::Cauchy
                 const int slot = Spatial().DITR() ? std::max(0,stage) : 0;
                 checks.push_back({d, stage, point, d.StageSolver(stage).ProduceRateNorm(rate, 2, parts[slot],slot)});
             };
-            if (initial)
+            if (point == RatePoint::BeforeTransfer)
+                add(*rates[i], -1, "accepted state before immersed transfer");
+            else if (point == RatePoint::Initial)
             {
                 if (rates[i] && !d._immersed)
                     add(*rates[i], -1, "initial state");
@@ -288,15 +299,16 @@ namespace DNDS::Cauchy
     {
         if (!_ssprk)
         {
-            std::vector<EquationDofs *> rates(Size());
+            Rates rates(Size());
             Visit([&](size_t i, Domain &d)
                   {
                 auto &s=d._state;
                 DNDS_check_throw_info(s.coordinatedPrepared && s.stageGroup, "missing active time group");
-                rates[i]=s.timeStepper->GroupRate(*s.stageGroup,s.trial); });
+                if (auto *rate = s.timeStepper->GroupRate(*s.stageGroup,s.trial))
+                    rates[i].Emplace(*rate); });
             if (!implicit)
                 EvaluateRates(rates, false);
-            if (auto status = CheckRates(rates, false); !status)
+            if (auto status = CheckRates(rates, RatePoint::Completed); !status)
                 return status;
             // GroupRate names the method-owned DIRK rate, and is null for
             // DITR and BDF. Preserve the original check of the unextended
@@ -344,6 +356,30 @@ namespace DNDS::Cauchy
         }
         if (domain._statistics)
             HistoryBatch::RecordStatistics(domain, previous);
+    }
+
+    const EquationDofs &StageCoordinator::ResidualSingle(Domain &domain)
+    {
+        auto &execution = domain._execution;
+        auto &state = domain._state;
+        const auto &fv = domain.Discretization();
+        const auto &control = fv.Reductions();
+        Runtime::SessionAccess::Lease claim;
+        control.LocalStage([&]
+                           {
+            claim = domain._trialSlot.Acquire();
+            DNDS_check_throw_info(domain.LocalAdmissible(state.accepted), "accepted Cauchy mean is inadmissible"); }, "another rank rejected the idle residual");
+        domain.InvalidateAcceptedObservation();
+        control.LocalStage([&]
+                           {
+            EquationDofOperations::Copy(execution.Engine(), execution.ComputeStream(), state.trial, state.accepted);
+            execution.ComputeStream().Record().WaitHost(); });
+        fv.Execute(state.trial, *state.reconstruction, *execution.workspace, execution.Context(),
+                   FiniteVolumeEvaluation::Spatial(state.residual, state.time));
+        domain._lastFallbacks = fv.LastFaceFallbacks(*execution.workspace);
+        domain._lastCharacteristicFallbacks = fv.LastCharacteristicFallbacks(*execution.workspace);
+        domain.PublishFluxOrigin(false);
+        return state.residual;
     }
 
     void Domain::CommitStep() { StageCoordinator::CommitStandalone(*this); }

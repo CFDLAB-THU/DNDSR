@@ -226,7 +226,9 @@ namespace DNDS::Geom::Cartesian
             auto posted = Exchange::Submit(batch);
             posted.Wait();
             MPI::LocalStage(mpi, [&]
-                            { for(Lane &lane:batch.members) lane.Consume(); });
+                            {
+                for (Lane &lane : batch.members) lane.Consume();
+                Setup::MeshCredits<Lane>::ReleaseRecords(batch); });
         }
         MPI::LocalStage(mpi, [&]
                         { for (Lane &lane : batch.members) std::visit([&](const auto &v) {

@@ -1,6 +1,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT
 #include "doctest.h"
 #include "Geom/Refinement/NativeMeshRefinement.hpp"
+#include "Geom/Refinement/NativeMeshExtraction.hpp"
 #include "Geom/Refinement/OwnedRefinement.hpp"
 #include "Geom/Transition/NativeMeshAssembler.hpp"
 #include "Geom/Transition/NativeMeshTransition.hpp"
@@ -248,6 +249,91 @@ TEST_CASE("Owned elevation and bisection batch remote cones across overlapping a
             onlyEven[0].emplace(G::OwnedRefinementInput{active[0]->owned, plane, {1, true}});
         const auto refined = G::BisectOwnedBatch(control, context, onlyEven);
         CHECK(bool(refined[0]) == !side);
+    }
+    MPI_Comm_free(&subset);
+    MPI_Comm_free(&reversed);
+}
+
+TEST_CASE("Boundary extraction batches shared node discovery and ghost ancestry without subgroup collectives")
+{
+    const DNDS::MPIInfo control(MPI_COMM_WORLD);
+    auto context = R::CommunicationContext::Duplicate(control.comm);
+    MPI_Comm reversed = MPI_COMM_NULL, subset = MPI_COMM_NULL;
+    MPI_Comm_split(control.comm, 0, -control.rank, &reversed);
+    MPI_Comm_split(control.comm, control.rank % 2, -control.rank, &subset);
+    {
+        const DNDS::MPIInfo volume(reversed), plane(subset);
+        const auto side = size_t(control.rank % 2);
+        // Each tetrahedron uses the next rank's vertices. The two other
+        // meshes have only one cell each and leave all other members empty.
+        auto tet = G::UnstructuredMesh::FromNative(volume, Fixture(volume, {G::Elem::Tet4}, true, false, true, true));
+        auto quad = G::UnstructuredMesh::FromNative(plane, Fixture(plane, {G::Elem::Quad4}, true, true, true));
+        G::UnstructuredMesh surface(volume, 2), curve(plane, 1);
+        using Batch = G::BoundaryExtractionBatch;
+        std::vector<std::optional<Batch::Input>> requests(4);
+        requests[side].emplace(Batch::Input{*quad, curve});
+        requests[2].emplace(Batch::Input{*tet, surface});
+        const auto before = refinementSubgroupCalls;
+        observeRefinement = true;
+        Batch::Apply(control, context, requests);
+        observeRefinement = false;
+        CHECK(refinementSubgroupCalls == before);
+        CHECK(surface.NumCell() == 1);
+        CHECK(surface.NumNode() == 3);
+        CHECK(surface.NumNodeGhost() == (volume.size > 1 ? 3 : 0));
+        CHECK(curve.NumCell() == (plane.rank == 0 ? 1 : 0));
+        CHECK(curve.NumNode() == (plane.rank == 0 ? 2 : 0));
+        const auto check = [](const auto &source, const auto &boundary)
+        {
+            auto state = boundary.CurrentNativeState();
+            REQUIRE(state->Provenance());
+            CHECK(state->Provenance()->sourceNamespace == source.CurrentNativeState()->MeshNamespace());
+            REQUIRE(boundary.node2parentNode.size() == size_t(boundary.NumNodeProc()));
+            REQUIRE(source.node2bndNode.size() == size_t(source.NumNodeProc()));
+            REQUIRE(boundary.cell2parentCell.size() == size_t(boundary.NumCell()));
+            for (I row = 0; row < boundary.NumNodeProc(); ++row)
+            {
+                const auto parent = boundary.node2parentNode[size_t(row)];
+                REQUIRE(parent >= 0);
+                REQUIRE(parent < source.NumNodeProc());
+                CHECK(source.node2bndNode[size_t(parent)] == row);
+                CHECK((source.Coord(parent) - boundary.Coord(row)).norm() == 0);
+            }
+            for (I row = 0; row < boundary.NumCell(); ++row)
+            {
+                CHECK(boundary.cell2parentCell[size_t(row)] == row);
+                const auto child = boundary.CellNodes(row);
+                const auto parent = source.BoundaryNodes(row);
+                REQUIRE(child.size() == parent.size());
+                for (size_t j = 0; j < child.size(); ++j)
+                    CHECK(boundary.node2parentNode.at(size_t(child[j])) == parent[j]);
+            }
+        };
+        check(*tet, surface);
+        check(*quad, curve);
+
+        const auto oldSurface = surface.CurrentNativeState(), oldCurve = curve.CurrentNativeState();
+        const auto surfaceStamp = surface.versions.Stamp(), curveStamp = curve.versions.Stamp();
+        const auto oldTetCache = tet->node2bndNode, oldQuadCache = quad->node2bndNode;
+        std::optional<G::MeshReadAccess> busy;
+        if (control.rank == 0)
+            busy.emplace(curve.AcquireRead());
+        CHECK_THROWS(Batch::Apply(control, context, requests));
+        busy.reset();
+        requests[3].emplace(*requests[2]);
+        CHECK_THROWS(Batch::Apply(control, context, requests));
+        requests[3].reset();
+        CHECK(surfaceStamp.Valid());
+        CHECK(curveStamp.Valid());
+        CHECK(surface.CurrentNativeState() == oldSurface);
+        CHECK(curve.CurrentNativeState() == oldCurve);
+        CHECK(tet->node2bndNode == oldTetCache);
+        CHECK(quad->node2bndNode == oldQuadCache);
+        Batch::Apply(control, context, requests);
+        CHECK_FALSE(surfaceStamp.Valid());
+        CHECK_FALSE(curveStamp.Valid());
+        check(*tet, surface);
+        check(*quad, curve);
     }
     MPI_Comm_free(&subset);
     MPI_Comm_free(&reversed);

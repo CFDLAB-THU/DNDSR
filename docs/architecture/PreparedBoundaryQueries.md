@@ -90,9 +90,14 @@ Let `K = maximumRequestsPerRound`, `E = maximumPointBytes`, `P` be ranks,
    No additional geometry exchange is needed.
 
 `BoundaryQueryBatch::Run` issues the ready parity and nearest lists for
-all sources together. Each source and query kind has its own K. The
-aggregate scratch bound sums the participating lists. Idle ranks still
-serve requests on the appropriate memberships.
+all sources together. A rank shares the largest local K across all its
+lists and also enforces each list's own cap. Retained packets count before
+refilling. Grants share a separate receive window of the same size. Rotate
+the first list and first peer so a list can advance even when there are
+more lists than credits. Idle ranks still serve their own memberships.
+For different point limits use the largest E on this rank. Count metadata
+scales with the sum of participating peer counts. The bound on point
+payload is O(max K × max E) for each direction, up to fixed protocol copies.
 
 Keeping geometry in the credited reply is essential. Each owner can serve at most one unique winner per
 request it just accepted; thus its geometry-send row list is also at most K.

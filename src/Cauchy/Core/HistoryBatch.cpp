@@ -107,6 +107,32 @@ namespace DNDS::Cauchy
         Prepare(slots, d.Discretization().Reductions(), spatial);
     }
 
+    std::vector<real> HistoryBatch::BoundsSingle(Domain &domain, bool trial)
+    {
+        const auto &control = domain.Discretization().Reductions();
+        std::vector<HistorySample> rows(1);
+        rows.front().member = true;
+        control.LocalStage([&]
+                           { rows.front().bounds = domain.LocalStateBounds(trial); });
+        Combine(rows, control, false);
+        return std::move(rows.front().bounds);
+    }
+
+    std::vector<BoundaryFluxIntegral> HistoryBatch::FluxesSingle(Domain &domain, const std::vector<int> &zones)
+    {
+        if (zones.empty())
+            return {};
+        if (!domain._stepClaim)
+            domain.EnsureEndpointFlux();
+        const auto &control = domain.Discretization().Reductions();
+        std::vector<HistorySample> rows(1);
+        rows.front().member = true;
+        control.LocalStage([&]
+                           { rows.front().fluxes = domain.LocalBoundaryFluxes(zones); });
+        Combine(rows, control, false);
+        return std::move(rows.front().fluxes);
+    }
+
     bool HistoryBatch::NeedsFlux(const Domain &d, real previous)
     {
         const auto &settings = d.Discretization().Settings().statistics;

@@ -49,7 +49,6 @@ namespace DNDS::Geom::Cartesian
             size_t cursor = 0, peer = 0;
             std::vector<int> peers;
             Lattice current;
-            std::vector<Record> continuations;
             std::map<std::pair<int, index>, real> minima;
             typename std::map<std::pair<int, index>, real>::iterator minimum;
             explicit State(const Input &input) : in(input), geometry(input.root, input.tree.Topology().Height())
@@ -72,12 +71,6 @@ namespace DNDS::Geom::Cartesian
             }
             std::optional<Record> Next()
             {
-                if (!continuations.empty())
-                {
-                    auto r = continuations.back();
-                    continuations.pop_back();
-                    return r;
-                }
                 while (peer == peers.size())
                 {
                     if (cursor == in.owned.size())
@@ -172,14 +165,14 @@ namespace DNDS::Geom::Cartesian
                 else
                     DNDS_check_throw_info(false, "invalid sizing query");
             }
-            void Consume(const Record &r)
+            void Consume(const Record &r, std::vector<Record> &pending)
             {
                 if (r.data[0] == Continue)
                 {
                     auto next = r;
                     next.data[0] = LeafQuery;
                     DNDS_check_throw_info(uint64_t(next.data[2 + 2 * dim]) > 0, "invalid sizing continuation");
-                    continuations.push_back(next);
+                    pending.push_back(next);
                 }
                 else if (r.data[0] == Hit)
                 {
@@ -249,12 +242,12 @@ namespace DNDS::Geom::Cartesian
                 return std::visit([&](auto &s)
                                   { return final ? s.NextMinimum() : s.Next(); }, state);
             }
-            size_t Capacity(bool final) const
+            Setup::MeshCreditLimit Capacity(bool final) const
             {
                 return std::visit([&](const auto &s)
                                   {
                     const size_t multiplier = !final && s.in.route == SizingRoute::Source ? hits + 1 : 1;
-                    return budget / (sizeof(Record) * multiplier); }, state);
+                    return Setup::MeshCreditLimit{budget / (sizeof(Record) * multiplier), multiplier}; }, state);
             }
             DNDS_LOCAL_OPERATOR void Answer()
             {
@@ -267,7 +260,7 @@ namespace DNDS::Geom::Cartesian
             {
                 for (const auto &r : received)
                     std::visit([&](auto &s)
-                               { s.Consume(r); }, state);
+                               { s.Consume(r, pending); }, state);
                 received.clear();
             }
             DNDS_LOCAL_OPERATOR void Apply()
@@ -296,9 +289,12 @@ namespace DNDS::Geom::Cartesian
                 {
                     auto replies = Setup::MeshRecords<Lane, Record>::Submit(group);
                     replies.Wait();
-                    MPI::LocalStage(group.control, [&]
-                                    { for (Lane &lane : group.members) lane.Consume(); });
                 }
+                MPI::LocalStage(group.control, [&]
+                                {
+                    if (!final)
+                        for (Lane &lane : group.members) lane.Consume();
+                    Setup::MeshCredits<Lane>::ReleaseRecords(group); });
             }
         }
     }

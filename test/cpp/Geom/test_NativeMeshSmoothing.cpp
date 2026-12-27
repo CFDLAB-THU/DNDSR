@@ -198,6 +198,120 @@ TEST_CASE("Native smoothing no-op and collective callback/options failure retry"
     CHECK(retry->TotalMoved() == 8);
 }
 
+TEST_CASE("Grouped boundary preparation agrees with standalone and retries")
+{
+    DNDS::MPIInfo mpi;
+    mpi.setWorld();
+    auto first = Disk(mpi, true);
+    auto second = Disk(mpi, false, 2, true);
+    G::NativeSmoothingOptions options;
+    options.MaxIncludedAngle = 50;
+    auto select = [](auto zone)
+    { return zone == G::BC_ID_DEFAULT_WALL; };
+    auto referenceFirst = G::NativeMeshSmoothing::PrepareBoundary(first, mpi, options, select);
+    auto referenceSecond = G::NativeMeshSmoothing::PrepareBoundary(second, mpi, options, select);
+    auto context = std::make_shared<R::CommunicationContext>(mpi.comm);
+    using Input = G::NativeMeshSmoothing::BoundaryInput;
+    std::vector<std::optional<Input>> inputs;
+    inputs.emplace_back(Input{first, mpi, options, select});
+    inputs.emplace_back(std::nullopt);
+    inputs.emplace_back(Input{second, mpi, options, select});
+    auto grouped = G::NativeMeshSmoothing::PrepareBoundaryBatch(context, inputs);
+    REQUIRE(grouped.size() == 3);
+    CHECK_FALSE(grouped[1]);
+    auto compare = [&](const auto &actual, const auto &expected)
+    {
+        REQUIRE(actual);
+        CHECK(actual->TotalMoved() == expected->TotalMoved());
+        auto a = actual->Displacement().ReadCombined();
+        auto b = expected->Displacement().ReadCombined();
+        auto ar = actual->Constraints().ReadCombined();
+        auto br = expected->Constraints().ReadCombined();
+        REQUIRE(a.View().RowCount() == b.View().RowCount());
+        for (I row = 0; row < a.View().RowCount(); ++row)
+        {
+            CHECK(ar.View()(row, 0) == br.View()(row, 0));
+            for (int component = 0; component < 3; ++component)
+                CHECK(a.View()(row, component) == b.View()(row, component));
+        }
+    };
+    compare(grouped[0], referenceFirst);
+    compare(grouped[2], referenceSecond);
+    inputs[2]->selected = [rank = mpi.rank](auto) -> bool
+    { if (rank == 0) throw std::runtime_error("selector"); return true; };
+    CHECK_THROWS(G::NativeMeshSmoothing::PrepareBoundaryBatch(context, inputs));
+    inputs[2]->selected = select;
+    auto retry = G::NativeMeshSmoothing::PrepareBoundaryBatch(context, inputs);
+    compare(retry[0], referenceFirst);
+    compare(retry[2], referenceSecond);
+}
+
+TEST_CASE("Smoothing coordinates mixed methods across reversed overlapping groups and idle ranks")
+{
+    DNDS::MPIInfo mpi;
+    mpi.setWorld();
+    const auto control = R::CommunicationContext::Duplicate(mpi.comm);
+    using Smooth = G::NativeMeshSmoothing;
+    using Method = Smooth::Method;
+    const std::array<Method, 4> methods{Method::GlobalRBF, Method::Elasticity, Method::LocalRBF, Method::Elasticity};
+    std::array<MPI_Comm, 4> groups{};
+    for (int k = 0; k < 4; ++k)
+    {
+        const bool member = k == 1 ? (mpi.size == 1 || mpi.rank == 1 || mpi.rank == 2) : mpi.rank < 2;
+        MPI_Comm_split(mpi.comm, member ? 0 : MPI_UNDEFINED, k % 2 ? -mpi.rank : mpi.rank, &groups[k]);
+    }
+    {
+        std::vector<std::optional<Smooth::BoundaryInput>> inputs(methods.size());
+        for (size_t k = 0; k < methods.size(); ++k)
+            if (groups[k] != MPI_COMM_NULL)
+            {
+                const DNDS::MPIInfo member(groups[k]);
+                G::NativeSmoothingOptions opts;
+                opts.RBFRadius = 1.2;
+                opts.kernel = G::RBF::CPC2;
+                opts.nSearch = 16;
+                opts.nIter = k == 0 ? 1 : 20;
+                opts.MaxIncludedAngle = 50;
+                inputs[k].emplace(Smooth::BoundaryInput{Disk(member, k != 2, 2, k == 1), member, opts,
+                                                        [k](auto zone)
+                                                        { return k != 3 && zone == G::BC_ID_DEFAULT_WALL; }});
+            }
+        const auto work = Smooth::PrepareBoundaryBatch(control, inputs);
+        std::vector<std::optional<Smooth::SolveInput>> solves(methods.size());
+        for (size_t k = 0; k < methods.size(); ++k)
+            if (const auto &slot = inputs[k])
+                solves[k].emplace(Smooth::SolveInput{*work[k], slot->mpi, slot->options, methods[k]});
+        if (!mpi.rank)
+            solves[0]->options.nIter = -1;
+        CHECK_THROWS(Smooth::SolveBatch(control, solves));
+        if (!mpi.rank)
+            solves[0]->options.nIter = 1;
+        const auto actual = Smooth::SolveBatch(control, solves);
+        REQUIRE(actual.size() == methods.size());
+        for (size_t k = 0; k < methods.size(); ++k)
+        {
+            if (!inputs[k])
+            {
+                CHECK_FALSE(actual[k]);
+                continue;
+            }
+            REQUIRE(actual[k]);
+            const auto &slot = *solves[k];
+            if (k == 3)
+                CHECK(actual[k] == inputs[k]->source);
+            auto reference = slot.method == Method::LocalRBF ? Smooth::LocalRBF(slot.workspace, slot.mpi, slot.options) : slot.method == Method::GlobalRBF ? Smooth::GlobalRBF(slot.workspace, slot.mpi, slot.options)
+                                                                                                                                                           : Smooth::Elasticity(slot.workspace, slot.mpi, slot.options);
+            const auto &a = actual[k]->BorrowHostView(), &b = reference->BorrowHostView();
+            REQUIRE(a.NumNodeProc() == b.NumNodeProc());
+            for (I row = 0; row < a.NumNodeProc(); ++row)
+                CHECK((a.Coord(row) - b.Coord(row)).norm() < 1e-11);
+        }
+    }
+    for (auto &group : groups)
+        if (group != MPI_COMM_NULL)
+            MPI_Comm_free(&group);
+}
+
 TEST_CASE("Native global RBF and elasticity preserve exact boundary constraints")
 {
     DNDS::MPIInfo mpi;

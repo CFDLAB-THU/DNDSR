@@ -8,7 +8,8 @@
 #include "Geom/Cartesian/CartesianCellNumbering.hpp"
 #include "Geom/Setup/MeshGroup.hpp"
 #include "Geom/Setup/PartitionOrder.hpp"
-#include "Geom/Setup/PreparationBatch.hpp"
+#include "Geom/Geometry/WallPointBatch.hpp"
+#include "DNDS/Core/OptionalRef.hpp"
 #include "DNDS/Core/CommunicationAnnotations.hpp"
 #include <map>
 #include "DNDS/Core/IndexBounds.hpp"
@@ -72,6 +73,18 @@ namespace DNDS::CFV
             std::vector<std::array<index, 1 << (dim - 1)>> faces;
         };
 
+        // Site IDs retain cell, face and image ordering across the common
+        // physical search and the numerical owner-to-ghost transfer.
+        struct PhysicalSites
+        {
+            Geom::WallSelection roots;
+            std::vector<Geom::tPoint> queries;
+            std::vector<index> centers, cells, corners, faces;
+            std::vector<real> distance;
+            index nc = 0, nf = 0;
+            size_t images = 0;
+        };
+
         /// A Cartesian wall slot is an independent surface, even for domains
         /// with coincident geometry or identical zone numbers. The numerical
         /// halo already has its active-only owner and ghost permutations.
@@ -105,10 +118,17 @@ namespace DNDS::CFV
 
             DNDS_LOCAL_OPERATOR std::string Describe() const
             {
-                return nlohmann::ordered_json{plan.Dimension(), options.integrationOrder, options.minimumDistance, zones,
-                                              int(options.firstLayerMethod), bool(options.externalSampling), bool(options.immersedSampling),
-                                              options.retainFirstLayer, options.replaceFirstLayerSamples, options.centerQuadratureSamples}
-                    .dump();
+                nlohmann::ordered_json description{plan.Dimension(), options.integrationOrder, options.minimumDistance, zones,
+                                                   int(options.firstLayerMethod), bool(options.externalSampling), bool(options.immersedSampling),
+                                                   options.retainFirstLayer, options.replaceFirstLayerSamples, options.centerQuadratureSamples};
+                if (const auto &source = options.immersedSampling)
+                {
+                    description.push_back({source->symmetrySide, source->requirePhysicalSurface,
+                                           source->imported.name, source->imported.vertices});
+                    for (const auto &sphere : source->spheres)
+                        description.push_back({sphere.center[0], sphere.center[1], sphere.center[2], sphere.radius});
+                }
+                return description.dump();
             }
 
             enum Kind
@@ -131,7 +151,8 @@ namespace DNDS::CFV
             DNDS_LOCAL_OPERATOR void PrepareSites(const CartesianFiniteVolumeView<dim> &metric);
             DNDS_LOCAL_OPERATOR void Prepare();
             DNDS_LOCAL_OPERATOR void ConsumeHalo();
-            void SamplePhysical();
+            std::optional<PhysicalSites> physical;
+            DNDS_LOCAL_OPERATOR void PublishPhysical();
         };
 
         // Each owned BG site is evaluated against the complete frozen
@@ -243,6 +264,11 @@ namespace DNDS::CFV
                 return;
             const index n = plan.NumCell(), local = plan.NumCellProc();
             DNDS_check_throw_info(index(ghost.RowCount()) == local - n, "invalid Cartesian wall halo length");
+            if (physical)
+            {
+                PublishPhysical();
+                return;
+            }
             const auto remote = ghost.Read();
             if (!options.externalSampling)
             {
@@ -289,8 +315,8 @@ namespace DNDS::CFV
             {
                 Key point;
                 size_t hash;
-                index *destination = nullptr;
-                index *id = nullptr;
+                OptionalRef<index> destination;
+                OptionalRef<index> id;
             };
             struct Shard
             {
@@ -307,7 +333,7 @@ namespace DNDS::CFV
             void Add(size_t slot, const Geom::tPoint &point, index &destination)
             {
                 const Key key{point.x(), point.y(), point.z()};
-                _samples[slot] = {key, Hash{}(key), &destination, nullptr};
+                _samples[slot] = {key, Hash{}(key), std::ref(destination), {}};
             }
 
             template <class Enumerate>
@@ -335,14 +361,14 @@ namespace DNDS::CFV
                             for (const size_t sampleIndex : shard.pending)
                             {
                                 auto &sample = _samples[sampleIndex];
-                                sample.id = &shard.ids.try_emplace(sample.point, -1).first->second;
+                                sample.id.Emplace(shard.ids.try_emplace(sample.point, -1).first->second);
                             } });
                     }
                     for (auto &sample : _samples)
                         if (sample.destination)
                         {
                             if (!parallel)
-                                sample.id = &_shards[sample.hash % _shards.size()].ids.try_emplace(sample.point, -1).first->second;
+                                sample.id.Emplace(_shards[sample.hash % _shards.size()].ids.try_emplace(sample.point, -1).first->second);
                             // Node references survive unordered-map rehashing.
                             if (*sample.id < 0)
                             {
@@ -355,78 +381,75 @@ namespace DNDS::CFV
             }
         };
 
-        // The rank-local census and packing call no MPI. Search and halo
-        // publication are collective. Solid sites use an active parent scale.
+        using WallBatch = S::MeshGroup<CartesianWall>;
+
+        // All side tests use local geometry. No halo or search is initiated
+        // here, including on owners with no fluid samples.
         template <int dim>
-        void SampleImmersed(const FiniteVolumePlan &plan, const CartesianFiniteVolumeView<dim> &metric,
-                            const WallDistanceOptions &options, const std::vector<uint8_t> &firstLayer,
-                            const std::vector<std::array<real, 9>> &rootPatches,
-                            const Geom::Elem::Quadrature &cellRule, const Geom::Elem::Quadrature &faceRule,
-                            Detail::WallDistanceData &data)
+        DNDS_LOCAL_OPERATOR void PreparePhysical(CartesianWall &member, const CartesianFiniteVolumeView<dim> &metric,
+                                                 const Geom::Elem::Quadrature &cellRule, const Geom::Elem::Quadrature &faceRule)
         {
-            const auto context = plan.Communication();
+            const auto &plan = member.plan;
+            const auto &options = member.options;
+            const auto &firstLayer = member.firstLayer;
+            const auto &rootPatches = member.patches;
+            const auto &mpi = member.mpi;
             const auto &source = *options.immersedSampling;
             const auto &mesh = metric.mesh;
             const auto topology = metric.NumericalTopology();
             const auto &numbering = plan.CartesianNumbering();
             const auto materialRead = plan.MeshOwnerFacade().AcquireRead();
             const auto material = materialRead.HostView();
-            const MPIInfo mpi(context->Communicator());
-            const index nc = cellRule.GetNumPoints(), nf = faceRule.GetNumPoints();
-            std::string controls;
-            context->LocalStage([&]
-                                {
-                nlohmann::ordered_json value = {source.symmetrySide, source.requirePhysicalSurface};
-                for (const auto &sphere : source.spheres)
-                    value.push_back({sphere.center[0], sphere.center[1], sphere.center[2], sphere.radius});
-                controls = value.dump(); });
-            Geom::Setup::AgreeControl(context, controls);
-            Geom::WallSelection roots{"selected Cartesian root walls", dim, {}};
+            auto &sites = member.physical.emplace();
+            const index nc = sites.nc = cellRule.GetNumPoints(), nf = sites.nf = faceRule.GetNumPoints();
+            auto &centers = sites.centers, &cells = sites.cells, &corners = sites.corners, &faces = sites.faces;
+            auto &roots = sites.roots;
+            roots = {"selected Cartesian root walls", dim, {}};
             std::vector<Geom::tPoint> points;
-            std::vector<index> centers, cells, corners, faces;
-            context->LocalStage([&]
-                                {
-                DNDS_check_throw_info(source.fluid && options.minimumDistance > 0,
-                                      "immersed wall sampling needs a side predicate and positive floor");
-                DNDS_check_throw_info(source.symmetrySide >= -1 && source.symmetrySide < 2 * dim,
-                                      "invalid immersed symmetry side");
-                for (const auto &sphere : source.spheres)
-                    DNDS_check_throw_info(sphere.center.allFinite() && std::isfinite(sphere.radius) && sphere.radius > 0,
-                                          "invalid analytical immersed wall");
-                DNDS_check_throw_info(std::isfinite(source.localRepresentationError) && source.localRepresentationError >= 0,
-                                      "invalid physical wall representation error");
-                centers.assign(size_t(mesh.ownedCells), -1);
-                cells.assign(size_t(mesh.ownedCells * nc), -1);
-                if (options.firstLayerMethod == FirstLayerWallDistance::HalfMaxNodal)
-                    corners.assign(size_t(mesh.ownedCells * (1 << dim)), -1);
-                faces.assign(size_t(mesh.localFaces * nf), -1);
-                for (size_t i = 0; i < rootPatches.size(); ++i)
-                {
-                    auto &patch = roots.patches.emplace_back();
-                    patch.source = mpi.rank;
-                    patch.piece = index(i);
-                    for (int j = 0; j < 3 * dim; ++j) patch.xyz.data()[j] = rootPatches[i][j];
-                }
-                ImmersedSampleCensus census(points);
-                const auto add = [&](size_t slot, index leaf, real h, const auto &point, index &destination)
-                {
-                    Geom::tPoint x = Geom::tPoint::Zero();
-                    for (int d = 0; d < dim; ++d)
-                        x[d] = point[d];
-                    if (!source.fluid(leaf, x, h))
-                        return false;
-                    census.Add(slot, x, destination);
-                    return true;
-                };
-                std::vector<Geom::Cartesian::Point<dim>> cellPoints(static_cast<size_t>(nc));
-                std::vector<Geom::Cartesian::Point<dim - 1>> facePoints(static_cast<size_t>(nf));
-                for (index q = 0; q < nc; ++q)
-                    std::copy_n(std::get<0>(cellRule.GetQuadraturePointInfo(int(q))).data(), dim, cellPoints[q].begin());
-                for (index q = 0; q < nf; ++q)
-                    std::copy_n(std::get<0>(faceRule.GetQuadraturePointInfo(int(q))).data(), dim - 1, facePoints[q].begin());
-                const bool useCorners = options.firstLayerMethod == FirstLayerWallDistance::HalfMaxNodal;
-                census.Scan(mesh.ownedCells, 1 + nc + (useCorners ? (1 << dim) : 0), [&](index cell, size_t site)
-                            {
+            DNDS_check_throw_info(source.search.backend == "distributedBVH" && source.imported.vertices == dim,
+                                  "physical wall sampling requires a matching distributed BVH");
+            DNDS_check_throw_info(source.fluid && options.minimumDistance > 0,
+                                  "immersed wall sampling needs a side predicate and positive floor");
+            DNDS_check_throw_info(source.symmetrySide >= -1 && source.symmetrySide < 2 * dim,
+                                  "invalid immersed symmetry side");
+            for (const auto &sphere : source.spheres)
+                DNDS_check_throw_info(sphere.center.allFinite() && std::isfinite(sphere.radius) && sphere.radius > 0,
+                                      "invalid analytical immersed wall");
+            DNDS_check_throw_info(std::isfinite(source.localRepresentationError) && source.localRepresentationError >= 0,
+                                  "invalid physical wall representation error");
+            centers.assign(size_t(mesh.ownedCells), -1);
+            cells.assign(size_t(mesh.ownedCells * nc), -1);
+            if (options.firstLayerMethod == FirstLayerWallDistance::HalfMaxNodal)
+                corners.assign(size_t(mesh.ownedCells * (1 << dim)), -1);
+            faces.assign(size_t(mesh.localFaces * nf), -1);
+            for (size_t i = 0; i < rootPatches.size(); ++i)
+            {
+                auto &patch = roots.patches.emplace_back();
+                patch.source = mpi.rank;
+                patch.piece = index(i);
+                for (int j = 0; j < 3 * dim; ++j)
+                    patch.xyz.data()[j] = rootPatches[i][j];
+            }
+            ImmersedSampleCensus census(points);
+            const auto add = [&](size_t slot, index leaf, real h, const auto &point, index &destination)
+            {
+                Geom::tPoint x = Geom::tPoint::Zero();
+                for (int d = 0; d < dim; ++d)
+                    x[d] = point[d];
+                if (!source.fluid(leaf, x, h))
+                    return false;
+                census.Add(slot, x, destination);
+                return true;
+            };
+            std::vector<Geom::Cartesian::Point<dim>> cellPoints(static_cast<size_t>(nc));
+            std::vector<Geom::Cartesian::Point<dim - 1>> facePoints(static_cast<size_t>(nf));
+            for (index q = 0; q < nc; ++q)
+                std::copy_n(std::get<0>(cellRule.GetQuadraturePointInfo(int(q))).data(), dim, cellPoints[q].begin());
+            for (index q = 0; q < nf; ++q)
+                std::copy_n(std::get<0>(faceRule.GetQuadraturePointInfo(int(q))).data(), dim - 1, facePoints[q].begin());
+            const bool useCorners = options.firstLayerMethod == FirstLayerWallDistance::HalfMaxNodal;
+            census.Scan(mesh.ownedCells, 1 + nc + (useCorners ? (1 << dim) : 0), [&](index cell, size_t site)
+                        {
                     if (!topology.IsActive(cell)) return;
                     const index leaf = numbering.CellToLeaf(cell);
                     const real h = mesh.CellSide(cell);
@@ -441,8 +464,8 @@ namespace DNDS::CFV
                             for (int d = 0; d < dim; ++d) xi[d] = (corner >> d) & 1u ? 1 : -1;
                             add(site + 1 + nc + corner, leaf, h, mesh.CellPoint(cell, xi), corners[cell * (1 << dim) + corner]);
                         } });
-                census.Scan(mesh.localFaces, nf, [&](index face, size_t site)
-                            {
+            census.Scan(mesh.localFaces, nf, [&](index face, size_t site)
+                        {
                     const int slot = topology.ActiveParentSlot(face);
                     if (slot < 0) return;
                     const auto parents = material.FaceCells(face);
@@ -452,19 +475,8 @@ namespace DNDS::CFV
                     DNDS_check_throw_info(owned(leaf), "IBM face has no owned material support");
                     const real h = 2 * material.CellMap(leaf, Geom::tPoint::Zero()).derivative.col(0).norm();
                     for (index q = 0; q < nf; ++q)
-                        add(site + q, leaf, h, mesh.FacePointInParent(face, materialSlot, facePoints[q]), faces[face * nf + q]);
-                }); });
-
-            const index globalImported = MPI::AllreduceValue<MPI::Reduction::Sum>(index(source.imported.patches.size()), context->Communicator());
-            const index globalRoots = MPI::AllreduceValue<MPI::Reduction::Sum>(index(roots.patches.size()), context->Communicator());
-            data.maximumRepresentationError = MPI::AllreduceValue<MPI::Reduction::Max>(source.localRepresentationError, context->Communicator());
-            context->Preflight(!source.requirePhysicalSurface || globalImported || !source.spheres.empty(),
-                               "selected resolved IBM wall has no physical primitives");
-            context->Preflight(options.wallZones.empty() || globalImported || globalRoots || !source.spheres.empty(),
-                               "selected resolved wall zones contain no physical wall primitives");
-            std::vector<Geom::tPoint> images;
-            context->LocalStage([&]
-                                {
+                        add(site + q, leaf, h, mesh.FacePointInParent(face, materialSlot, facePoints[q]), faces[face * nf + q]); });
+            auto &images = member.images;
             images.push_back(Geom::tPoint::Zero());
             for (int axis = 0; axis < dim; ++axis)
                 if (mesh.periodic.Mask() & (1u << axis))
@@ -474,45 +486,53 @@ namespace DNDS::CFV
                         for (int sign : {-1, 1})
                         {
                             auto shifted = image;
-                            for (int d = 0; d < dim; ++d) shifted[d] += sign * mesh.root.side * mesh.root.axes[d][axis];
+                            for (int d = 0; d < dim; ++d)
+                                shifted[d] += sign * mesh.root.side * mesh.root.axes[d][axis];
                             images.push_back(shifted);
                         }
-                } });
-            std::vector<Geom::tPoint> queries;
-            context->LocalStage([&]
-                                {
-                const auto rows = IndexBounds::Multiply<size_t>(points.size(), images.size(), "immersed wall sampling images");
-                queries.resize(rows);
-                OMP::ForSetupRows(0, index(points.size()), [&](index i)
-                                  {
+                }
+            sites.images = images.size();
+            auto &queries = sites.queries;
+            const auto rows = IndexBounds::Multiply<size_t>(points.size(), images.size(), "immersed wall sampling images");
+            queries.resize(rows);
+            OMP::ForSetupRows(0, index(points.size()), [&](index i)
+                              {
                     for (size_t image = 0; image < images.size(); ++image)
-                        queries[size_t(i) * images.size() + image] = points[size_t(i)] + images[image]; }); });
-            const real start = MPI_Wtime();
-            const auto found = Geom::SearchWallDistance(context, {source.imported, roots}, queries, source.search, 0, 2048);
-            data.maximumSearchSeconds = MPI::AllreduceValue<MPI::Reduction::Max>(MPI_Wtime() - start, context->Communicator());
-            context->LocalStage([&]
-                                { for (const auto &selection : found) data.searchCounters.push_back(selection.counters); });
-            std::vector<real> distance;
-            real localSearchError = 0;
-            context->LocalStage([&]
-                                {
-                distance.assign(points.size(), veryLargeReal);
-                const index partitions = std::min<index>(OMP::DistributedThreads(), std::max<index>(1, index(points.size())));
-                const size_t stride = points.size() / size_t(partitions), remainder = points.size() % size_t(partitions);
-                std::vector<real> maxima(static_cast<size_t>(partitions), 0.);
-                OMP::ForSetupRows(0, partitions, [&](index part)
-                                  {
+                        queries[size_t(i) * images.size() + image] = points[size_t(i)] + images[image]; });
+        }
+
+        DNDS_LOCAL_OPERATOR real ResolvePhysical(CartesianWall &member, const std::vector<Geom::NodalWallResult> &found,
+                                                 size_t count)
+        {
+            const auto &options = member.options;
+            const auto &source = *options.immersedSampling;
+            const auto &firstLayer = member.firstLayer;
+            auto &data = *member.data;
+            auto &sites = *member.physical;
+            auto &distance = sites.distance;
+            const auto &centers = sites.centers, &cells = sites.cells, &corners = sites.corners;
+            const auto nc = sites.nc;
+            const size_t pointCount = sites.queries.size() / sites.images;
+            data.searchCounters.resize(2);
+            for (size_t j = 0; j < count; ++j)
+                data.searchCounters[j] = found[2 * member.slot + j].counters;
+            distance.assign(pointCount, veryLargeReal);
+            const index partitions = std::min<index>(OMP::DistributedThreads(), std::max<index>(1, index(pointCount)));
+            const size_t stride = pointCount / size_t(partitions), remainder = pointCount % size_t(partitions);
+            std::vector<real> maxima(static_cast<size_t>(partitions), 0.);
+            OMP::ForSetupRows(0, partitions, [&](index part)
+                              {
                 const size_t p = size_t(part);
                 const size_t begin = p * stride + std::min(p, remainder);
                 const size_t end = begin + stride + (p < remainder);
                 auto &error = maxima[p];
                 for (size_t i = begin; i < end; ++i)
-                    for (size_t image = 0; image < images.size(); ++image)
+                    for (size_t image = 0; image < sites.images; ++image)
                     {
-                        const auto row = i * images.size() + image;
-                        for (const auto &selection : found)
+                        const auto row = i * sites.images + image;
+                        for (size_t j = 0; j < count; ++j)
                         {
-                            const auto &hit = selection.owned[row];
+                            const auto &hit = found[2 * member.slot + j].owned[row];
                             if (hit.Available())
                             {
                                 DNDS_check_throw_info(hit.Certified(), "uncertified represented wall distance");
@@ -521,62 +541,143 @@ namespace DNDS::CFV
                             }
                         }
                         for (const auto &sphere : source.spheres)
-                            distance[i] = std::min(distance[i], std::abs((queries[row] - sphere.center).norm() - sphere.radius));
+                            distance[i] = std::min(distance[i], std::abs((sites.queries[row] - sphere.center).norm() - sphere.radius));
                     } });
-                localSearchError = *std::max_element(maxima.begin(), maxima.end()); });
-            data.maximumSearchError = MPI::AllreduceValue<MPI::Reduction::Max>(localSearchError, context->Communicator());
-            auto field = plan.BuildField(nc + 2);
-            std::vector<WallCellDistance> marked;
-            context->LocalStage([&]
-                                {
-                auto out = field.Owned().Write();
-                for (index cell = 0; cell < mesh.ownedCells; ++cell)
+            member.owned.emplace(R::RowLayout::Dense(member.plan.NumCell(), nc + 2));
+            auto out = member.owned->Write();
+            for (index cell = 0; cell < member.plan.NumCell(); ++cell)
+            {
+                if (centers[cell] < 0)
                 {
-                    if (!topology.IsActive(cell))
+                    for (index q = 0; q < nc + 2; ++q)
+                        out.View()(cell, q) = veryLargeReal;
+                    continue;
+                }
+                const real raw = distance[size_t(centers[cell])];
+                const real center = std::max(options.minimumDistance, raw);
+                data.localMinimumCellCenter = std::min(data.localMinimumCellCenter, raw);
+                real first = center;
+                if (firstLayer[cell])
+                {
+                    if (options.firstLayerMethod == FirstLayerWallDistance::HalfMaxNodal)
                     {
-                        for (index q = 0; q < nc + 2; ++q) out.View()(cell, q) = veryLargeReal;
-                        continue;
-                    }
-                    const real raw = distance[size_t(centers[cell])];
-                    const real center = std::max(options.minimumDistance, raw);
-                    data.localMinimumCellCenter = std::min(data.localMinimumCellCenter, raw);
-                    real first = center;
-                    if (firstLayer[cell])
-                    {
-                        if (options.firstLayerMethod == FirstLayerWallDistance::HalfMaxNodal)
+                        real maximum = 0;
+                        for (int k = 0; k < (1 << member.plan.Dimension()); ++k)
                         {
-                            real maximum = 0;
-                            for (int k = 0; k < (1 << dim); ++k)
+                            const auto id = corners[cell * (1 << member.plan.Dimension()) + k];
+                            if (id >= 0)
+                                maximum = std::max(maximum, distance[size_t(id)]);
+                        }
+                        if (maximum > 0)
+                            first = std::max(options.minimumDistance, .5 * maximum);
+                    }
+                    data.localMinimumFirstLayer = std::min(data.localMinimumFirstLayer, first);
+                    if (options.retainFirstLayer)
+                    {
+                        DNDS_check_throw_info(first > 0 && first < veryLargeReal, "resolved omega needs a covered first-layer wall");
+                        member.marked.push_back({IndexBounds::Cast<LocalIndex>(cell, "immersed first-layer cell"), first});
+                    }
+                }
+                out.View()(cell, 0) = firstLayer[cell] && options.replaceFirstLayerSamples ? first : center;
+                out.View()(cell, 1) = center;
+                for (index q = 0; q < nc; ++q)
+                {
+                    const auto id = cells[cell * nc + q];
+                    const real sample = id < 0 ? center : std::max(options.minimumDistance, distance[size_t(id)]);
+                    out.View()(cell, q + 2) = options.centerQuadratureSamples ? center : firstLayer[cell] && options.replaceFirstLayerSamples ? first
+                                                                                                                                              : sample;
+                }
+            }
+            member.order.Assign(member.plan.HaloRoute());
+            std::get<0>(member.payloads).push_back(member.order.Column(*member.owned, member.ghost));
+            return *std::max_element(maxima.begin(), maxima.end());
+        }
+
+        // Keep a slot pair for each mesh. Equal imported/root selections
+        // can share a search only when every member reports exact equality.
+        void SearchPhysical(WallBatch &batch)
+        {
+            namespace W = Geom::WallSearchDetail;
+            const auto &control = batch.control;
+            std::vector<std::optional<W::DistributedSource>> inputs;
+            std::vector<index> counts;
+            std::vector<real> maxima;
+            MPI::LocalStage(control, [&]
                             {
-                                const auto id = corners[cell * (1 << dim) + k];
-                                if (id >= 0) maximum = std::max(maximum, distance[size_t(id)]);
-                            }
-                            if (maximum > 0) first = std::max(options.minimumDistance, .5 * maximum);
-                        }
-                        data.localMinimumFirstLayer = std::min(data.localMinimumFirstLayer, first);
-                        if (options.retainFirstLayer)
-                        {
-                            DNDS_check_throw_info(first > 0 && first < veryLargeReal, "resolved omega needs a covered first-layer wall");
-                            marked.push_back({IndexBounds::Cast<LocalIndex>(cell, "immersed first-layer cell"), first});
-                        }
-                    }
-                    out.View()(cell, 0) = firstLayer[cell] && options.replaceFirstLayerSamples ? first : center;
-                    out.View()(cell, 1) = center;
-                    for (index q = 0; q < nc; ++q)
+                const size_t n = batch.slots.size();
+                counts.resize(CheckedSize::Multiply(n, size_t(3)));
+                maxima.resize(counts.size());
+                inputs.resize(CheckedSize::Multiply(n, size_t(2)));
+                for (const CartesianWall &member : batch.members)
+                    if (const auto &sites = member.physical)
                     {
-                        const auto id = cells[cell * nc + q];
-                        const real sample = id < 0 ? center : std::max(options.minimumDistance, distance[size_t(id)]);
-                        out.View()(cell, q + 2) = options.centerQuadratureSamples ? center :
-                            firstLayer[cell] && options.replaceFirstLayerSamples ? first : sample;
-                    }
-                } });
-            plan.BindHalo(field).Begin().Wait();
-            context->LocalStage([&]
-                                {
-                const auto owned = field.Owned().Read(), ghost = field.Ghost().Read();
-                const auto ownedRows = owned.View(), ghostRows = ghost.View();
+                        const auto &source = *member.options.immersedSampling;
+                        const auto k = 3 * member.slot;
+                        counts[k] = !source.imported.patches.empty();
+                        counts[k+1] = !sites->roots.patches.empty();
+                        counts[k+2] = !W::SamePatches(source.imported, sites->roots);
+                    } });
+            MPI::AllreduceInPlace<MPI::Reduction::Max>(MPI::ContiguousView<index>{counts.data(), counts.size()}, control.comm);
+            MPI::LocalStage(control, [&]
+                            {
+                for (const CartesianWall &member : batch.members)
+                    if (const auto &sites = member.physical)
+                    {
+                        const auto &source = *member.options.immersedSampling;
+                        const auto k = 3 * member.slot;
+                        const bool physical = counts[k] || !source.spheres.empty();
+                        DNDS_check_throw_info(!source.requirePhysicalSurface || physical, "selected resolved IBM wall has no physical primitives");
+                        DNDS_check_throw_info(member.options.wallZones.empty() || physical || counts[k+1],
+                                              "selected resolved wall zones contain no physical wall primitives");
+                        const auto bind = [&](size_t row, const Geom::WallSelection &selection)
+                        {
+                            inputs[row].emplace(W::DistributedSource{member.mpi, selection, sites->queries, source.search, 0, 2048});
+                        };
+                        bind(2 * member.slot, source.imported);
+                        if (counts[k+2]) bind(2 * member.slot + 1, sites->roots);
+                    } });
+            Geom::WallSearchCounters joint;
+            const auto start = MPI_Wtime();
+            auto found = W::DistributedBatch(batch.Context(), inputs, joint);
+            const real elapsed = MPI_Wtime() - start;
+            MPI::LocalStage(control, [&]
+                            {
+                for (CartesianWall &member : batch.members)
+                    if (member.physical)
+                    {
+                        const auto k = 3 * member.slot;
+                        auto &stats = found[2 * member.slot].counters;
+                        stats.rounds = std::exchange(joint.rounds, 0);
+                        stats.controlBytes = std::exchange(joint.controlBytes, 0);
+                        maxima[k] = ResolvePhysical(member, found, 1 + counts[k+2]);
+                        maxima[k+1] = member.options.immersedSampling->localRepresentationError;
+                        maxima[k+2] = elapsed;
+                    } });
+            MPI::AllreduceInPlace<MPI::Reduction::Max>(MPI::ContiguousView<real>{maxima.data(), maxima.size()}, control.comm);
+            for (CartesianWall &member : batch.members)
+                if (member.physical)
+                {
+                    const auto k = 3 * member.slot;
+                    member.data->maximumSearchError = maxima[k];
+                    member.data->maximumRepresentationError = maxima[k + 1];
+                    member.data->maximumSearchSeconds = maxima[k + 2];
+                }
+        }
+
+        void CartesianWall::PublishPhysical()
+        {
+            const auto read = plan.AcquireRead();
+            read.VisitTyped([&](const auto &metric)
+                            {
+                if constexpr (!std::is_same_v<std::decay_t<decltype(metric)>, FiniteVolumeHostView>)
+                {
+                    const auto &mesh = metric.mesh;
+                    const auto topology = metric.NumericalTopology();
+                    const auto nc = physical->nc, nf = physical->nf;
+                const auto own = owned->Read(), imported = ghost.Read();
+                const auto ownedRows = own.View(), ghostRows = imported.View();
                 const auto row = [&](index cell) { return cell < mesh.ownedCells ? ownedRows[cell] : ghostRows[cell - mesh.ownedCells]; };
-                auto cellOut = data.cells.Write(), faceOut = data.faces.Write(), meanOut = data.mean.Write();
+                auto cellOut = data->cells.Write(), faceOut = data->faces.Write(), meanOut = data->mean.Write();
                 const auto cellRows = cellOut.View(), faceRows = faceOut.View(), meanRows = meanOut.View();
                 OMP::ForSetupRows(0, mesh.localCells, [&](index cell)
                                   {
@@ -596,17 +697,19 @@ namespace DNDS::CFV
                     }
                     for (index q = 0; q < nf; ++q)
                     {
-                        const auto id = faces[face * nf + q];
+                        const auto id = physical->faces[face * nf + q];
                         faceRows(face * nf + q, 0) = slot < 0 ? 0 : options.centerQuadratureSamples || id < 0 ? scale :
-                            std::max(options.minimumDistance, distance[size_t(id)]);
+                            std::max(options.minimumDistance, physical->distance[size_t(id)]);
                     }
                 });
                 if (options.retainFirstLayer)
                 {
-                    data.firstLayerCells.emplace(R::RowLayout::Dense(marked.size(), 1));
-                    auto write = data.firstLayerCells->Write();
+                    data->firstLayerCells.emplace(R::RowLayout::Dense(marked.size(), 1));
+                    auto write = data->firstLayerCells->Write();
                     for (size_t i = 0; i < marked.size(); ++i) write.View()(i, 0) = marked[i];
+                }
                 } });
+            physical.reset();
         }
 
         template <int dim>
@@ -703,7 +806,9 @@ namespace DNDS::CFV
             data->mean.SetName("CFV/wallDistance/cellMean", DNDS_ALLOCATION_SITE());
             if (options.externalSampling)
                 CollectFitted(*this, metric, cellRule, faceRule);
-            else if (!options.immersedSampling && options.replaceFirstLayerSamples)
+            else if (options.immersedSampling)
+                PreparePhysical(*this, metric, cellRule, faceRule);
+            else if (options.replaceFirstLayerSamples)
             {
                 // Only a first-layer override affects ghost quadrature values.
                 owned.emplace(R::RowLayout::Dense(mesh.ownedCells, 1));
@@ -725,22 +830,6 @@ namespace DNDS::CFV
                             {
                 if constexpr (!std::is_same_v<std::decay_t<decltype(metric)>, FiniteVolumeHostView>)
                     PrepareSites(metric); });
-        }
-
-        // The physical immersed solver is a single-domain provider. Analytic
-        // spheres continue to use its local distance evaluation.
-        void CartesianWall::SamplePhysical()
-        {
-            const auto read = plan.AcquireRead();
-            read.VisitTyped([&](const auto &metric)
-                            {
-                if constexpr (!std::is_same_v<std::decay_t<decltype(metric)>, FiniteVolumeHostView>)
-                {
-                    const bool plane = plan.Dimension() == 2;
-                    const Geom::Elem::Quadrature cellRule(Geom::Elem::Element{plane ? Geom::Elem::Quad4 : Geom::Elem::Hex8}, options.integrationOrder);
-                    const Geom::Elem::Quadrature faceRule(Geom::Elem::Element{plane ? Geom::Elem::Line2 : Geom::Elem::Quad4}, options.integrationOrder);
-                    SampleImmersed(plan, metric, options, firstLayer, patches, cellRule, faceRule, *data);
-                } });
         }
 
         template <int dim>
@@ -893,8 +982,6 @@ namespace DNDS::CFV
             }
         }
 
-        using WallBatch = S::MeshGroup<CartesianWall>;
-
         // Duplicate coordinates on a different tree must never compete.
         // Each dimension has one patch publication, then one bounded query
         // round per radius expansion across all unfinished slots.
@@ -1034,18 +1121,20 @@ namespace DNDS::CFV
                                           { return member.Method(); });
         const auto has = [&](CartesianWall::Kind method)
         { return std::find(methods.begin(), methods.end(), method) != methods.end(); };
-        using Halo = S::MeshPhase<&CartesianWall::Prepare, S::PayloadRound<real>, &CartesianWall::ConsumeHalo>;
-        S::RunMeshPhases<Halo>(batch);
+        MPI::LocalStage(control, [&]
+                        { for (CartesianWall &member : batch.members) member.Prepare(); });
+        if (has(CartesianWall::Immersed))
+            SearchPhysical(batch);
+        auto halo = S::PayloadRound<real>::Submit(batch);
+        halo.Wait();
+        MPI::LocalStage(control, [&]
+                        { for (CartesianWall &member : batch.members) member.ConsumeHalo(); });
         if (has(CartesianWall::Staircase2))
             SearchCorners<2>(batch);
         if (has(CartesianWall::Staircase3))
             SearchCorners<3>(batch);
         if (has(CartesianWall::Fitted))
             ReportCoverage(batch);
-        if (has(CartesianWall::Immersed))
-            S::PrepareGroups(control, batch.members, [](CartesianWall &member)
-                             {
-                if (member.Method() == CartesianWall::Immersed) member.SamplePhysical(); }, "physical immersed wall distance failed on another group");
 
         std::vector<std::optional<WallDistanceSamples>> result;
         MPI::LocalStage(control, [&]

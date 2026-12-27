@@ -44,8 +44,17 @@ namespace DNDS::Cauchy
         }
         StepResult Agree(StepResult local, const char *phase) const;
         bool Pending() const;
-        void EvaluateRates(const std::vector<EquationDofs *> &rates, bool initial);
-        StepResult CheckRates(const std::vector<EquationDofs *> &rates, bool initial);
+        /// A method-owned rate exists only on participating slots requiring
+        /// evaluation. Its storage remains pinned by the current trial.
+        using Rates = std::vector<OptionalRef<EquationDofs>>;
+        void EvaluateRates(const Rates &rates, bool initial);
+        enum class RatePoint
+        {
+            Initial,
+            Completed,
+            BeforeTransfer
+        };
+        StepResult CheckRates(const Rates &rates, RatePoint point);
 
     public:
         /// Local admission before creating a standalone schedule or reserving
@@ -57,6 +66,12 @@ namespace DNDS::Cauchy
         /// Standalone convenience. Reserve the same leases as Simulation,
         /// then publish only once readiness has been agreed.
         static void CommitStandalone(Domain &);
+        /// Idle-domain recomputation for the public debug API. The stage
+        /// loop evaluates multiple domains through SpatialBatch instead.
+        static const EquationDofs &ResidualSingle(Domain &);
+        /// Check on the accepted support before moving IBM remaps the rate.
+        /// The mapped rate must not be checked a second time on new volumes.
+        StepResult CheckBeforeTransfer(EquationDofs &rate);
         StepResult Begin(real dt);
         /// Describe the stage, bind any changed support and admit the seeds
         /// for all participating slots before numerical work starts.

@@ -6,6 +6,8 @@ namespace DNDS::Geom
 {
     class NativeMeshExtraction
     {
+        struct Member;
+
     public:
         struct BoundaryCones
         {
@@ -33,5 +35,38 @@ namespace DNDS::Geom
         /// Disabled safety agreement retains local checks and aborts on failure.
         static NativeMeshDerivedResult ExtractBoundary(const UnstructuredMeshState &source, const MPIInfo &mpi,
                                                        NativeMeshBuildOptions options = {});
+
+        struct Input
+        {
+            const UnstructuredMeshState &source;
+            MPIInfo mpi;
+            NativeMeshBuildOptions options{};
+        };
+
+        /// Ordered source slots on the control communicator. Members supply
+        /// the mesh communicator even on empty owners. Nonmembers supply
+        /// nullopt and receive nullopt. Each result has independent identity.
+        static std::vector<std::optional<NativeMeshDerivedResult>> ExtractBoundaryBatch(
+            const MPIInfo &control, const std::shared_ptr<Runtime::CommunicationContext> &context,
+            const std::vector<std::optional<Input>> &inputs);
+    };
+
+    /// ConstructBndMesh with a single publication decision across all mesh
+    /// memberships. All source and destination facades must be distinct since
+    /// each source also receives a node-to-boundary cache. Serialize setup and
+    /// read acquisition through Apply. Existing source reads remain valid.
+    struct BoundaryExtractionBatch
+    {
+        struct Input
+        {
+            UnstructuredMesh &source;
+            UnstructuredMesh &destination;
+        };
+
+        static void Apply(const MPIInfo &control, const std::shared_ptr<Runtime::CommunicationContext> &context,
+                          const std::vector<std::optional<Input>> &inputs);
+
+    private:
+        struct Publication;
     };
 }

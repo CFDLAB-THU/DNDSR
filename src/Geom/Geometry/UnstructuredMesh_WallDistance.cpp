@@ -495,16 +495,31 @@ namespace DNDS::Geom
 
     namespace WallSearchDetail
     {
+        std::vector<NodalWallResult> ReplicatedBatch(const Context &communication,
+                                                     const std::vector<std::optional<PointSource>> &sources)
+        {
+            const MPIInfo mpi(communication->Communicator());
+            std::vector<NodalWallResult> results;
+            std::vector<ReplicatedWall> walls;
+            int waves = 0;
+            communication->LocalStage([&]
+                                      {
+                results.resize(sources.size());
+                for (size_t i = 0; i < sources.size(); ++i)
+                    if (const auto &s = sources[i])
+                    {
+                        const auto &wall = walls.emplace_back(s->mpi, s->wall, s->points, results[i], s->concurrency);
+                        waves = std::max(waves, wall.waves);
+                    } });
+            ReplicatedSearch(mpi, walls, MPI::AllreduceValue<MPI::Reduction::Max>(waves, mpi.comm));
+            return results;
+        }
+
         NodalWallResult Replicated(const Context &communication, const WallSelection &source,
                                    const std::vector<tPoint> &points, int execution)
         {
-            const MPIInfo mpi(communication->Communicator());
-            NodalWallResult result;
-            std::vector<ReplicatedWall> walls;
-            communication->LocalStage([&]
-                                      { walls.emplace_back(mpi, source, points, result, execution); });
-            ReplicatedSearch(mpi, walls, walls.front().waves);
-            return result;
+            auto results = ReplicatedBatch(communication, {PointSource{MPIInfo(communication->Communicator()), source, points, execution}});
+            return std::move(results.front());
         }
     }
 }

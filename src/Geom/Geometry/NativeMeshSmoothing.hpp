@@ -73,10 +73,41 @@ namespace DNDS::Geom
     class NativeMeshSmoothing
     {
     public:
-        /// Collective setup/solve operations inherit the source preparation
-        /// policy. Disabled preflight preserves local checks but aborts on a
-        /// failed phase. Constraint replication, solver norms and convergence
-        /// remain required; every rank enters the same method/options in order.
+        using Context = std::shared_ptr<Runtime::CommunicationContext>;
+        struct BoundaryInput
+        {
+            std::shared_ptr<const UnstructuredMeshState> source;
+            MPIInfo mpi;
+            NativeSmoothingOptions options;
+            std::function<bool(t_index)> selected;
+        };
+        enum class Method
+        {
+            LocalRBF,
+            GlobalRBF,
+            Elasticity
+        };
+        struct SolveInput
+        {
+            const NativeSmoothingWorkspace &workspace;
+            MPIInfo mpi;
+            NativeSmoothingOptions options;
+            Method method;
+        };
+
+        /// All control ranks supply the same slot order. An absent member
+        /// passes nullopt and receives an empty handle. The caller retains
+        /// source communicators and workspaces through the whole operation.
+        /// A selector must be rank-local. Each mesh keeps its own constraints,
+        /// Krylov coefficients, stopping decisions and output numbering.
+        static std::vector<std::shared_ptr<const NativeSmoothingWorkspace>> PrepareBoundaryBatch(
+            const Context &control, const std::vector<std::optional<BoundaryInput>> &inputs);
+        static std::vector<std::shared_ptr<const UnstructuredMeshState>> SolveBatch(
+            const Context &control, const std::vector<std::optional<SolveInput>> &inputs);
+
+        /// One-slot drivers inherit the source transfer policy. Membership,
+        /// local phase admission, constraint replication, norms and convergence
+        /// remain collective. Every rank enters the same method/options in order.
         /// Publication is detached; the source mesh and workspace stay immutable.
         static std::shared_ptr<const NativeSmoothingWorkspace> PrepareBoundary(
             std::shared_ptr<const UnstructuredMeshState> source, const MPIInfo &mpi,

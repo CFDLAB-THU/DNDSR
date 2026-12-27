@@ -363,7 +363,7 @@ def check_tree_construction(args, commands):
                     for op in ('PrepareContacts', 'PrepareQueries', 'Classify', 'Publish')),
         split: ('Predict', 'Contribute', 'RequestCut', 'Adopt', 'ReadMarks', 'Expand', 'Validate',
                 'Import::Prepare', 'Import::Publish'),
-        contacts: ('Describe', 'Offer', 'Grant', 'Request', 'Answer', 'Consume', 'Publish'),
+        contacts: ('Describe', 'Next', 'Request', 'Answer', 'Consume', 'Publish'),
         spaces: ('FreshMember::RequestGhosts', 'FreshMember::Publish'),
         solids: ('Prepare', 'Publish'),
         sizing: tuple(f'Scan<{dim}>::{name}' for dim in (2, 3) for name in ('Select', 'Evaluate', 'Accept')),
@@ -504,6 +504,88 @@ def check_tree_construction(args, commands):
     return int(bool(effects))
 
 
+def check_derived_geometry(args, commands):
+    """Keep independent mesh slots outside the waits of the grouped Geom and CFV drivers."""
+    geom = Path('src/Geom')
+    geometry = geom / 'Geometry'
+    extract = geom / 'Refinement/NativeMeshExtraction.cpp'
+    edits = geometry / 'UnstructuredMesh_Geometry.cpp'
+    smooth = geometry / 'NativeMeshSmoothing.cpp'
+    walls = geometry / 'WallSearch.cpp'
+    bvh = geometry / 'DistributedWallSearch.cpp'
+    samples = Path('src/CFV/Prepare/WallDistanceSamples.cpp')
+    local = {
+        extract: ('Member::Discover', 'Member::Select', 'Member::Label', 'Member::Remap',
+                  'Member::Finish', 'Publication::RequestParents', 'Publication::Prepare'),
+        edits: ('CoordinateLane::Prepare', 'CoordinateLane::MarkChanges'),
+        smooth: ('SmoothingClosure::Compile', 'SmoothingClosure::PrepareFields', 'BoundaryLane::PrepareNormals',
+                 'BoundaryLane::PrepareDisplacement', 'EvaluateLocalRBF', 'SolveLane::AssembleRadial',
+                 'SolveLane::AssembleElastic', 'SolveLane::PrepareProduct', 'SolveLane::ApplyProduct',
+                 'SolveLane::Precondition', 'SmoothingField::DotLocal', 'SolveLane::PrepareCoordinates'),
+        walls: ('WallCatalog::Describe', 'WallCatalog::Select', 'WallCatalog::Reuse', 'PointLane::Consume'),
+        bvh: ('PatchWindows', 'Selection::BeginPull', 'Selection::Execute', 'Selection::Consume', 'Selection::EndPull'),
+        samples: ('PreparePhysical', 'ResolvePhysical', 'CartesianWall::PublishPhysical', 'CartesianWall::ConsumeHalo'),
+    }
+    sources = [checked_source(commands, file) for file in (
+        *local, geometry / 'UnstructuredMesh_WallDistance.cpp', geom / 'Setup/EntityHaloBatch.cpp',
+        Path('src/DNDS/Runtime/Communication/RowTransfer_Route.cpp'))]
+    g = 'DNDS::Geom::'
+    private = g + '(anonymous namespace)::'
+    fv = 'DNDS::CFV::(anonymous namespace)::'
+    phases = g + 'Setup::RunMeshPhases'
+    boundary = g + 'NativeMeshExtraction::ExtractBoundaryBatch'
+    columns = g + 'Setup::MeshRecords<' + private + 'SolveLane>::'
+    control = 'DNDS::CFV::WallDistanceSamples::ConstructCartesianBatch'
+    halo = g + 'Setup::PayloadRound<double>::'
+    providers = {
+        boundary: (extract, [phases, g + 'OwnedSpaces::Build', phases, g + 'BuildPrimaryMeshes',
+                             g + 'NativeMeshAssembler::BuildBatch']),
+        g + 'BoundaryExtractionBatch::Apply': (extract, [boundary, g + 'Setup::RunMeshPulls',
+                                                          g + 'BoundaryExtractionBatch::Publication::Commit']),
+        g + 'CoordinateEditBatch::Apply': (edits, ['DNDS::Runtime::TransferGroup::Begin', private + 'Retire',
+                                                   g + 'Setup::Transfer', g + 'MeshEdit::CommitGeometry']),
+        g + 'NativeMeshSmoothing::PrepareBoundaryBatch': (smooth, [private + 'PrepareBoundaries']),
+        private + 'PrepareBoundaries': (smooth, [private + 'BuildSmoothingClosure', phases, private + 'PrepareSourceRoutes']),
+        g + 'NativeMeshSmoothing::SolveBatch': (smooth, [private + 'AssembleSystems', g + 'NativeSmoothingDetail::Solve',
+                                                         phases, private + 'PrepareSourceRoutes', phases]),
+        private + 'AssembleSystems': (smooth, [phases, columns + 'Submit', private + 'BuildSmoothingClosure', columns + 'Wait']),
+        g + 'SearchWallDistance': (walls, [g + 'WallSearchDetail::DistributedBatch', g + 'WallSearchDetail::ReplicatedBatch',
+                                            private + 'SearchPoints', private + 'SearchPoints']),
+        control: (samples, [fv + 'SearchPhysical', halo + 'Submit', halo + 'Wait', fv + 'SearchCorners',
+                            fv + 'SearchCorners', fv + 'ReportCoverage']),
+        fv + 'SearchPhysical': (samples, [g + 'WallSearchDetail::DistributedBatch']),
+    }
+    result = subprocess.run([str(args.checker.resolve()), '--annotated-only', '--jobs=3', '--phase-calls',
+                             *('--root-file=' + str(path.resolve()) for path in local),
+                             *('--phase-owner=' + name for name in providers),
+                             # SearchWallDistance dispatches once per backend. Inspect any
+                             # future loops there and require the actual slot loop in Bind.
+                             '--loop-owner=' + g + 'SearchWallDistance',
+                             '--forbid-loop-waits=' + private + 'WallCatalog::Bind',
+                             *('--forbid-loop-waits=' + name for name in providers if name != g + 'SearchWallDistance'),
+                             '-p', str(args.database.resolve()), *map(str, sources)],
+                            text=True, stdout=subprocess.PIPE)
+    lines = result.stdout.splitlines()
+    for line in lines:
+        if line.startswith(('LOOP-SUMMARY ', 'LOOP-GATE ', 'LOOP-WAIT ', 'PHASE-SUMMARY ', 'EFFECT ')):
+            print(line)
+    if result.returncode:
+        return result.returncode
+    if 'LOOP-GATE rejected=0 unmatched=0' not in lines or any(line.startswith('LOOP-WAIT ') for line in lines):
+        raise ValueError('missing or failed derived mesh loop check')
+    check_phase_order(lines, providers, {g + 'NativeMeshExtraction::ExtractBoundary', g + 'WallSearchDetail::Distributed',
+                                         g + 'WallSearchDetail::PointQuery', g + 'WallSearchDetail::Replicated'},
+                      in_flight={control: {halo + 'Submit': (halo + 'Wait', set())}})
+    roots = [line for line in lines if line.startswith('ROOT ')]
+    for path, names in local.items():
+        for name in names:
+            if not any(row.startswith(f'ROOT {path.resolve()}:') and row.endswith('::' + name) for row in roots):
+                raise ValueError(f'missing derived mesh operator {name} in {path}')
+    effects = [line for line in lines if line.startswith('EFFECT ')]
+    print(f'DERIVED-OPERATORS roots={len(roots)} effects={len(effects)} sequences={len(providers)}')
+    return int(bool(effects))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--checker', type=Path, default=Path('workspace/runtime-check/dnds-communication-check'))
@@ -537,7 +619,7 @@ def main():
                             {namespace + key: directory / 'LimitedVRInternal.hpp' for key in decisions},
                             ['--additional-root=::Pass::' + key for key in decisions])
         return (result or check_group_callbacks(args, commands) or check_migrations(args, commands)
-                or check_tree_construction(args, commands))
+                or check_tree_construction(args, commands) or check_derived_geometry(args, commands))
     except (OSError, KeyError, ValueError, TypeError) as error:
         parser.error(str(error))
 

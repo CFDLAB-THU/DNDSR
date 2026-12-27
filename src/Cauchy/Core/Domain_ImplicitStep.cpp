@@ -263,13 +263,6 @@ namespace DNDS::Cauchy
         // accepts the final iterate. Invalid corrections/states still throw.
         return converged || !_rejectUnconvergedStages;
     }
-    real Domain::AlgebraicRateRMS(const EquationDofs &rate, int stage) const
-    {
-        const auto values = StageSolver(stage).SubmitGlobalRateNorm(rate, 2)();
-        std::array<real, 2> sums{values.at(_algebraicRateComponent), values.back()};
-        DNDS_check_throw_info(sums[1] > 0 && std::isfinite(sums[1]), "invalid domain volume for algebraic rate check");
-        return std::sqrt(sums[0] / sums[1]);
-    }
     real Domain::AlgebraicRateRatio(real rms, int stage) const
     {
         if (stage < 0 || _lastImplicit.empty())
@@ -284,11 +277,6 @@ namespace DNDS::Cauchy
         return !_rejectUnconvergedStages && !_implicitControls.algebraicRateTolerance &&
                !_lastImplicit.empty() && _lastImplicit.back().iterations >= _implicitControls.iterations;
     }
-    StepResult Domain::ValidateAlgebraicRate(const EquationDofs &rate, const char *point, int stage) const
-    {
-        return CheckRateRMS(AlgebraicRateRMS(rate, stage), point, stage);
-    }
-
     StepResult Domain::CheckRateRMS(real rms, const char *point, int stage) const
     {
         const auto ratio = AlgebraicRateRatio(rms, stage);

@@ -15,6 +15,7 @@ namespace DNDS::Geom
     class UnstructuredMeshState
     {
         friend struct UnstructuredMesh;
+        friend struct BoundaryExtractionBatch;
         friend class MeshEdit;
         friend class NativeMeshTransition;
         friend class NativeMeshAssembler;

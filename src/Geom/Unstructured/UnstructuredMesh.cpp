@@ -208,81 +208,31 @@ namespace DNDS::Geom
         std::shared_ptr<const UnstructuredMeshState> source;
         FieldTransferDetail::LocalStage(mpi, communication, [&]
                                         { source = CurrentNativeState(); });
-        return FromNative(mpi, NativeMeshExtraction::ExtractBoundary(*source, mpi).state);
+        auto extracted = NativeMeshExtraction::ExtractBoundary(*source, mpi);
+        std::shared_ptr<UnstructuredMesh> result;
+        FieldTransferDetail::LocalStage(mpi, communication, [&]
+                                        { result = FromNative(mpi, std::move(extracted.state)); });
+        return result;
     }
     void UnstructuredMesh::ConstructBndMesh(UnstructuredMesh &bMesh)
     {
+        DNDS_check_throw_info(mpi.comm != MPI_COMM_NULL, "native boundary extraction requires a communicator");
         const auto communication = PreparationCommunication();
-        Runtime::CommunicationDetail::AgreePolicy(mpi.comm, !communication || communication->ChecksCollectivePreflight());
-        std::shared_ptr<const UnstructuredMeshState> source;
+        const bool checks = !communication || communication->ChecksCollectivePreflight();
+        Runtime::CommunicationDetail::AgreePolicy(mpi.comm, checks);
+        std::vector<std::optional<BoundaryExtractionBatch::Input>> inputs;
         FieldTransferDetail::LocalStage(mpi, communication, [&]
-                                        { DNDS_check_throw_info(HasNativeState(), "boundary extraction requires native mesh authority");
-                                          source = CurrentNativeState(); });
-        FieldTransferDetail::LocalStage(mpi, communication, [&]
-                                        {
-            int communicator = MPI_UNEQUAL;
-            if (bMesh.mpi.comm != MPI_COMM_NULL) MPI_Comm_compare(mpi.comm, bMesh.mpi.comm, &communicator);
-            DNDS_check_throw_info(!versions.SameController(bMesh.versions) && bMesh.getDim() == getDim() - 1 &&
-                                      (communicator == MPI_IDENT || communicator == MPI_CONGRUENT) && bMesh.versions.CanMutate(),
-                                  "native boundary destination must be independent, idle and dimension/communicator compatible"); });
-        auto extracted = NativeMeshExtraction::ExtractBoundary(*source, mpi);
-        const auto state = std::move(extracted.state);
-        const auto nodes = state->Entities(EntityKind::Node);
-        const auto &ancestry = state->Provenance()->sourceIds.at(EntityKind::Node);
-        EntityGhostMapping route(nodes);
-        Runtime::ArrayPair<index> parents{ancestry, route.TransferRows(nodes, ancestry, Runtime::ElementSchema::Arithmetic<index>())};
-        std::vector<index> sourceToBoundary, boundaryToSource, cellParents;
-        FieldTransferDetail::LocalStage(mpi, communication, [&]
-                                        {
-            std::unordered_map<index, index> sourceRows;
-            sourceRows.reserve(size_t(NumNodeProc()));
-            const auto nodeIds = source->ReadOriginalEntityIds(EntityKind::Node);
-            const auto nodeIdView = nodeIds->View();
-            for (index row = 0; row < NumNodeProc(); ++row)
-                sourceRows.emplace(nodeIdView(row, 0), row);
-            sourceToBoundary.assign(size_t(NumNodeProc()), UnInitIndex);
-            boundaryToSource.assign(size_t(nodes.NumLocal()), UnInitIndex);
-            auto read = parents.ReadCombined();
-            for (index row = 0; row < nodes.NumLocal(); ++row)
-            {
-                auto found = sourceRows.find(read.View()(size_t(row), 0));
-                if (found != sourceRows.end())
-                {
-                    boundaryToSource[size_t(row)] = found->second;
-                    sourceToBoundary[size_t(found->second)] = row;
-                }
-            }
-            cellParents.resize(size_t(state->NumOwned(EntityKind::Cell)));
-            sourceRows.clear();
-            sourceRows.reserve(size_t(NumBnd()));
-            const auto boundaryIds = source->ReadOriginalEntityIds(EntityKind::Bnd);
-            const auto boundaryIdView = boundaryIds->View();
-            for (index row = 0; row < NumBnd(); ++row)
-                sourceRows.emplace(boundaryIdView(row, 0), row);
-            auto cellAncestry = state->Provenance()->sourceIds.at(EntityKind::Cell).Read();
-            for (size_t row = 0; row < cellParents.size(); ++row)
-            {
-                auto found = sourceRows.find(cellAncestry.View()(row, 0));
-                DNDS_check_throw_info(found != sourceRows.end(), "extracted boundary cell ancestry is not owned by its source");
-                cellParents[row] = found->second;
-            } });
-        // These vectors are setup-only compatibility caches. They do not
-        // change the source query authority or invalidate retained reads.
-        auto sourceGuard = versions.Read();
-        MeshMutationToken destination(&bMesh, bMesh.versions, Runtime::Change::All);
-        bMesh._entityIdentity = nodes._identity;
-        bMesh.isPeriodic = state->BorrowHostView().IsPeriodic();
-        bMesh.periodicInfo = state->BorrowHostView().Periodic();
-        bMesh._nativeState.Store(state->BindEpoch(bMesh.versions, destination.Underlying()));
-        bMesh._nativeSmoothing.Reset();
+                                        { inputs.emplace_back(BoundaryExtractionBatch::Input{*this, bMesh}); });
+        try
         {
-            std::scoped_lock lock(_cacheMutex, bMesh._cacheMutex);
-            bMesh.node2parentNode.swap(boundaryToSource);
-            bMesh.cell2parentCell.swap(cellParents);
-            bMesh.node2bndNode.clear();
-            node2bndNode.swap(sourceToBoundary);
+            BoundaryExtractionBatch::Apply(mpi, communication, inputs);
         }
-        destination.Commit();
+        catch (...)
+        {
+            if (!checks)
+                MPI::AbortCaught(mpi.comm, "unchecked boundary publication failed");
+            throw;
+        }
     }
     void UnstructuredMesh::ObtainSymmetricSymbolicFactorization(Direct::SerialSymLUStructure &symLU, Direct::DirectPrecControl control) const
     {

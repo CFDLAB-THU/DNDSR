@@ -12,6 +12,29 @@ namespace R = DNDS::Runtime;
 static DNDS::MPIInfo mpi;
 using P = G::tPoint;
 
+namespace
+{
+    // Count real gathers before the first matching Waitall. Repeated wall
+    // selections must be eliminated before posting the BVH or CGAL directory.
+    thread_local int outstandingCounts = 0, firstGroup = 0;
+    thread_local bool tracing = false;
+}
+
+extern "C" int MPI_Iallgather(const void *send, int count, MPI_Datatype type, void *receive, int width,
+                              MPI_Datatype receiveType, MPI_Comm comm, MPI_Request *request)
+{
+    if (tracing && send == MPI_IN_PLACE && width == 1 && receiveType == MPI_INT)
+        ++outstandingCounts;
+    return PMPI_Iallgather(send, count, type, receive, width, receiveType, comm, request);
+}
+
+extern "C" int MPI_Waitall(int count, MPI_Request requests[], MPI_Status statuses[])
+{
+    if (tracing && outstandingCounts && !firstGroup)
+        firstGroup = outstandingCounts;
+    return PMPI_Waitall(count, requests, statuses);
+}
+
 static P Point(double x, double y, double z = 0) { return P(x, y, z); }
 static G::WallPatch Patch(DNDS::index id, P a, P b, P c = P::Zero())
 {
@@ -310,6 +333,61 @@ TEST_CASE("Arbitrary point wall search accepts empty local batches and reuses id
     }
     if (mpi.size > 1 && mpi.rank == 0)
         CHECK(batched[0].counters.refetchedFacets == 1);
+}
+
+TEST_CASE("Wall catalog batches distinct selections and preserves roles on retry")
+{
+    const auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    G::WallSelection a{"lower", 2, {}}, b{"upper", 2, {}}, face{"side", 3, {}};
+    if (mpi.rank == mpi.size - 1)
+    {
+        // Same persistent IDs, different represented geometry, with all
+        // differences on a single rank.
+        a.patches.push_back(Patch(71, Point(0, 0), Point(1, 0)));
+        b.patches.push_back(Patch(71, Point(0, 2), Point(1, 2)));
+        face.patches.push_back(Patch(71, Point(3, 0), Point(3, 1), Point(3, 0, 1)));
+    }
+    auto duplicate = b;
+    duplicate.name = "also upper";
+    std::vector<P> points;
+    if (!mpi.rank)
+        points.push_back(Point(.5, .25));
+    G::WallSearchOptions options;
+    options.replyBytes = 208;
+    if (mpi.size > 1)
+    {
+        auto bad = duplicate;
+        if (!mpi.rank)
+            bad.name = "unknown";
+        CHECK_THROWS(G::SearchWallDistance(context, {a, b, bad, face}, points, options));
+    }
+    for (const auto &backend : {"legacyReplicated", "pointQuery", "distributedBVH"})
+    {
+        options.backend = backend;
+        outstandingCounts = firstGroup = 0;
+        tracing = true;
+        const auto result = G::SearchWallDistance(context, {a, b, duplicate, face}, points, options,
+                                                  0, options.backend == "distributedBVH" ? 1 : 0);
+        tracing = false;
+        if (options.backend != "pointQuery")
+            CHECK(firstGroup == 3);
+        REQUIRE(result.size() == 4);
+        CHECK(result[2].name == duplicate.name);
+        CHECK(result[2].counters.requestedIds == 0);
+        CHECK(result[2].counters.replyBytes == 0);
+        const std::array<double, 4> distances{.25, 1.75, 1.75, 2.5};
+        for (size_t i = 0; i < result.size(); ++i)
+        {
+            REQUIRE(result[i].owned.size() == points.size());
+            if (!points.empty())
+            {
+                const auto &hit = result[i].owned.front();
+                CHECK(hit.source == 71);
+                CHECK(hit.distance == distances[i]);
+                CHECK(hit.Certified() == (options.backend != "legacyReplicated"));
+            }
+        }
+    }
 }
 
 TEST_CASE("Streamed wall batches preserve exact ties across a bounded remote cache")

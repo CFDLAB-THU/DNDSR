@@ -69,7 +69,10 @@ namespace DNDS::Geom
     /// every rank must participate in the same ordered selections. Distances
     /// and their error intervals describe the represented pieces only.
     /// Positive pointBatchSize streams the remote BVH and keeps at most
-    /// replyBytes of serialized remote primitive records at a time.
+    /// replyBytes of serialized remote primitive records at a time across
+    /// all selections. A reused selection keeps its own name and hits but
+    /// incurs no additional traffic. Shared control traffic and round counts
+    /// appear on the first distinct result for each spatial search.
     std::vector<NodalWallResult> SearchWallDistance(
         const std::shared_ptr<Runtime::CommunicationContext> &context,
         const std::vector<WallSelection> &selections, const std::vector<tPoint> &points,

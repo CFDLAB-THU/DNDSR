@@ -14,6 +14,11 @@ namespace DNDS::Geom::WallSearchDetail
         int concurrency;
     };
 
+    /// The legacy backend posts the counts for all selections first,
+    /// then posts all ID and vertex fields before the first payload wait.
+    std::vector<NodalWallResult> ReplicatedBatch(const Context &control,
+                                                 const std::vector<std::optional<PointSource>> &sources);
+
     struct DistributedSource
     {
         MPIInfo mpi;

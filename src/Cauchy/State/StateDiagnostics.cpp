@@ -16,7 +16,9 @@ namespace DNDS::Cauchy
     struct StateDiagnostics::Data
     {
         CFV::FiniteVolumePlan metrics;
-        NumericalReductions reductions{metrics.Communication()};
+        // Optional standalone compatibility override. A local measurement
+        // neither creates a reduction context nor binds a global operation.
+        std::optional<NumericalReductions> reductions;
         EquationSystem equation;
         R::ExecutionContext context;
         std::optional<Physics::Chemistry::ChemicalWorkerPool> workers;
@@ -116,10 +118,11 @@ namespace DNDS::Cauchy
                                                       const EquationDofs &mean) const
     {
         std::vector<real> bounds;
-        _data->reductions.LocalStage([&]
-                                     { bounds = LocalBounds({engine, stream}, mean); });
+        const auto reductions = _data->reductions ? *_data->reductions : NumericalReductions(_data->metrics.Communication());
+        reductions.LocalStage([&]
+                              { bounds = LocalBounds({engine, stream}, mean); });
         const index width = index(bounds.size());
-        _data->reductions.Reduce<R::Reduction::Max>(SpanView<real>{bounds.data(), width});
+        reductions.Reduce<R::Reduction::Max>(SpanView<real>{bounds.data(), width});
         for (index j = 0; j < width; j += 2)
             bounds[j] = -bounds[j];
         return bounds;

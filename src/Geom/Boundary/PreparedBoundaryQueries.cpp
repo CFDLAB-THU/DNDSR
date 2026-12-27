@@ -454,8 +454,10 @@ namespace DNDS::Geom
                 const auto &q = queries[nextQuery++];
                 peers = data.CandidatePeers(q, kind);
                 nextPeer = 0;
-                encoded = std::make_shared<const std::string>(q.point.CanonicalEncoding());
+                encoded.reset();
             }
+            if (!encoded)
+                encoded = std::make_shared<const std::string>(queries[nextQuery - 1].point.CanonicalEncoding());
             ++measured.candidateRankRequests;
             return Packet{peers[nextPeer++], index(nextQuery - 1), encoded};
         }
@@ -465,7 +467,8 @@ namespace DNDS::Geom
         DNDS_LOCAL_OPERATOR void Pack(Setup::MeshCredits<Lane> &credits)
         {
             outbox.assign(mpi.size, {});
-            sent.assign(mpi.size, {});
+            sent.clear();
+            sent.resize(mpi.size);
             measured.peakPendingRequests = std::max(measured.peakPendingRequests, uint64_t(pending.size()));
             measured.controls += credits.Traffic(*this);
             measured.rounds += credits.Active(*this);
@@ -489,6 +492,9 @@ namespace DNDS::Geom
                     measured.headers.sentBytes+=5*sizeof(index);
                 } });
             measured.peakPointBytes = std::max(measured.peakPointBytes, bytes);
+            // Do not keep an exact encoding per inactive slot when a
+            // different query kind borrows the next round's allowance.
+            encoded.reset();
         }
 
         /// A receiver only exports a primitive in response to a winning
@@ -648,6 +654,8 @@ namespace DNDS::Geom
             }
             measured.uniqueWinnerFetches += fetched;
             measured.peakWinnerFetchRows = std::max(measured.peakWinnerFetchRows, fetched);
+            sent.clear();
+            inbox.clear();
         }
     };
 

@@ -76,6 +76,8 @@ namespace DNDS::Cauchy
         static PreparedVisualization CaptureSingle(Domain &, int, OutputStaging &, bool internal);
         /// Standalone one-domain entry points use the same schedule.
         static void PrepareSingle(Domain &);
+        static std::vector<real> BoundsSingle(Domain &, bool trial);
+        static std::vector<BoundaryFluxIntegral> FluxesSingle(Domain &, const std::vector<int> &zones);
         static std::array<real, 14> Single(Domain &, const DomainSettings &, const std::vector<int> &);
     };
 }

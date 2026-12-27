@@ -2,6 +2,7 @@
 #include "doctest.h"
 #include "Geom/DyadicTree/DistributedDyadicTree.hpp"
 #include "Geom/DyadicTree/LeafContacts.hpp"
+#include "Geom/Setup/MeshCredits.hpp"
 #include "Geom/DyadicTree/LeafRepartition.hpp"
 #include "DNDS/Runtime/Communication/DynamicRowTransfer.hpp"
 #include <set>
@@ -705,10 +706,90 @@ static void CompareContacts(const D::LeafContacts::Input<dim> &input)
     CHECK(q.servedQueries == stats.queries.servedQueries);
     CHECK(q.peakPending <= input.budget);
     CHECK(q.peakReceived <= input.budget);
-    CHECK(q.exchange.sentRows == stats.queries.exchange.sentRows);
-    CHECK(q.exchange.receivedRows == stats.queries.exchange.receivedRows);
-    CHECK(q.exchange.sentBytes == stats.queries.exchange.sentBytes);
-    CHECK(q.exchange.receivedBytes == stats.queries.exchange.receivedBytes);
+    // Control packets and envelopes depend on how many slots share
+    // the window. Check the physical traffic bounds and the exact logical
+    // request/reply counts independently of that batching.
+    const auto probes = q.remoteProbes;
+    const auto received = q.servedQueries - (q.probes - probes);
+    uint64_t remoteNeighbors = 0;
+    for (size_t side = 0; side < actual.SideCount(); ++side)
+        for (unsigned i = 0; i < actual[side].count; ++i)
+            remoteNeighbors += actual[side].neighbors[i].owner != input.tree.Rank();
+    CHECK(q.exchange.sentRows >= probes);
+    CHECK(q.exchange.receivedRows >= received);
+    CHECK(q.exchange.sentRows + q.exchange.receivedRows >= probes + received + remoteNeighbors);
+    CHECK(q.exchange.sentBytes >= probes * (dim + 3) * sizeof(DNDS::index));
+    CHECK(q.exchange.receivedBytes >= received * (dim + 3) * sizeof(DNDS::index));
+}
+
+TEST_CASE("Mesh credit pool bounds all-to-one probes, retries and replies across more slots than credits")
+{
+    namespace S = DNDS::Geom::Setup;
+    struct Lane : S::MeshMember
+    {
+        struct Packet
+        {
+            int peer;
+            size_t id;
+        };
+        std::vector<Packet> pending;
+        size_t row = 0, accepted = 0;
+        explicit Lane(DNDS::MPIInfo group) : MeshMember(group) {}
+        std::string Describe() const { return "pooled"; }
+        S::MeshCreditLimit Capacity(bool mixed) const
+        {
+            if (!mixed)
+                return 1;
+            return slot == 1 ? S::MeshCreditLimit{1, 3} : S::MeshCreditLimit{3};
+        }
+        std::optional<Packet> Next(bool)
+        {
+            if (row == 4)
+                return {};
+            return Packet{mpi.size - 1, row++};
+        }
+    };
+    const auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    std::vector<std::optional<DNDS::MPIInfo>> inputs(6, mpi);
+    inputs[2].reset();
+    for (bool mixed : {false, true})
+    {
+        S::MeshGroup<Lane> group(mpi, context, inputs);
+        const size_t budget = mixed ? 3 : 1;
+        uint64_t round = 0;
+        for (;; ++round)
+        {
+            S::MeshCredits<Lane> credits;
+            if (!credits.Prepare(group, round, mixed))
+                break;
+            REQUIRE(round < 20 * uint64_t(mpi.size));
+            uint64_t held = 0, sent = 0;
+            for (Lane &lane : group.members)
+            {
+                const auto limit = lane.Capacity(mixed);
+                CHECK(lane.pending.size() <= limit.rows);
+                held += lane.pending.size() * limit.units;
+                credits.Pack(lane, [&](const auto &packet)
+                             {
+                    CHECK(packet.id == lane.accepted);
+                    ++lane.accepted;
+                    sent += limit.units; });
+            }
+            CHECK(held <= budget);
+            const auto received = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(sent, mpi.comm);
+            CHECK(received > 0);
+            CHECK(received <= budget);
+            // With a one-record pool even the last lane must get a turn.
+            if (!mixed && mpi.size == 1 && round == group.members.size() - 1)
+                for (Lane &lane : group.members)
+                    CHECK(lane.accepted == 1);
+        }
+        for (Lane &lane : group.members)
+        {
+            CHECK(lane.pending.empty());
+            CHECK(lane.accepted == 4);
+        }
+    }
 }
 
 TEST_CASE("Grouped leaf contacts preserve periodic incidences, refinement and bounded traffic on overlapping subsets")

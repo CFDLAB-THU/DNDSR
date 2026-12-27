@@ -31,6 +31,7 @@ namespace DNDS::Geom
         // collective admission before committing any destination.
         friend struct UnstructuredMesh;
         friend struct WallDistanceBatch;
+        friend struct CoordinateEditBatch;
         static std::shared_ptr<UnstructuredMeshState> PrepareGeometry(
             const UnstructuredMesh &mesh, const std::shared_ptr<const UnstructuredMeshState> &prepared,
             const Runtime::VersionStamp &stamp);

@@ -256,8 +256,8 @@ TEST_CASE("Cartesian RANS batches independent surfaces and fitted samples withou
     std::optional<T::C::CartesianSolidMask<2>> planarMask;
     std::optional<T::C::CartesianCellSpace<3>> cube;
     std::optional<T::C::CartesianSolidMask<3>> cubeMask;
-    std::vector<std::optional<Prep::Input>> requests(5);
-    std::vector<std::optional<F::FiniteVolumePlan>> reference(5);
+    std::vector<std::optional<Prep::Input>> requests(7);
+    std::vector<std::optional<F::FiniteVolumePlan>> reference(7);
     std::vector<Coverage> reports;
     if (pair != MPI_COMM_NULL)
     {
@@ -286,6 +286,31 @@ TEST_CASE("Cartesian RANS batches independent surfaces and fitted samples withou
             reference[i].emplace(F::FiniteVolumePlan::ConstructMetrics(*plane, *planarMask, options));
             requests[i].emplace(Prep::Input{Prep::Geometry<2>{*plane, *planarMask}, options});
         }
+        for (size_t i : {5, 6})
+        {
+            F::FiniteVolumeMetricOptions options;
+            auto &wall = options.wallDistance.emplace();
+            wall.minimumDistance = 1e-9;
+            wall.integrationOrder = 3;
+            wall.wallZones = {i == 5 ? 7 : 8};
+            auto source = std::make_shared<F::ImmersedWallDistanceSource>();
+            source->imported = {"segment", 2, {}};
+            source->search.backend = "distributedBVH";
+            source->fluid = [](I, const auto &, double)
+            { return true; };
+            source->requirePhysicalSurface = true;
+            if (!mpi.rank)
+            {
+                auto &patch = source->imported.patches.emplace_back();
+                patch.source = 44;
+                const double x = i == 5 ? .17 : -.37;
+                patch.xyz.col(0) = DNDS::Geom::tPoint(x, -2, 0);
+                patch.xyz.col(1) = DNDS::Geom::tPoint(x, 2, 0);
+            }
+            wall.immersedSampling = std::move(source);
+            reference[i].emplace(F::FiniteVolumePlan::ConstructMetrics(*plane, *planarMask, options));
+            requests[i].emplace(Prep::Input{Prep::Geometry<2>{*plane, *planarMask}, options});
+        }
     }
     if (mpi.rank == 0)
     {
@@ -301,6 +326,17 @@ TEST_CASE("Cartesian RANS batches independent surfaces and fitted samples withou
         auto invalid = requests;
         if (mpi.rank == 0)
             invalid[0]->options.wallDistance->wallZones = {8};
+        CHECK_THROWS(Prep::Build(mpi, std::move(invalid), control));
+    }
+    {
+        auto invalid = requests;
+        if (!mpi.rank)
+        {
+            auto &source = invalid[6]->options.wallDistance->immersedSampling;
+            auto rejected = std::make_shared<F::ImmersedWallDistanceSource>(*source);
+            rejected->imported.patches.clear();
+            source = std::move(rejected);
+        }
         CHECK_THROWS(Prep::Build(mpi, std::move(invalid), control));
     }
     memberVotes = 0;
