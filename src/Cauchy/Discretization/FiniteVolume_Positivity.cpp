@@ -1,4 +1,5 @@
 #include "Cauchy/Discretization/FiniteVolumePositivityInternal.hpp"
+#include "Cauchy/Core/LocalNumericalStatus.hpp"
 #include "Cauchy/Core/NumericalFailure.hpp"
 #include "Cauchy/State/EquationDofAlgebra.hpp"
 
@@ -21,7 +22,7 @@ namespace DNDS::Cauchy
                                       data.device->minimum.Storage().IsIdle(),
                                   "modal PP summary is still queued");
             const auto status = data.device->status.To(R::Device::Host());
-            RequireNumericalSuccess(status.Read().View()(0, 0), "queued modal PP final stored-state acceptance");
+            CheckLocalNumericalStatus(status.Read().View()(0, 0), "queued modal PP final stored-state acceptance");
             const auto count = data.device->count.To(R::Device::Host());
             const auto minimum = data.device->minimum.To(R::Device::Host());
             data.limited = count.Read().View()(0, 0);
@@ -32,6 +33,7 @@ namespace DNDS::Cauchy
     }
 
     std::pair<index, real> FiniteVolume::PositivityWorkspace::GlobalStatistics() const
+    try
     {
         auto &data = *state;
         if (data.device && data.device->producer)
@@ -51,6 +53,12 @@ namespace DNDS::Cauchy
         const auto local = LocalStatistics();
         return {data.owner->reductions.Value<R::Reduction::Sum>(local.first),
                 data.owner->reductions.Value<R::Reduction::Min>(local.second)};
+    }
+    catch (...)
+    {
+        // This standalone controller may already have peers in a reduction.
+        MPI::AbortIfSolverFailure("modal positivity statistics failed");
+        throw;
     }
 
     void FiniteVolume::PositivityWorkspace::Apply(const EquationDofs &input, const EquationDofs &unlimited,

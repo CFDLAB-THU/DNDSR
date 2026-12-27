@@ -91,7 +91,10 @@ namespace DNDS::Cauchy
         }
         catch (const Json::exception &)
         {
-            MPI::AbortIfSolverFailure("Cauchy equation archive validation failed");
+            // Keep malformed JSON distinct from an incompatible optional
+            // guess in production. The checkpoint controller reports it.
+            if (MPI::SolverFailureScopeActive())
+                throw;
             return false;
         }
     }

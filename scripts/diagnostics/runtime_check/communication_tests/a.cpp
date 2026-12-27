@@ -14,3 +14,6 @@ LOCAL void captured() { auto body = [x = (remote(), 1)] { return x; }; (void)bod
 void same_signature() { auto first = [] { remote(); }; auto second = [] {}; }
 int MPI_Comm_compare(int, int, int *) { return 0; }
 LOCAL void compare_groups() { int relation; MPI_Comm_compare(1, 2, &relation); }
+namespace DNDS::MPI { void AbortIfSolverFailure(const char *); }
+LOCAL void first_error() { DNDS::MPI::AbortIfSolverFailure("first"); }
+LOCAL void other_error() { try { remote(); } catch (...) { DNDS::MPI::AbortIfSolverFailure("other"); } }

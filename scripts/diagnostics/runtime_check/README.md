@@ -400,9 +400,13 @@ to check actual starts, waits, failed preparation and retry.
 
 ### Initial Cartesian construction
 
-`check_tree_construction` requires the path from `ReadCartesianDomains`
-through `StaticMeshBatch::Build`, sizing, balance, fresh cell spaces and
-solid masks. It checks selected local entry points and loops over independent
+`check_tree_construction` checks `ReadDomainGeometries`, partition-only
+sizing, checkpoint restoration, balance, fresh cell spaces and solid
+masks. It requires the native provider between Cartesian submission and
+completion. It follows the submitters through `StaticMeshBatch::Round`,
+`CartesianArchiveBatch::Round` and `CartesianSpaceBatch::FreshRound`.
+After the inner post each must return with the requests outstanding.
+The gate also checks selected local entry points and loops over independent
 slots. A loop that advances to a finer level or another credit round has
 a dependency on the previous result. Those loops are reviewed separately.
 
@@ -425,9 +429,22 @@ The analytical ingress test in
 intercepts blocking all-reductions and all-gathers on communicators other
 than the supplied control group. It permits shared decisions and exercises
 reversed and overlapping memberships, empty owners and rejected input.
+The mixed ingress case tracks the lifetime of a posted receive through
+native read and ghost preparation, then checks draining and retry after a
+rejected input. This checks ordering even when MPI completes a small
+message immediately. It does not measure network progress.
 
 Direct calls, constructors and local-object destructors are traversed, including template instances and
 reachable non-system header definitions. It reports shortest discovered paths
+and flags each use of the DNDS MPI abort wrappers, including catch handlers.
+Local operators must return a diagnostic or throw to the controller. The
+controller owns production termination and coordinated library rejection.
+The `check_local_failures` gate parses checkpoint metadata, state archives,
+equation leases and time-stage arithmetic together with the local readers
+and explicit-stage entry points. It checks that these roots resolve and
+rejects MPI wrappers, fatal communication, submissions and annotated
+effects. Signature and callback findings still need a review.
+The report also identifies calls
 to recognized distributed operations, indirect and virtual calls, and calls
 whose definitions were not parsed. Local reductions are not classified as
 network operations by name. This is an initial discovery aid, not a coverage

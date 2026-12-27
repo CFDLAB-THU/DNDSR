@@ -5,7 +5,6 @@
 #include "Geom/DyadicTree/Sfc.hpp"
 #include "Geom/Cartesian/MaterialSizing.hpp"
 #include "Geom/Unstructured/UnstructuredMesh.hpp"
-#include "DNDS/MPI/Failure.hpp"
 #include "DNDS/MPI/CollectiveStage.hpp"
 #include <climits>
 #include "DNDS/IO/ContentHash.hpp"
@@ -434,7 +433,7 @@ namespace DNDS::Cauchy::CheckpointMetadata
         }
         catch (const Json::exception &)
         {
-            MPI::AbortIfSolverFailure("Cauchy checkpoint validation failed");
+            // The enclosing checkpoint validation rejects an invalid frame.
             return false;
         }
     }

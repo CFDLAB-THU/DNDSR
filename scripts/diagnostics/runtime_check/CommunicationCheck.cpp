@@ -187,6 +187,11 @@ static std::string effect(llvm::StringRef name)
             return "";
     if (n.find("mpi_") != std::string::npos || n.find("nccl") != std::string::npos)
         return "MPI/NCCL";
+    // A shortest path to the shared MPI_Abort implementation can hide
+    // other local callers. Record the boundary at each use, including in
+    // catch handlers and when the implementation was not parsed.
+    if (name == "DNDS::MPI::AbortIfSolverFailure" || name == "DNDS::MPI::AbortCaught" || name == "DNDS::MPI::Abort")
+        return "distributed failure";
     if (n.find("mpi::") != std::string::npos)
         for (auto operation : {"::allgather", "::allreduce", "::alltoall", "::barrier", "::bcast", "::broadcast", "::gather", "::scatter", "::send", "::isend", "::recv", "::irecv", "::wait"})
             if (n.find(operation) != std::string::npos)

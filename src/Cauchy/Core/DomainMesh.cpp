@@ -36,47 +36,38 @@ namespace DNDS::Cauchy
         {
             return IsArchive(path) ? path.substr(0, path.size() - archiveSuffix.size()) : path;
         }
-        DNDS_LOCAL_OPERATOR Geom::SerialMeshInput ReaderInput(
-            const DomainConfig &domain, const MPIInfo &mpi, const std::shared_ptr<Runtime::CommunicationContext> &communication,
-            Diagnostics::SetupProgress progress)
+        // Local recipes contain no communication context, progress callback
+        // or mesh owner. The controller attaches these to provider inputs.
+        DNDS_LOCAL_OPERATOR std::optional<Geom::Periodicity> ReaderFrames(const MeshSettings &settings)
         {
-            const auto &settings = domain.settings.mesh;
             DNDS_check_throw_info(!settings.repartition, "mesh.repartition requires a distributed .dnds.h5 input");
-            const auto mapper = [ids = domain.settings.mesh.boundaryIds](
-                                    const std::string &name)
+            if (settings.periodicLengths == std::array<real, 3>{0, 0, 0})
+                return {};
+            Geom::Periodicity frames;
+            for (int d = 0; d < 3; ++d)
             {
-                const auto found = ids.find(name);
-                DNDS_check_throw_info(
-                    found != ids.end(),
-                    "CGNS boundary name is absent from mesh.boundaryIds: " + name);
-                return found->second;
-            };
-            std::optional<Geom::NativePeriodicImportOptions> periodic;
-            if (domain.settings.mesh.periodicLengths !=
-                std::array<real, 3>{0, 0, 0})
-            {
-                periodic.emplace();
-                periodic->progress = progress;
-                for (int d = 0; d < 3; ++d)
-                {
-                    periodic->frames.translation[d + 1].map().setZero();
-                    periodic->frames.translation[d + 1].map()[d] =
-                        domain.settings.mesh.periodicLengths[d];
-                }
+                frames.translation[d + 1].map().setZero();
+                frames.translation[d + 1].map()[d] = settings.periodicLengths[d];
             }
-            return {mpi, settings.dimension, 0, {1, true, Geom::MeshAuditOptions{}, communication}, std::move(periodic), Geom::NativeSerialDistribution::ReaderOwned, Geom::CGNSFileInput{settings.file, mapper}};
+            return frames;
         }
 
-        DNDS_LOCAL_OPERATOR Geom::SolverMeshInput SolverInput(const DomainConfig &domain, const MPIInfo &mpi,
-                                                              Geom::NativeOwnedMeshData owned, Diagnostics::SetupProgress progress)
+        DNDS_LOCAL_OPERATOR void SolverOptions(const ExecutionSettings &execution, Geom::PrepareMeshOptions &options)
         {
-            Geom::PrepareMeshOptions prepare;
-            prepare.buildSerialOut = false;
-            prepare.reorderCells = 1;
-            prepare.coreFirst = domain.settings.execution.coreFirstCellOrdering.value_or(domain.settings.execution.overlap);
-            prepare.reorderParts = OMP::DistributedThreads();
-            prepare.progress = progress;
-            return {mpi, std::move(owned), std::move(prepare)};
+            options.buildSerialOut = false;
+            options.reorderCells = 1;
+            options.coreFirst = execution.coreFirstCellOrdering.value_or(execution.overlap);
+            options.reorderParts = OMP::DistributedThreads();
+        }
+
+        DNDS_LOCAL_OPERATOR std::shared_ptr<const Geom::UnstructuredMeshState> SolverFrame(
+            const MeshSettings &settings, const Geom::UnstructuredMeshState &state)
+        {
+            const real angle = settings.rotationZDegrees * std::acos(real(-1)) / 180;
+            const real c = std::cos(angle), s = std::sin(angle);
+            Eigen::Matrix3d rotation;
+            rotation << c, -s, 0, s, c, 0, 0, 0, 1;
+            return Geom::TransformNativeGeometry(state, rotation, settings.scale);
         }
 
         struct Ingress : Geom::Setup::MeshMember
@@ -105,51 +96,63 @@ namespace DNDS::Cauchy
                 return text.str();
             }
 
-            DNDS_LOCAL_OPERATOR ssp<Geom::UnstructuredMesh> Finish(std::shared_ptr<const Geom::UnstructuredMeshState> state) const
+            // Only this controller adapter combines the local recipe with
+            // the selected membership and the progress reporting channel.
+            Geom::SerialMeshInput ReaderInput(const std::shared_ptr<Runtime::CommunicationContext> &context) const
+            {
+                const auto &s = input.domain.settings.mesh;
+                std::optional<Geom::NativePeriodicImportOptions> periodic;
+                if (auto frames = ReaderFrames(s))
+                {
+                    periodic.emplace();
+                    periodic->frames = std::move(*frames);
+                    periodic->progress = input.progress;
+                }
+                auto mapper = [ids = s.boundaryIds](const std::string &name)
+                {
+                    const auto found = ids.find(name);
+                    DNDS_check_throw_info(found != ids.end(), "CGNS boundary name is absent from mesh.boundaryIds: " + name);
+                    return found->second;
+                };
+                return {mpi, s.dimension, 0, {1, true, Geom::MeshAuditOptions{}, context}, std::move(periodic), Geom::NativeSerialDistribution::ReaderOwned, Geom::CGNSFileInput{s.file, std::move(mapper)}};
+            }
+
+            Geom::SolverMeshInput SolverInput(Geom::NativeOwnedMeshData owned) const
+            {
+                Geom::PrepareMeshOptions options;
+                SolverOptions(input.domain.settings.execution, options);
+                options.progress = input.progress;
+                return {mpi, std::move(owned), std::move(options)};
+            }
+
+            ssp<Geom::UnstructuredMesh> Finish(std::shared_ptr<const Geom::UnstructuredMeshState> state) const
             {
                 const auto &settings = input.domain.settings.mesh;
                 if (input.solverFrame && (settings.scale != 1 || settings.rotationZDegrees != 0))
                 {
                     auto stage = input.progress.Stage("mesh/geometry");
-                    const real angle = settings.rotationZDegrees * std::acos(real(-1)) / 180;
-                    const real c = std::cos(angle), s = std::sin(angle);
-                    Eigen::Matrix3d rotation;
-                    rotation << c, -s, 0, s, c, 0, 0, 0, 1;
-                    state = Geom::TransformNativeGeometry(*state, rotation, settings.scale);
+                    state = SolverFrame(settings, *state);
                 }
                 return Geom::UnstructuredMesh::FromNative(mpi, std::move(state));
             }
         };
     }
 
-    std::vector<ssp<Geom::UnstructuredMesh>> ReadDomainMeshes(
+    static std::vector<ssp<Geom::UnstructuredMesh>> PrepareNativeDomains(
         const std::shared_ptr<Runtime::CommunicationContext> &context,
-        const std::vector<std::optional<DomainMeshInput>> &inputs)
+        const std::vector<std::optional<DomainMeshInput>> &inputs,
+        const std::vector<std::shared_ptr<Runtime::CommunicationContext>> &contexts)
     {
-        DNDS_check_throw_info(context, "unstructured mesh preparation requires a control context");
         const MPIInfo control(context->Communicator());
-        MPI::LocalStage(control, [&]
-                        {
-            for(const auto &input:inputs)
-                if(input) DNDS_check_throw_info(input->context,"missing unstructured mesh context"); });
         Geom::Setup::MeshGroup<Ingress> batch(control, context, inputs);
         std::vector<std::optional<Geom::SolverMeshInput>> owned;
         MPI::LocalStage(control, [&]
                         { owned.resize(inputs.size()); });
-        if (!MPI::AllreduceValue<MPI::Reduction::Max>(int(!batch.members.empty()), control.comm))
-            return std::vector<ssp<Geom::UnstructuredMesh>>(inputs.size());
-        std::vector<Runtime::CommunicationPolicies::Setting> policies;
         std::vector<std::reference_wrapper<Ingress>> archives;
         MPI::LocalStage(control, [&]
                         {
-            policies.resize(inputs.size());
             for(Ingress &mesh : batch.members)
-            {
-                const auto &in=mesh.input;
-                policies[mesh.slot]={in.context,in.domain.settings.implicit.collectiveChecks};
-                if(IsArchive(in.domain.settings.mesh.file)) archives.push_back(mesh);
-            } });
-        const auto contexts = Runtime::CommunicationPolicies::Prepare(control, policies);
+                if(IsArchive(mesh.input.domain.settings.mesh.file)) archives.push_back(mesh); });
         OMP::set_full_parallel_OMP();
         // Archive cells already include any elevation and bisection. Keep
         // only the file protocol on each membership, then restore together.
@@ -181,7 +184,7 @@ namespace DNDS::Cauchy
                     for (auto &[kind, space] : data.spaces)
                         space = space.WithCommunication(data.communication);
                     in.timings.meshIngress = elapsed;
-                    owned[mesh.slot].emplace(SolverInput(in.domain, mesh.mpi, std::move(data), in.progress));
+                    owned[mesh.slot].emplace(mesh.SolverInput(std::move(data)));
                 } });
         }
         if (MPI::AllreduceValue<MPI::Reduction::Max>(int(archives.size() != batch.members.size()), control.comm))
@@ -202,7 +205,7 @@ namespace DNDS::Cauchy
                     {
                         const auto &in=mesh.input;
                         reads.emplace_back(in.progress.Stage("mesh/read"));
-                        files[mesh.slot].emplace(ReaderInput(in.domain,mesh.mpi,contexts[mesh.slot],in.progress));
+                        files[mesh.slot].emplace(mesh.ReaderInput(contexts[mesh.slot]));
                     } });
             auto data = Geom::ReadSerialMeshesOwned(control, context, std::move(files));
             OMP::set_full_parallel_OMP();
@@ -214,7 +217,7 @@ namespace DNDS::Cauchy
                     {
                         const auto &in=mesh.input;
                         in.timings.meshIngress=elapsed;
-                        owned[mesh.slot].emplace(SolverInput(in.domain,mesh.mpi,std::move(*result),in.progress));
+                        owned[mesh.slot].emplace(mesh.SolverInput(std::move(*result)));
                     } });
         }
         {
@@ -295,7 +298,6 @@ namespace DNDS::Cauchy
         struct TreeInput
         {
             std::optional<CartesianMeshSettings> posed;
-            Geom::Cartesian::SourceMotion motion;
             real cap = 0;
 
             DNDS_LOCAL_OPERATOR void Prepare(const DomainSettings &settings)
@@ -310,81 +312,144 @@ namespace DNDS::Cauchy
                     posed->wallRefinement.fluxOrder = settings.numerics.RHSIntegrationOrder();
                     posed->wallRefinement.reconstructionOrder = settings.numerics.cfv.intOrder;
                 }
-                motion = ImmersedWall::PassiveMotion(settings, 0, 0);
                 cap = ImmersedWall::MinimumPassiveCap(settings);
             }
 
-            DNDS_LOCAL_OPERATOR static void Validate(const DomainSettings &settings, const PreparedDomainGeometry &result)
+            template <class Zones>
+            DNDS_LOCAL_OPERATOR static void Validate(const DomainSettings &settings, const Zones &zones)
             {
-                if (settings.mesh.cartesian.archive.empty() || !settings.immersedWall.enabled)
+                const auto &cart = settings.mesh.cartesian;
+                if (cart.archive.empty() || !settings.immersedWall.enabled)
                     return;
-                result.VisitSource([&](const auto &source)
-                                   {
-                    if constexpr (!std::is_same_v<std::decay_t<decltype(source)>, ssp<Geom::UnstructuredMesh>>)
-                    {
-                        for (const int zone : source.space.Mesh().BoundaryZones())
-                            for (const auto &body : settings.mesh.cartesian.wall.bodies)
-                                DNDS_check_throw_info(zone != body.zone, "immersed wall zone cannot be shared with an archived Cartesian root side");
-                        const int symmetrySide = settings.mesh.cartesian.wall.symmetrySide;
-                        if (symmetrySide >= 0)
-                            DNDS_check_throw_info(source.space.Mesh().BoundaryZones()[symmetrySide] == settings.mesh.cartesian.boundaryZones[symmetrySide],
-                                                  "Cartesian archive symmetry zone differs from the configured slip-wall zone");
-                    } });
+                for (const int zone : zones)
+                    for (const auto &body : cart.wall.bodies)
+                        DNDS_check_throw_info(zone != body.zone, "immersed wall zone cannot be shared with an archived Cartesian root side");
+                const int side = cart.wall.symmetrySide;
+                if (side >= 0)
+                    DNDS_check_throw_info(zones[side] == cart.boundaryZones[side],
+                                          "Cartesian archive symmetry zone differs from the configured slip-wall zone");
             }
         };
+    }
+
+    std::vector<std::optional<PreparedDomainGeometry>> ReadDomainGeometries(
+        const std::shared_ptr<Runtime::CommunicationContext> &context,
+        const std::vector<std::optional<DomainMeshInput>> &inputs,
+        std::vector<Geom::Cartesian::CartesianArchiveBatch::Slot> embedded)
+    {
+        DNDS_check_throw_info(context, "missing domain mesh control context");
+        const MPIInfo control(context->Communicator());
+        using Batch = Geom::Cartesian::StaticMeshBatch;
+        std::vector<std::optional<PreparedDomainGeometry>> results;
+        std::vector<std::optional<DomainMeshInput>> native;
+        std::vector<TreeInput> requests;
+        std::vector<Batch::Slot> trees;
+        std::vector<Runtime::CommunicationPolicies::Setting> settings;
+        std::array<int, 2> needed{};
+        MPI::LocalStage(control, [&]
+                        {
+            if (embedded.empty()) embedded.resize(inputs.size());
+            DNDS_check_throw_info(embedded.size() == inputs.size(), "checkpoint geometry slot count differs");
+            results.resize(inputs.size());
+            native.resize(inputs.size());
+            requests.resize(inputs.size());
+            trees.resize(inputs.size());
+            settings.resize(inputs.size());
+            for (size_t i = 0; i < inputs.size(); ++i)
+            {
+                const auto &in = inputs[i];
+                DNDS_check_throw_info(!embedded[i] || (in && in->domain.settings.mesh.kind == "cartesian"),
+                                      "unexpected Cartesian checkpoint source");
+                if (!in) continue;
+                DNDS_check_throw_info(in->context, "missing domain input context");
+                const auto &s = in->domain.settings;
+                const bool tree = s.mesh.kind == "cartesian";
+                DNDS_check_throw_info(tree || s.mesh.kind == "unstructured", "unknown domain geometry kind");
+                settings[i] = {in->context, s.implicit.collectiveChecks, MPI_COMM_NULL,
+                               embedded[i] ? "embedded" : tree ? "tree" : "native"};
+                needed[tree] = 1;
+                if (!tree) native[i].emplace(*in);
+                else if (!embedded[i]) requests[i].Prepare(s);
+            } });
+        const auto policies = Runtime::CommunicationPolicies::Prepare(control, settings);
+        MPI::AllreduceInPlace<MPI::Reduction::Max>(needed, control.comm);
+        Batch::Round pending;
+        const auto start = MPI_Wtime();
+        if (needed[1])
+        {
+            MPI::LocalStage(control, [&]
+                            {
+                const bool profile = std::getenv("DNDS_CAUCHY_PROFILE_CARTESIAN_SETUP") != nullptr;
+                for (size_t i = 0; i < inputs.size(); ++i)
+                    if (inputs[i] && !native[i] && !embedded[i])
+                    {
+                        const auto &in = *inputs[i];
+                        const auto &mesh = in.domain.settings.mesh;
+                        const auto &request = requests[i];
+                        trees[i].emplace(Batch::Input{mesh.dimension, request.posed ? *request.posed : mesh.cartesian,
+                                                      policies[i], in.progress, profile, ImmersedWall::PassiveMotion(in.domain.settings, 0, 0), request.cap});
+                    } });
+            pending.Submit(context, trees, std::move(embedded));
+        }
+        const auto submitted = MPI_Wtime();
+        std::vector<ssp<Geom::UnstructuredMesh>> meshes;
+        if (needed[0])
+            meshes = PrepareNativeDomains(context, native, policies);
+        const auto joining = MPI_Wtime();
+        std::vector<Batch::Result> prepared;
+        if (needed[1])
+            prepared = pending.Wait();
+        const auto elapsed = (submitted - start) + (MPI_Wtime() - joining);
+        MPI::LocalStage(control, [&]
+                        {
+            for (size_t i = 0; i < inputs.size(); ++i)
+                if (inputs[i])
+                {
+                    if (native[i])
+                    {
+                        results[i].emplace(std::move(meshes[i]));
+                        continue;
+                    }
+                    std::visit([&](auto &tree) {
+                        if (trees[i]) TreeInput::Validate(inputs[i]->domain.settings, tree.space.Mesh().BoundaryZones());
+                        results[i].emplace(std::move(tree.space), std::move(tree.solid), nullptr, nullptr,
+                                           std::move(tree.wall), std::move(tree.passive));
+                    }, prepared[i].value());
+                    inputs[i]->timings.meshPreparation = elapsed;
+                } });
+        return results;
     }
 
     std::vector<std::optional<PreparedDomainGeometry>> ReadCartesianDomains(
         const std::shared_ptr<Runtime::CommunicationContext> &context,
         const std::vector<std::optional<DomainMeshInput>> &inputs)
     {
+        DNDS_check_throw_info(context, "missing Cartesian mesh control context");
+        MPI::LocalStage(MPIInfo(context->Communicator()), [&]
+                        {
+            for (const auto &in : inputs)
+                if (in) DNDS_check_throw_info(in->domain.settings.mesh.kind == "cartesian", "expected a Cartesian domain"); });
+        return ReadDomainGeometries(context, inputs);
+    }
+
+    std::vector<ssp<Geom::UnstructuredMesh>> ReadDomainMeshes(
+        const std::shared_ptr<Runtime::CommunicationContext> &context,
+        const std::vector<std::optional<DomainMeshInput>> &inputs)
+    {
+        DNDS_check_throw_info(context, "missing native mesh control context");
+        std::vector<ssp<Geom::UnstructuredMesh>> meshes;
         const MPIInfo control(context->Communicator());
-        std::vector<std::optional<PreparedDomainGeometry>> results;
-        std::vector<TreeInput> requests;
-        std::vector<size_t> providers;
-        std::vector<Runtime::CommunicationPolicies::Setting> settings;
         MPI::LocalStage(control, [&]
                         {
-            requests.resize(inputs.size());
-            results.resize(inputs.size());
-            settings.resize(inputs.size());
-            for(size_t i=0;i<inputs.size();++i)
-                if(const auto &in=inputs[i])
-                {
-                    DNDS_check_throw_info(in->context,"missing Cartesian input context");
-                    settings[i]={in->context,in->domain.settings.implicit.collectiveChecks};
-                    requests[i].Prepare(in->domain.settings);
-                    providers.push_back(i);
-                } });
-        auto policies = Runtime::CommunicationPolicies::Prepare(control, settings);
-        using Batch = Geom::Cartesian::StaticMeshBatch;
-        std::vector<Batch::Slot> slots;
+            meshes.resize(inputs.size());
+            for (const auto &in : inputs)
+                if (in) DNDS_check_throw_info(in->domain.settings.mesh.kind == "unstructured", "expected an unstructured domain"); });
+        auto geometry = ReadDomainGeometries(context, inputs);
         MPI::LocalStage(control, [&]
                         {
-            slots.resize(inputs.size());
-            const bool profile = std::getenv("DNDS_CAUCHY_PROFILE_CARTESIAN_SETUP") != nullptr;
-            for (auto i : providers)
-            {
-                const auto &in = *inputs[i];
-                const auto &mesh = in.domain.settings.mesh;
-                const auto &request = requests[i];
-                slots[i].emplace(Batch::Input{mesh.dimension, request.posed ? *request.posed : mesh.cartesian,
-                                              policies[i], in.progress, profile, request.motion, request.cap});
-            } });
-        const real start = MPI_Wtime();
-        auto prepared = Batch::Build(context, slots);
-        const real elapsed = MPI_Wtime() - start;
-        MPI::LocalStage(control, [&]
-                        {
-            for (auto i : providers)
-            {
-                std::visit([&](auto &tree)
-                           { results[i].emplace(std::move(tree.space), std::move(tree.solid), nullptr, nullptr,
-                                                 std::move(tree.wall), std::move(tree.passive)); }, prepared[i].value());
-                TreeInput::Validate(inputs[i]->domain.settings, *results[i]);
-                inputs[i]->timings.meshPreparation = elapsed;
-            } });
-        return results;
+            for (size_t i = 0; i < inputs.size(); ++i)
+                if (geometry[i]) meshes[i] = geometry[i]->UnstructuredOwner(); });
+        return meshes;
     }
 
     namespace
@@ -527,7 +592,7 @@ namespace DNDS::Cauchy
         using Images = Geom::Cartesian::CartesianSolidSnapshotBatch;
         const MPIInfo batch(placement.Control());
         std::vector<DomainSetupTimings> fileTimings(bases.size());
-        std::vector<std::optional<DomainMeshInput>> partitions(bases.size()), trees(bases.size());
+        std::vector<std::optional<DomainMeshInput>> partitions(bases.size());
         std::vector<index> writers;
         MPI::LocalStage(batch, [&]
                         {
@@ -537,16 +602,20 @@ namespace DNDS::Cauchy
                     writers.push_back(id);
                     if (wallOnly || sized) continue;
                     const auto &domain = config.Domains()[id];
-                    auto &requests = domain.settings.mesh.kind == "unstructured" ? partitions : trees;
-                    requests[id].emplace(DomainMeshInput{domain, placement.Context(id), fileTimings[id], {}, false});
+                    partitions[id].emplace(DomainMeshInput{domain, placement.Context(id), fileTimings[id], {}, false});
                 } });
         std::vector<std::optional<PreparedDomainGeometry>> geometry(bases.size());
         if (sized)
             geometry[*sized] = BuildSizedBackground(config, placement, *sized);
-        else if (!wallOnly && std::any_of(config.Domains().begin(), config.Domains().end(), [](const auto &d)
-                                          { return d.settings.mesh.kind == "cartesian"; }))
-            geometry = ReadCartesianDomains(placement.ControlContext(), trees);
-        auto files = ReadDomainMeshes(placement.ControlContext(), partitions);
+        else if (!wallOnly)
+            geometry = ReadDomainGeometries(placement.ControlContext(), partitions);
+        std::vector<ssp<Geom::UnstructuredMesh>> files;
+        MPI::LocalStage(batch, [&]
+                        {
+            files.resize(bases.size());
+            for (auto id : writers)
+                if (geometry[id] && !geometry[id]->IsCartesian())
+                    files[id] = geometry[id]->UnstructuredOwner(); });
         if (std::any_of(config.Domains().begin(), config.Domains().end(), [](const auto &domain)
                         { return domain.settings.mesh.kind == "unstructured" && domain.settings.mesh.partitionWallDistance; }))
         {
@@ -581,7 +650,7 @@ namespace DNDS::Cauchy
                     primary[id].emplace(Geom::NativeMeshAssembler::CaptureLocal(*files[id]->CurrentNativeState(), mpi,
                         inventory.bytes, Geom::NativeMeshAssembler::CaptureScope::Primary));
                 }
-                if (geometry[id])
+                else if (geometry[id])
                 {
                     const auto balance = Geom::Cartesian::StaticBalance(sized ? InitialBackgroundSizing(config, *sized, 0)
                                                                             : config.Domains()[id].settings.mesh.cartesian);

@@ -318,6 +318,9 @@ def check_tree_construction(args, commands):
     cart = geom / 'Cartesian'
     dyadic = geom / 'DyadicTree'
     reader = Path('src/Cauchy/Core/DomainMesh.cpp')
+    background = Path('src/Cauchy/Geometry/BackgroundConstruction.cpp')
+    publication = geom / 'Connectivity/AdjacencyPublication.cpp'
+    assembly = geom / 'Transition/NativeMeshAssembler.cpp'
     mesh = cart / 'StaticMesh.cpp'
     sizing = cart / 'StaticTreeSizing.cpp'
     spaces = cart / 'CartesianSpaceBatch.cpp'
@@ -335,12 +338,22 @@ def check_tree_construction(args, commands):
     samples = cart / 'ImmersedSurface.cpp'
     refinement = cart / 'StationaryWallRefinement.cpp'
     restart = Path('src/Cauchy/IO/RestartGeometry.cpp')
+    checkpoint = Path('src/Cauchy/IO/Domain_CheckpointRead.cpp')
+    credits = geom / 'Setup/MeshCredits.hpp'
     boundary_input = geom / 'IO/BoundaryIngress.cpp'
     archive_input = geom / 'IO/NativeArchiveRows.cpp'
     wall_output = geom / 'IO/BoundaryArchive.cpp'
     numbering = geom / 'Setup/OwnedSpaces.cpp'
     fitted = geom / 'TreeOverset/MaterialWallDistance.cpp'
     local = {
+        reader: ('ReaderFrames', 'SolverOptions', 'SolverFrame', 'TreeInput::Prepare', 'TreeInput::Validate'),
+        publication: tuple('Publication::' + method for method in (
+            'Candidates', 'Select', 'Request', 'PrepareColumns', 'Finish')),
+        assembly: tuple('Assembly::' + method for method in (
+            'NeedsSupport', 'InstallSupport', 'Compile', 'Extend', 'PrepareColumns', 'FinishColumns')),
+        checkpoint: tuple('Reader::' + method for method in (
+            'Describe', 'Validate', 'ValidateHashes', 'PrepareRows', 'ValidateRows', 'CompatibleWarm',
+            'PrepareFields', 'PrepareGauge', 'FinishFields', 'PressureOffset', 'ValidateStates')),
         samples: ('MaterialBounds::AppendPoint', 'Imported::Prepare', 'Imported::Consume', 'CheckEnvelope', 'AssignAnalytic'),
         boundary_input: ('WallLane::Describe', 'WallLane::Labels', 'WallLane::FinishLabels',
                          'WallLane::PrepareValidation', 'WallLane::FinishValidation'),
@@ -369,14 +382,22 @@ def check_tree_construction(args, commands):
         sizing: tuple(f'Scan<{dim}>::{name}' for dim in (2, 3) for name in ('Select', 'Evaluate', 'Accept')),
     }
     sources = [checked_source(commands, file) for file in (
-        reader, restart, snapshots, wall_output, geom / 'Boundary/BoundaryGeometry.cpp',
+        background, restart, snapshots, wall_output, geom / 'Boundary/BoundaryGeometry.cpp',
         *local, dyadic / 'LeafRepartition.cpp', geom / 'Setup/EntityHaloBatch.cpp',
         geom / 'TreeOverset/ActiveCellFaces.cpp')]
     g = 'DNDS::Geom::'
     c = g + 'Cartesian::'
     d = g + 'DyadicTree::'
-    ingress = 'DNDS::Cauchy::ReadCartesianDomains'
+    # Include instantiated headers only after checking their host translation units.
+    local[credits] = ('Share', 'Pack')
+    ingress = 'DNDS::Cauchy::ReadDomainGeometries'
+    sized = 'DNDS::Cauchy::(anonymous namespace)::Sized'
+    fields = 'DNDS::Cauchy::CheckpointBatch::Read'
     build = c + 'StaticMeshBatch::Build'
+    setup = c + 'StaticMeshBatch::Round::'
+    replay_round = c + 'CartesianArchiveBatch::Round::'
+    ghost = c + 'CartesianSpaceBatch::FreshRound::'
+    records = g + 'Setup::MeshRecords<' + c + 'CartesianSpaceBatch::FreshMember>::'
     construction = c + '(anonymous namespace)::Construction::'
     rounds = c + '(anonymous namespace)::SizingRounds::'
     branch = d + 'ConstructionBatch::'
@@ -395,7 +416,7 @@ def check_tree_construction(args, commands):
     images = c + 'CartesianSolidSnapshotBatch::'
     restore = 'DNDS::Cauchy::Simulation::CheckpointGeometry::Restore'
     partition = 'DNDS::Cauchy::WritePartitionedMeshes'
-    read_native = 'DNDS::Cauchy::ReadDomainMeshes'
+    read_native = 'DNDS::Cauchy::PrepareNativeDomains'
     walls = g + 'ReadBoundaryFiles'
     capture_walls = g + 'BoundaryArchiveImage::Capture'
     read_files = g + 'ReadMeshArchivesOwned'
@@ -413,8 +434,9 @@ def check_tree_construction(args, commands):
     # callback anywhere in this chain requires explicit review.
     providers = {
         classify: (samples, [queries]),
-        ingress: (reader, [policies, build]),
-        read_native: (reader, [policies, read_files, g + 'ReadSerialMeshesOwned',
+        sized: (background, [ingress, passive, c + 'PrepareMaterialSizes']),
+        ingress: (reader, [policies, setup + 'Submit', read_native, setup + 'Wait']),
+        read_native: (reader, [read_files, g + 'ReadSerialMeshesOwned',
                               g + 'DeriveAndPartitionNativeMeshesOwned', g + 'PrepareNativeMeshesForSolverOwned']),
         capture_walls: (wall_output, ['DNDS::MPI::AgreeGroupDescriptions']),
         read_files: (archive_input, [groups, reconstruct, g + 'PartitionNativeMeshesOwned']),
@@ -427,21 +449,29 @@ def check_tree_construction(args, commands):
         fitted_setup: (fitted, [fitted_fields, g + 'WallSearchDetail::DistributedBatch',
                                 g + 'WallSearchDetail::PointQueryBatch', g + 'Setup::EntityHaloBatch::Compile',
                                 g + 'Setup::Transfer', groups]),
-        build: (mesh, [construction + op for op in ('Import', 'Refine', 'Spaces', 'Finish', 'Report')]),
-        construction + 'Import': (mesh, [groups, replay, walls, directories]),
+        build: (mesh, [setup + 'Submit', setup + 'Wait']),
+        setup + 'Submit': (mesh, [construction + 'Import', construction + 'Refine', construction + 'SpaceInputs',
+                                  replay_round + 'Submit', construction + 'ReleaseContacts']),
+        setup + 'Wait': (mesh, [replay_round + 'Wait', construction + 'Finish', construction + 'Report']),
+        construction + 'Import': (mesh, [groups, walls, directories]),
         directories: (points, ['DNDS::Runtime::CommunicationPolicies::Prepare', *fixed]),
-        restore: (restart, ['DNDS::Runtime::CommunicationPolicies::Prepare', groups, groups, read_native,
-                            replay, ingress]),
-        partition: (reader, ['DNDS::Cauchy::BuildSizedBackground', ingress, read_native,
+        restore: (restart, [policies, groups, groups, ingress]),
+        fields: (checkpoint, [groups, g + 'Setup::BuildIdRows', phases, 'DNDS::Runtime::FixedBindingBatch::Prepare',
+                              'DNDS::Cauchy::ExchangeFieldRound', 'DNDS::Cauchy::PackedSums::CombineBatch',
+                              'DNDS::Cauchy::DomainInitialization::BindImplicit']),
+        partition: (reader, ['DNDS::Cauchy::BuildSizedBackground', ingress,
                              'DNDS::Cauchy::EnsureDomainWallDistances', 'DNDS::MPI::AgreeGroupDescriptions',
                              walls, capture_walls, images + 'Capture', groups]),
         images + 'Capture': (snapshots, ['DNDS::MPI::AgreeGroupDescriptions', collect]),
-        replay: (archive, [branch + 'Restore', collect, fresh, images + 'ReplayTargets']),
+        replay: (archive, [replay_round + 'Submit', replay_round + 'Wait']),
+        replay_round + 'Submit': (archive, [branch + 'Restore', collect, ghost + 'Submit']),
+        replay_round + 'Wait': (archive, [ghost + 'Wait', images + 'ReplayTargets']),
         images + 'ReplayTargets': (snapshots, [images + 'Batch::Project']),
         branch + 'Restore': (split, fixed),
         envelopes: (support, fixed),
         repair: (refinement, [envelopes, mask, collect, collect, fresh, mask]),
-        construction + 'Refine': (mesh, [construction + 'Size', construction + 'Spaces', construction + 'Classify',
+        construction + 'Refine': (mesh, [construction + 'Size', construction + 'SpaceInputs', fresh,
+                                          construction + 'ReleaseContacts', construction + 'Classify',
                                           construction + 'Size', passive, construction + 'Size']),
         construction + 'Classify': (mesh, [grouped_walls]),
         construction + 'Finish': (mesh, [construction + 'Classify', mask, repair]),
@@ -452,7 +482,7 @@ def check_tree_construction(args, commands):
         boxes: (volume, [c + '(anonymous namespace)::Round'] * 2),
         queries: (points, [phases]),
         construction + 'Size': (mesh, [run]),
-        construction + 'Spaces': (mesh, [fresh]),
+        construction + 'SpaceInputs': (mesh, []),
         run: (sizing, [rounds + op for op in ('Initialize', 'EvaluateFields', 'Split', 'BeginBalance',
                                               'FindContacts', 'Split', 'EvaluateFields')]),
         rounds + 'EvaluateFields': (sizing, [boxes, surface, phases]),
@@ -460,17 +490,20 @@ def check_tree_construction(args, commands):
         rounds + 'Split': (sizing, [branch + 'Split']),
         branch + 'Split': (split, [branch + 'Member::' + op for op in ('PredictAll', 'Recut', 'Recut')]),
         d + 'LeafContacts::Build': (contacts, [phases, d + 'LeafContacts::Member::Publish']),
-        fresh: (spaces, [phases]),
+        fresh: (spaces, [ghost + 'Submit', ghost + 'Wait']),
+        ghost + 'Submit': (spaces, [records + 'Submit']),
+        ghost + 'Wait': (spaces, [records + 'Wait']),
         mask: (solids, [g + 'Setup::EntityHaloBatch::Compile', g + 'Setup::Transfer']),
     }
     # The outer refinement, balance and credit loops have real round
     # dependencies. Only gate loops that traverse independent slots.
-    loops = [classify, ingress, read_native, read_files, reconstruct, walls, capture_walls, fitted_fields, fitted_setup,
-             directories, restore, partition, replay, images + 'Capture', images + 'ReplayTargets',
+    loops = [classify, sized, ingress, read_native, read_files, reconstruct, walls, capture_walls, fitted_fields, fitted_setup,
+             fields, setup + 'Submit', replay_round + 'Submit', replay_round + 'Wait', ghost + 'Submit', ghost + 'Wait',
+             directories, restore, partition, images + 'Capture', images + 'ReplayTargets',
              branch + 'Restore', construction + 'Import', construction + 'Refine', construction + 'Classify', grouped_walls, passive, boxes,
-             construction + 'Size', construction + 'Spaces', construction + 'Finish',
+             construction + 'Size', construction + 'SpaceInputs', construction + 'Finish',
              rounds + 'EvaluateFields', rounds + 'FindContacts', rounds + 'Split', branch + 'Split',
-             branch + 'Member::Recut', fresh, mask]
+             branch + 'Member::Recut', mask]
     result = subprocess.run([str(args.checker.resolve()), '--annotated-only', '--jobs=4', '--phase-calls',
                              *('--root-file=' + str(path.resolve()) for path in local),
                              *('--phase-owner=' + name for name in providers),
@@ -484,7 +517,14 @@ def check_tree_construction(args, commands):
     if 'LOOP-GATE rejected=0 unmatched=0' not in lines:
         raise ValueError('missing Cartesian construction loop check')
     guard = {name: {fixed[0]: (fixed[1], set())} for name in (directories, envelopes, branch + 'Restore')}
+    # The native provider may communicate. A join in any of the three
+    # nested Cartesian submitters would serialize the two mesh kinds again.
+    guard[ingress] = {setup + 'Submit': (setup + 'Wait', {read_native})}
+    for outer, inner in ((setup, replay_round), (replay_round, ghost), (ghost, records)):
+        guard[outer + 'Submit'] = {inner + 'Submit': (None, set())}
     check_phase_order(lines, providers, {groups, g + 'Cartesian::BuildStaticMesh', *fixed,
+                                         'DNDS::Cauchy::ReadDomainMeshes', 'DNDS::Cauchy::ReadCartesianDomains',
+                                         setup + 'Wait', replay_round + 'Wait', ghost + 'Wait', records + 'Wait',
                                          g + 'ReadBoundaryCGNS', g + 'ReadBoundaryArchive',
                                          g + 'ReadNativeMeshFromArchiveOwned', c + 'ReadCartesianWallSource',
                                          'DNDS::Cauchy::ReadDomainGeometry', c + 'RefineStationaryWall',
@@ -502,6 +542,49 @@ def check_tree_construction(args, commands):
             print(line)
     print(f'TREE-OPERATORS roots={len(roots)} effects={len(effects)} sequences={len(providers)}')
     return int(bool(effects))
+
+
+def check_local_failures(args, commands):
+    """Follow status, schema and lease errors across the Cauchy translation units."""
+    cauchy = Path('src/Cauchy')
+    io = cauchy / 'IO'
+    core = cauchy / 'Core'
+    fv = cauchy / 'Discretization'
+    required = {
+        io / 'Domain_CheckpointRead.cpp': ('CheckpointBatch::Reader::Validate',
+                                          'CheckpointBatch::Reader::CompatibleWarm',
+                                          'CheckpointBatch::Reader::FinishFields'),
+        core / 'Domain_ExplicitStage.cpp': ('Domain::MeasureExplicit', 'Domain::ApplyExplicit'),
+        core / 'TimeStageOperators.cpp': ('TimeStageOperators::MinimumStableStep',),
+        fv / 'FiniteVolume_Positivity.cpp': ('FiniteVolume::PositivityWorkspace::LocalStatistics',),
+    }
+    sources = [checked_source(commands, path) for path in (
+        *required, io / 'StateArchive.cpp', io / 'CheckpointMetadata.cpp', cauchy / 'State/EquationDofs.cpp',
+        fv / 'FiniteVolume_ReconstructionState.cpp')]
+    result = subprocess.run([str(args.checker.resolve()), '--annotated-only', '--jobs=4',
+                             '--additional-root=DNDS::Cauchy::TimeStageOperators::MinimumStableStep',
+                             '--additional-root=DNDS::Cauchy::FiniteVolume::PositivityWorkspace::LocalStatistics',
+                             *('--root-file=' + str(path.resolve()) for path in required),
+                             '-p', str(args.database.resolve()), *map(str, sources)],
+                            text=True, stdout=subprocess.PIPE)
+    if result.returncode:
+        return result.returncode
+    lines = result.stdout.splitlines()
+    roots = [row for row in lines if row.startswith('ROOT ')]
+    for path, names in required.items():
+        for name in names:
+            if not any(row.startswith(f'ROOT {path.resolve()}:') and row.endswith('::' + name) for row in roots):
+                raise ValueError(f'missing local error path {name} in {path}')
+    # A local root can carry inert callbacks or an execution context.
+    # Reject actual MPI calls and their failure wrappers independently
+    # of advisory signature and callback findings.
+    failures = [row for row in lines if row.startswith('EFFECT ') and any(
+        marker in row for marker in (' distributed failure:', ' MPI/NCCL:', ' MPI wrapper:',
+                                     ' distributed submission/progress/wait:', ' annotated communication effect:'))]
+    for row in failures:
+        print(row)
+    print(f'LOCAL-FAILURES roots={len(roots)} rejected={len(failures)}')
+    return int(bool(failures))
 
 
 def check_derived_geometry(args, commands):
@@ -618,7 +701,8 @@ def main():
         result = check_unit(args, commands, directory / 'FiniteVolume_LimitedVRExecution.cpp', namespace,
                             {namespace + key: directory / 'LimitedVRInternal.hpp' for key in decisions},
                             ['--additional-root=::Pass::' + key for key in decisions])
-        return (result or check_group_callbacks(args, commands) or check_migrations(args, commands)
+        return (result or check_local_failures(args, commands)
+                or check_group_callbacks(args, commands) or check_migrations(args, commands)
                 or check_tree_construction(args, commands) or check_derived_geometry(args, commands))
     except (OSError, KeyError, ValueError, TypeError) as error:
         parser.error(str(error))

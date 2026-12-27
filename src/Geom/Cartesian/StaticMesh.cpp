@@ -219,7 +219,7 @@ namespace DNDS::Geom::Cartesian
         /// Archives define the root frame. This transformation is local
         /// even when the archived frame differs from the configured one.
         DNDS_LOCAL_OPERATOR std::optional<BoundarySymmetry> WallPlane(
-            int dimension, const CartesianInput::CartesianMeshSettings &settings, const Ingress::Result &archive)
+            int dimension, const CartesianInput::CartesianMeshSettings &settings, const CartesianArchiveBatch::Slot &archive)
         {
             if (settings.wall.symmetrySide < 0)
                 return {};
@@ -228,14 +228,15 @@ namespace DNDS::Geom::Cartesian
             auto frame = settings;
             std::visit([&](const auto &tree)
                        {
-                const auto &mesh = tree.space.Mesh();
-                frame.side = mesh.Root().side;
+                const auto &rows = tree.rows;
+                DNDS_check_throw_info(dimension == std::decay_t<decltype(tree)>::dimension, "Cartesian archive dimension mismatch");
+                frame.side = rows.root.side;
                 for (int axis = 0; axis < dimension; ++axis)
                 {
-                    frame.origin[axis] = mesh.Root().origin[axis];
-                    frame.periodicAxes[axis] = mesh.Periodic().enabled[axis];
+                    frame.origin[axis] = rows.root.origin[axis];
+                    frame.periodicAxes[axis] = rows.periodic.enabled[axis];
                     for (int column = 0; column < dimension; ++column)
-                        frame.axes[axis][column] = mesh.Root().axes[axis][column];
+                        frame.axes[axis][column] = rows.root.axes[axis][column];
                 } }, *archive);
             return LogicalSymmetryPlane::FromSettings(frame, dimension).AsBoundarySymmetry();
         }
@@ -436,12 +437,13 @@ namespace DNDS::Geom::Cartesian
             Setup::MeshGroup<TreeMember> group;
             Members fresh, archives, seeded, imports, walls, passive, repairs;
             std::vector<Ingress::Result> results;
-            bool hasSeed = false, hasPassive = false, profile = false, hasWalls = false, hasImports = false, hasArchives = false, hasRepairs = false;
+            bool hasFresh = false, hasSeed = false, hasPassive = false, profile = false, hasWalls = false,
+                 hasImports = false, hasArchives = false, hasRepairs = false;
 
             Construction(const MPIInfo &control, const std::shared_ptr<Runtime::CommunicationContext> &context,
                          const std::vector<Ingress::Slot> &inputs) : group(control, context, inputs)
             {
-                std::array<int, 7> live{};
+                std::array<int, 8> live{};
                 MPI::LocalStage(control, [&]
                                 {
                     results.resize(inputs.size());
@@ -466,7 +468,7 @@ namespace DNDS::Geom::Cartesian
                     }
                     live[0] = !seeded.empty();
                     live[1] = !passive.empty(); live[3]=!walls.empty(); live[4]=!imports.empty();
-                    live[5]=!archives.empty(); live[6]=!repairs.empty(); });
+                    live[5]=!archives.empty(); live[6]=!repairs.empty(); live[7]=!fresh.empty(); });
                 MPI::AllreduceInPlace<MPI::Reduction::Max>(live, control.comm);
                 hasSeed = live[0];
                 hasPassive = live[1];
@@ -475,26 +477,15 @@ namespace DNDS::Geom::Cartesian
                 hasImports = live[4];
                 hasArchives = live[5];
                 hasRepairs = live[6];
+                hasFresh = live[7];
             }
 
-            void Import()
+            void Import(std::vector<CartesianArchiveBatch::Slot> &images)
             {
                 if (hasArchives)
                 {
-                    std::vector<CartesianArchiveBatch::Slot> images;
-                    MPI::LocalStage(group.control, [&]
-                                    { images.resize(results.size()); });
                     Setup::PrepareGroups(group.control, archives, [&](TreeMember &m)
                                          { images[m.slot] = ReadStaticArchive(m.request); }, "Cartesian archive import failed");
-                    auto restored = CartesianArchiveBatch::Restore(group.context, std::move(images));
-                    MPI::LocalStage(group.control, [&]
-                                    {
-                        for (TreeMember &m : archives)
-                            std::visit([&](auto &space) {
-                                constexpr int dim = std::is_same_v<std::decay_t<decltype(space)>, CartesianCellSpace<2>> ? 2 : 3;
-                                auto &solid = std::get<CartesianSolidMask<dim>>(*restored.masks[m.slot]);
-                                results[m.slot].emplace(StaticMesh<dim>{std::move(space), std::move(solid), {}, {}});
-                            }, *restored.spaces[m.slot]); });
                 }
                 MPI::LocalStage(group.control, [&]
                                 {
@@ -512,7 +503,7 @@ namespace DNDS::Geom::Cartesian
                     for (TreeMember &m : imports)
                     {
                         stages.emplace_back(m.request.progress.Stage("mesh/read-boundary"));
-                        auto plane = WallPlane(m.request.dimension, m.request.settings, results[m.slot]);
+                        auto plane = WallPlane(m.request.dimension, m.request.settings, images[m.slot]);
                         files[m.slot] = WallFile(m.request.dimension, m.request.settings.wall, m.request.context, std::move(plane));
                     } });
                 auto walls = ReadBoundaryFiles(group.context, files);
@@ -528,13 +519,9 @@ namespace DNDS::Geom::Cartesian
                     for(TreeMember &m:imports)
                     {
                         auto &boundary=prepared[m.slot].value();
-                        if(auto &result=results[m.slot])
-                            std::visit([&](auto &mesh){
-                                mesh.wall=std::make_shared<const PreparedBoundaryQueries>(std::move(boundary));
-                            },*result);
-                        else std::visit([&](auto &c){
+                        std::visit([&](auto &c){
                             c.boundary.emplace(std::move(boundary));
-                            ImportCache::CacheWall(c.boundary->Source(),c.settings,c.imports,c.wallZones);
+                            if(!images[m.slot]) ImportCache::CacheWall(c.boundary->Source(),c.settings,c.imports,c.wallZones);
                         },m.state);
                     } });
             }
@@ -555,19 +542,22 @@ namespace DNDS::Geom::Cartesian
                         if (m.request.profile) ReportConstruction(name.c_str(), m.request.settings, c.sizing, m.mpi.rank); }, m.state);
             }
 
-            auto Spaces(bool seed)
+            auto SpaceInputs(const Members &members)
             {
                 std::vector<CartesianSpaceBatch::FreshSlot> slots;
                 MPI::LocalStage(group.control, [&]
                                 {
                     slots.resize(results.size());
-                    for (TreeMember &m : seed ? seeded : fresh)
+                    for (TreeMember &m : members)
                         std::visit([&](auto &c) { c.SetSpace(slots[m.slot]); }, m.state); });
-                auto spaces = CartesianSpaceBatch::BuildFresh(group.context, slots);
-                for (TreeMember &m : seed ? seeded : fresh)
+                return slots;
+            }
+
+            static void ReleaseContacts(const Members &members)
+            {
+                for (TreeMember &m : members)
                     std::visit([](auto &c)
                                { c.contacts = {}; }, m.state);
-                return spaces;
             }
 
             void Classify(const std::vector<CartesianSpaceBatch::Result> &spaces, bool seed)
@@ -592,10 +582,14 @@ namespace DNDS::Geom::Cartesian
 
             void Refine()
             {
+                if (!hasFresh)
+                    return;
                 if (hasSeed)
                 {
                     Size(seeded, "contact");
-                    auto seeds = Spaces(true);
+                    auto inputs = SpaceInputs(seeded);
+                    auto seeds = CartesianSpaceBatch::BuildFresh(group.context, inputs);
+                    ReleaseContacts(seeded);
                     Classify(seeds, true);
                 }
                 Size(fresh, "base");
@@ -623,21 +617,43 @@ namespace DNDS::Geom::Cartesian
                 }
             }
 
-            void Finish(std::vector<CartesianSpaceBatch::Result> &spaces)
+            void Finish(CartesianArchiveBatch::Output &prepared)
             {
-                if (hasWalls)
-                    Classify(spaces, false);
-                std::vector<CartesianSolidBatch::Slot> masks;
+                auto &spaces = prepared.spaces;
+                // Saved masks are authoritative, including the generation
+                // and physical subface zones. Configured archives may also
+                // require the newly imported wall for later IBM queries.
                 MPI::LocalStage(group.control, [&]
                                 {
-                    masks.resize(results.size());
-                    for (TreeMember &m : fresh)
-                        std::visit([&](auto &c) { c.SetMask(masks[m.slot], spaces[m.slot]); }, m.state); });
-                auto solids = CartesianSolidBatch::Build(group.context, std::move(masks));
-                MPI::LocalStage(group.control, [&]
+                    for (size_t i = 0; i < prepared.masks.size(); ++i)
+                        if (prepared.masks[i])
+                            std::visit([&](auto &space) {
+                                constexpr int dim = std::is_same_v<std::decay_t<decltype(space)>, CartesianCellSpace<2>> ? 2 : 3;
+                                auto &solid = std::get<CartesianSolidMask<dim>>(*prepared.masks[i]);
+                                std::shared_ptr<const PreparedBoundaryQueries> wall;
+                                if (const auto &member = group.slots[i])
                                 {
-                    for (TreeMember &m : fresh)
-                        std::visit([&](auto &c) { c.Publish(results[m.slot], spaces[m.slot], solids[m.slot]); }, m.state); });
+                                    auto &source = std::get<Candidate<dim>>(member->state).boundary;
+                                    if (source) wall = std::make_shared<const PreparedBoundaryQueries>(std::move(*source));
+                                }
+                                results[i].emplace(StaticMesh<dim>{std::move(space), std::move(solid), std::move(wall), {}});
+                            }, *spaces[i]); });
+                if (hasFresh)
+                {
+                    if (hasWalls)
+                        Classify(spaces, false);
+                    std::vector<CartesianSolidBatch::Slot> masks;
+                    MPI::LocalStage(group.control, [&]
+                                    {
+                        masks.resize(results.size());
+                        for (TreeMember &m : fresh)
+                            std::visit([&](auto &c) { c.SetMask(masks[m.slot], spaces[m.slot]); }, m.state); });
+                    auto solids = CartesianSolidBatch::Build(group.context, std::move(masks));
+                    MPI::LocalStage(group.control, [&]
+                                    {
+                        for (TreeMember &m : fresh)
+                            std::visit([&](auto &c) { c.Publish(results[m.slot], spaces[m.slot], solids[m.slot]); }, m.state); });
+                }
                 if (!hasRepairs)
                     return;
                 std::vector<StationaryRefinementBatch::Slot> requests;
@@ -679,24 +695,63 @@ namespace DNDS::Geom::Cartesian
         };
     }
 
-    std::vector<StaticMeshBatch::Result> StaticMeshBatch::Build(
-        const std::shared_ptr<Runtime::CommunicationContext> &context, const std::vector<Slot> &inputs)
+    struct StaticMeshBatch::Round::State
     {
-        DNDS_check_throw_info(context, "Cartesian ingress requires a control communicator");
-        const MPIInfo control(context->Communicator());
-        Construction batch(control, context, inputs);
-        if (inputs.empty())
-            return {};
-        batch.Import();
+        const MPIInfo control;
+        Construction batch;
+        CartesianArchiveBatch::Round assembly;
+        double refinement = 0, submission = 0;
+
+        State(const std::shared_ptr<Runtime::CommunicationContext> &context, const std::vector<Slot> &inputs)
+            : control(context->Communicator()), batch(control, context, inputs) {}
+    };
+
+    StaticMeshBatch::Round::Round() = default;
+    StaticMeshBatch::Round::~Round() = default;
+
+    void StaticMeshBatch::Round::Submit(const std::shared_ptr<Runtime::CommunicationContext> &context,
+                                        const std::vector<Slot> &inputs, std::vector<CartesianArchiveBatch::Slot> embedded)
+    {
+        DNDS_check_throw_info(context && !_state, "invalid Cartesian ingress submission");
+        _state = std::make_unique<State>(context, inputs);
+        auto &batch = _state->batch;
+        MPI::LocalStage(_state->control, [&]
+                        {
+            if (embedded.empty()) embedded.resize(inputs.size());
+            DNDS_check_throw_info(embedded.size() == inputs.size(), "invalid Cartesian checkpoint slots");
+            for (size_t i = 0; i < inputs.size(); ++i)
+                DNDS_check_throw_info(!inputs[i] || !embedded[i], "conflicting Cartesian ingress sources"); });
+        batch.Import(embedded);
         const auto start = Clock::now();
         batch.Refine();
         const auto refined = Clock::now();
-        auto spaces = batch.Spaces(false);
+        auto destinations = batch.SpaceInputs(batch.fresh);
+        _state->assembly.Submit(context, std::move(embedded), std::move(destinations));
+        Construction::ReleaseContacts(batch.fresh);
+        _state->refinement = std::chrono::duration<double>(refined - start).count();
+        _state->submission = std::chrono::duration<double>(Clock::now() - refined).count();
+    }
+
+    std::vector<StaticMeshBatch::Result> StaticMeshBatch::Round::Wait()
+    {
+        DNDS_check_throw_info(_state, "no Cartesian ingress to finish");
+        auto state = std::move(_state);
+        auto &batch = state->batch;
+        const auto start = Clock::now();
+        auto spaces = state->assembly.Wait();
         const auto assembled = Clock::now();
         batch.Finish(spaces);
-        batch.Report(std::chrono::duration<double>(refined - start).count(), std::chrono::duration<double>(assembled - refined).count(),
+        batch.Report(state->refinement, state->submission + std::chrono::duration<double>(assembled - start).count(),
                      std::chrono::duration<double>(Clock::now() - assembled).count());
         return std::move(batch.results);
+    }
+
+    std::vector<StaticMeshBatch::Result> StaticMeshBatch::Build(
+        const std::shared_ptr<Runtime::CommunicationContext> &context, const std::vector<Slot> &inputs)
+    {
+        Round round;
+        round.Submit(context, inputs);
+        return round.Wait();
     }
 
     template <int dim>

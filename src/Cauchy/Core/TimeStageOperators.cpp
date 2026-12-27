@@ -1,6 +1,6 @@
 #include "Cauchy/Core/TimeStageOperators.hpp"
 #include "Cauchy/Core/CPU/TimeStageKernels.hpp"
-#include "Cauchy/Core/NumericalFailure.hpp"
+#include "Cauchy/Core/LocalNumericalStatus.hpp"
 #include "Cauchy/State/EquationArrayOperands.hpp"
 #include "Cauchy/State/EquationDofAlgebra.hpp"
 #include "Cauchy/Discretization/FiniteVolume.hpp"
@@ -16,6 +16,7 @@ namespace DNDS::Cauchy
 {
     namespace R = Runtime;
     using namespace EquationArrayOperands;
+
     struct TimeStageOperators::Data
     {
         CFV::FiniteVolumePlan geometry;
@@ -73,7 +74,7 @@ namespace DNDS::Cauchy
                 compute.SubmitArrayBatch([result, host](auto, auto input, auto output)
                                          { host(input, output, result->blend, result->status); }, std::move(inputs), std::move(outputs));
                 compute.Record().WaitHost();
-                RequireNumericalSuccess(result->status, "explicit-stage operator");
+                CheckLocalNumericalStatus(result->status, "explicit-stage operator");
                 return result->blend;
             }
 #ifdef DNDS_USE_CUDA
@@ -90,7 +91,7 @@ namespace DNDS::Cauchy
             const auto hostSummary = summary.To(R::Device::Host(), context);
             const auto read = hostSummary.Read();
             const auto value = read.View<R::FixedRows<1>>()(0, 0);
-            RequireNumericalSuccess(value.status, "explicit-stage operator");
+            CheckLocalNumericalStatus(value.status, "explicit-stage operator");
             return value.blend;
 #else
             DNDS_check_throw_info(false, "CUDA time-stage operators are not compiled");
@@ -118,7 +119,8 @@ namespace DNDS::Cauchy
                                      { *result = geometry->VisitCells([&](auto cells)
                                                                       { return CPU::MinimumStableStep(input[0], cells, cfl); }); }, std::move(inputs), Outputs{});
             compute.Record().WaitHost();
-            return RequireNumericalSuccess(*result, "MinimumStableStep");
+            CheckLocalNumericalStatus(result->status, "MinimumStableStep");
+            return result->value;
         }
 #ifdef DNDS_USE_CUDA
         if (!retained->stepSummary.RowCount())
@@ -137,7 +139,7 @@ namespace DNDS::Cauchy
         const auto host = retained->stepSummary.To(R::Device::Host(), compute.Context());
         const auto read = host.Read();
         const auto value = read.View<R::FixedRows<1>>()(0, 0);
-        RequireNumericalSuccess(value.firstInvalid < 0 ? NumericalStatus{} : NumericalStatus{NumericalError::InvalidState, 1, value.firstInvalid}, "MinimumStableStep");
+        CheckLocalNumericalStatus(value.firstInvalid < 0 ? NumericalStatus{} : NumericalStatus{NumericalError::InvalidState, 1, value.firstInvalid}, "MinimumStableStep");
         return value.value;
 #else
         DNDS_check_throw_info(false, "CUDA physical-step operators are not compiled");

@@ -1,6 +1,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT
 #include "doctest.h"
 #include "Cauchy/Core/Domain.hpp"
+#include "DNDS/MPI/Failure.hpp"
 #include "Cauchy/Physics/PointProperties.hpp"
 #include "Cauchy/Physics/ThermalAdmissibility.hpp"
 #include "Euler/Gas.hpp"
@@ -57,6 +58,18 @@ TEST_CASE("Local CFL and state observations leave unrelated rank progress to the
         communication.WaitFor(R::StreamEvent(foreign));
         const auto before = foreign->polls.load();
         CHECK(stages.MinimumStableStep({engine, lane}, sums, .5) > 0);
+        if (sums.RowCount())
+        {
+            // Even with a production controller installed, a bad owned
+            // row must report locally and leave unrelated progress alone.
+            sums.Write().At(0, 0) = -1;
+            {
+                DNDS::MPI::SolverFailureScope production(mpi.comm);
+                CHECK_THROWS_AS(stages.MinimumStableStep({engine, lane}, sums, .5), std::runtime_error);
+            }
+            sums.Write().At(0, 0) = 1;
+            CHECK(stages.MinimumStableStep({engine, lane}, sums, .5) > 0);
+        }
         C::StateDiagnostics diagnostics(metrics, fv.Equation(), lane.Context());
         const auto &mean = domain.Dofs();
         CHECK(diagnostics.LocalBounds({engine, lane}, mean).size() == size_t(2 * mean.ComponentNumber()));

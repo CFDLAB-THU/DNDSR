@@ -16,6 +16,8 @@ def run(*args):
 r = run('--fail-on-findings')
 assert r.returncode == 1, (r.returncode, r.stdout, r.stderr)
 assert 'EFFECT ' + b + ':2:' in r.stdout and 'MPI_Allreduce' in r.stdout, r.stdout
+for root_name in ('first_error', 'other_error'):
+    assert f'distributed failure: DNDS::MPI::AbortIfSolverFailure [root {root_name}]' in r.stdout, r.stdout
 parallel = run('--fail-on-findings', '--jobs=2')
 assert parallel.returncode == r.returncode and parallel.stdout == r.stdout, (parallel.stdout, parallel.stderr)
 assert run('--jobs=0').returncode == 2

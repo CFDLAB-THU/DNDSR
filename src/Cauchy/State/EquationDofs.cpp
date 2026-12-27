@@ -1,6 +1,5 @@
 #include "Cauchy/State/EquationDofs.hpp"
 #include "DNDS/Core/Ranges.hpp"
-#include "DNDS/MPI/Failure.hpp"
 #include <limits>
 #include <algorithm>
 #include <utility>
@@ -282,7 +281,6 @@ namespace DNDS::Cauchy
         }
         catch (...)
         {
-            MPI::AbortIfSolverFailure("Cauchy equation lease acquisition failed");
             for (auto &lease : _owned)
                 lease.CancelUnmodified();
             for (auto &lease : _ghost)
@@ -339,7 +337,6 @@ namespace DNDS::Cauchy
         }
         catch (...)
         {
-            MPI::AbortIfSolverFailure("Cauchy equation lease acquisition failed");
             CancelUnmodified();
             throw;
         }

@@ -29,6 +29,7 @@ namespace DNDS::Geom::Setup
             MeshCreditLimit limit{0};
             std::vector<size_t> offered, granted;
             ExchangeCounters controls;
+            size_t accepted = 0;
         };
         std::vector<Counts> counts;
         std::vector<uint64_t> totals;
@@ -38,9 +39,9 @@ namespace DNDS::Geom::Setup
         // Give each member a share, then lend unused space to ready work.
         // If there are fewer credits than slots, the second pass starts at
         // a different slot each round. Never skip completion on that basis.
-        template <class Admit>
+        template <bool grant, class... Args>
         DNDS_LOCAL_OPERATOR void Share(const std::vector<std::reference_wrapper<Lane>> &members,
-                                       uint64_t round, size_t remaining, Admit admit)
+                                       uint64_t round, size_t remaining, const Args &...args)
         {
             const size_t n = members.size();
             if (!n)
@@ -55,8 +56,29 @@ namespace DNDS::Geom::Setup
                     // A wide reply may cost more than its equal share.
                     const size_t target = i ? share : std::max(share, limit.units);
                     const size_t rows = (pass ? remaining : std::min(target, remaining)) / limit.units;
-                    if (rows)
-                        remaining -= admit(lane, rows) * limit.units;
+                    if (!rows)
+                        continue;
+                    auto &c = counts[lane.slot];
+                    if constexpr (grant)
+                    {
+                        const size_t requested = std::accumulate(c.granted.begin(), c.granted.end(), size_t(0));
+                        const auto take = std::min(rows, std::min(requested, limit.rows) - c.accepted);
+                        c.accepted += take;
+                        remaining -= take * limit.units;
+                    }
+                    else
+                    {
+                        const auto before = lane.pending.size();
+                        const auto count = std::min(rows, limit.rows - before);
+                        while (lane.pending.size() - before < count)
+                        {
+                            auto packet = lane.Next(args...);
+                            if (!packet)
+                                break;
+                            lane.pending.push_back(std::move(*packet));
+                        }
+                        remaining -= (lane.pending.size() - before) * limit.units;
+                    }
                 }
         }
 
@@ -139,17 +161,7 @@ namespace DNDS::Geom::Setup
                     held = CheckedSize::Add(held, CheckedSize::Multiply(lane.pending.size(), limit.units));
                 }
                 DNDS_check_throw_info(held <= budget, "retained mesh requests exceed the shared pool");
-                Share(group.members, round, budget - held, [&](Lane &lane, size_t extra) {
-                    const size_t before = lane.pending.size();
-                    const size_t count = std::min(extra, counts[lane.slot].limit.rows - before);
-                    while (lane.pending.size() - before < count)
-                    {
-                        auto packet = lane.Next(args...);
-                        if (!packet) break;
-                        lane.pending.push_back(std::move(*packet));
-                    }
-                    return lane.pending.size() - before;
-                });
+                Share<false>(group.members, round, budget - held, args...);
                 for (Lane &lane : group.members)
                     totals[lane.slot] = lane.pending.size(); });
             MPI::AllreduceInPlace<MPI::Reduction::Sum>(MPI::ContiguousView<uint64_t>{totals.data(), totals.size()}, group.control.comm);
@@ -181,19 +193,11 @@ namespace DNDS::Geom::Setup
                                 {
                     // First allocate per-slot counts. Preserve peer requests
                     // until the second pass has redistributed spare credits.
-                    std::vector<size_t> accepted(counts.size(), 0);
-                    Share(group.members, round, budget, [&](Lane &lane, size_t extra) {
-                        auto &c = counts[lane.slot];
-                        auto &n = accepted[lane.slot];
-                        const size_t requested = std::accumulate(c.granted.begin(), c.granted.end(), size_t(0));
-                        const auto take = std::min(extra, std::min(requested, c.limit.rows) - n);
-                        n += take;
-                        return take;
-                    });
+                    Share<true>(group.members, round, budget);
                     for (Lane &lane : group.members)
                     {
                         auto &c = counts[lane.slot];
-                        size_t remaining = accepted[lane.slot];
+                        size_t remaining = c.accepted;
                         const size_t first = (round / group.members.size()) % c.granted.size();
                         for (size_t i = 0; i < c.granted.size(); ++i)
                         {

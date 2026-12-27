@@ -9,6 +9,7 @@
 #include "Cauchy/Core/DomainPlacement.hpp"
 #include "Geom/Cartesian/StaticMeshBatch.hpp"
 #include "Geom/Cartesian/StationaryWallSupport.hpp"
+#include "DNDS/Serializer/SerializerJSON.hpp"
 #include "../Geom/BoundaryWallFixture.hpp"
 #include <numeric>
 
@@ -1074,6 +1075,26 @@ namespace
         int parentPosts = 0, lastParents = 0;
     };
     thread_local MixedRecutProbe mixedRecut;
+
+    // MeshRecords uses transient receives on the control context. Identify
+    // the request that is still live when the native reader starts. Later
+    // native traffic must neither replace it nor consume its completion.
+    struct IngressProbe
+    {
+        MPI_Comm control = MPI_COMM_NULL;
+        MPI_Request pending = MPI_REQUEST_NULL;
+        bool reading = false, postedBeforeRead = false, pendingAtGhosts = false, retired = false;
+    };
+    thread_local IngressProbe ingressProbe;
+}
+
+extern "C" int MPI_Irecv(void *data, int count, MPI_Datatype type, int source, int tag,
+                         MPI_Comm comm, MPI_Request *request)
+{
+    const auto code = PMPI_Irecv(data, count, type, source, tag, comm, request);
+    if (code == MPI_SUCCESS && ingressProbe.control == comm && !ingressProbe.reading)
+        ingressProbe.pending = *request;
+    return code;
 }
 
 extern "C" int MPI_Startall(int count, MPI_Request requests[])
@@ -1105,6 +1126,14 @@ extern "C" int MPI_Ialltoall(const void *in, int n, MPI_Datatype type, void *out
 
 extern "C" int MPI_Waitall(int count, MPI_Request requests[], MPI_Status statuses[])
 {
+    if (ingressProbe.pending != MPI_REQUEST_NULL)
+        for (int i = 0; i < count; ++i)
+            if (requests[i] == ingressProbe.pending)
+            {
+                ingressProbe.retired = ingressProbe.reading;
+                ingressProbe.pending = MPI_REQUEST_NULL;
+                break;
+            }
     if (recutControl != MPI_COMM_NULL && count)
         pendingDirectories = 0;
     if (mixedRecut.enabled && count)
@@ -1120,6 +1149,132 @@ extern "C" int MPI_Waitall(int count, MPI_Request requests[], MPI_Status statuse
         }
     }
     return PMPI_Waitall(count, requests, statuses);
+}
+
+TEST_CASE("Mixed ingress keeps tree requests posted across native setup and drains on rejection")
+{
+    namespace D = DNDS::Diagnostics;
+    namespace CT = DNDS::Geom::Cartesian;
+    const DNDS::MPIInfo world(MPI_COMM_WORLD);
+    // The native reader shares rank zero with a reversed tree pair.
+    // At four ranks the other native member owns no tree and rank 3 is idle.
+    std::vector<C::DomainRankGroup> groups{{"native", {0}}, {"fresh", {0}}, {"restart", {0}}};
+    if (world.size > 1)
+    {
+        groups[0].ranks.push_back(world.size > 2 ? 2 : 1);
+        groups[1].ranks = groups[2].ranks = {1, 0};
+    }
+    C::DomainPlacement placement(world.comm, groups);
+    const auto control = placement.ControlContext();
+    std::vector<C::DomainConfig> domains(groups.size());
+    std::vector<C::DomainSetupTimings> timings(groups.size());
+    std::vector<std::optional<C::DomainMeshInput>> inputs(groups.size());
+    std::vector<CT::CartesianArchiveBatch::Slot> saved(groups.size());
+    std::vector<std::optional<C::PreparedDomainGeometry>> reference(groups.size());
+    for (const auto i : placement.LocalDomains())
+    {
+        auto &d = domains[i];
+        d.placement = groups[i];
+        D::SetupProgress progress;
+        auto &m = d.settings.mesh;
+        m.dimension = 2;
+        if (!i)
+        {
+            const auto root = std::filesystem::path(__FILE__).parent_path().parent_path().parent_path().parent_path();
+            m.file = (root / "data/mesh/Uniform_3x3_wall.cgns").string();
+            m.boundaryIds = {{"WALL", 7}};
+            progress = D::SetupProgress([](const D::SetupProgressEvent &event)
+                                        {
+                if (event.state != D::SetupProgressState::Starting) return;
+                if (event.phase == "mesh/read")
+                {
+                    ingressProbe.reading = true;
+                    ingressProbe.postedBeforeRead = ingressProbe.pending != MPI_REQUEST_NULL;
+                }
+                if (event.phase == "mesh/ghost")
+                    ingressProbe.pendingAtGhosts = ingressProbe.pending != MPI_REQUEST_NULL; });
+        }
+        else
+        {
+            m.kind = "cartesian";
+            auto &s = m.cartesian;
+            s.height = 5;
+            s.maximumLevel = 3;
+            s.baseSize = .125;
+            s.periodicAxes[0] = true;
+            if (i == 2)
+            {
+                C::CartesianSolidRegionSettings body;
+                body.id = 7;
+                body.zone = 17;
+                body.region.center = {.5, .5, 0};
+                body.region.radius = .21;
+                s.solids.push_back(body);
+            }
+            const auto context = placement.Context(i);
+            reference[i] = C::PrepareCartesianDomainGeometry(2, s, context);
+            if (i == 2)
+            {
+                auto file = std::make_shared<DNDS::Serializer::SerializerJSON>();
+                reference[i]->VisitSource([&](const auto &source)
+                                          {
+                    if constexpr (std::is_same_v<std::decay_t<decltype(source)>, C::CartesianDomainSource<2>>)
+                    {
+                        const auto image = CT::CartesianSolidSnapshot<2>::Capture(source.space, source.solid);
+                        image.WriteTreeArchive(context, file, "cartesian_tree");
+                        image.WriteArchive(context, file, "cartesian_solid");
+                    } });
+                saved[i] = CT::CartesianArchiveBatch::Read(2, context, file, DNDS::Serializer::ArrayGlobalOffset_Unknown);
+                // Rebuilding the saved grid from configuration would lose the solid.
+                s.solids.clear();
+            }
+        }
+        inputs[i].emplace(C::DomainMeshInput{d, placement.Context(i), timings[i], progress});
+    }
+    std::vector<std::optional<C::PreparedDomainGeometry>> result;
+    for (bool reject : {true, false})
+    {
+        domains[0].settings.mesh.repartition = reject; // invalid for serial input
+        ingressProbe = {placement.Control()};
+        if (reject)
+            CHECK_THROWS(C::ReadDomainGeometries(control, inputs, saved));
+        else
+            result = C::ReadDomainGeometries(control, inputs, saved);
+        const auto observed = ingressProbe;
+        ingressProbe = {};
+        if (world.size > 1 && world.rank == 0)
+        {
+            CHECK(observed.postedBeforeRead);
+            CHECK(observed.pendingAtGhosts == !reject);
+            CHECK(observed.retired);
+        }
+        CHECK(observed.pending == MPI_REQUEST_NULL);
+    }
+    REQUIRE(result.size() == groups.size());
+    for (size_t i = 0; i < inputs.size(); ++i)
+    {
+        REQUIRE(bool(result[i]) == bool(inputs[i]));
+        if (!result[i])
+            continue;
+        CHECK(result[i]->IsCurrent());
+        if (i == 0)
+        {
+            CHECK_FALSE(result[i]->IsCartesian());
+            CHECK(result[i]->UnstructuredOwner()->NumCellGlobal() > 0);
+            continue;
+        }
+        result[i]->VisitSource([&](const auto &got)
+                               {
+            if constexpr (std::is_same_v<std::decay_t<decltype(got)>, C::CartesianDomainSource<2>>)
+                reference[i]->VisitSource([&](const auto &want)
+                                          {
+                    if constexpr (std::is_same_v<std::decay_t<decltype(want)>, C::CartesianDomainSource<2>>)
+                        CompareConstructed(got, want);
+                    else
+                        FAIL("wrong reference geometry"); });
+            else
+                FAIL("expected a 2D tree"); });
+    }
 }
 
 TEST_CASE("Mixed migration starts tree keys before native placement and admits all parent routes together")

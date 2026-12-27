@@ -174,16 +174,14 @@ namespace DNDS::Cauchy
     {
         const MPIInfo mpi(control->Communicator());
         std::vector<index> files, custom;
-        std::vector<std::optional<DomainMeshInput>> native, configured;
+        std::vector<std::optional<DomainMeshInput>> builtin;
         std::vector<Archives::Slot> embedded;
         std::vector<std::optional<PreparedDomainGeometry>> sources;
         std::vector<Runtime::CommunicationPolicies::Setting> policies;
-        std::array<int, 3> kinds{};
         MPI::LocalStage(mpi, [&]
                         {
             DNDS_check_throw_info(paths.size() == inputs.size(), "checkpoint geometry slot count mismatch");
-            native.resize(inputs.size());
-            configured.resize(inputs.size());
+            builtin.resize(inputs.size());
             embedded.resize(inputs.size());
             sources.resize(inputs.size());
             policies.resize(inputs.size());
@@ -196,18 +194,14 @@ namespace DNDS::Cauchy
                                    tree ? "tree" : material ? "factory" : "native"};
                     if (tree || resume)
                         files.push_back(index(i));
-                    if (tree) continue;
-                    if (material)
+                    if (!tree && material)
                     {
                         DNDS_check_throw_info(settings.mesh.scale == 1 && settings.mesh.rotationZDegrees == 0,
                                               "a custom material restart factory needs identity preprocessing");
                         custom.push_back(index(i));
                     }
                     else
-                    {
-                        native[i].emplace(*in);
-                        kinds[0] = 1;
-                    }
+                        builtin[i].emplace(*in);
                 } });
         const auto contexts = Runtime::CommunicationPolicies::Prepare(mpi, policies);
         OMP::set_full_parallel_OMP();
@@ -229,16 +223,7 @@ namespace DNDS::Cauchy
                 resume->domains[id].emplace(ReadOversetShard(paths[id], member, background && group->backgroundMinActiveIntervals));
             }
             if (domain.settings.mesh.kind == "cartesian")
-            {
                 embedded[id] = ReadTreeRows(domain.settings, paths[id], ctx, background);
-                if (embedded[id])
-                    kinds[1] = 1;
-                else
-                {
-                    configured[id].emplace(in);
-                    kinds[2] = 1;
-                }
-            }
             in.timings.meshIngress = MPI_Wtime() - start; }, "another group rejected checkpoint geometry input");
         Geom::Setup::PrepareGroups(mpi, custom, [&](index id)
                                    {
@@ -246,39 +231,11 @@ namespace DNDS::Cauchy
             const double start = MPI_Wtime();
             sources[id].emplace(material(id, in.domain, MPIInfo(in.context->Communicator())));
             in.timings.meshIngress += MPI_Wtime() - start; }, "another group rejected the material factory");
-        MPI::AllreduceInPlace<MPI::Reduction::Max>(kinds, mpi.comm);
-        if (kinds[0])
-        {
-            auto meshes = ReadDomainMeshes(control, native);
-            MPI::LocalStage(mpi, [&]
-                            {
-                for (size_t i = 0; i < native.size(); ++i)
-                    if (native[i]) sources[i].emplace(std::move(meshes[i])); });
-        }
-        if (kinds[1])
-        {
-            const auto start = MPI_Wtime();
-            auto restored = Archives::Restore(control, std::move(embedded));
-            const auto elapsed = MPI_Wtime() - start;
-            MPI::LocalStage(mpi, [&]
-                            {
-                for (size_t i = 0; i < inputs.size(); ++i)
-                    if (restored.spaces[i])
-                        std::visit([&](auto &space) {
-                            constexpr int dim = std::is_same_v<std::decay_t<decltype(space)>, Geom::Cartesian::CartesianCellSpace<2>> ? 2 : 3;
-                            auto &mask = std::get<Geom::Cartesian::CartesianSolidMask<dim>>(*restored.masks[i]);
-                            sources[i].emplace(std::move(space), std::move(mask));
-                            inputs[i]->timings.meshPreparation = elapsed;
-                        }, *restored.spaces[i]); });
-        }
-        if (kinds[2])
-        {
-            auto fresh = ReadCartesianDomains(control, configured);
-            MPI::LocalStage(mpi, [&]
-                            {
-                for (size_t i = 0; i < configured.size(); ++i)
-                    if (configured[i]) sources[i].emplace(std::move(*fresh[i])); });
-        }
+        auto prepared = ReadDomainGeometries(control, builtin, std::move(embedded));
+        MPI::LocalStage(mpi, [&]
+                        {
+            for (size_t i = 0; i < inputs.size(); ++i)
+                if (builtin[i]) sources[i].emplace(std::move(prepared[i].value())); });
         return sources;
     }
 

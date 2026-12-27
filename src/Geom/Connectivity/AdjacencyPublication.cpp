@@ -2,6 +2,7 @@
 #include "Geom/Setup/GhostRows.hpp"
 #include "DNDS/Core/Algorithm.hpp"
 #include "DNDS/Core/CommunicationAnnotations.hpp"
+#include "DNDS/Core/Span.hpp"
 #include <map>
 #include <set>
 
@@ -85,7 +86,7 @@ namespace DNDS::Geom
         /// Every group must agree on the same earlier descriptor to share a
         /// payload. Cache hits require an exact frontier, shape and epoch.
         /// Keep the read pin until the publication acquires the array.
-        DNDS_LOCAL_OPERATOR void Candidates(int *packet)
+        DNDS_LOCAL_OPERATOR void Candidates(SpanView<int> packet, bool requireValidCache)
         {
             std::map<PayloadKey, int> identities;
             columns.resize(relations.size());
@@ -122,12 +123,15 @@ namespace DNDS::Geom
                 }
                 catch (...)
                 {
-                    MPI::AbortIfSolverFailure("ghost cache validation failed");
+                    // A library caller may fall back to an ordinary fetch.
+                    // Fatal solver errors belong to the enclosing controller.
+                    if (requireValidCache)
+                        throw;
                 }
             }
         }
 
-        DNDS_LOCAL_OPERATOR void Select(const int *packet)
+        DNDS_LOCAL_OPERATOR void Select(SpanView<const int> packet)
         {
             for (size_t i = 0; i < relations.size(); ++i)
             {
@@ -214,14 +218,17 @@ namespace DNDS::Geom
             {
                 DNDS_check_throw_info(registries.insert(&mesh.registry).second,
                                       "ghost publications cannot share mutable registry scratch between slots");
-                if (!mesh.relations.empty()) mesh.Candidates(packet.data() + widths[mesh.slot]);
+                if (!mesh.relations.empty())
+                    mesh.Candidates({packet.data() + widths[mesh.slot], 3 * index(mesh.relations.size())},
+                                    MPI::SolverFailureScopeActive());
             } });
         if (!packet.empty())
             MPI::AllreduceInPlace<MPI::Reduction::Min>(MPI::ContiguousView<int>{packet.data(), packet.size()}, control.comm);
         MPI::LocalStage(control, [&]
                         {
             for (Publication &mesh : batch.members)
-                if (!mesh.relations.empty()) mesh.Select(packet.data() + widths[mesh.slot]); });
+                if (!mesh.relations.empty())
+                    mesh.Select({packet.data() + widths[mesh.slot], 3 * index(mesh.relations.size())}); });
         using Requests = Setup::MeshPhase<&Publication::Request, Setup::MeshRecords<Publication>>;
         using Values = Setup::MeshPhase<&Publication::PrepareColumns, Setup::PayloadRound<index>, &Publication::Finish>;
         Setup::RunMeshPhases<Requests, Values>(batch);

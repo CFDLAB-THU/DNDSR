@@ -174,18 +174,22 @@ namespace DNDS::Geom::Cartesian
             routes.front().Request(*owned, ghosts, mpi.size, 0, outgoing);
         }
 
-        template <class Request>
-        void Publish(std::vector<Result> &results, const Request &input)
+        void PublishSpace(std::vector<Result> &results)
         {
             Setup::GhostRows::Resolve(routes, received);
             auto mapping = routes.front().Publish(owned->_global->ROffsets()[mpi.rank], owned->NumOwned(), std::move(ghosts));
             auto cells = owned->WithGhostMap(std::move(mapping));
-            std::visit([&](const auto &r)
-                       {
-                constexpr int dim = std::decay_t<decltype(r)>::dimension;
+            const auto publish = [&](auto &tree)
+            {
+                constexpr int dim = std::is_same_v<std::decay_t<decltype(tree)>, CartesianTreeMesh<2>> ? 2 : 3;
                 using Space = CartesianCellSpace<dim>;
-                auto state = std::make_shared<typename Space::State>(std::move(std::get<CartesianTreeMesh<dim>>(mesh)), std::move(cells));
-                results[slot].emplace(Space(std::move(state))); }, input);
+                auto state = std::make_shared<typename Space::State>(std::move(tree), std::move(cells));
+                results[slot].emplace(Space(std::move(state)));
+            };
+            if (std::holds_alternative<CartesianTreeMesh<2>>(mesh))
+                publish(std::get<CartesianTreeMesh<2>>(mesh));
+            else
+                publish(std::get<CartesianTreeMesh<3>>(mesh));
         }
     };
 
@@ -302,22 +306,22 @@ namespace DNDS::Geom::Cartesian
             incoming = {};
         }
 
-        DNDS_LOCAL_OPERATOR void Publish(std::vector<Result> &results) { Common::Publish(results, input); }
+        DNDS_LOCAL_OPERATOR void Publish(std::vector<Result> &results) { PublishSpace(results); }
     };
 
     struct CartesianSpaceBatch::FreshMember : Common
     {
         using Request = FreshSlot::value_type;
-        const Request &input;
+        OptionalRef<const Request> input;
         explicit FreshMember(const Request &request)
             : Common(MPIInfo(std::visit([](const auto &r)
                                         { return r.tree.Context()->Communicator(); }, request))),
-              input(request) {}
+              input(std::cref(request)) {}
 
         std::string Describe() const
         {
             std::ostringstream description;
-            description << input.index() << '/' << std::hexfloat;
+            description << input->index() << '/' << std::hexfloat;
             std::visit([&](const auto &r)
                        {
                 r.root.Validate();
@@ -330,7 +334,7 @@ namespace DNDS::Geom::Cartesian
                 {
                     DNDS_check_throw_info(zone >= 0, "Cartesian root boundary zones must be nonnegative");
                     description << zone << ',';
-                } }, input);
+                } }, *input);
             return description.str();
         }
         DNDS_LOCAL_OPERATOR void RequestGhosts()
@@ -343,27 +347,68 @@ namespace DNDS::Geom::Cartesian
                 auto root = r.root;
                 for (auto &value : root.origin) if (value == 0.) value = 0.;
                 for (auto &row : root.axes) for (auto &value : row) if (value == 0.) value = 0.;
-                AssembleMesh(r.tree, root, r.zones, r.periodic, r.contacts); }, input);
+                AssembleMesh(r.tree, root, r.zones, r.periodic, r.contacts); }, *input);
+            input.reset();
         }
-        DNDS_LOCAL_OPERATOR void Publish(std::vector<Result> &results) { Common::Publish(results, input); }
+        DNDS_LOCAL_OPERATOR void Publish(std::vector<Result> &results) { PublishSpace(results); }
     };
+
+    struct CartesianSpaceBatch::FreshRound::State
+    {
+        const MPIInfo control;
+        Setup::MeshGroup<FreshMember> batch;
+        std::optional<Setup::MeshRecords<FreshMember>> requests;
+
+        State(const std::shared_ptr<Runtime::CommunicationContext> &context, const std::vector<FreshSlot> &inputs)
+            : control(context->Communicator()), batch(control, context, inputs) {}
+
+        ~State()
+        {
+            if (!requests)
+                return;
+            if (std::uncaught_exceptions())
+                MPI::AbortIfSolverFailure("mesh construction failed with outstanding Cartesian ghost requests");
+            requests->Drain();
+        }
+    };
+
+    CartesianSpaceBatch::FreshRound::FreshRound() = default;
+    CartesianSpaceBatch::FreshRound::~FreshRound() = default;
+
+    void CartesianSpaceBatch::FreshRound::Submit(const std::shared_ptr<Runtime::CommunicationContext> &context,
+                                                 const std::vector<FreshSlot> &inputs)
+    {
+        DNDS_check_throw_info(context && !_state, "invalid Cartesian ghost submission");
+        _state = std::make_unique<State>(context, inputs);
+        auto &batch = _state->batch;
+        MPI::LocalStage(batch.control, [&]
+                        {
+            for (FreshMember &member : batch.members)
+                member.RequestGhosts(); });
+        _state->requests.emplace(Setup::MeshRecords<FreshMember>::Submit(batch));
+    }
+
+    std::vector<CartesianSpaceBatch::Result> CartesianSpaceBatch::FreshRound::Wait()
+    {
+        DNDS_check_throw_info(_state && _state->requests, "no Cartesian ghost request to finish");
+        auto state = std::move(_state);
+        state->requests->Wait();
+        state->requests.reset();
+        auto &batch = state->batch;
+        std::vector<Result> results;
+        MPI::LocalStage(batch.control, [&]
+                        {
+            results.resize(batch.slots.size());
+            for (FreshMember &member : batch.members) member.Publish(results); });
+        return results;
+    }
 
     std::vector<CartesianSpaceBatch::Result> CartesianSpaceBatch::BuildFresh(
         const std::shared_ptr<Runtime::CommunicationContext> &context, const std::vector<FreshSlot> &inputs)
     {
-        DNDS_check_throw_info(context, "Cartesian fresh batch requires control context");
-        const MPIInfo control(context->Communicator());
-        Setup::MeshGroup<FreshMember> batch(control, context, inputs);
-        if (inputs.empty())
-            return {};
-        using Ghosts = Setup::MeshPhase<&FreshMember::RequestGhosts, Setup::MeshRecords<FreshMember>>;
-        Setup::RunMeshPhases<Ghosts>(batch);
-        std::vector<Result> results;
-        MPI::LocalStage(control, [&]
-                        {
-            results.resize(inputs.size());
-            for (FreshMember &member : batch.members) member.Publish(results); });
-        return results;
+        FreshRound round;
+        round.Submit(context, inputs);
+        return round.Wait();
     }
 
     std::vector<CartesianSpaceBatch::Result> CartesianSpaceBatch::Build(

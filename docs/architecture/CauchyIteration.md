@@ -55,6 +55,42 @@ startup. Repeated memberships obtain private contexts in doubling rounds.
 Each available parent issues at most one `MPI_Comm_idup` in a round.
 All independent parents post before the wait.
 
+### Mesh ingress and replay
+
+[ReadDomainGeometries](../../src/Cauchy/Core/DomainMesh.cpp) admits the
+ordered slots on the supplied control group. A rank outside a mesh group
+keeps an empty slot and participates in control decisions. Fresh trees,
+configured Cartesian archives and embedded checkpoint images share a
+ghost discovery round. The controller calls
+`StaticMeshBatch::Round::Submit`, runs `PrepareNativeDomains` for the
+unstructured inputs, then calls `Wait` before consuming tree publications.
+The same ordering applies to partition-only construction with fitted sizing.
+The final FG size constraints depend on both sets of inputs.
+
+Submission includes the work needed to identify the final leaf contacts.
+File access, initial refinement, balance and checks with a data dependency
+can complete inside this phase. The overlap window starts with the final
+tree ghost requests. A detached candidate owns those requests through the
+native read, partition, reorder and ghost work. On coordinated rejection
+it drains matched traffic before releasing buffers. A successful join
+publishes the spaces and preserves the solid mask supplied by an embedded
+image. Local checkpoint readers return field data to the batch controller,
+which coordinates pressure offsets and stage restoration.
+
+### Local error reporting
+
+Lease acquisition releases unmodified local writes before rethrowing.
+Checkpoint readers validate metadata and return compatibility decisions.
+Malformed warm-state JSON in production propagates to the enclosing
+checkpoint stage. An ordinary incompatible guess requests a cold start
+for its own slot.
+
+CPU and CUDA time-stage arithmetic observe the producer prefix and report
+a failing row or quadrature point locally. The explicit stage controller
+and physical-step selector own production termination if a peer may
+already have entered the next collective. The success path adds no vote.
+Recoverable numerical step rejection still follows the shared decision.
+
 ### Reduction lifetimes
 
 For nonlinear observations, the domain fills `LocalNorm::_partial` on

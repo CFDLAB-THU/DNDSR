@@ -33,6 +33,22 @@ namespace DNDS::Geom::Cartesian
                          const Serializer::SerializerBaseSSP &serializer, Serializer::ArrayGlobalOffset partition,
                          DyadicTree::BalanceMode minimum = DyadicTree::BalanceMode::Face);
 
+        /// Merge validated archive contacts and independent fresh grids
+        /// into one ghost exchange. Only archived slots replay mask data.
+        class Round
+        {
+            std::shared_ptr<Runtime::CommunicationContext> _control;
+            CartesianSpaceBatch::FreshRound _spaces;
+            std::vector<CartesianSolidSnapshotBatch::Snapshot> _images;
+
+        public:
+            /// Both tables follow the same domain slots, including absent
+            /// members. A fresh-only batch skips archive reconstruction.
+            void Submit(const std::shared_ptr<Runtime::CommunicationContext> &control,
+                        std::vector<Slot> inputs, std::vector<CartesianSpaceBatch::FreshSlot> fresh);
+            Output Wait();
+        };
+
         /// No further file operations. Validate the stronger of the requested
         /// and recorded balance contracts without modifying the saved leaves.
         static Output Restore(const std::shared_ptr<Runtime::CommunicationContext> &control,

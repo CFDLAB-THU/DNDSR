@@ -448,7 +448,8 @@ namespace DNDS::Geom
                 }
                 catch (const std::exception &error)
                 {
-                    MPI::AbortIfSolverFailure("native mesh assembly failed");
+                    // BuildBatch owns the failure policy at the local stage
+                    // boundary. Preserve the failing relation for its report.
                     throw std::runtime_error("native assembly registration [" + key.Signature() + "]: " + error.what());
                 }
             auto resolved = specification;

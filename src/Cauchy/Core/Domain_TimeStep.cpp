@@ -138,6 +138,7 @@ namespace DNDS::Cauchy
             : _spatial(spatial), _control(control) {}
 
         real Stable(const std::vector<const Domain *> &domains, real cfl, real maximum)
+        try
         {
             PrepareSpectral(domains);
             std::vector<SpectralInput> inputs;
@@ -156,6 +157,11 @@ namespace DNDS::Cauchy
                                                                                 e.timeAuxiliary->cellSpectralSum->Owned(), cfl));
                 }
             return _control.Value<Runtime::Reduction::Min>(maximum);
+        }
+        catch (...)
+        {
+            MPI::AbortIfSolverFailure("physical-step selection failed");
+            throw;
         }
 
         real Limit(const std::vector<Domain *> &domains, real requestedDt, std::vector<PhysicalStepLimit> &result)

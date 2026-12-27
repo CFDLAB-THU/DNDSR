@@ -136,6 +136,10 @@ namespace DNDS::Geom::Setup
         /// Common result of the admission vote, including receive-only ranks.
         bool HasPayload() const { return !_offsets.empty(); }
 
+        /// Retire already posted traffic on coordinated rejection. No
+        /// unpacking, validation or further inter-rank agreement is allowed.
+        void Drain() { _pending.Wait(); }
+
         void Wait()
         {
             if (_offsets.empty())

@@ -1,5 +1,6 @@
 #include "Cauchy/Core/DomainInitialization.hpp"
 #include "DNDS/Diagnostics/CommunicationAudit.hpp"
+#include "DNDS/MPI/Failure.hpp"
 #include "Cauchy/Core/StageCoordinator.hpp"
 #include "Cauchy/Core/HistoryBatch.hpp"
 #include "Cauchy/Core/ImmersedExecution.hpp"
@@ -252,6 +253,7 @@ namespace DNDS::Cauchy
     }
 
     StepResult StageCoordinator::Explicit()
+    try
     {
         if (!_ssprk)
             return {}; // The explicit DIRK rate belongs to Complete.
@@ -293,6 +295,13 @@ namespace DNDS::Cauchy
             auto local=d.ApplyExplicit(coefficients[i],time,{blend,sums[3*i],sums[3*i+1],minima[4*i]});
             if (!local) outcome=std::move(local); });
         return Agree(std::move(outcome), "explicit group update");
+    }
+    catch (...)
+    {
+        // Peers may already be combining the stage. Never add another
+        // agreement here or rely on domain-local code to terminate them.
+        MPI::AbortIfSolverFailure("explicit stage failed");
+        throw;
     }
 
     StepResult StageCoordinator::Complete(bool implicit)

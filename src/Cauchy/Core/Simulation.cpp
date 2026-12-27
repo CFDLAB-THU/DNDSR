@@ -87,6 +87,7 @@ namespace DNDS::Cauchy
         std::vector<std::optional<DomainMeshInput>> inputs(_domains.size());
         std::vector<std::optional<Diagnostics::SetupProgress::Scope>> complete(_domains.size());
         std::vector<index> providers, immersed;
+        std::optional<DomainConfig> posed;
         MPI::LocalStage(control, [&]
                         {
             for(auto iDomain:members)
@@ -126,23 +127,20 @@ namespace DNDS::Cauchy
             progress = progress.WithPrefix(domainPrefix);
             complete[iDomain].emplace(progress.Stage("complete"));
             progressByDomain[iDomain].emplace(progress);
-            if(checkpoint || (!factory && domain.settings.mesh.kind=="unstructured"))
-                inputs[iDomain].emplace(DomainMeshInput{domain,_placement.Context(iDomain),_setupTimings[iDomain],progress});
-            else providers.push_back(iDomain);
+            if (factory && !checkpoint)
+                providers.push_back(iDomain);
+            else
+            {
+                const bool background = !checkpoint && _config.TreeOverset() && domain.placement.name == _config.TreeOverset()->background;
+                if (background)
+                    posed.emplace(domain).settings.mesh.cartesian = InitialBackgroundSizing(_config, iDomain, _time);
+                inputs[iDomain].emplace(DomainMeshInput{background ? *posed : domain, _placement.Context(iDomain),
+                                                        _setupTimings[iDomain], progress});
+            }
             if(domain.settings.immersedWall.enabled) immersed.push_back(iDomain);
             } });
         // A tagged checkpoint exposes its file and geometry phases. Only
         // external factories retain the per-membership provider contract.
-        if (!factory && std::any_of(_config.Domains().begin(), _config.Domains().end(),
-                                    [](const auto &d)
-                                    { return d.settings.mesh.kind == "unstructured"; }))
-        {
-            auto meshes = ReadDomainMeshes(_placement.ControlContext(), inputs);
-            MPI::LocalStage(control, [&]
-                            {
-                for(auto id:members)
-                    if(inputs[id]) sources[id].emplace(std::move(meshes[id])); });
-        }
         if (checkpoint)
             sources = checkpoint->Restore(_placement.ControlContext(), inputs);
         else if (factory)
@@ -153,28 +151,8 @@ namespace DNDS::Cauchy
                 OMP::set_full_parallel_OMP();
                 sources[id].emplace(factory(id,_config.Domains()[id],mpi));
                 _setupTimings[id].meshIngress=MPI_Wtime()-started; }, "another rank rejected the domain factory");
-        else if (std::any_of(_config.Domains().begin(), _config.Domains().end(), [](const auto &d)
-                             { return d.settings.mesh.kind != "unstructured"; }))
-        {
-            std::optional<DomainConfig> posed;
-            std::vector<std::optional<DomainMeshInput>> trees;
-            MPI::LocalStage(control, [&]
-                            {
-                trees.resize(_domains.size());
-                for(auto id:providers)
-                {
-                    const auto &domain=_config.Domains()[id];
-                    const bool background=_config.TreeOverset() && domain.placement.name==_config.TreeOverset()->background;
-                    if(background)
-                        posed.emplace(domain).settings.mesh.cartesian=InitialBackgroundSizing(_config,id,_time);
-                    trees[id].emplace(DomainMeshInput{background?*posed:domain,_placement.Context(id),_setupTimings[id],*progressByDomain[id]});
-                } });
-            auto loaded = ReadCartesianDomains(_placement.ControlContext(), trees);
-            MPI::LocalStage(control, [&]
-                            {
-                for(auto id:providers)
-                    sources[id].emplace(std::move(loaded[id].value())); });
-        }
+        else
+            sources = ReadDomainGeometries(_placement.ControlContext(), inputs);
 
         // One admission boundary across all returned local results. Do not
         // let a failed geometry enter another provider on just some ranks.

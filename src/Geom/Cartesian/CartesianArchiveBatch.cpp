@@ -79,44 +79,82 @@ namespace DNDS::Geom::Cartesian
         return ReadImage<3>(context, serializer, partition, minimum);
     }
 
-    CartesianArchiveBatch::Output CartesianArchiveBatch::Restore(
-        const std::shared_ptr<Runtime::CommunicationContext> &control, std::vector<Slot> inputs)
+    void CartesianArchiveBatch::Round::Submit(
+        const std::shared_ptr<Runtime::CommunicationContext> &control, std::vector<Slot> inputs,
+        std::vector<CartesianSpaceBatch::FreshSlot> destinations)
     {
         DNDS_check_throw_info(control, "Cartesian archive requires a control context");
         const MPIInfo mpi(control->Communicator());
         std::vector<std::optional<std::variant<Replay<2>, Replay<3>>>> jobs;
         std::vector<Trees::OwnedSlot> keys;
         std::vector<Contacts::Slot> scans;
-        std::vector<CartesianSpaceBatch::FreshSlot> destinations;
-        std::vector<CartesianSolidSnapshotBatch::Snapshot> images;
-        MPI::LocalStage(mpi, [&]
+        _control = control;
+        const bool hasImages = std::any_of(inputs.begin(), inputs.end(), [](const auto &slot)
+                                           { return bool(slot); });
+        std::array<int, 2> flags{hasImages, destinations.size() != inputs.size()};
+        MPI::AllreduceInPlace<MPI::Reduction::Max>(flags, mpi.comm);
+        DNDS_check_throw_info(!flags[1], "Cartesian archive and input slot counts differ");
+        // The contact objects and trees own the references used by the
+        // fresh slots. Keep both until Submit has detached their contents.
+        std::vector<std::optional<Trees::Tree>> trees;
+        if (flags[0])
+        {
+            MPI::LocalStage(mpi, [&]
+                            {
+                keys.resize(inputs.size());
+                jobs.resize(inputs.size());
+                scans.resize(inputs.size());
+                _images.resize(inputs.size());
+                for (size_t i = 0; i < inputs.size(); ++i)
+                    if (inputs[i])
+                        std::visit([&](auto &in) {
+                            DNDS_check_throw_info(!destinations[i], "Cartesian slot has both archive and fresh inputs");
+                            constexpr int dim = std::decay_t<decltype(in)>::dimension;
+                            auto &job = jobs[i].emplace(std::in_place_type<Replay<dim>>, in);
+                            std::get<Replay<dim>>(job).Validate(keys[i]);
+                        }, *inputs[i]); });
+            trees = Trees::Restore(control, std::move(keys));
+            MPI::LocalStage(mpi, [&]
+                            {
+                for (size_t i = 0; i < jobs.size(); ++i)
+                    if (jobs[i])
+                        std::visit([&](auto &job) { job.Scan(*trees[i], scans[i]); }, *jobs[i]); });
+            Contacts::Build(control, scans);
+            MPI::LocalStage(mpi, [&]
+                            {
+                for (size_t i = 0; i < jobs.size(); ++i)
+                    if (jobs[i])
+                        std::visit([&](auto &job) { job.Accept(*trees[i], destinations[i], _images[i]); }, *jobs[i]); });
+        }
+        _spaces.Submit(control, destinations);
+    }
+
+    CartesianArchiveBatch::Output CartesianArchiveBatch::Round::Wait()
+    {
+        auto spaces = _spaces.Wait();
+        if (_images.empty())
+        {
+            std::vector<CartesianSolidSnapshotBatch::Mask> masks(spaces.size());
+            return {std::move(spaces), std::move(masks)};
+        }
+        // Preserve the strict exact-key and membership test for replay.
+        std::vector<CartesianSpaceBatch::Result> archived;
+        MPI::LocalStage(MPIInfo(_control->Communicator()), [&]
                         {
-            keys.resize(inputs.size());
-            jobs.resize(inputs.size());
-            scans.resize(inputs.size());
-            destinations.resize(inputs.size());
-            images.resize(inputs.size());
-            for (size_t i = 0; i < inputs.size(); ++i)
-                if (inputs[i])
-                    std::visit([&](auto &in) {
-                        constexpr int dim = std::decay_t<decltype(in)>::dimension;
-                        auto &job = jobs[i].emplace(std::in_place_type<Replay<dim>>, in);
-                        std::get<Replay<dim>>(job).Validate(keys[i]);
-                    }, *inputs[i]); });
-        auto trees = Trees::Restore(control, std::move(keys));
-        MPI::LocalStage(mpi, [&]
-                        {
-            for (size_t i = 0; i < jobs.size(); ++i)
-                if (jobs[i])
-                    std::visit([&](auto &job) { job.Scan(*trees[i], scans[i]); }, *jobs[i]); });
-        Contacts::Build(control, scans);
-        MPI::LocalStage(mpi, [&]
-                        {
-            for (size_t i = 0; i < jobs.size(); ++i)
-                if (jobs[i])
-                    std::visit([&](auto &job) { job.Accept(*trees[i], destinations[i], images[i]); }, *jobs[i]); });
-        auto spaces = CartesianSpaceBatch::BuildFresh(control, destinations);
-        auto masks = CartesianSolidSnapshotBatch::ReplayTargets(control, spaces, images);
+            archived.resize(spaces.size());
+            for (size_t i = 0; i < spaces.size(); ++i)
+                if (_images[i]) archived[i] = spaces[i]; });
+        auto masks = CartesianSolidSnapshotBatch::ReplayTargets(_control, archived, _images);
+        _images.clear();
         return {std::move(spaces), std::move(masks)};
+    }
+
+    CartesianArchiveBatch::Output CartesianArchiveBatch::Restore(
+        const std::shared_ptr<Runtime::CommunicationContext> &control, std::vector<Slot> inputs)
+    {
+        Round round;
+        std::vector<CartesianSpaceBatch::FreshSlot> fresh(inputs.size());
+        round.Submit(control, std::move(inputs), std::move(fresh));
+        return round.Wait();
     }
 }

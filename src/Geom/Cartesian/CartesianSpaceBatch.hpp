@@ -47,6 +47,24 @@ namespace DNDS::Geom::Cartesian
         static CartesianCellSpace<dim> OwnerPrefix(
             const CartesianCellSpace<dim> &source, const std::shared_ptr<Runtime::CommunicationContext> &destination);
 
+        /// All fresh spaces share a ghost request round. Tree and contact
+        /// inputs are consumed by Submit. The controller retains the detached
+        /// candidate until Wait or drains posted traffic on rejection.
+        class FreshRound
+        {
+            struct State;
+            std::unique_ptr<State> _state;
+
+        public:
+            FreshRound();
+            ~FreshRound();
+            FreshRound(const FreshRound &) = delete;
+            FreshRound &operator=(const FreshRound &) = delete;
+            void Submit(const std::shared_ptr<Runtime::CommunicationContext> &control,
+                        const std::vector<FreshSlot> &inputs);
+            std::vector<Result> Wait();
+        };
+
         /// Build from final balance contacts. Inputs and their publications stay
         /// alive through this collective; absent slots denote nonmembers.
         static std::vector<Result> BuildFresh(const std::shared_ptr<Runtime::CommunicationContext> &control,

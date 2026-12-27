@@ -1,6 +1,7 @@
 #pragma once
 #include "Cauchy/Config/SimulationConfig.hpp"
 #include "Cauchy/Geometry/PreparedDomainGeometry.hpp"
+#include "Geom/Cartesian/CartesianArchiveBatch.hpp"
 
 namespace DNDS::Cauchy
 {
@@ -13,6 +14,16 @@ namespace DNDS::Cauchy
         Diagnostics::SetupProgress progress;
         bool solverFrame = true;
     };
+
+    /// Admit one slot per logical domain on the control group. An absent
+    /// slot denotes a nonmember or a separate external provider. Detached
+    /// checkpoint rows override tree construction for their own slot only.
+    /// Tree ghost requests stay posted across native ingress. No result is
+    /// exposed until both kinds have completed and all ranks agree.
+    std::vector<std::optional<PreparedDomainGeometry>> ReadDomainGeometries(
+        const std::shared_ptr<Runtime::CommunicationContext> &control,
+        const std::vector<std::optional<DomainMeshInput>> &inputs,
+        std::vector<Geom::Cartesian::CartesianArchiveBatch::Slot> embedded = {});
 
     /// Stable unstructured slots on the common control group. File providers
     /// return owned data. Permutation, faces, final closure and admission run

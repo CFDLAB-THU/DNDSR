@@ -70,6 +70,7 @@ namespace DNDS::Cauchy
             const auto context = BackgroundOrdering(placement, bg).context;
             const bool member = placement.DomainRank(bg) >= 0;
             auto size = ResolveOversetSizing(config, 0, 1);
+            const auto ordering = cart.ordering == "morton" ? DT::SfcOrdering::Morton : DT::SfcOrdering::Hilbert;
             Runtime::Array<uint32_t> keys(Runtime::RowLayout::Dense(0, dim + 1));
             CT::CartesianRoot<dim> root;
             CT::PeriodicAxes<dim> periodic;
@@ -84,56 +85,72 @@ namespace DNDS::Cauchy
                 for (int s : {2 * i, 2 * i + 1})
                     zones[s] = periodic.enabled[i] ? 0 : initial.boundaryZones[s];
             }
-            PreparationFailures baseFailure;
-            if (member)
-                try
+            // A partition-only run needs the same base grid and foreground
+            // inputs as regular startup. Keep one slot per fitted size source
+            // plus the BG, even on ranks outside the background prefix.
+            const MPIInfo control(context->Communicator());
+            const size_t bodies = size ? size->foreground.size() : 0;
+            std::optional<DomainConfig> background;
+            std::vector<DomainSetupTimings> timings(bodies + 1);
+            std::vector<std::optional<DomainMeshInput>> inputs(bodies + 1);
+            std::vector<CT::MeshSizeSource> sources(bodies);
+            MPI::LocalStage(control, [&]
+                            {
+                if (member)
                 {
-                    const auto bgContext = placement.Context(bg);
-                    auto base = CT::BuildStaticMesh<dim>(initial, bgContext, {}, std::getenv("DNDS_CAUCHY_PROFILE_CARTESIAN_SETUP") != nullptr);
-                    bgContext->Preflight(base.solid.Faces().NumActiveOwned() == base.space.Cells().NumOwned(),
-                                         "sized background requires initially fluid cells");
-                    keys = base.space.Mesh().Topology().OwnedKeys();
-                    if (!cart.meshSizeSources.empty())
-                    {
-                        CT::PreparedMeshSizing passive(dim, cart, bgContext);
-                        size->owned = passive.LocalContributions(ForegroundSourceMotion(config, 0, group.motionInterval));
-                    }
+                    background.emplace(config.Domains().at(bg)).settings.mesh.cartesian = initial;
+                    inputs.back().emplace(DomainMeshInput{*background, placement.Context(bg), timings.back(), {}});
                 }
-                catch (...)
+                for (size_t b = 0; b < bodies; ++b)
                 {
-                    baseFailure.Record();
-                }
-            baseFailure.Agree(context, "BG construction or passive source failed");
-            const auto ordering = cart.ordering == "morton" ? DT::SfcOrdering::Morton : DT::SfcOrdering::Hilbert;
+                    const auto &body = group.foreground[b];
+                    const auto &domains = config.Domains();
+                    const auto found = std::find_if(domains.begin(), domains.end(), [&](const auto &d)
+                                                   { return d.placement.name == body.domain; });
+                    DNDS_check_throw_info(found != domains.end(), "unknown sizing foreground");
+                    const index id = found - domains.begin();
+                    if (placement.DomainRank(id) < 0) continue;
+                    inputs[b].emplace(DomainMeshInput{*found, placement.Context(id), timings[b], {}});
+                    auto &spec = sources[b];
+                    spec.multiplier = body.sizeMultiplier;
+                    spec.padding = Geom::ElementsGeometry::NonnegativeSumUpper(body.sizePadding,
+                        group.motionInterval > 0 ? body.displacement : 0);
+                    if (group.motionInterval > 0)
+                        spec.pose = MaterialMotion(found->settings.motion, dim, 0, 0, 0).pose;
+                } });
+            auto prepared = ReadDomainGeometries(context, inputs);
+            std::vector<ssp<Geom::UnstructuredMesh>> meshes;
+            MPI::LocalStage(control, [&]
+                            {
+                if (member)
+                    prepared.back()->VisitSource([&](const auto &base) {
+                        if constexpr (std::is_same_v<std::decay_t<decltype(base)>, CartesianDomainSource<dim>>)
+                        {
+                            DNDS_check_throw_info(base.solid.Faces().NumActiveOwned() == base.space.Cells().NumOwned(),
+                                                  "sized background requires initially fluid cells");
+                            keys = base.space.Mesh().Topology().OwnedKeys();
+                        }
+                        else DNDS_check_throw_info(false, "unexpected background geometry");
+                    });
+                meshes.resize(bodies);
+                for (size_t b = 0; b < bodies; ++b)
+                    if (prepared[b]) meshes[b] = prepared[b]->UnstructuredOwner();
+                prepared.clear(); });
             auto tree = Tree::FromOwnedArray(context, cart.height, ordering, std::move(keys));
             if (size)
             {
-                const size_t bodies = size->foreground.size();
-                std::vector<DomainSetupTimings> timings(bodies);
-                std::vector<std::optional<DomainMeshInput>> inputs(bodies);
+                if (!cart.meshSizeSources.empty())
+                {
+                    std::vector<std::optional<CT::PreparedMeshSizing::Input>> passive(1);
+                    if (member)
+                        passive.front().emplace(CT::PreparedMeshSizing::Input{dim, cart, placement.Context(bg)});
+                    auto fields = CT::PreparedMeshSizing::PrepareBatch(context, passive);
+                    MPI::LocalStage(control, [&]
+                                    {
+                        if (member)
+                            size->owned = fields.front()->LocalContributions(ForegroundSourceMotion(config, 0, group.motionInterval)); });
+                }
                 std::vector<std::optional<CT::MaterialSizeInput>> sizing(bodies);
-                std::vector<CT::MeshSizeSource> sources(bodies);
-                const MPIInfo control(context->Communicator());
-                MPI::LocalStage(control, [&]
-                                {
-                    for(size_t b=0;b<bodies;++b)
-                    {
-                        const auto &body=group.foreground[b];
-                        const auto &domains=config.Domains();
-                        const auto found=std::find_if(domains.begin(),domains.end(),[&](const auto &d)
-                            {return d.placement.name==body.domain;});
-                        DNDS_check_throw_info(found!=domains.end(),"unknown sizing foreground");
-                        const index id=found-domains.begin();
-                        if(placement.DomainRank(id)<0) continue;
-                        inputs[b].emplace(DomainMeshInput{*found,placement.Context(id),timings[b],{}});
-                        auto &spec=sources[b];
-                        spec.multiplier=body.sizeMultiplier;
-                        spec.padding=Geom::ElementsGeometry::NonnegativeSumUpper(body.sizePadding,
-                            group.motionInterval>0?body.displacement:0);
-                        if(group.motionInterval>0)
-                            spec.pose=MaterialMotion(found->settings.motion,dim,0,0,0).pose;
-                    } });
-                auto meshes = ReadDomainMeshes(context, inputs);
                 MPI::LocalStage(control, [&]
                                 {
                     for(size_t b=0;b<bodies;++b)

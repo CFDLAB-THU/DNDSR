@@ -258,9 +258,8 @@ namespace DNDS::Cauchy
                 const auto differences = storedConfig.is_discarded() ? nlohmann::json() : nlohmann::json::diff(CompatibleConfig(storedConfig, mode), CompatibleConfig(resolved, mode));
                 const auto message = "Cauchy restart config/equation schema mismatch for domain '" + problem.name +
                                      "' in checkpoint '" + path + "'; normalized config differences: " + differences.dump();
-                // Report the validation failure before a collective-I/O or
-                // execution resource can abort during stack unwinding.
-                MPI::AbortIfSolverFailure(message);
+                // File providers have closed. The enclosing control stage
+                // owns fatal reporting and collective library rejection.
                 DNDS_check_throw_info(false, message);
             }
             meshEnvelope = version >= 4 ? metadata.value("mesh_envelope", 1) : 1;
@@ -518,9 +517,6 @@ namespace DNDS::Cauchy
         }
 
         bool shift = false, observe = false;
-        std::shared_ptr<LocalNorm> integral;
-        std::function<std::vector<real>()> readPressure;
-        std::optional<NonlinearOperators> operators;
 
         DNDS_LOCAL_OPERATOR void PrepareGauge(bool meansOnly)
         {
@@ -553,46 +549,38 @@ namespace DNDS::Cauchy
             observe |= shift;
         }
 
-        DNDS_LOCAL_OPERATOR void FinishFields(RankExecution &rank)
+        DNDS_LOCAL_OPERATOR void FinishFields(Runtime::ExecutionContext context)
         {
             means->Finish();
             CheckPressureComponents();
             if (modal)
                 modal->Finish();
-            else if (checkpoint->equationGuess)
-                EquationDofOperations::Fill(rank.Engine(), rank.Compute(), *checkpoint->equationGuess, 0);
             if (limiterMirror)
-                checkpoint->limitedVRHistory->CopyFrom(*limiterMirror, rank.Compute().Context()).Wait();
+                checkpoint->limitedVRHistory->CopyFrom(*limiterMirror, context).Wait();
             if (prior)
                 prior->Finish();
-            if (observe)
-            {
-                operators.emplace(fv.Metrics(), *problem.admissibility, rank.Compute().Context());
-                integral = std::make_shared<LocalNorm>(2, rank.Device());
-                readPressure = operators->SubmitLocalPressure({rank.Engine(), rank.Compute()}, state.trial, integral);
-            }
         }
 
-        DNDS_LOCAL_OPERATOR void Finish(RankExecution &rank, const PackedSums *sums)
+        /// Consume the completed component integral. A missing shift leaves
+        /// every numerical row intact. The controller orders any correction
+        /// ahead of the local admissibility test on the same compute lane.
+        DNDS_LOCAL_OPERATOR std::optional<real> PressureOffset(const std::vector<real> &values)
         {
-            if (observe)
-            {
-                DNDS_check_throw_info(sums, "missing restart pressure reduction");
-                integral->Publish(sums->Read(slot));
-                const auto values = readPressure();
-                DNDS_check_throw_info(values[1] > 0 && std::isfinite(values[0] / values[1]), "invalid global pressure gauge integral");
-                const auto mean = values[0] / values[1];
-                if (shift)
-                    NonlinearOperatorDetail::SubmitPressureOffset(rank.Engine(), rank.Compute(), state.trial, *checkpoint->pressureGauge - mean, fv.Metrics());
-                else
-                    checkpoint->pressureGauge = mean;
-            }
+            DNDS_check_throw_info(observe && values.size() == 2 && values[1] > 0 &&
+                                      std::isfinite(values[0] / values[1]),
+                                  "invalid global pressure gauge integral");
+            const auto mean = values[0] / values[1];
+            if (shift)
+                return *checkpoint->pressureGauge - mean;
+            checkpoint->pressureGauge = mean;
+            return {};
+        }
+
+        DNDS_LOCAL_OPERATOR void ValidateStates() const
+        {
             DNDS_check_throw_info(domain.LocalAdmissible(state.trial), "Cauchy restart contains inadmissible equation states");
             if (previous)
-            {
                 DNDS_check_throw_info(domain.LocalAdmissible(*previous), "inadmissible equation restart history");
-                checkpoint->stepper->RestoreHistory(*previous, historyDt);
-            }
         }
     };
 
@@ -680,7 +668,10 @@ namespace DNDS::Cauchy
             requests.resize(count);
             for (Reader &r : batch.members)
                 r.PrepareFields(requests[r.slot], !policy[r.slot]); });
-        ExchangeFieldRound(*control, rank, Runtime::FixedBindingBatch::Prepare(mpi, requests));
+        {
+            const auto bindings = Runtime::FixedBindingBatch::Prepare(mpi, requests);
+            ExchangeFieldRound(*control, rank, bindings);
+        }
 
         std::optional<PackedSums> sums;
         const bool gauges = std::any_of(policy.begin() + count, policy.begin() + middleSlot, [](int n)
@@ -696,14 +687,31 @@ namespace DNDS::Cauchy
                 sums.emplace(participants, rank.Device(), std::move(slots));
             }
         }
+        // Only the controller retains the observation and its component
+        // slot across the reduction. The reader never receives a binding.
+        struct Gauge
+        {
+            NonlinearOperators operators;
+            std::shared_ptr<LocalNorm> integral;
+            std::function<std::vector<real>()> observe;
+        };
+        std::vector<std::optional<Gauge>> gaugesBySlot;
         std::vector<PackedSums::Contribution> contributions;
+        Runtime::LocalCompute compute{rank.Engine(), rank.Compute()};
         MPI::LocalStage(mpi, [&]
                         {
+            gaugesBySlot.resize(count);
             for (Reader &r : batch.members)
             {
-                r.FinishFields(rank);
-                if (r.observe)
-                    contributions.push_back({r.slot, r.integral->Local()});
+                r.FinishFields(compute.Context());
+                if (!r.modal && r.checkpoint->equationGuess)
+                    EquationDofOperations::Fill(rank.Engine(), rank.Compute(), *r.checkpoint->equationGuess, 0);
+                if (!r.observe) continue;
+                auto &g = gaugesBySlot[r.slot].emplace(Gauge{
+                    NonlinearOperators(r.fv.Metrics(), *r.problem.admissibility, compute.Context()),
+                    std::make_shared<LocalNorm>(2, rank.Device()), {}});
+                g.observe = g.operators.SubmitLocalPressure(compute, r.state.trial, g.integral);
+                contributions.push_back({r.slot, g.integral->Local()});
             } });
         if (gauges)
             PackedSums::CombineBatch(*control, sums ? &*sums : nullptr, rank, contributions);
@@ -714,8 +722,18 @@ namespace DNDS::Cauchy
             result.resize(count);
             for (Reader &r : batch.members)
             {
-                r.Finish(rank, sums ? &*sums : nullptr);
+                if (auto &g = gaugesBySlot[r.slot])
+                {
+                    DNDS_check_throw_info(sums, "missing restart pressure reduction");
+                    g->integral->Publish(sums->Read(r.slot));
+                    if (auto offset = r.PressureOffset(g->observe()))
+                        NonlinearOperatorDetail::SubmitPressureOffset(rank.Engine(), rank.Compute(), r.state.trial,
+                                                                      *offset, r.fv.Metrics());
+                }
+                r.ValidateStates();
                 auto &input = *r.checkpoint;
+                if (r.previous)
+                    input.stepper->RestoreHistory(*r.previous, r.historyDt);
                 if (input.stepper && DomainInitialization::RequiresMiddle(*input.stepper, r.fv.Settings()))
                     stages.push_back({r.slot, r.domain, {}, nullptr,
                                       DomainInitialization::DetachedMiddle{*input.stepper, input.middle}});
